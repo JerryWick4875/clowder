@@ -1601,17 +1601,51 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let config = dir.path().join("chat-instances.json");
+    let mut probe_instances = Vec::new();
+    let mut slow_markers = Vec::new();
+    for index in 0..4 {
+        let marker = dir.path().join(format!("chat-target-slow-{index}-started"));
+        let slow_script = dir.path().join(format!("chat-target-slow-{index}.sh"));
+        std::fs::write(
+            &slow_script,
+            format!(
+                "#!/bin/sh\necho started > '{}'\nexec sleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        slow_markers.push(marker);
+        probe_instances.push(json!({
+            "id": format!("chat-slow-{index}"), "tool": "opencode",
+            "binary": slow_script, "root": dir.path().join(format!("chat-slow-root-{index}")),
+            "allowed_directories": [work], "system_account": account.clone()
+        }));
+    }
+    let queued_marker = dir.path().join("chat-target-queued-started");
+    let queued_script = dir.path().join("chat-target-queued.sh");
     std::fs::write(
-        &config,
-        json!({"instances":[{
-            "id":"opencode-work","tool":"opencode","binary":script,
-            "root":dir.path().join("chat-root"),"allowed_directories":[work],
-            "system_account":account.clone()
-        }]})
-        .to_string(),
+        &queued_script,
+        format!(
+            "#!/bin/sh\necho started > '{}'\nexec sleep 30\n",
+            queued_marker.display()
+        ),
     )
     .unwrap();
+    std::fs::set_permissions(&queued_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    probe_instances.push(json!({
+        "id": "chat-queued", "tool": "opencode", "binary": queued_script,
+        "root": dir.path().join("chat-queued-root"),
+        "allowed_directories": [work], "system_account": account.clone()
+    }));
+    let config = dir.path().join("chat-instances.json");
+    let mut all_instances = vec![json!({
+        "id":"opencode-work","tool":"opencode","binary":script,
+        "root":dir.path().join("chat-root"),"allowed_directories":[work],
+        "system_account":account.clone()
+    })];
+    all_instances.extend(probe_instances);
+    std::fs::write(&config, json!({"instances": all_instances}).to_string()).unwrap();
     let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
     args.push("--instances".into());
     args.push(config.display().to_string());
@@ -1656,6 +1690,46 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
         .parse()
         .unwrap();
 
+    // Occupy all four target execution permits with slow launches and queue
+    // one marker probe behind them on the same connection; the WSS disconnect
+    // must cancel that queued probe (marker never appears) while the existing
+    // chat turn and its adapter continue undisturbed.
+    for index in 0..4 {
+        let _ = stub.state.control.send(WsControl::Text(
+            json!({
+                "type": "target_request",
+                "request_id": format!("req_chat_target_slow_{index}"),
+                "environment_id": "env-randomized",
+                "action": "check_directory",
+                "instance_id": format!("chat-slow-{index}"),
+                "directory": work,
+                "expected_system_account": account.clone(),
+            })
+            .to_string(),
+        ));
+    }
+    for marker in &slow_markers {
+        wait_until(
+            Duration::from_secs(5),
+            || marker.exists(),
+            "chat disconnect slow target probe started",
+        );
+    }
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "req_chat_target_queued",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "chat-queued",
+            "directory": work,
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!queued_marker.exists());
+
     stub.state.ws_unavailable.store(1, Ordering::SeqCst);
     let _ = stub.state.control.send(WsControl::Drop);
     wait_until(
@@ -1695,6 +1769,10 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
                 == 1
         },
         "first terminal persisted across WSS disconnect",
+    );
+    assert!(
+        !queued_marker.exists(),
+        "disconnect must cancel the queued target probe before it launches"
     );
     assert!(
         process_alive(original_pid),
@@ -3072,4 +3150,272 @@ async fn real_wss_probe_queue_overflow_and_reconnect_reset_without_orphan_proces
         "fresh fast probe child stopped on daemon exit",
     );
     let _ = fake;
+}
+
+async fn run_blocking_hermes_initialize_case(scenario: &str, probe_timeout: Option<&str>) {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("hermes-blocked-state");
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = std::fs::canonicalize(&work).unwrap();
+    let config_source_dir = dir.path().join("config-source");
+    std::fs::create_dir_all(&config_source_dir).unwrap();
+    let config_source = config_source_dir.join("config.yaml");
+    std::fs::write(
+        &config_source,
+        "model:\n  provider: custom\n  base_url: http://127.0.0.1:9\n  api_key: test-placeholder\n  default: fake-model\n",
+    )
+    .unwrap();
+    let config_source = std::fs::canonicalize(&config_source).unwrap();
+    let installs_source_dir = dir.path().join("installs-source");
+    let installs_source = installs_source_dir.join("installs");
+    std::fs::create_dir_all(&installs_source).unwrap();
+    let installs_source = std::fs::canonicalize(&installs_source).unwrap();
+    let root = dir.path().join("instance-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+
+    let pids_file = dir.path().join("hermes-blocked-children.json");
+    let agent_pid_file = dir.path().join("hermes-blocked-agent.pid");
+    let handler_script = dir.path().join("fake-hermes-blocking.py");
+    let body = r#"#!/usr/bin/python3
+import json, os, subprocess, sys, time
+
+PIDS_PATH = sys.argv[1]
+AGENT_PID_PATH = sys.argv[2]
+with open(AGENT_PID_PATH, "w", encoding="utf-8") as handle:
+    handle.write(str(os.getpid()))
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+def spawn_children():
+    children = []
+    ordinary = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        env=os.environ.copy(),
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    children.append(ordinary.pid)
+    stubborn = subprocess.Popen(
+        [sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"],
+        env=os.environ.copy(),
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    children.append(stubborn.pid)
+    tmp = PIDS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(children))
+    os.replace(tmp, PIDS_PATH)
+
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    if message.get("method") == "initialize":
+        spawn_children()
+        # Block the initialize handshake indefinitely without replying.
+        time.sleep(120)
+"#;
+    std::fs::write(&handler_script, body).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&handler_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let config = dir.path().join("instances.json");
+    std::fs::write(
+        &config,
+        json!({"instances": [{
+            "id": "hermes-work",
+            "tool": "hermes",
+            "binary": handler_script,
+            "args": [pids_file.display().to_string(), agent_pid_file.display().to_string()],
+            "config_sources": [
+                {"kind": "hermes_config_read_only", "path": config_source},
+                {"kind": "hermes_installs_read_only_link", "path": installs_source},
+                {"kind": "credential_broker_loopback", "endpoint": "http://127.0.0.1:9"}
+            ],
+            "root": root,
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let envs: Vec<(&str, &str)> = probe_timeout
+        .map(|value| vec![("CLOWDER_DAEMON_PROBE_TIMEOUT_SECS", value)])
+        .unwrap_or_default();
+    let (child, _stdin) = spawn_daemon(&args, &envs);
+    let kill_guard = ProcessKillGuard::new();
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "hermes blocked websocket subscription",
+    );
+    let request_id = format!("hermes_blocked_{scenario}");
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": request_id,
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "hermes-work",
+            "directory": work.display().to_string(),
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    wait_until(
+        Duration::from_secs(10),
+        || {
+            agent_pid_file.exists()
+                && pids_file.exists()
+                && std::fs::read_to_string(&pids_file)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Vec<i32>>(&text).ok())
+                    .is_some_and(|pids| pids.len() == 2)
+        },
+        "blocking initialize children spawned",
+    );
+    let agent_pid: i32 = std::fs::read_to_string(&agent_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let child_pids: Vec<i32> =
+        serde_json::from_str(&std::fs::read_to_string(&pids_file).unwrap()).unwrap();
+    let mut all_pids = vec![agent_pid];
+    all_pids.extend(child_pids.iter().copied());
+    kill_guard.set(all_pids.clone());
+    for pid in &all_pids {
+        assert!(
+            process_running(*pid),
+            "{scenario}: pid {pid} should be running"
+        );
+    }
+    let sessions = root.join(clowder_daemon::acp::HERMES_SESSIONS_DIR);
+    let entries: Vec<_> = std::fs::read_dir(&sessions)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "{scenario}: expected one isolated hermes session"
+    );
+    let hermes_home = entries[0].path().join("home").join(".hermes");
+
+    match scenario {
+        "cancel" => {
+            let _ = stub.state.control.send(WsControl::Text(
+                json!({
+                    "type": "target_cancel",
+                    "request_id": request_id,
+                    "environment_id": "env-randomized",
+                })
+                .to_string(),
+            ));
+            wait_until(
+                Duration::from_secs(8),
+                || all_pids.iter().all(|pid| !process_running(*pid)),
+                "target_cancel cleans blocked Hermes gateway children and agent",
+            );
+            assert!(
+                stub.state
+                    .target_responses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|value| value["request_id"] != json!(request_id)),
+                "cancelled blocked initialize must not emit a response"
+            );
+        }
+        "disconnect" => {
+            let _ = stub.state.control.send(WsControl::Drop);
+            wait_until(
+                Duration::from_secs(10),
+                || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
+                "reconnect after disconnect during blocked Hermes initialize",
+            );
+            wait_until(
+                Duration::from_secs(8),
+                || all_pids.iter().all(|pid| !process_running(*pid)),
+                "disconnect cleans blocked Hermes gateway children and agent",
+            );
+            assert!(
+                stub.state
+                    .target_responses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|value| value["request_id"] != json!(request_id)),
+                "disconnected blocked initialize must not emit a response"
+            );
+        }
+        "timeout" => {
+            let response = wait_target_response(&stub, &request_id, Duration::from_secs(8));
+            assert_eq!(response["ok"], json!(false), "{response}");
+            assert_eq!(response["error"], json!("query_failed"), "{response}");
+            wait_until(
+                Duration::from_secs(8),
+                || all_pids.iter().all(|pid| !process_running(*pid)),
+                "timeout cleans blocked Hermes gateway children and agent",
+            );
+        }
+        other => panic!("unknown scenario {other}"),
+    }
+    assert!(
+        clowder_daemon::acp::find_hermes_home_processes(&hermes_home).is_empty(),
+        "{scenario}: no isolated HERMES_HOME process may remain"
+    );
+    // Daemon remains healthy and capacity is restored after the cancelled or
+    // timed-out launch: a fresh list request succeeds.
+    let list_id = format!("hermes_blocked_list_{scenario}");
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": list_id,
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed = wait_target_response(&stub, &list_id, Duration::from_secs(5));
+    assert_eq!(listed["ok"], json!(true), "{listed}");
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(8));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_blocked_initialize_cancel_reaps_gateway_processes() {
+    run_blocking_hermes_initialize_case("cancel", None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_blocked_initialize_disconnect_reaps_gateway_processes() {
+    run_blocking_hermes_initialize_case("disconnect", None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_blocked_initialize_timeout_reaps_gateway_processes() {
+    run_blocking_hermes_initialize_case("timeout", Some("1")).await;
 }

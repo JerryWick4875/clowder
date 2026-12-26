@@ -4222,4 +4222,925 @@ mod probe_concurrency_tests {
         assert_eq!(coordinator.metrics().active_checks, 0);
         assert_eq!(coordinator.metrics().running_checks, 0);
     }
+
+    fn assert_default_probe_permits_restored(coordinator: &TargetProbeCoordinator) {
+        let snapshot = coordinator.available_permits();
+        assert_eq!(snapshot.check_admit_available, 16, "{snapshot:?}");
+        assert_eq!(snapshot.check_exec_available, 4, "{snapshot:?}");
+        assert_eq!(snapshot.list_admit_available, 4, "{snapshot:?}");
+        assert_eq!(snapshot.max_probe_tasks, 20, "{snapshot:?}");
+        assert!(
+            snapshot
+                .instance_admit_available
+                .iter()
+                .all(|permits| *permits == 4),
+            "instance permits leaked: {snapshot:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn probe_tasks_hard_cap_and_rapid_completion_pressure_keep_set_bounded() {
+        let work = TempDir::new().unwrap();
+        let directory = dir_text(&work);
+        let control = Arc::new(ControlledControl::default());
+        let registry = build_registry(&work, &["a", "b"], Arc::clone(&control));
+        let coordinator = Arc::new(TargetProbeCoordinator::new(registry.instance_count()));
+        let (outbound, mut rx) = mpsc::channel(64);
+        let (conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        // Sustained inbound: 300 requests across two instances complete fast
+        // while the test deliberately never joins completed tasks itself.
+        let consumer = tokio::spawn(async move {
+            let mut count = 0usize;
+            while let Some(message) = rx.recv().await {
+                let response = parse_message(message);
+                assert!(response.ok, "{response:?}");
+                count += 1;
+            }
+            count
+        });
+        let mut peak = 0usize;
+        for index in 0..300usize {
+            loop {
+                let snapshot = coordinator.metrics();
+                if snapshot.active_requests < 4 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let instance = if index % 2 == 0 { "a" } else { "b" };
+            assert!(
+                coordinator.dispatch(
+                    Arc::clone(&registry),
+                    check_request(&format!("req_pressure_{index}"), instance, &directory),
+                    outbound.clone(),
+                    conn_rx.clone(),
+                    deadline,
+                    &mut tasks,
+                ),
+                "pressure request {index} unexpectedly rejected: {:?}",
+                coordinator.metrics()
+            );
+            peak = peak.max(tasks.len());
+            assert!(
+                tasks.len() <= coordinator.max_probe_tasks(),
+                "JoinSet grew past hard cap at request {index}: len={}",
+                tasks.len()
+            );
+            // Yield without sleeping so fast tasks finish while the completed
+            // JoinSet entries stay unreclaimed until the next dispatch/reap.
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            peak <= coordinator.max_probe_tasks().min(20),
+            "peak JoinSet length {peak} exceeded 20"
+        );
+        assert!(peak > 0);
+        join_tasks(&mut tasks).await;
+        assert!(tasks.is_empty());
+        drop(outbound);
+        let consumed = timeout(Duration::from_secs(2), consumer)
+            .await
+            .expect("response consumer timeout")
+            .expect("consumer join");
+        assert_eq!(consumed, 300);
+        let metrics = coordinator.metrics();
+        assert_eq!(metrics.active_requests, 0);
+        assert_eq!(metrics.active_checks, 0);
+        assert_eq!(metrics.running_checks, 0);
+        assert_eq!(metrics.rejected_total, 0);
+        assert_eq!(metrics.cancelled_before_start_total, 0);
+        assert_default_probe_permits_restored(&coordinator);
+        let _ = conn_tx.send(true);
+
+        // Hard cap: fill all 20 task slots (16 checks + 4 blocked list replies)
+        // and verify an extra request is rejected without spawning task #21.
+        let registry = build_registry(&work, &["c0", "c1", "c2", "c3"], Arc::clone(&control));
+        let coordinator = Arc::new(TargetProbeCoordinator::new(registry.instance_count()));
+        let (outbound, _rx_full) = mpsc::channel(1);
+        outbound
+            .try_send(Message::Text("busy".into()))
+            .expect("prefill outbound");
+        let (_conn_tx2, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut launch_gates = Vec::new();
+        for instance in ["c0", "c1", "c2", "c3"] {
+            launch_gates.push(control.block_launch(instance));
+        }
+        for instance in ["c0", "c1", "c2", "c3"] {
+            for slot in 0..4 {
+                assert!(
+                    coordinator.dispatch(
+                        Arc::clone(&registry),
+                        check_request(&format!("req_cap_{instance}_{slot}"), instance, &directory,),
+                        outbound.clone(),
+                        conn_rx.clone(),
+                        deadline,
+                        &mut tasks,
+                    ),
+                    "cap fill check rejected: {:?}",
+                    coordinator.metrics()
+                );
+            }
+        }
+        for gate in &launch_gates {
+            gate.wait_entered().await;
+        }
+        for index in 0..4 {
+            assert!(
+                coordinator.dispatch(
+                    Arc::clone(&registry),
+                    list_request(&format!("req_cap_list_{index}")),
+                    outbound.clone(),
+                    conn_rx.clone(),
+                    deadline,
+                    &mut tasks,
+                ),
+                "cap fill list rejected: {:?}",
+                coordinator.metrics()
+            );
+        }
+        wait_metrics(&coordinator, |m| {
+            m.active_checks == 16 && m.active_lists == 4 && m.active_requests == 20
+        })
+        .await;
+        assert_eq!(tasks.len(), 20);
+        assert_eq!(coordinator.max_probe_tasks(), 20);
+        let before_reject = coordinator.metrics().rejected_total;
+        assert!(!coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_cap_overflow", "c0", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        assert_eq!(tasks.len(), 20, "overflow must not spawn a 21st task");
+        let rejected = timeout(Duration::from_secs(1), {
+            let mut rx = _rx_full;
+            async move { rx.recv().await.expect("drain busy frame") }
+        })
+        .await;
+        // The busy frame is still the only queued frame; the rejection itself
+        // used try_send into a full channel and was safely dropped.
+        assert!(rejected.is_ok());
+        assert_eq!(coordinator.metrics().rejected_total, before_reject + 1);
+        assert!(
+            coordinator.metrics().active_requests <= 20,
+            "active request count must stay bounded after draining the queued frame: {:?}",
+            coordinator.metrics()
+        );
+        for gate in &launch_gates {
+            gate.release();
+        }
+        let _ = _conn_tx2.send(true);
+        join_tasks(&mut tasks).await;
+        assert!(tasks.is_empty());
+        assert_eq!(coordinator.metrics().active_requests, 0);
+        assert_multiset_default_permits(&coordinator);
+    }
+
+    fn assert_multiset_default_permits(coordinator: &TargetProbeCoordinator) {
+        let snapshot = coordinator.available_permits();
+        assert_eq!(snapshot.check_admit_available, 16, "{snapshot:?}");
+        assert_eq!(snapshot.check_exec_available, 4, "{snapshot:?}");
+        assert_eq!(snapshot.list_admit_available, 4, "{snapshot:?}");
+        assert_eq!(snapshot.instance_admit_available, vec![4, 4, 4, 4]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_instance_fifo_admission_survives_scheduling_delay_and_middle_cancel() {
+        let work = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(work.path()).unwrap();
+        let mut dirs = Vec::new();
+        let mut dir_texts = Vec::new();
+        for index in 0..4 {
+            let dir = root.join(format!("fifo_{index}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir_texts.push(dir.to_string_lossy().into_owned());
+            dirs.push(dir);
+        }
+        let control = Arc::new(ControlledControl::default());
+        let registry = build_registry(&work, &["same"], Arc::clone(&control));
+        let coordinator = Arc::new(TargetProbeCoordinator::new(registry.instance_count()));
+        let probe_gate = control.block_probe("same");
+        let (outbound, mut rx) = mpsc::channel(32);
+        let (_conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Dispatch four same-instance requests back-to-back synchronously
+        // with no await or sleep between admissions; admission order is fixed
+        // here regardless of which spawned task is scheduled first.
+        for (index, dir_text) in dir_texts.iter().enumerate() {
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                check_request(&format!("req_fifo_{index}"), "same", dir_text),
+                outbound.clone(),
+                conn_rx.clone(),
+                deadline,
+                &mut tasks,
+            ));
+        }
+        wait_metrics(&coordinator, |m| {
+            m.active_checks == 4 && m.active_requests == 4
+        })
+        .await;
+        // Only the first admitted request may enter the probe even though the
+        // later tasks were spawned and runnable in parallel.
+        probe_gate.wait_entered().await;
+        assert_eq!(
+            control.probe_order(),
+            vec![format!("same:{}", dir_texts[0])]
+        );
+        assert_eq!(control.launch_count("same"), 1);
+
+        // Cancel the middle queued request while the head is deliberately
+        // delayed at the probe gate (S1: waiting same-instance eligibility).
+        assert!(coordinator.cancel_request("req_fifo_2"));
+        wait_metrics(&coordinator, |m| {
+            m.active_checks == 3 && m.active_requests == 3
+        })
+        .await;
+        assert_eq!(coordinator.metrics().cancelled_before_start_total, 1);
+        assert_eq!(
+            control.probe_order(),
+            vec![format!("same:{}", dir_texts[0])]
+        );
+        assert_eq!(control.launch_count("same"), 1);
+        assert!(rx.try_recv().is_err());
+
+        probe_gate.release();
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let response = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("FIFO response timeout")
+                .expect("FIFO response");
+            let response = parse_message(response);
+            assert!(response.ok, "{response:?}");
+            ids.push(response.request_id);
+        }
+        assert_eq!(ids, vec!["req_fifo_0", "req_fifo_1", "req_fifo_3"]);
+        assert_eq!(
+            control.probe_order(),
+            vec![
+                format!("same:{}", dir_texts[0]),
+                format!("same:{}", dir_texts[1]),
+                format!("same:{}", dir_texts[3]),
+            ]
+        );
+        assert_eq!(control.launch_count("same"), 1);
+        join_tasks(&mut tasks).await;
+        let metrics = coordinator.metrics();
+        assert_eq!(metrics.active_checks, 0);
+        assert_eq!(metrics.active_requests, 0);
+        assert_eq!(metrics.running_checks, 0);
+        assert_eq!(metrics.rejected_total, 0);
+        assert_eq!(metrics.cancelled_before_start_total, 1);
+        assert_default_probe_permits_restored(&coordinator);
+    }
+
+    #[tokio::test]
+    async fn duplicate_request_id_is_invalid_request_when_idle_and_when_capacity_is_full() {
+        let work = TempDir::new().unwrap();
+        let directory = dir_text(&work);
+        let control = Arc::new(ControlledControl::default());
+        let registry = build_registry(&work, &["a", "b", "list"], Arc::clone(&control));
+        let limits = TargetProbeLimits {
+            max_concurrent_checks: 1,
+            max_queued_checks: 1,
+            max_in_flight_per_instance: 4,
+            max_in_flight_list_instances: 1,
+        };
+        let coordinator = Arc::new(TargetProbeCoordinator::with_limits(
+            registry.instance_count(),
+            limits,
+        ));
+        let (outbound, mut rx) = mpsc::channel(32);
+        let (_conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Idle duplicate: second request with the active id is rejected as
+        // invalid_request and leaves the original cancellation handle intact.
+        let launch_gate = control.block_launch("a");
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_dup_idle", "a", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        launch_gate.wait_entered().await;
+        wait_metrics(&coordinator, |m| {
+            m.active_checks == 1 && m.active_requests == 1
+        })
+        .await;
+        assert!(!coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_dup_idle", "b", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        let duplicate = parse_message(
+            timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("duplicate response timeout")
+                .expect("duplicate response"),
+        );
+        assert!(!duplicate.ok);
+        assert_eq!(duplicate.error.as_deref(), Some("invalid_request"));
+        assert_eq!(duplicate.request_id, "req_dup_idle");
+        assert!(coordinator.cancel_request("req_dup_idle"));
+        wait_metrics(&coordinator, |m| {
+            m.active_checks == 0 && m.active_requests == 0
+        })
+        .await;
+        join_tasks(&mut tasks).await;
+        assert_eq!(control.launch_count("a"), 1);
+
+        // Capacity-full duplicate: fill both check admit slots with two
+        // different active requests, then repeat one id. It must still report
+        // invalid_request (not concurrency_limit_exceeded), and the original
+        // cancel handle must cancel only that original request.
+        control.clear_launch_gate("a");
+        let launch_gate_a = control.block_launch("a");
+        let launch_gate_b = control.block_launch("b");
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_full_first", "a", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        launch_gate_a.wait_entered().await;
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_full_second", "b", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        wait_metrics(&coordinator, |m| {
+            m.active_checks == 2 && m.active_requests == 2
+        })
+        .await;
+        assert!(!coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_full_first", "b", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        let duplicate = parse_message(
+            timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("full duplicate response timeout")
+                .expect("full duplicate response"),
+        );
+        assert!(!duplicate.ok);
+        assert_eq!(duplicate.error.as_deref(), Some("invalid_request"));
+        assert_eq!(duplicate.request_id, "req_full_first");
+        assert!(coordinator.cancel_request("req_full_first"));
+        launch_gate_b.wait_entered().await;
+        wait_metrics(&coordinator, |m| {
+            m.active_requests == 1 && m.active_checks == 1
+        })
+        .await;
+        // The middle queued request is still cancellable and drains.
+        assert!(coordinator.cancel_request("req_full_second"));
+        wait_metrics(&coordinator, |m| {
+            m.active_requests == 0 && m.active_checks == 0
+        })
+        .await;
+        join_tasks(&mut tasks).await;
+
+        // List lane duplicate/full: occupy the single list admission slot and
+        // repeat its id synchronously before any task runs. Outbound capacity
+        // 2 with one prefilled frame lets the duplicate rejection enter the
+        // remaining slot for category inspection.
+        let (blocked_outbound, mut blocked_rx) = mpsc::channel(2);
+        blocked_outbound
+            .try_send(Message::Text("busy".into()))
+            .expect("prefill blocked outbound");
+        let mut tasks = JoinSet::new();
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            list_request("req_list_dup"),
+            blocked_outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        assert_eq!(coordinator.metrics().active_lists, 1);
+        assert_eq!(coordinator.metrics().active_requests, 1);
+        assert!(!coordinator.dispatch(
+            Arc::clone(&registry),
+            list_request("req_list_dup"),
+            blocked_outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        let busy = timeout(Duration::from_secs(1), blocked_rx.recv())
+            .await
+            .expect("busy response timeout")
+            .expect("busy response");
+        assert_eq!(busy, Message::Text("busy".into()));
+        let duplicate = parse_message(
+            timeout(Duration::from_secs(1), blocked_rx.recv())
+                .await
+                .expect("list duplicate response timeout")
+                .expect("list duplicate response"),
+        );
+        assert!(!duplicate.ok);
+        assert_eq!(duplicate.error.as_deref(), Some("invalid_request"));
+        assert!(coordinator.cancel_request("req_list_dup"));
+        wait_metrics(&coordinator, |m| {
+            m.active_lists == 0 && m.active_requests == 0
+        })
+        .await;
+        join_tasks(&mut tasks).await;
+        let snapshot = coordinator.available_permits();
+        assert_eq!(snapshot.check_admit_available, 2);
+        assert_eq!(snapshot.check_exec_available, 1);
+        assert_eq!(snapshot.list_admit_available, 1);
+        assert_eq!(snapshot.instance_admit_available, vec![4, 4, 4]);
+    }
+
+    #[tokio::test]
+    async fn queue_and_exec_permit_wait_timeouts_query_failed_without_clearing_capabilities() {
+        let work = TempDir::new().unwrap();
+        let directory = dir_text(&work);
+        let control = Arc::new(ControlledControl::default());
+
+        // Waiting same-instance FIFO turn timeout (instance lock/eligibility).
+        let registry = build_registry(&work, &["same"], Arc::clone(&control));
+        let coordinator = Arc::new(TargetProbeCoordinator::new(registry.instance_count()));
+        let (outbound, mut rx) = mpsc::channel(32);
+        let (_conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_prefill_same", "same", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        let prefill = parse_message(
+            timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("prefill timeout")
+                .expect("prefill response"),
+        );
+        assert!(prefill.ok);
+        assert!(registry.probed_capabilities("same").is_some());
+        join_tasks(&mut tasks).await;
+        assert_eq!(control.shutdown_calls.load(Ordering::SeqCst), 0);
+
+        let probe_gate = control.block_probe("same");
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_hold_same", "same", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        probe_gate.wait_entered().await;
+        wait_metrics(&coordinator, |m| m.running_checks == 1).await;
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_wait_fifo_timeout", "same", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            Instant::now() + Duration::from_millis(60),
+            &mut tasks,
+        ));
+        let timed_out = parse_message(
+            timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("queue timeout response timeout")
+                .expect("queue timeout response"),
+        );
+        assert_eq!(timed_out.request_id, "req_wait_fifo_timeout");
+        assert_eq!(timed_out.error.as_deref(), Some("query_failed"));
+        assert!(
+            registry.probed_capabilities("same").is_some(),
+            "queued timeout must preserve confirmed capabilities"
+        );
+        assert_eq!(
+            control.shutdown_calls.load(Ordering::SeqCst),
+            0,
+            "queued timeout must not shutdown another request's adapter"
+        );
+        probe_gate.release();
+        let held = parse_message(
+            timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("held response timeout")
+                .expect("held response"),
+        );
+        assert!(held.ok);
+        join_tasks(&mut tasks).await;
+        assert_default_probe_permits_restored(&coordinator);
+
+        // Waiting exec-permit timeout on a different instance (exec=1).
+        let registry = build_registry(&work, &["a", "b"], Arc::clone(&control));
+        let limits = TargetProbeLimits {
+            max_concurrent_checks: 1,
+            max_queued_checks: 12,
+            max_in_flight_per_instance: 4,
+            max_in_flight_list_instances: 4,
+        };
+        let coordinator = Arc::new(TargetProbeCoordinator::with_limits(
+            registry.instance_count(),
+            limits,
+        ));
+        let (outbound, mut rx) = mpsc::channel(32);
+        let (_conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_prefill_b", "b", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        let prefill = parse_message(
+            timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("prefill b timeout")
+                .expect("prefill b response"),
+        );
+        assert!(prefill.ok);
+        assert!(registry.probed_capabilities("b").is_some());
+        join_tasks(&mut tasks).await;
+        let shutdown_before = control.shutdown_calls.load(Ordering::SeqCst);
+
+        let launch_gate = control.block_launch("a");
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_hold_exec", "a", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        launch_gate.wait_entered().await;
+        wait_metrics(&coordinator, |m| m.running_checks == 1).await;
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_wait_exec_timeout", "b", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            Instant::now() + Duration::from_millis(60),
+            &mut tasks,
+        ));
+        let timed_out = parse_message(
+            timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("exec timeout response timeout")
+                .expect("exec timeout response"),
+        );
+        assert_eq!(timed_out.request_id, "req_wait_exec_timeout");
+        assert_eq!(timed_out.error.as_deref(), Some("query_failed"));
+        assert!(
+            registry.probed_capabilities("b").is_some(),
+            "waiting exec timeout must preserve instance capabilities"
+        );
+        assert_eq!(
+            control.shutdown_calls.load(Ordering::SeqCst),
+            shutdown_before,
+            "waiting exec timeout must not shutdown healthy cached adapter"
+        );
+        launch_gate.release();
+        let held = parse_message(
+            timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("held exec response timeout")
+                .expect("held exec response"),
+        );
+        assert!(held.ok, "{held:?}");
+        join_tasks(&mut tasks).await;
+        let snapshot = coordinator.available_permits();
+        assert_eq!(snapshot.check_admit_available, 13);
+        assert_eq!(snapshot.check_exec_available, 1);
+        assert_eq!(snapshot.list_admit_available, 4);
+        assert_eq!(snapshot.instance_admit_available, vec![4, 4]);
+    }
+
+    mod codex_probe_cancellation_tests {
+        use super::*;
+        use clowder_daemon::adapter::{AdapterRegistry, AgentAdapter, ProcessLifecyclePolicy};
+        use clowder_daemon::codex::{CodexAdapter, CodexInstanceConfig, CodexStubFactory};
+        use clowder_daemon::targets::{
+            ConfigSource, ConfigSourceKind, InstanceDef, TargetProbeCoordinator, TargetRegistry,
+        };
+        use clowder_protocol::{TARGET_ACTION_CHECK_DIRECTORY, TARGET_REQUEST_TYPE, TargetRequest};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::{mpsc, watch};
+        use tokio::task::JoinSet;
+        use tokio::time::{Instant, timeout};
+
+        fn codex_def(work: &TempDir, id: &str, script: &Path) -> (InstanceDef, PathBuf) {
+            let canonical_root = std::fs::canonicalize(work.path()).unwrap();
+            let root = canonical_root.join(format!("codex-root-{id}"));
+            std::fs::create_dir_all(&root).unwrap();
+            let auth_dir = canonical_root.join("codex-auth");
+            std::fs::create_dir_all(&auth_dir).unwrap();
+            let auth_json = auth_dir.join("auth.json");
+            std::fs::write(&auth_json, "{\"token\":\"fixture\"}").unwrap();
+            let auth_json = std::fs::canonicalize(&auth_json).unwrap();
+            let script = std::fs::canonicalize(script).unwrap();
+            let def = InstanceDef {
+                id: id.to_owned(),
+                tool: "codex".to_owned(),
+                binary: script,
+                args: Vec::new(),
+                env_allowlist: Vec::new(),
+                config_sources: vec![ConfigSource {
+                    kind: ConfigSourceKind::CodexAuthReadOnlyMount,
+                    path: Some(auth_json.clone()),
+                    endpoint: None,
+                }],
+                root: root.clone(),
+                allowed_directories: vec![canonical_root.clone()],
+                allowed_git_metadata_roots: Vec::new(),
+                system_account: Some(effective_account()),
+            };
+            (def, auth_json)
+        }
+
+        fn codex_request(id: &str, instance: &str, directory: &str) -> TargetRequest {
+            TargetRequest {
+                message_type: TARGET_REQUEST_TYPE.into(),
+                request_id: id.into(),
+                environment_id: "env_pair".into(),
+                action: TARGET_ACTION_CHECK_DIRECTORY.into(),
+                instance_id: Some(instance.into()),
+                directory: Some(directory.into()),
+                expected_system_account: Some(effective_account()),
+            }
+        }
+
+        fn write_script(path: &Path, body: &str) {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        async fn wait_for_file(path: &Path, what: &str) -> String {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(path)
+                    && !text.trim().is_empty()
+                {
+                    return text;
+                }
+                assert!(Instant::now() < deadline, "timeout waiting for {what}");
+                tokio::task::yield_now().await;
+            }
+        }
+
+        async fn wait_process_gone(pid: i32, what: &str) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while process_alive(pid) {
+                assert!(Instant::now() < deadline, "{what}: pid {pid} survived");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        async fn wait_metrics(
+            coordinator: &TargetProbeCoordinator,
+            mut predicate: impl FnMut(clowder_daemon::targets::TargetProbeMetricsSnapshot) -> bool,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let snapshot = coordinator.metrics();
+                if predicate(snapshot) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "metrics timeout: {snapshot:?}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        async fn join_tasks(tasks: &mut JoinSet<()>) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !tasks.is_empty() {
+                let next = timeout(
+                    deadline.saturating_duration_since(Instant::now()),
+                    tasks.join_next(),
+                )
+                .await
+                .expect("codex task join timeout");
+                match next {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => panic!("codex probe task failed: {error:?}"),
+                    None => break,
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn production_codex_slow_version_cancel_reaps_child_and_restores_budget() {
+            let work = TempDir::new().unwrap();
+            let directory = std::fs::canonicalize(work.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let pid_file = work.path().join("slow-version.pid");
+            let script = work.path().join("fake-codex-slow-version.sh");
+            write_script(
+                &script,
+                &format!(
+                    "#!/bin/sh\necho $$ > '{}'\necho 'codex-cli 0.179.0' >/dev/null\nexec sleep 30\n",
+                    pid_file.display()
+                ),
+            );
+            let (def, _) = codex_def(&work, "codex-slow", &script);
+            // Production factory sanity: CodexStubFactory is a real available factory.
+            let factory = CodexStubFactory;
+            assert_eq!(factory.tool_id(), "codex");
+            assert_eq!(factory.process_policy(), ProcessLifecyclePolicy::PerSession);
+            assert!(factory.is_available(&def));
+            assert_eq!(
+                AdapterRegistry::with_builtin_tools()
+                    .get("codex")
+                    .unwrap()
+                    .tool_id(),
+                "codex"
+            );
+            let registry = Arc::new(
+                TargetRegistry::new("env_pair", effective_account(), vec![def])
+                    .with_adapter_registry(Arc::new(AdapterRegistry::with_builtin_tools())),
+            );
+            let coordinator = Arc::new(TargetProbeCoordinator::new(registry.instance_count()));
+            let (outbound, mut rx) = mpsc::channel(32);
+            let (_conn_tx, conn_rx) = watch::channel(false);
+            let mut tasks = JoinSet::new();
+
+            for round in 0..3 {
+                let _ = std::fs::remove_file(&pid_file);
+                let request_id = format!("req_codex_slow_{round}");
+                assert!(coordinator.dispatch(
+                    Arc::clone(&registry),
+                    codex_request(&request_id, "codex-slow", &directory),
+                    outbound.clone(),
+                    conn_rx.clone(),
+                    Instant::now() + Duration::from_secs(5),
+                    &mut tasks,
+                ));
+                let pid_text = wait_for_file(&pid_file, "slow version pid").await;
+                let pid: i32 = pid_text.trim().parse().unwrap();
+                assert!(
+                    process_alive(pid),
+                    "round {round}: version child must be live"
+                );
+                wait_metrics(&coordinator, |m| {
+                    m.active_requests == 1 && m.running_checks == 1
+                })
+                .await;
+                assert!(coordinator.cancel_request(&request_id));
+                wait_metrics(&coordinator, |m| {
+                    m.active_requests == 0 && m.active_checks == 0 && m.running_checks == 0
+                })
+                .await;
+                join_tasks(&mut tasks).await;
+                assert!(tasks.is_empty());
+                wait_process_gone(pid, "cancelled codex --version child").await;
+                assert!(rx.try_recv().is_err(), "cancelled probe must not respond");
+                let permits = coordinator.available_permits();
+                assert_eq!(permits.check_admit_available, 16, "{permits:?}");
+                assert_eq!(permits.check_exec_available, 4, "{permits:?}");
+                assert_eq!(permits.list_admit_available, 4, "{permits:?}");
+                assert_eq!(permits.instance_admit_available, vec![4]);
+                assert_eq!(coordinator.metrics().rejected_total, 0);
+            }
+        }
+
+        #[tokio::test]
+        async fn production_codex_model_list_cancel_clears_pending_and_retry_succeeds() {
+            let work = TempDir::new().unwrap();
+            let directory = std::fs::canonicalize(work.path()).unwrap();
+            let serv_pid_file = work.path().join("codex-app-server.pid");
+            let count_file = work.path().join("model-list-count");
+            let script = work.path().join("fake-codex-model-list.py");
+            let script_body = r#"#!/usr/bin/python3
+import json, os, sys
+if '--version' in sys.argv:
+    print('codex-cli 0.179.0', flush=True)
+    sys.exit(0)
+PID_FILE = __PID_FILE__
+COUNT_FILE = __COUNT_FILE__
+with open(PID_FILE, 'w', encoding='utf-8') as handle:
+    handle.write(str(os.getpid()))
+count = 0
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\n')
+    sys.stdout.flush()
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    method = message.get('method')
+    mid = message.get('id')
+    if method == 'initialize':
+        send({'jsonrpc':'2.0','id':mid,'result':{'codexHome':os.environ.get('CODEX_HOME','')}})
+    elif method == 'initialized':
+        continue
+    elif method == 'model/list':
+        count += 1
+        with open(COUNT_FILE, 'w', encoding='utf-8') as handle:
+            handle.write(str(count))
+        if count <= 2:
+            continue
+        send({'jsonrpc':'2.0','id':mid,'result':{'data':[{'id':'gpt-5','displayName':'GPT-5','supportedReasoningEfforts':[{'reasoningEffort':'high'}]}]}})
+    elif mid is not None:
+        send({'jsonrpc':'2.0','id':mid,'error':{'code':-32601,'message':'unknown'}})
+"#
+        .replace(
+            "__PID_FILE__",
+            &format!("{:?}", serv_pid_file.display().to_string()),
+        )
+        .replace(
+            "__COUNT_FILE__",
+            &format!("{:?}", count_file.display().to_string()),
+        );
+            write_script(&script, &script_body);
+            let (_, auth_json) = codex_def(&work, "codex-models", &script);
+            let base_root = std::fs::canonicalize(work.path()).unwrap();
+            let root = base_root.join("codex-models-root");
+            std::fs::create_dir_all(&root).unwrap();
+            let root = std::fs::canonicalize(&root).unwrap();
+            let config = CodexInstanceConfig::new(
+                "codex-models",
+                std::fs::canonicalize(&script).unwrap(),
+                root.clone(),
+                root.join("sessions").join("session-probe-models"),
+                vec![base_root.clone()],
+                Some(auth_json),
+            );
+            let adapter = CodexAdapter::launch(config).await.expect("launch codex");
+            let pid_text = wait_for_file(&serv_pid_file, "codex app-server pid").await;
+            let pid: i32 = pid_text.trim().parse().unwrap();
+            assert!(process_alive(pid));
+
+            for round in 1..=2 {
+                let _ = std::fs::remove_file(&count_file);
+                let task = {
+                    let adapter = Arc::clone(&adapter);
+                    let directory = directory.clone();
+                    tokio::spawn(async move { adapter.probe_directory(&directory).await })
+                };
+                let count_text = wait_for_file(&count_file, "model/list hang marker").await;
+                assert_eq!(count_text.trim(), round.to_string());
+                assert_eq!(adapter.client().pending_len(), 1, "round {round}");
+                task.abort();
+                let _ = task.await;
+                assert_eq!(
+                    adapter.client().pending_len(),
+                    0,
+                    "cancelled model/list round {round} leaked a pending entry"
+                );
+                assert!(process_alive(pid));
+            }
+            // Retry after two cancellations succeeds on the same live adapter.
+            let probe = adapter
+                .probe_directory(&directory)
+                .await
+                .expect("retry probe succeeds");
+            assert!(
+                probe
+                    .models
+                    .iter()
+                    .any(|model| model.id == "gpt-5" && model.enabled),
+                "retry must return model catalog: {probe:?}"
+            );
+            assert_eq!(adapter.client().pending_len(), 0);
+            assert!(process_alive(pid));
+            adapter.shutdown().await;
+            wait_process_gone(pid, "codex app-server after shutdown").await;
+            assert_eq!(adapter.client().pending_len(), 0);
+        }
+    }
 }

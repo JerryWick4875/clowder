@@ -570,26 +570,25 @@ where
         }
     }
     }.await;
-    drop(delegation_out_rx);
-    delegation.disconnect().await;
-    if let Some(host) = bridge_host.host.take() {
-        let report = host.shutdown().await;
-        if !report.residual_pids.is_empty() || report.runtime_cleanup_inconsistent {
-            bridge_has_residuals.store(true, Ordering::Release);
+    let cleanup = async move {
+        drop(delegation_out_rx);
+        delegation.disconnect().await;
+        if let Some(host) = bridge_host.host.take() {
+            let report = host.shutdown().await;
+            if !report.residual_pids.is_empty() || report.runtime_cleanup_inconsistent {
+                bridge_has_residuals.store(true, Ordering::Release);
+            }
         }
-    }
-    chat.detach_outbound(chat_generation);
-    let _ = cancel_tx.send(true);
-    coordinator.close();
-    probe_tasks.abort_all();
-    while probe_tasks.join_next().await.is_some() {}
-    file_tasks.abort_all();
-    while file_tasks.join_next().await.is_some() {}
-    git_tasks.abort_all();
-    while git_tasks.join_next().await.is_some() {}
-    // Bounded harmony: all probe tasks are drained before the connection-scoped
-    // registry shuts down its cached probe adapters in parallel.
-    registry.shutdown_shared().await;
+    };
+    teardown_connection(
+        &cancel_tx,
+        &coordinator,
+        [&mut probe_tasks, &mut file_tasks, &mut git_tasks],
+        &registry,
+        || chat.detach_outbound(chat_generation),
+        cleanup,
+    )
+    .await;
     outcome.map(|()| {
         if shutdown_requested {
             ConnectOutcome::Shutdown
@@ -597,6 +596,38 @@ where
             ConnectOutcome::Disconnected
         }
     })
+}
+
+/// Post-loop connection teardown ordering. Target admission is closed and
+/// every active target request is signalled for cancellation synchronously,
+/// before the potentially blocking delegation/bridge cleanup future is
+/// awaited. Probe tasks are aborted before that await and drained after it;
+/// the connection-scoped probe registry shuts down only once all probe tasks
+/// are drained. The chat outbound detach is also synchronous and never cancels
+/// an established chat turn.
+async fn teardown_connection<D, C>(
+    cancel_tx: &watch::Sender<bool>,
+    coordinator: &targets::TargetProbeCoordinator,
+    mut task_sets: [&mut JoinSet<()>; 3],
+    registry: &TargetRegistry,
+    detach_chat: D,
+    cleanup: C,
+) where
+    D: FnOnce(),
+    C: Future<Output = ()>,
+{
+    let _ = cancel_tx.send(true);
+    coordinator.close();
+    for tasks in &mut task_sets {
+        tasks.abort_all();
+    }
+    detach_chat();
+    cleanup.await;
+    for tasks in &mut task_sets {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+    registry.shutdown_shared().await;
 }
 
 async fn shutdown_signal() {
@@ -1040,5 +1071,178 @@ mod bridge_runtime_cleanup_guard_tests {
             !inst_idle_path.exists(),
             "cancelled idle host + production guard must clean up runtime dir via reaper handoff"
         );
+    }
+}
+
+#[cfg(test)]
+mod disconnect_order_tests {
+    use super::*;
+    use clowder_daemon::targets::{
+        InstanceDef, TargetProbeCoordinator, TargetProbeLimits, current_system_account,
+    };
+    use clowder_protocol::{TARGET_ACTION_CHECK_DIRECTORY, TARGET_REQUEST_TYPE, TargetRequest};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    fn script(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnect_closes_target_admission_before_slow_cleanup_so_queued_probe_never_starts() {
+        let work = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(work.path()).unwrap();
+        let account = current_system_account().expect("effective account");
+        let slow_marker = canonical.join("slow-started");
+        let slow_pid_file = canonical.join("slow.pid");
+        let slow_script = canonical.join("slow-opencode.sh");
+        script(
+            &slow_script,
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\necho started > '{}'\nexec sleep 30\n",
+                slow_pid_file.display(),
+                slow_marker.display()
+            ),
+        );
+        let queued_marker = canonical.join("queued-started");
+        let queued_script = canonical.join("queued-opencode.sh");
+        script(
+            &queued_script,
+            &format!(
+                "#!/bin/sh\necho started > '{}'\nexec sleep 30\n",
+                queued_marker.display()
+            ),
+        );
+        let make_def = |id: &str, binary: &Path| InstanceDef {
+            id: id.to_owned(),
+            tool: "opencode".to_owned(),
+            binary: binary.to_path_buf(),
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            config_sources: Vec::new(),
+            root: canonical.join(format!("root-{id}")),
+            allowed_directories: vec![canonical.clone()],
+            allowed_git_metadata_roots: Vec::new(),
+            system_account: Some(account.clone()),
+        };
+        let registry = Arc::new(TargetRegistry::new(
+            "env_pair",
+            account.clone(),
+            vec![
+                make_def("slow", &slow_script),
+                make_def("queued", &queued_script),
+            ],
+        ));
+        let limits = TargetProbeLimits {
+            max_concurrent_checks: 1,
+            max_queued_checks: 12,
+            max_in_flight_per_instance: 4,
+            max_in_flight_list_instances: 4,
+        };
+        let coordinator = Arc::new(TargetProbeCoordinator::with_limits(
+            registry.instance_count(),
+            limits,
+        ));
+        let (outbound, _outbound_rx) = mpsc::channel(32);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mut probe_tasks: JoinSet<()> = JoinSet::new();
+        let mut file_tasks: JoinSet<()> = JoinSet::new();
+        let mut git_tasks: JoinSet<()> = JoinSet::new();
+        let directory = canonical.to_string_lossy().into_owned();
+        let check_request = |id: &str, instance: &str| TargetRequest {
+            message_type: TARGET_REQUEST_TYPE.into(),
+            request_id: id.into(),
+            environment_id: "env_pair".into(),
+            action: TARGET_ACTION_CHECK_DIRECTORY.into(),
+            instance_id: Some(instance.into()),
+            directory: Some(directory.clone()),
+            expected_system_account: Some(account.clone()),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_slow", "slow"),
+            outbound.clone(),
+            cancel_rx.clone(),
+            deadline,
+            &mut probe_tasks,
+        ));
+        let wait_until = |predicate: &dyn Fn() -> bool, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !predicate() {
+                assert!(Instant::now() < deadline, "timeout waiting for {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_until(&|| slow_marker.exists(), "slow launch to start");
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_queued", "queued"),
+            outbound.clone(),
+            cancel_rx.clone(),
+            deadline,
+            &mut probe_tasks,
+        ));
+        wait_until(
+            &|| coordinator.metrics().active_requests == 2,
+            "queued request admission",
+        );
+        assert!(!queued_marker.exists());
+
+        let (cleanup_started_tx, cleanup_started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let detached = Arc::new(AtomicBool::new(false));
+        let detached_for_closure = Arc::clone(&detached);
+        let cleanup = async move {
+            let _ = cleanup_started_tx.send(());
+            let _ = release_rx.await;
+        };
+        let teardown = tokio::spawn(async move {
+            teardown_connection(
+                &cancel_tx,
+                &coordinator,
+                [&mut probe_tasks, &mut file_tasks, &mut git_tasks],
+                registry.as_ref(),
+                || detached_for_closure.store(true, Ordering::SeqCst),
+                cleanup,
+            )
+            .await;
+        });
+        cleanup_started_rx
+            .await
+            .expect("teardown must reach cleanup await");
+        // The slow cleanup is now deliberately blocked. Admission must already
+        // be closed and every queued target request cancelled: no tool marker
+        // may appear while we hold cleanup open, even though the slow launch
+        // held the only execution permit and it is being torn down.
+        assert!(!queued_marker.exists());
+        assert!(*cancel_rx.borrow());
+        assert!(detached.load(Ordering::SeqCst));
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+            assert!(
+                !queued_marker.exists(),
+                "queued probe started after disconnect was identified"
+            );
+        }
+        release_tx.send(()).unwrap();
+        timeout(Duration::from_secs(5), teardown)
+            .await
+            .expect("teardown timeout")
+            .expect("teardown join");
+        assert!(!queued_marker.exists(), "queued marker must never appear");
+        if let Ok(text) = std::fs::read_to_string(&slow_pid_file)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                assert!(Instant::now() < deadline, "slow probe pid {pid} survived");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
     }
 }

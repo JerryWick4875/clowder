@@ -3,7 +3,7 @@
 //! unified `AdapterRegistry` / `AgentAdapter` seam. No chat, file listing or
 //! execution happens here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -14,7 +14,7 @@ use clowder_protocol::{
     TargetRequest, TargetResponse, is_known_tool, is_valid_instance_id, tool_label,
 };
 use serde::Deserialize;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::adapter::{
@@ -594,6 +594,7 @@ pub struct TargetRegistry {
     actual_account: Option<String>,
     account_error: Option<&'static str>,
     instances: Vec<RuntimeInstance>,
+    instance_indices: HashMap<String, usize>,
     adapter_registry: Arc<AdapterRegistry>,
     capabilities_cache: InstanceCapabilitiesCache,
     connection_generation: AtomicU64,
@@ -612,21 +613,29 @@ impl TargetRegistry {
             Ok(_) => (None, Some("execution_account_mismatch")),
             Err(_) => (None, Some("execution_account_unavailable")),
         };
+        let instances: Vec<RuntimeInstance> = definitions
+            .into_iter()
+            .map(|def| RuntimeInstance {
+                def,
+                slot: tokio::sync::Mutex::new(InstanceAdapterSlot {
+                    adapter: None,
+                    closed: false,
+                }),
+            })
+            .collect();
+        let mut instance_indices = HashMap::with_capacity(instances.len());
+        for (index, item) in instances.iter().enumerate() {
+            // Keep the first occurrence to match the previous linear lookup
+            // semantics for duplicate definitions.
+            instance_indices.entry(item.def.id.clone()).or_insert(index);
+        }
         Self {
             environment_id: environment_id.into(),
             system_account: paired_account,
             actual_account,
             account_error,
-            instances: definitions
-                .into_iter()
-                .map(|def| RuntimeInstance {
-                    def,
-                    slot: tokio::sync::Mutex::new(InstanceAdapterSlot {
-                        adapter: None,
-                        closed: false,
-                    }),
-                })
-                .collect(),
+            instances,
+            instance_indices,
             adapter_registry: Arc::new(AdapterRegistry::with_builtin_tools()),
             capabilities_cache: CapabilitiesCache::new(),
             connection_generation: AtomicU64::new(0),
@@ -686,9 +695,7 @@ impl TargetRegistry {
     }
 
     fn instance_index(&self, instance_id: &str) -> Option<usize> {
-        self.instances
-            .iter()
-            .position(|item| item.def.id == instance_id)
+        self.instance_indices.get(instance_id).copied()
     }
 
     /// Server-assigned connection generation the active handshake announced.
@@ -1368,6 +1375,16 @@ pub struct TargetProbeMetricsSnapshot {
     pub cancelled_before_start_total: usize,
 }
 
+/// Direct permit availability snapshot used by leak/no-regression tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetProbePermitSnapshot {
+    pub check_admit_available: usize,
+    pub check_exec_available: usize,
+    pub list_admit_available: usize,
+    pub instance_admit_available: Vec<usize>,
+    pub max_probe_tasks: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestLane {
     Check,
@@ -1436,18 +1453,59 @@ impl Drop for RunningCheckGuard {
     }
 }
 
+struct InstanceQueue {
+    order: std::sync::Mutex<VecDeque<u64>>,
+    notify: Notify,
+}
+
+impl InstanceQueue {
+    fn new() -> Self {
+        Self {
+            order: std::sync::Mutex::new(VecDeque::new()),
+            notify: Notify::new(),
+        }
+    }
+
+    fn lock_order(&self) -> std::sync::MutexGuard<'_, VecDeque<u64>> {
+        self.order
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Removes one admitted request from its per-instance FIFO admission queue.
+/// The guard is created synchronously in `dispatch` (so admission order is
+/// fixed there) and dropped on completion, cancellation, timeout or task
+/// abort; dropping the head wakes the next admitted same-instance request.
+struct InstanceTurnGuard {
+    coordinator: Arc<TargetProbeCoordinator>,
+    instance_index: usize,
+    registration_id: u64,
+}
+
+impl Drop for InstanceTurnGuard {
+    fn drop(&mut self) {
+        self.coordinator
+            .leave_instance_queue(self.instance_index, self.registration_id);
+    }
+}
+
 /// Connection-scoped admission and execution coordinator for target probes.
 ///
 /// `check_directory` has a bounded admission queue (execution + waiting) and a
 /// separate execution semaphore, with a per-instance admission cap so one
-/// slow/blocked instance cannot exhaust the queue. `list_instances` runs on an
-/// independent fast lane and never touches instance locks or execution permits.
+/// slow/blocked instance cannot exhaust the queue. Admission also records a
+/// bounded per-instance FIFO order synchronously before any task is spawned,
+/// so later requests cannot acquire the instance slot ahead of earlier ones.
+/// `list_instances` runs on an independent fast lane and never touches
+/// instance locks, FIFO queues or execution permits.
 pub struct TargetProbeCoordinator {
     limits: TargetProbeLimits,
     check_admit_semaphore: Arc<Semaphore>,
     check_exec_semaphore: Arc<Semaphore>,
     list_admit_semaphore: Arc<Semaphore>,
     instance_admit_semaphores: Vec<Arc<Semaphore>>,
+    instance_queues: Vec<InstanceQueue>,
     active_requests: std::sync::Mutex<std::collections::HashMap<String, ActiveRequestEntry>>,
     next_registration: AtomicU64,
     active_checks: AtomicUsize,
@@ -1473,6 +1531,7 @@ impl TargetProbeCoordinator {
             instance_admit_semaphores: (0..instance_count)
                 .map(|_| Arc::new(Semaphore::new(limits.max_in_flight_per_instance)))
                 .collect(),
+            instance_queues: (0..instance_count).map(|_| InstanceQueue::new()).collect(),
             active_requests: std::sync::Mutex::new(std::collections::HashMap::new()),
             next_registration: AtomicU64::new(1),
             active_checks: AtomicUsize::new(0),
@@ -1504,6 +1563,54 @@ impl TargetProbeCoordinator {
         }
     }
 
+    /// Hard cap for connection-owned probe tasks, including completed tasks
+    /// that have not yet been joined out of the `JoinSet`.
+    pub fn max_probe_tasks(&self) -> usize {
+        self.limits.max_concurrent_checks
+            + self.limits.max_queued_checks
+            + self.limits.max_in_flight_list_instances
+    }
+
+    /// Directly inspect every admission/execution semaphore's available
+    /// permits for leak-free regression tests.
+    pub fn available_permits(&self) -> TargetProbePermitSnapshot {
+        TargetProbePermitSnapshot {
+            check_admit_available: self.check_admit_semaphore.available_permits(),
+            check_exec_available: self.check_exec_semaphore.available_permits(),
+            list_admit_available: self.list_admit_semaphore.available_permits(),
+            instance_admit_available: self
+                .instance_admit_semaphores
+                .iter()
+                .map(|semaphore| semaphore.available_permits())
+                .collect(),
+            max_probe_tasks: self.max_probe_tasks(),
+        }
+    }
+
+    fn enqueue_instance_turn(&self, instance_index: usize, registration_id: u64) {
+        let queue = &self.instance_queues[instance_index];
+        let mut order = queue.lock_order();
+        order.push_back(registration_id);
+        drop(order);
+        queue.notify.notify_waiters();
+    }
+
+    fn leave_instance_queue(&self, instance_index: usize, registration_id: u64) {
+        let queue = &self.instance_queues[instance_index];
+        let removed = {
+            let mut order = queue.lock_order();
+            if let Some(position) = order.iter().position(|id| *id == registration_id) {
+                order.remove(position);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            queue.notify.notify_waiters();
+        }
+    }
+
     /// Cancel one in-flight or queued target request. Unknown ids are a no-op.
     pub fn cancel_request(&self, request_id: &str) -> bool {
         let active = self
@@ -1528,6 +1635,10 @@ impl TargetProbeCoordinator {
         for entry in active.values() {
             let _ = entry.cancel.send(true);
         }
+        drop(active);
+        for queue in &self.instance_queues {
+            queue.notify.notify_waiters();
+        }
     }
 
     fn reject_capacity(&self, outbound: &mpsc::Sender<Message>, request: &TargetRequest) {
@@ -1550,6 +1661,9 @@ impl TargetProbeCoordinator {
             try_send_target_response(&outbound, query_failed_response(&request));
             return false;
         }
+        // Reclaim completed tasks before admission so completed-but-unjoined
+        // entries cannot push `JoinSet::len()` past the hard task bound.
+        while probe_tasks.try_join_next().is_some() {}
         let precheck = match registry.precheck_request(&request) {
             Ok(precheck) => precheck,
             Err(response) => {
@@ -1557,51 +1671,23 @@ impl TargetProbeCoordinator {
                 return false;
             }
         };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let registration_id = self.next_registration.fetch_add(1, Ordering::Relaxed);
         let mut check_admit_permit: Option<OwnedSemaphorePermit> = None;
         let mut instance_admit_permit: Option<OwnedSemaphorePermit> = None;
         let mut list_admit_permit: Option<OwnedSemaphorePermit> = None;
-        let lane = match &precheck {
-            PrecheckedRequest::List => {
-                match Arc::clone(&self.list_admit_semaphore).try_acquire_owned() {
-                    Ok(permit) => list_admit_permit = Some(permit),
-                    Err(_) => {
-                        self.reject_capacity(&outbound, &request);
-                        return false;
-                    }
-                }
-                RequestLane::List
-            }
-            PrecheckedRequest::Check(check) => {
-                match Arc::clone(&self.check_admit_semaphore).try_acquire_owned() {
-                    Ok(permit) => check_admit_permit = Some(permit),
-                    Err(_) => {
-                        self.reject_capacity(&outbound, &request);
-                        return false;
-                    }
-                }
-                match Arc::clone(&self.instance_admit_semaphores[check.index]).try_acquire_owned() {
-                    Ok(permit) => instance_admit_permit = Some(permit),
-                    Err(_) => {
-                        drop(check_admit_permit.take());
-                        self.reject_capacity(&outbound, &request);
-                        return false;
-                    }
-                }
-                RequestLane::Check
-            }
-        };
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        let registration_id = self.next_registration.fetch_add(1, Ordering::Relaxed);
+        let lane;
         {
+            // Hold the active-ID table lock across duplicate detection,
+            // capacity checks, and registration so concurrent admissions can
+            // never overwrite an existing request id or race its cancellation
+            // handle. Duplicate detection always runs before capacity refusal.
             let mut active = self
                 .active_requests
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if active.contains_key(&request.request_id) {
                 drop(active);
-                drop(check_admit_permit);
-                drop(instance_admit_permit);
-                drop(list_admit_permit);
                 let response = registry.error_response(
                     &request,
                     "invalid_request",
@@ -1611,6 +1697,46 @@ impl TargetProbeCoordinator {
                 try_send_target_response(&outbound, response);
                 return false;
             }
+            if probe_tasks.len() >= self.max_probe_tasks() {
+                drop(active);
+                self.reject_capacity(&outbound, &request);
+                return false;
+            }
+            match &precheck {
+                PrecheckedRequest::List => {
+                    match Arc::clone(&self.list_admit_semaphore).try_acquire_owned() {
+                        Ok(permit) => list_admit_permit = Some(permit),
+                        Err(_) => {
+                            drop(active);
+                            self.reject_capacity(&outbound, &request);
+                            return false;
+                        }
+                    }
+                    lane = RequestLane::List;
+                }
+                PrecheckedRequest::Check(check) => {
+                    match Arc::clone(&self.check_admit_semaphore).try_acquire_owned() {
+                        Ok(permit) => check_admit_permit = Some(permit),
+                        Err(_) => {
+                            drop(active);
+                            self.reject_capacity(&outbound, &request);
+                            return false;
+                        }
+                    }
+                    match Arc::clone(&self.instance_admit_semaphores[check.index])
+                        .try_acquire_owned()
+                    {
+                        Ok(permit) => instance_admit_permit = Some(permit),
+                        Err(_) => {
+                            drop(check_admit_permit.take());
+                            drop(active);
+                            self.reject_capacity(&outbound, &request);
+                            return false;
+                        }
+                    }
+                    lane = RequestLane::Check;
+                }
+            }
             active.insert(
                 request.request_id.clone(),
                 ActiveRequestEntry {
@@ -1618,6 +1744,9 @@ impl TargetProbeCoordinator {
                     cancel: cancel_tx,
                 },
             );
+            if let PrecheckedRequest::Check(check) = &precheck {
+                self.enqueue_instance_turn(check.index, registration_id);
+            }
         }
         match lane {
             RequestLane::Check => {
@@ -1649,6 +1778,11 @@ impl TargetProbeCoordinator {
                 ));
             }
             PrecheckedRequest::Check(check) => {
+                let turn_guard = InstanceTurnGuard {
+                    coordinator: Arc::clone(self),
+                    instance_index: check.index,
+                    registration_id,
+                };
                 probe_tasks.spawn(run_check_task(CheckTask {
                     coordinator: Arc::clone(self),
                     registry,
@@ -1659,6 +1793,7 @@ impl TargetProbeCoordinator {
                     req_cancel: cancel_rx,
                     deadline,
                     guard,
+                    turn_guard,
                 }));
             }
         }
@@ -1706,6 +1841,45 @@ struct CheckTask {
     req_cancel: watch::Receiver<bool>,
     deadline: tokio::time::Instant,
     guard: ActiveRequestGuard,
+    turn_guard: InstanceTurnGuard,
+}
+
+enum InstanceTurnOutcome {
+    Turn,
+    ConnCancel,
+    ReqCancel,
+    Cancelled,
+    Deadline,
+}
+
+async fn wait_for_instance_turn(
+    queue: &InstanceQueue,
+    registration_id: u64,
+    conn_cancel: &mut watch::Receiver<bool>,
+    req_cancel: &mut watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+) -> InstanceTurnOutcome {
+    loop {
+        let notified = queue.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let order = queue.lock_order();
+            if order.front() == Some(&registration_id) {
+                return InstanceTurnOutcome::Turn;
+            }
+            if !order.contains(&registration_id) {
+                return InstanceTurnOutcome::Cancelled;
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = conn_cancel.changed() => return InstanceTurnOutcome::ConnCancel,
+            _ = req_cancel.changed() => return InstanceTurnOutcome::ReqCancel,
+            _ = tokio::time::sleep_until(deadline) => return InstanceTurnOutcome::Deadline,
+            _ = &mut notified => {}
+        }
+    }
 }
 
 async fn run_check_task(task: CheckTask) {
@@ -1719,11 +1893,13 @@ async fn run_check_task(task: CheckTask) {
         mut req_cancel,
         deadline,
         guard: _guard,
+        turn_guard,
     } = task;
     // Step 1: validate the directory without touching the instance slot lock.
     let (canonical, canonical_text) = match registry.validate_check_directory(&request, &check) {
         Ok(paths) => paths,
         Err(response) => {
+            drop(turn_guard);
             let _ = send_target_response_with_backpressure(
                 &outbound,
                 *response,
@@ -1736,12 +1912,36 @@ async fn run_check_task(task: CheckTask) {
         }
     };
 
-    // Step 2: wait for the per-instance FIFO slot.
+    // Step 2: wait for this admitted request to become the head of the
+    // per-instance FIFO queue (synchronously established at dispatch time).
     if *conn_cancel.borrow() || *req_cancel.borrow() || registry.is_closed() {
         coordinator
             .cancelled_before_start_total
             .fetch_add(1, Ordering::AcqRel);
         return;
+    }
+    match wait_for_instance_turn(
+        &coordinator.instance_queues[check.index],
+        turn_guard.registration_id,
+        &mut conn_cancel,
+        &mut req_cancel,
+        deadline,
+    )
+    .await
+    {
+        InstanceTurnOutcome::Turn => {}
+        InstanceTurnOutcome::ConnCancel
+        | InstanceTurnOutcome::ReqCancel
+        | InstanceTurnOutcome::Cancelled => {
+            coordinator
+                .cancelled_before_start_total
+                .fetch_add(1, Ordering::AcqRel);
+            return;
+        }
+        InstanceTurnOutcome::Deadline => {
+            try_send_target_response(&outbound, query_failed_response(&request));
+            return;
+        }
     }
     let mut slot = tokio::select! {
         biased;
@@ -1829,6 +2029,7 @@ async fn run_check_task(task: CheckTask) {
         RunOutcome::Completed(response) => {
             drop(exec_permit);
             drop(slot);
+            drop(turn_guard);
             let _ = send_target_response_with_backpressure(
                 &outbound,
                 *response,
@@ -1846,6 +2047,7 @@ async fn run_check_task(task: CheckTask) {
             }
             drop(slot);
             drop(exec_permit);
+            drop(turn_guard);
             if !*conn_cancel.borrow() && !*req_cancel.borrow() {
                 try_send_target_response(&outbound, query_failed_response(&request));
             }
@@ -1864,10 +2066,12 @@ async fn run_check_task(task: CheckTask) {
             }
             drop(slot);
             drop(exec_permit);
+            drop(turn_guard);
         }
         RunOutcome::ConnCancel => {
             drop(slot);
             drop(exec_permit);
+            drop(turn_guard);
         }
     }
 }

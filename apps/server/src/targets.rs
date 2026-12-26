@@ -463,9 +463,9 @@ struct PendingRequestGuard {
 impl Drop for PendingRequestGuard {
     fn drop(&mut self) {
         // Cancellation cleanup shares the generation gate with send polling;
-        // lock order is always generation gate -> pending table -> connection
-        // table. Release the locks before attempting a non-blocking cancel
-        // enqueue and before dropping the concurrency permits.
+        // lock order here is generation gate -> pending table. Release both
+        // locks before attempting a non-blocking cancel enqueue and before
+        // dropping the concurrency permits.
         let removed = {
             let _gate = self
                 .gate
@@ -1493,7 +1493,13 @@ impl TargetBroker {
         let mut capabilities_rejected = false;
         let capabilities_wire = match wire.capabilities_wire {
             TargetCapabilitiesWire::PresentValid(projection)
-                if validate_target_capability_projection(&projection, instance_id, generation) =>
+                if validate_target_capability_projection(&projection, instance_id, generation)
+                    && !self.instance_tool_mismatches_projection(
+                        environment_id,
+                        generation,
+                        instance_id,
+                        &projection.tool,
+                    ) =>
             {
                 response.capabilities = if response.ok {
                     Some(projection.clone())
@@ -1502,12 +1508,30 @@ impl TargetBroker {
                 };
                 TargetCapabilitiesWire::PresentValid(projection)
             }
-            TargetCapabilitiesWire::PresentValid(_) => {
+            TargetCapabilitiesWire::PresentValid(projection) => {
+                // Same-generation catalog-tool binding is checked before the
+                // raw wire is discarded, regardless of `response.ok`. A
+                // cross-tool projection therefore fails closed even when the
+                // frame is a 429/concurrency-limit rejection, aligning with
+                // the delegation resolve path.
+                let tool_mismatch =
+                    validate_target_capability_projection(&projection, instance_id, generation)
+                        && self.instance_tool_mismatches_projection(
+                            environment_id,
+                            generation,
+                            instance_id,
+                            &projection.tool,
+                        );
                 tracing::warn!(
                     environment_id,
                     request_id = %response.request_id,
                     instance_id,
-                    "target capability projection rejected: validation failed"
+                    reason = if tool_mismatch {
+                        "tool_mismatch"
+                    } else {
+                        "validation_failed"
+                    },
+                    "target capability projection rejected"
                 );
                 response.interactions.clear();
                 response.supports_interrupt = false;

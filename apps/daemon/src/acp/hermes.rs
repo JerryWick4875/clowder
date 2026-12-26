@@ -3694,6 +3694,70 @@ impl AgentAdapter for HermesAdapter {
     }
 }
 
+const HERMES_LAUNCH_CANCEL_CLEANUP_GRACE: Duration = Duration::from_millis(500);
+
+/// Owns the isolated-home generation token for the whole launch handshake.
+///
+/// While armed (before the `HermesAdapter` and its `Drop`/teardown exist),
+/// dropping the launch future — e.g. a cancelled target probe or connection
+/// teardown during a blocked `initialize` — synchronously terminates every
+/// process attributed to this `HERMES_HOME` while the ownership token is still
+/// held, including independent-session gateway children. Only after cleanup
+/// converges does the token drop and release the generation.
+struct HermesLaunchGuard {
+    ownership: Option<HomeOwnership>,
+    hermes_home: PathBuf,
+    generation: u64,
+    armed: bool,
+}
+
+impl HermesLaunchGuard {
+    fn new(ownership: HomeOwnership, hermes_home: PathBuf) -> Self {
+        let generation = ownership.generation();
+        Self {
+            ownership: Some(ownership),
+            hermes_home,
+            generation,
+            armed: true,
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn mark_cleaned(&mut self) {
+        self.armed = false;
+    }
+
+    fn disarm_into_ownership(mut self) -> HomeOwnership {
+        self.armed = false;
+        self.ownership
+            .take()
+            .expect("armed launch guard must still own its home generation")
+    }
+}
+
+impl Drop for HermesLaunchGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(ownership) = self.ownership.take() else {
+            return;
+        };
+        // Keep `ownership` alive across the whole cleanup so the generation is
+        // still the current owner for every scan/signal/wait poll, and report
+        // residual convergence before releasing execution qualification.
+        let _ = cleanup_hermes_home_processes_owned(
+            &self.hermes_home,
+            self.generation,
+            HERMES_LAUNCH_CANCEL_CLEANUP_GRACE,
+        );
+        drop(ownership);
+    }
+}
+
 /// Launch and handshake one Hermes adapter according to the D3 layout, with
 /// daemon-side options read from the environment.
 pub async fn launch_hermes(
@@ -3804,8 +3868,13 @@ pub async fn launch_hermes_with(
     // cleared now — before this generation starts its own agent, so nothing
     // of this generation is ever caught by that sweep.
     let ownership = HomeOwnership::acquire(&layout.hermes_home);
-    let generation = ownership.generation();
-    if ownership.taken_over() {
+    let mut launch_guard = HermesLaunchGuard::new(ownership, layout.hermes_home.clone());
+    let generation = launch_guard.generation();
+    if launch_guard
+        .ownership
+        .as_ref()
+        .is_some_and(HomeOwnership::taken_over)
+    {
         let stale_home = layout.hermes_home.clone();
         let _ = tokio::task::spawn_blocking(move || {
             cleanup_hermes_home_processes_owned(&stale_home, generation, HERMES_CLEANUP_TERM_GRACE)
@@ -3975,10 +4044,11 @@ pub async fn launch_hermes_with(
             cleanup_hermes_home_processes_owned(
                 &cleanup_home,
                 generation,
-                Duration::from_millis(500),
+                HERMES_LAUNCH_CANCEL_CLEANUP_GRACE,
             )
         })
         .await;
+        launch_guard.mark_cleaned();
         return Err(map_acp_error(error));
     }
     // The persisted replay ledger lives in the per-session isolated root so
@@ -3994,10 +4064,11 @@ pub async fn launch_hermes_with(
                 cleanup_hermes_home_processes_owned(
                     &hermes_home,
                     generation,
-                    Duration::from_millis(500),
+                    HERMES_LAUNCH_CANCEL_CLEANUP_GRACE,
                 )
             })
             .await;
+            launch_guard.mark_cleaned();
             return Err(error);
         }
     };
@@ -4010,7 +4081,7 @@ pub async fn launch_hermes_with(
         ledger: TokioMutex::new(ledger),
         load_gate: TokioMutex::new(()),
         shutdown: TokioMutex::new(false),
-        ownership,
+        ownership: launch_guard.disarm_into_ownership(),
         torn_down: std::sync::atomic::AtomicBool::new(false),
         permission_wait,
         prompt_timeout,

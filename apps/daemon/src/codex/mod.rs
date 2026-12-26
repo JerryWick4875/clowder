@@ -25,7 +25,7 @@ use self::interrupt::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -302,10 +302,58 @@ fn terminate_version_child(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Cooperative cancellation state shared with the blocking version check.
+///
+/// `spawn_blocking` tasks are not aborted by dropping their `JoinHandle`, so
+/// the async launch guard cancels this state and kills the isolated process
+/// group synchronously on drop; the blocking loop polls `cancelled` and reaps
+/// the child within one short poll interval before exiting.
+struct VersionCheckControl {
+    cancelled: AtomicBool,
+    pid: AtomicI32,
+}
+
+impl VersionCheckControl {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            pid: AtomicI32::new(0),
+        }
+    }
+
+    fn cancel_and_kill(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let pid = self.pid.load(Ordering::SeqCst);
+        if pid > 0 {
+            kill_version_group(pid);
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+struct VersionCheckCancelGuard {
+    control: Arc<VersionCheckControl>,
+}
+
+impl Drop for VersionCheckCancelGuard {
+    fn drop(&mut self) {
+        self.control.cancel_and_kill();
+    }
+}
+
 fn verify_codex_version(
     config: &CodexInstanceConfig,
     env: &CodexSessionEnvironment,
+    control: &VersionCheckControl,
 ) -> Result<(), AdapterError> {
+    if control.is_cancelled() {
+        return Err(AdapterError::StartFailed(
+            "codex version check cancelled".into(),
+        ));
+    }
     let mut cmd = std::process::Command::new(&config.binary);
     cmd.arg("--version");
     configure_controlled_env(&mut cmd, &config.binary, env);
@@ -321,6 +369,14 @@ fn verify_codex_version(
         }
     })?;
     let child_pid = child.id() as i32;
+    control.pid.store(child_pid, Ordering::SeqCst);
+    if control.is_cancelled() {
+        terminate_version_child(&mut child);
+        control.pid.store(0, Ordering::SeqCst);
+        return Err(AdapterError::StartFailed(
+            "codex version check cancelled".into(),
+        ));
+    }
     let stdout = child.stdout.take();
     let (output_tx, output_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
     let reader = std::thread::spawn(move || {
@@ -333,6 +389,13 @@ fn verify_codex_version(
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
+        if control.is_cancelled() {
+            terminate_version_child(&mut child);
+            control.pid.store(0, Ordering::SeqCst);
+            return Err(AdapterError::StartFailed(
+                "codex version check cancelled".into(),
+            ));
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => {
@@ -340,6 +403,7 @@ fn verify_codex_version(
             }
             Ok(None) => {
                 terminate_version_child(&mut child);
+                control.pid.store(0, Ordering::SeqCst);
                 // Never join the reader on the abnormal branch: a descendant
                 // may inherit stdout and keep the pipe open forever.
                 return Err(AdapterError::StartFailed(
@@ -348,29 +412,43 @@ fn verify_codex_version(
             }
             Err(_) => {
                 terminate_version_child(&mut child);
+                control.pid.store(0, Ordering::SeqCst);
                 return Err(AdapterError::StartFailed(
                     "codex version check failed".into(),
                 ));
             }
         }
     };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let output = match output_rx.recv_timeout(remaining) {
-        Ok(output) => output,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+    let output = loop {
+        if control.is_cancelled() {
             kill_version_group(child_pid);
+            control.pid.store(0, Ordering::SeqCst);
+            return Err(AdapterError::StartFailed(
+                "codex version check cancelled".into(),
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            kill_version_group(child_pid);
+            control.pid.store(0, Ordering::SeqCst);
             return Err(AdapterError::StartFailed(
                 "codex version output timed out".into(),
             ));
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            kill_version_group(child_pid);
-            return Err(AdapterError::StartFailed(
-                "codex version output was unavailable".into(),
-            ));
+        match output_rx.recv_timeout(remaining.min(Duration::from_millis(10))) {
+            Ok(output) => break output,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                kill_version_group(child_pid);
+                control.pid.store(0, Ordering::SeqCst);
+                return Err(AdapterError::StartFailed(
+                    "codex version output was unavailable".into(),
+                ));
+            }
         }
     };
     let _ = reader.join();
+    control.pid.store(0, Ordering::SeqCst);
     if output.len() > MAX_VERSION_OUTPUT_BYTES {
         return Err(AdapterError::StartFailed(
             "codex version output exceeded the bound".into(),
@@ -574,11 +652,17 @@ impl CodexAdapter {
         let mut guard = SessionLaunchGuard::new(&env);
         let version_config = config.clone();
         let version_env = env.clone();
-        match tokio::task::spawn_blocking(move || {
-            verify_codex_version(&version_config, &version_env)
+        let version_control = Arc::new(VersionCheckControl::new());
+        let version_guard = VersionCheckCancelGuard {
+            control: Arc::clone(&version_control),
+        };
+        let version_task_control = Arc::clone(&version_control);
+        let version_result = tokio::task::spawn_blocking(move || {
+            verify_codex_version(&version_config, &version_env, &version_task_control)
         })
-        .await
-        {
+        .await;
+        drop(version_guard);
+        match version_result {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(error),
             Err(_) => {

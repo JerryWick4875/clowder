@@ -4051,3 +4051,314 @@ async fn concurrency_limit_returns_429_and_preserves_confirmed_instance_capabili
         let _ = handle.await;
     }
 }
+
+#[tokio::test]
+async fn daemon_concurrency_limit_projection_matrix_is_fail_closed_and_preserves_capabilities() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+    let generation = environment_generation(&server, &client, &cookie, &env_id).await;
+    announce_instance_catalog(&mut daemon, &server, &client, &cookie, &env_id).await;
+    let sessions = create_legacy_sessions(
+        &mut daemon,
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        generation,
+    )
+    .await;
+    let session_id = sessions[0].clone();
+    let directory = "/workspace/demo";
+
+    struct ProbeContext<'a> {
+        server: &'a TestServer,
+        client: &'a reqwest::Client,
+        cookie: &'a str,
+        csrf: &'a str,
+        env_id: &'a str,
+        generation: u64,
+        directory: &'a str,
+    }
+
+    impl ProbeContext<'_> {
+        async fn confirm_supported(&self, daemon: &mut WsStream) {
+            let projection =
+                capability_projection_json("opencode", "oc-demo", self.generation, true, true);
+            let check_future = spawn_check(
+                self.server,
+                self.client,
+                self.cookie,
+                self.csrf,
+                self.env_id,
+                json!({
+                    "instance_id": "oc-demo",
+                    "directory": self.directory,
+                    "connection_generation": self.generation
+                }),
+            );
+            let request = next_target_request(daemon).await;
+            send_frame(
+                daemon,
+                json!({
+                    "type": "target_response",
+                    "request_id": request["request_id"],
+                    "environment_id": request["environment_id"],
+                    "action": "check_directory",
+                    "ok": true,
+                    "instance_id": "oc-demo",
+                    "directory": self.directory,
+                    "canonical_directory": self.directory,
+                    "models": [],
+                    "interactions": ["permission"],
+                    "supports_interrupt": true,
+                    "capabilities": projection,
+                }),
+            )
+            .await;
+            assert_eq!(check_future.await.unwrap().status(), 200);
+        }
+
+        async fn send_rate_limited_check(
+            &self,
+            daemon: &mut WsStream,
+            capabilities: Option<Value>,
+        ) -> reqwest::Response {
+            let check_future = spawn_check(
+                self.server,
+                self.client,
+                self.cookie,
+                self.csrf,
+                self.env_id,
+                json!({
+                    "instance_id": "oc-demo",
+                    "directory": self.directory,
+                    "connection_generation": self.generation
+                }),
+            );
+            let request = next_target_request(daemon).await;
+            let mut frame = json!({
+                "type": "target_response",
+                "request_id": request["request_id"],
+                "environment_id": request["environment_id"],
+                "action": "check_directory",
+                "ok": false,
+                "instance_id": "oc-demo",
+                "directory": self.directory,
+                "interactions": ["permission"],
+                "supports_interrupt": true,
+                "supports_delegation": true,
+                "error": "concurrency_limit_exceeded",
+            });
+            if let Some(capabilities) = capabilities {
+                frame["capabilities"] = capabilities;
+            }
+            send_frame(daemon, frame).await;
+            check_future.await.unwrap()
+        }
+    }
+
+    let probe = ProbeContext {
+        server: &server,
+        client: &client,
+        cookie: &cookie,
+        csrf: &csrf,
+        env_id: &env_id,
+        generation,
+        directory,
+    };
+
+    // 1. Ordinary 429 limit_exceeded from the Daemon with no capabilities:
+    // healthy confirmed capabilities survive at instance and session level.
+    probe.confirm_supported(&mut daemon).await;
+    let before = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        before["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        before["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+    assert_eq!(
+        before["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("supported")
+    );
+
+    let ordinary = probe.send_rate_limited_check(&mut daemon, None).await;
+    assert_eq!(ordinary.status(), 429);
+    assert_eq!(
+        ordinary.json::<Value>().await.unwrap()["error"],
+        json!("concurrency_limit_exceeded")
+    );
+    let after_ordinary = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        after_ordinary["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        after_ordinary["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+    assert_eq!(
+        after_ordinary["target_capabilities"]["interrupt_capability"],
+        json!("supported")
+    );
+    assert_eq!(
+        after_ordinary["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("supported")
+    );
+
+    // 2. 429 + structurally valid projection for a different tool (codex vs
+    // catalog opencode): must fail closed to blocked even though !ok, while
+    // the 429 category remains. Both instance and session views show blocked.
+    let cross_tool = capability_projection_json("codex", "oc-demo", generation, true, true);
+    let cross = probe
+        .send_rate_limited_check(&mut daemon, Some(cross_tool))
+        .await;
+    assert_eq!(cross.status(), 429);
+    assert_eq!(
+        cross.json::<Value>().await.unwrap()["error"],
+        json!("concurrency_limit_exceeded")
+    );
+    let after_cross = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        after_cross["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(
+        after_cross["target_capabilities"]["interactions"],
+        json!([])
+    );
+    assert_eq!(
+        after_cross["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+    assert_eq!(
+        after_cross["target_capabilities"]["capabilities"]["tool"],
+        json!("opencode")
+    );
+    assert_eq!(
+        after_cross["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked")
+    );
+
+    // 3. Restore healthy capabilities, then 429 + PresentInvalid malformed
+    // projection fails closed identically regardless of !ok and rate-limit code.
+    probe.confirm_supported(&mut daemon).await;
+    let restored = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        restored["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    let invalid = probe
+        .send_rate_limited_check(&mut daemon, Some(json!({"tool": "opencode", "bad": true})))
+        .await;
+    assert_eq!(invalid.status(), 429);
+    assert_eq!(
+        invalid.json::<Value>().await.unwrap()["error"],
+        json!("concurrency_limit_exceeded")
+    );
+    let after_invalid = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        after_invalid["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(
+        after_invalid["target_capabilities"]["interactions"],
+        json!([])
+    );
+    assert_eq!(
+        after_invalid["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+    assert_eq!(
+        after_invalid["target_capabilities"]["capabilities"]["tool"],
+        json!("opencode")
+    );
+    assert_eq!(
+        after_invalid["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked")
+    );
+}
+
+#[tokio::test]
+async fn get_instances_returns_429_for_local_lane_limit_and_daemon_limit() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+
+    // Local 429: occupy all four list_instances fast-lane permits without
+    // answering the four Daemon requests; the fifth GET fails fast with 429.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(spawn_get_instances(&server, &client, &cookie, &env_id));
+    }
+    for _ in 0..4 {
+        let request = next_target_request(&mut daemon).await;
+        assert_eq!(request["action"], json!("list_instances"));
+    }
+    let local = client
+        .get(server.url(&format!("/api/environments/{env_id}/instances")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local.status(), 429);
+    assert_eq!(
+        local.json::<Value>().await.unwrap()["error"],
+        json!("concurrency_limit_exceeded")
+    );
+    for handle in held {
+        handle.abort();
+        let _ = handle.await;
+    }
+    // Drain the daemon-side leftovers from the aborted HTTP waiters (each
+    // cancellation may leave a queued request that Daemon never sees; only
+    // socket frames that were already written need draining).
+    while let Ok(value) = timeout(Duration::from_millis(50), ws_receive_json(&mut daemon)).await {
+        if value["type"] != json!("target_request") {
+            break;
+        }
+    }
+
+    // Daemon 429: one in-flight GET receives an explicit Daemon
+    // concurrency_limit_exceeded rejection -> HTTP 429 with same category.
+    let pending = spawn_get_instances(&server, &client, &cookie, &env_id);
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "list_instances",
+            "ok": false,
+            "error": "concurrency_limit_exceeded",
+        }),
+    )
+    .await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 429);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("concurrency_limit_exceeded")
+    );
+}

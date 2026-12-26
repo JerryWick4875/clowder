@@ -1484,11 +1484,11 @@ impl AdapterRegistry {
         }
     }
 
-    /// Default production registry containing the built-in OpenCode v2 adapter
-    /// plus the fail-closed Codex / Hermes stub factories. The stubs report
-    /// `is_available() == false` and reject every adapter method, so an
-    /// instance configured for them lists as `not_installed` until #96 / #97
-    /// replace them.
+    /// Default production registry containing the built-in OpenCode v2,
+    /// Codex app-server, and Hermes ACP adapters. `CodexStubFactory` and
+    /// `HermesStubFactory` are retained historical names, but they are real
+    /// production factories that check executable availability and launch the
+    /// actual adapters; instances configured for them probe real tool output.
     pub fn with_builtin_tools() -> Self {
         let mut registry = Self::with_default_opencode();
         registry.register(Arc::new(crate::codex::CodexStubFactory));

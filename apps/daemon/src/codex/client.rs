@@ -50,6 +50,54 @@ impl PendingResponse {
     }
 }
 
+/// Removes one in-flight RPC entry from the client pending table on every
+/// exit path, including cancellation/drop of the awaiting future. Without
+/// this guard a dropped `request()` future (e.g. a cancelled target probe)
+/// would leave a zombie pending entry until process shutdown.
+struct PendingRequestGuard {
+    state: Arc<ClientState>,
+    id: u64,
+    pending: Arc<PendingResponse>,
+    armed: bool,
+}
+
+impl PendingRequestGuard {
+    fn new(state: Arc<ClientState>, id: u64, pending: Arc<PendingResponse>) -> Self {
+        Self {
+            state,
+            id,
+            pending,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn remove_with(&mut self, error: CodexClientError) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let removed = self
+            .state
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
+        if removed.is_some() {
+            self.pending.complete(Err(error));
+        }
+    }
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        self.remove_with(CodexClientError::Closed);
+    }
+}
+
 struct ClientState {
     transport: Arc<dyn CodexTransport>,
     pending: Mutex<HashMap<u64, Arc<PendingResponse>>>,
@@ -193,6 +241,16 @@ impl CodexClient {
         self.state.ignored_responses.load(Ordering::SeqCst)
     }
 
+    /// Current number of pending RPC entries. Exposed for deterministic
+    /// cancellation cleanup tests; must return to zero after cancels.
+    pub fn pending_len(&self) -> usize {
+        self.state
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
     pub fn server_requests_seen(&self) -> u64 {
         self.state.server_requests_seen.load(Ordering::SeqCst)
     }
@@ -251,29 +309,26 @@ impl CodexClient {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(id, Arc::clone(&pending));
         }
+        let mut guard = PendingRequestGuard::new(Arc::clone(&self.state), id, Arc::clone(&pending));
         let mut frame = json!({"jsonrpc": "2.0", "id": id, "method": method});
         if let Some(params) = params {
             frame["params"] = params;
         }
         if let Err(error) = self.state.transport.send(frame) {
-            self.state
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&id);
-            pending.complete(Err(error));
+            guard.remove_with(error);
             return Err(error);
         }
         match tokio::time::timeout(self.request_timeout, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(self.closed_reason()),
+            Ok(Ok(result)) => {
+                guard.disarm();
+                result
+            }
+            Ok(Err(_)) => {
+                guard.disarm();
+                Err(self.closed_reason())
+            }
             Err(_) => {
-                self.state
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&id);
-                pending.complete(Err(CodexClientError::Timeout));
+                guard.remove_with(CodexClientError::Timeout);
                 Err(CodexClientError::Timeout)
             }
         }
