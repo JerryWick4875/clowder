@@ -7864,7 +7864,14 @@ async fn run_daemon_reader<St>(
                         } else if let Ok(ack) = serde_json::from_str::<ChatStopAck>(text.as_str())
                             && ack.message_type == CHAT_STOP_ACK_TYPE
                         {
-                            state.targets.complete_stop(&stop_pending, ack);
+                            crate::delegation::handle_chat_stop_ack(
+                                &state,
+                                &environment_id,
+                                &system_account,
+                                generation,
+                                &stop_pending,
+                                ack,
+                            );
                         } else if let Ok(response) =
                             serde_json::from_str::<FileResponse>(text.as_str())
                             && response.message_type == FILE_RESPONSE_TYPE
@@ -14622,6 +14629,915 @@ mod daemon_connection_tests {
         )
         .await;
         read_response_json(resp).await
+    }
+
+    #[tokio::test]
+    async fn cancel_http_bearer_capability_precheck_precedes_idempotency_and_body_validation() {
+        use crate::token::Capability;
+
+        let fixture = connection_fixture();
+        let delegation_id = "dlg_h199b_bearer_0123456789";
+        let uri: Uri = format!("https://test.local/api/delegations/{delegation_id}/cancel")
+            .parse()
+            .unwrap();
+
+        // Missing control_stop or delegation scope deterministically returns 403
+        // forbidden even when Idempotency-Key is omitted and the JSON body is malformed.
+        for (idx, scopes) in [
+            vec![Capability::Delegation],
+            vec![Capability::ControlStop],
+            vec![Capability::ReadTargets],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let token_id = format!("tok_h199b_missing_{idx}");
+            let secret = format!("clw_token_h199b_missing_{idx}_00000000000000000000");
+            let context = bearer_context_with_scopes(&fixture, &token_id, &secret, &scopes);
+            let response = crate::delegation::cancel_delegation_http(
+                State(fixture.state.clone()),
+                Extension(context),
+                AxumPath(delegation_id.to_owned()),
+                HeaderMap::new(),
+                uri.clone(),
+                axum::body::Body::from("{not-json"),
+            )
+            .await;
+            let (status, body) = read_response_json(response).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "scopes={scopes:?}");
+            assert_eq!(body["error"], "forbidden", "scopes={scopes:?}");
+        }
+
+        // With both scopes, the documented precedence remains:
+        // Idempotency-Key (400) -> 4 KiB body size (413) -> JSON (400 invalid_request).
+        let context = bearer_context_with_scopes(
+            &fixture,
+            "tok_h199b_both",
+            "clw_token_h199b_both_000000000000000000000000000",
+            &[Capability::Delegation, Capability::ControlStop],
+        );
+        let missing_idem = crate::delegation::cancel_delegation_http(
+            State(fixture.state.clone()),
+            Extension(context.clone()),
+            AxumPath(delegation_id.to_owned()),
+            HeaderMap::new(),
+            uri.clone(),
+            axum::body::Body::from("{not-json"),
+        )
+        .await;
+        let (status, body) = read_response_json(missing_idem).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_idempotency_key");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "idempotency-key",
+            HeaderValue::from_static("idem-h199b-shape"),
+        );
+        let malformed_body = crate::delegation::cancel_delegation_http(
+            State(fixture.state.clone()),
+            Extension(context.clone()),
+            AxumPath(delegation_id.to_owned()),
+            headers.clone(),
+            uri.clone(),
+            axum::body::Body::from("{not-json"),
+        )
+        .await;
+        let (status, body) = read_response_json(malformed_body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_request");
+
+        let mut oversized_headers = headers;
+        oversized_headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("4097"));
+        let oversized_body = crate::delegation::cancel_delegation_http(
+            State(fixture.state.clone()),
+            Extension(context),
+            AxumPath(delegation_id.to_owned()),
+            oversized_headers,
+            uri,
+            axum::body::Body::from(vec![b'x'; 4097]),
+        )
+        .await;
+        let (status, body) = read_response_json(oversized_body).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(body["error"], "frame_too_large");
+    }
+
+    fn seed_unconfirmed_current_turn_cancel(
+        fixture: &ConnectionFixture,
+        delegation_id: &str,
+        parent_session_id: &str,
+        child_session_id: &str,
+        child_request_id: &str,
+        request_key: &str,
+        cancel_id: &str,
+    ) {
+        seed_delegation_child_on_fixture(
+            fixture,
+            delegation_id,
+            parent_session_id,
+            child_session_id,
+            child_request_id,
+            request_key,
+        );
+        let takeover = fixture
+            .state
+            .store
+            .takeover_delegation(
+                delegation_id,
+                1,
+                crate::delegation_db::ControllerIdentity {
+                    kind: clowder_protocol::DelegationPrincipalKind::HttpBrowser,
+                    id: "account:1",
+                },
+                1,
+                None,
+                20,
+            )
+            .unwrap();
+        assert_eq!(takeover.controller_epoch, 2);
+        let mut live = crate::delegation_db::CancelLiveSnapshot::default();
+        live.env_generations
+            .insert(fixture.environment_id.clone(), fixture.generation);
+        live.root_supports_interrupt = true;
+        let cancel = fixture
+            .state
+            .store
+            .begin_cancel_operation(
+                crate::delegation_db::BeginCancelParams {
+                    cancel_id,
+                    account_id: 1,
+                    target_delegation_id: delegation_id,
+                    scope: clowder_protocol::DelegationCancelScope::CurrentTurn,
+                    expectation: crate::delegation_db::ControllerExpectation {
+                        identity: crate::delegation_db::ControllerIdentity {
+                            kind: clowder_protocol::DelegationPrincipalKind::HttpBrowser,
+                            id: "account:1",
+                        },
+                        expected_epoch: Some(2),
+                        bearer_token_id: None,
+                    },
+                    expected_controller_epoch: 2,
+                    idempotency_key: request_key,
+                },
+                &live,
+                30,
+            )
+            .unwrap();
+        assert!(matches!(
+            cancel,
+            crate::delegation_db::BeginCancelResult::Created { .. }
+        ));
+        let settled = fixture
+            .state
+            .store
+            .settle_cancel_operation_target(
+                cancel_id,
+                delegation_id,
+                crate::delegation_db::CancelTargetSettlementInput::ChatStopTransportError(
+                    crate::delegation_db::CancelTransportFailure::Timeout,
+                ),
+                31,
+            )
+            .unwrap();
+        assert!(settled.updated);
+        let detail = fixture
+            .state
+            .store
+            .read_cancel_operation_detail(cancel_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail.targets[0].outcome,
+            crate::delegation_db::CancelTargetOutcome::Unconfirmed
+        );
+        assert_eq!(
+            detail.targets[0].error_code.as_deref(),
+            Some("cancel_unconfirmed")
+        );
+        assert_eq!(
+            detail.status,
+            crate::delegation_db::CancelOperationStatus::Unconfirmed
+        );
+    }
+
+    fn late_chat_stop_ack_for(
+        fixture: &ConnectionFixture,
+        request_id: &str,
+        session_id: &str,
+        outcome: StopOutcome,
+    ) -> ChatStopAck {
+        ChatStopAck {
+            message_type: clowder_protocol::CHAT_STOP_ACK_TYPE.to_owned(),
+            request_id: request_id.to_owned(),
+            session_id: session_id.to_owned(),
+            environment_id: fixture.environment_id.clone(),
+            connection_generation: fixture.generation,
+            expected_system_account: "alice".to_owned(),
+            ok: matches!(outcome, StopOutcome::Accepted),
+            outcome,
+        }
+    }
+
+    fn session_chat_event_count(fixture: &ConnectionFixture, session_id: &str) -> i64 {
+        fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM chat_events WHERE session_id = ?1",
+                rusqlite::params![session_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn delegation_event_count(fixture: &ConnectionFixture, delegation_id: &str) -> i64 {
+        fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1",
+                rusqlite::params![delegation_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn stop_failed_row_count(
+        fixture: &ConnectionFixture,
+        session_id: &str,
+        cancel_id: &str,
+    ) -> i64 {
+        fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM chat_events
+                 WHERE session_id = ?1 AND event_id = ?2 AND kind = 'stop_failed'",
+                rusqlite::params![session_id, format!("cancel:{cancel_id}:stop_failed")],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn late_chat_stop_ack_converges_unconfirmed_current_turn_and_ignores_stale_or_ordinary_stop()
+     {
+        use crate::delegation_db::{CancelOperationStatus, CancelTargetOutcome};
+
+        // In-flight waiter path is preserved: handle_chat_stop_ack completes the pending
+        // waiter through complete_stop exactly as before (no DB convergence involved).
+        {
+            let mut fixture = connection_fixture();
+            let generation = fixture.generation;
+            let environment_id = fixture.environment_id.clone();
+            let request_id = fixture.request_id.clone();
+            let session_id = fixture.session_id.clone();
+            let stop = ChatStop {
+                message_type: CHAT_STOP_TYPE.into(),
+                request_id: request_id.clone(),
+                session_id: session_id.clone(),
+                environment_id: environment_id.clone(),
+                connection_generation: generation,
+                expected_system_account: "alice".into(),
+            };
+            let targets = Arc::clone(&fixture.targets);
+            let waiter =
+                tokio::spawn(async move { targets.stop_chat(generation, "alice", stop).await });
+            let _queued = tokio::time::timeout(
+                Duration::from_secs(2),
+                fixture.connection.stop_outbound.recv(),
+            )
+            .await
+            .expect("stop frame queued")
+            .expect("stop outbound open");
+            let ack = ChatStopAck {
+                message_type: CHAT_STOP_ACK_TYPE.into(),
+                request_id,
+                session_id,
+                environment_id: environment_id.clone(),
+                connection_generation: generation,
+                expected_system_account: "alice".into(),
+                ok: true,
+                outcome: StopOutcome::Accepted,
+            };
+            assert!(crate::delegation::handle_chat_stop_ack(
+                &fixture.state,
+                &environment_id,
+                "alice",
+                generation,
+                &fixture.connection.stop_pending,
+                ack,
+            ));
+            let result = waiter
+                .await
+                .unwrap()
+                .expect("in-flight stop waiter gets its ACK");
+            assert_eq!(result.outcome, StopOutcome::Accepted);
+        }
+
+        // Scenario A: late Accepted after same-generation timeout upgrades only to
+        // cancelling; it never forges a terminal cancellation or stop_failed event.
+        {
+            let fixture = connection_fixture();
+            let delegation_id = "dlg_h199b_a_0123456789abcd";
+            let parent_id = "ses_h199b_pa_0123456789abc";
+            let child_id = "ses_h199b_ca_0123456789abc";
+            let child_req = "creq_h199b_a_0123456789abcde";
+            let cancel_id = "can_h199b_a_0123456789abcde";
+            seed_unconfirmed_current_turn_cancel(
+                &fixture,
+                delegation_id,
+                parent_id,
+                child_id,
+                child_req,
+                "rk-h199b-a",
+                cancel_id,
+            );
+            let mut updates = fixture.state.delegation_updates.subscribe();
+            let mut chats = fixture.state.chat_events.subscribe();
+            let ack = late_chat_stop_ack_for(&fixture, child_req, child_id, StopOutcome::Accepted);
+            assert!(!crate::delegation::handle_chat_stop_ack(
+                &fixture.state,
+                &fixture.environment_id,
+                "alice",
+                fixture.generation,
+                &fixture.connection.stop_pending,
+                ack,
+            ));
+            let detail = fixture
+                .state
+                .store
+                .read_cancel_operation_detail(cancel_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(detail.targets[0].outcome, CancelTargetOutcome::Cancelling);
+            assert_eq!(detail.targets[0].error_code, None);
+            assert_eq!(detail.status, CancelOperationStatus::Accepted);
+            let delegation = fixture
+                .state
+                .store
+                .find_delegation_for_account(delegation_id, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                delegation.state,
+                clowder_protocol::DelegationState::Running,
+                "late Accepted must not forge delegation terminal state"
+            );
+            assert_eq!(stop_failed_row_count(&fixture, child_id, cancel_id), 0);
+            assert_eq!(
+                updates.try_recv().expect("delegation update broadcast"),
+                delegation_id
+            );
+            assert!(
+                chats.try_recv().is_err(),
+                "late Accepted must not broadcast stop_failed"
+            );
+        }
+
+        // Scenario B: late Failed converges monotonically to failed(query_failed) and
+        // emits exactly one exclusive cancel:{cancel_id}:stop_failed("stop_failed") event
+        // plus broadcasts; replaying any late ACK afterwards is a strict no-op.
+        let failed_setup = {
+            let fixture = connection_fixture();
+            let delegation_id = "dlg_h199b_b_0123456789abcd";
+            let parent_id = "ses_h199b_pb_0123456789abc";
+            let child_id = "ses_h199b_cb_0123456789abc";
+            let child_req = "creq_h199b_b_0123456789abcde";
+            let cancel_id = "can_h199b_b_0123456789abcde";
+            seed_unconfirmed_current_turn_cancel(
+                &fixture,
+                delegation_id,
+                parent_id,
+                child_id,
+                child_req,
+                "rk-h199b-b",
+                cancel_id,
+            );
+            (fixture, delegation_id, child_id, child_req, cancel_id)
+        };
+        let (fixture, delegation_id, child_id, child_req, cancel_id) = failed_setup;
+        {
+            let mut updates = fixture.state.delegation_updates.subscribe();
+            let mut chats = fixture.state.chat_events.subscribe();
+            let ack = late_chat_stop_ack_for(&fixture, child_req, child_id, StopOutcome::Failed);
+            assert!(!crate::delegation::handle_chat_stop_ack(
+                &fixture.state,
+                &fixture.environment_id,
+                "alice",
+                fixture.generation,
+                &fixture.connection.stop_pending,
+                ack,
+            ));
+            let detail = fixture
+                .state
+                .store
+                .read_cancel_operation_detail(cancel_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(detail.targets[0].outcome, CancelTargetOutcome::Failed);
+            assert_eq!(
+                detail.targets[0].error_code.as_deref(),
+                Some("query_failed")
+            );
+            assert_eq!(detail.status, CancelOperationStatus::Failed);
+            assert_eq!(stop_failed_row_count(&fixture, child_id, cancel_id), 1);
+            let stop_failed_payload: String = fixture
+                .state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT payload FROM chat_events
+                     WHERE session_id = ?1 AND event_id = ?2 AND kind = 'stop_failed'",
+                    rusqlite::params![child_id, format!("cancel:{cancel_id}:stop_failed")],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(stop_failed_payload.contains("\"stop_failed\""));
+            let delegation = fixture
+                .state
+                .store
+                .find_delegation_for_account(delegation_id, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                delegation.state,
+                clowder_protocol::DelegationState::Running,
+                "current_turn late ACK must not terminalize delegation"
+            );
+            assert_eq!(
+                updates
+                    .try_recv()
+                    .expect("delegation update broadcast on late Failed"),
+                delegation_id
+            );
+            let broadcast = chats
+                .try_recv()
+                .expect("stop_failed chat event broadcast on late Failed");
+            assert_eq!(broadcast.account_id, 1);
+            assert_eq!(broadcast.session_id, child_id);
+            assert_eq!(broadcast.request_id, child_req);
+            assert_eq!(broadcast.kind, "stop_failed");
+            assert!(broadcast.payload.contains("\"stop_failed\""));
+            assert!(chats.try_recv().is_err());
+        }
+        {
+            // Already non-unconfirmed -> strict no-op, 0 writes, 0 broadcasts.
+            let before_detail = fixture
+                .state
+                .store
+                .read_cancel_operation_detail(cancel_id)
+                .unwrap()
+                .unwrap();
+            let before_chat_events = session_chat_event_count(&fixture, child_id);
+            let before_delegation_events = delegation_event_count(&fixture, delegation_id);
+            let mut updates = fixture.state.delegation_updates.subscribe();
+            let mut chats = fixture.state.chat_events.subscribe();
+            let repeat_failed =
+                late_chat_stop_ack_for(&fixture, child_req, child_id, StopOutcome::Failed);
+            assert!(!crate::delegation::handle_chat_stop_ack(
+                &fixture.state,
+                &fixture.environment_id,
+                "alice",
+                fixture.generation,
+                &fixture.connection.stop_pending,
+                repeat_failed,
+            ));
+            let late_accepted =
+                late_chat_stop_ack_for(&fixture, child_req, child_id, StopOutcome::Accepted);
+            assert!(!crate::delegation::handle_chat_stop_ack(
+                &fixture.state,
+                &fixture.environment_id,
+                "alice",
+                fixture.generation,
+                &fixture.connection.stop_pending,
+                late_accepted,
+            ));
+            let after_detail = fixture
+                .state
+                .store
+                .read_cancel_operation_detail(cancel_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                after_detail.targets[0].outcome,
+                before_detail.targets[0].outcome
+            );
+            assert_eq!(
+                after_detail.targets[0].error_code,
+                before_detail.targets[0].error_code
+            );
+            assert_eq!(
+                session_chat_event_count(&fixture, child_id),
+                before_chat_events
+            );
+            assert_eq!(
+                delegation_event_count(&fixture, delegation_id),
+                before_delegation_events
+            );
+            assert_eq!(stop_failed_row_count(&fixture, child_id, cancel_id), 1);
+            assert!(updates.try_recv().is_err());
+            assert!(chats.try_recv().is_err());
+        }
+
+        // Scenario C-1: cross-generation / wrong environment ACK is a strict no-op
+        // both through the handler precheck and the DB guard.
+        {
+            let fixture = connection_fixture();
+            let delegation_id = "dlg_h199b_c1_0123456789abc";
+            let parent_id = "ses_h199b_pc1_0123456789ab";
+            let child_id = "ses_h199b_cc1_0123456789ab";
+            let child_req = "creq_h199b_c1_0123456789abcd";
+            let cancel_id = "can_h199b_c1_0123456789abcd";
+            seed_unconfirmed_current_turn_cancel(
+                &fixture,
+                delegation_id,
+                parent_id,
+                child_id,
+                child_req,
+                "rk-h199b-c1",
+                cancel_id,
+            );
+            let before_detail = fixture
+                .state
+                .store
+                .read_cancel_operation_detail(cancel_id)
+                .unwrap()
+                .unwrap();
+            let before_chat_events = session_chat_event_count(&fixture, child_id);
+            let before_delegation_events = delegation_event_count(&fixture, delegation_id);
+            let mut updates = fixture.state.delegation_updates.subscribe();
+            let mut chats = fixture.state.chat_events.subscribe();
+            let mut ack =
+                late_chat_stop_ack_for(&fixture, child_req, child_id, StopOutcome::Accepted);
+            ack.connection_generation = fixture.generation + 1;
+            assert!(!crate::delegation::handle_chat_stop_ack(
+                &fixture.state,
+                &fixture.environment_id,
+                "alice",
+                fixture.generation,
+                &fixture.connection.stop_pending,
+                ack.clone(),
+            ));
+            assert!(
+                fixture
+                    .state
+                    .store
+                    .apply_late_chat_stop_ack(&ack, 40)
+                    .unwrap()
+                    .is_none()
+            );
+            let mut wrong_env =
+                late_chat_stop_ack_for(&fixture, child_req, child_id, StopOutcome::Accepted);
+            wrong_env.environment_id = "env_h199b_other".into();
+            assert!(!crate::delegation::handle_chat_stop_ack(
+                &fixture.state,
+                &fixture.environment_id,
+                "alice",
+                fixture.generation,
+                &fixture.connection.stop_pending,
+                wrong_env.clone(),
+            ));
+            assert!(
+                fixture
+                    .state
+                    .store
+                    .apply_late_chat_stop_ack(&wrong_env, 41)
+                    .unwrap()
+                    .is_none()
+            );
+            let after_detail = fixture
+                .state
+                .store
+                .read_cancel_operation_detail(cancel_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                after_detail.targets[0].outcome,
+                CancelTargetOutcome::Unconfirmed
+            );
+            assert_eq!(
+                after_detail.targets[0].error_code.as_deref(),
+                Some("cancel_unconfirmed")
+            );
+            assert_eq!(after_detail.updated_at, before_detail.updated_at);
+            assert_eq!(
+                session_chat_event_count(&fixture, child_id),
+                before_chat_events
+            );
+            assert_eq!(
+                delegation_event_count(&fixture, delegation_id),
+                before_delegation_events
+            );
+            assert!(updates.try_recv().is_err());
+            assert!(chats.try_recv().is_err());
+        }
+
+        // Scenario C-2: wrong expected_system_account is a strict no-op in handler and DB.
+        {
+            let fixture = connection_fixture();
+            let delegation_id = "dlg_h199b_c2_0123456789abc";
+            let parent_id = "ses_h199b_pc2_0123456789ab";
+            let child_id = "ses_h199b_cc2_0123456789ab";
+            let child_req = "creq_h199b_c2_0123456789abcd";
+            let cancel_id = "can_h199b_c2_0123456789abcd";
+            seed_unconfirmed_current_turn_cancel(
+                &fixture,
+                delegation_id,
+                parent_id,
+                child_id,
+                child_req,
+                "rk-h199b-c2",
+                cancel_id,
+            );
+            let before_chat_events = session_chat_event_count(&fixture, child_id);
+            let before_delegation_events = delegation_event_count(&fixture, delegation_id);
+            let mut updates = fixture.state.delegation_updates.subscribe();
+            let mut chats = fixture.state.chat_events.subscribe();
+            let mut ack =
+                late_chat_stop_ack_for(&fixture, child_req, child_id, StopOutcome::Failed);
+            ack.expected_system_account = "bob".into();
+            assert!(!crate::delegation::handle_chat_stop_ack(
+                &fixture.state,
+                &fixture.environment_id,
+                "alice",
+                fixture.generation,
+                &fixture.connection.stop_pending,
+                ack.clone(),
+            ));
+            assert!(
+                fixture
+                    .state
+                    .store
+                    .apply_late_chat_stop_ack(&ack, 42)
+                    .unwrap()
+                    .is_none()
+            );
+            let detail = fixture
+                .state
+                .store
+                .read_cancel_operation_detail(cancel_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(detail.targets[0].outcome, CancelTargetOutcome::Unconfirmed);
+            assert_eq!(
+                detail.targets[0].error_code.as_deref(),
+                Some("cancel_unconfirmed")
+            );
+            assert_eq!(
+                session_chat_event_count(&fixture, child_id),
+                before_chat_events
+            );
+            assert_eq!(
+                delegation_event_count(&fixture, delegation_id),
+                before_delegation_events
+            );
+            assert!(updates.try_recv().is_err());
+            assert!(chats.try_recv().is_err());
+        }
+
+        // Scenario C-3: wrong request_id cannot borrow the exclusive marker binding.
+        {
+            let fixture = connection_fixture();
+            let delegation_id = "dlg_h199b_c3_0123456789abc";
+            let parent_id = "ses_h199b_pc3_0123456789ab";
+            let child_id = "ses_h199b_cc3_0123456789ab";
+            let child_req = "creq_h199b_c3_0123456789abcd";
+            let cancel_id = "can_h199b_c3_0123456789abcd";
+            seed_unconfirmed_current_turn_cancel(
+                &fixture,
+                delegation_id,
+                parent_id,
+                child_id,
+                child_req,
+                "rk-h199b-c3",
+                cancel_id,
+            );
+            let before_chat_events = session_chat_event_count(&fixture, child_id);
+            let before_delegation_events = delegation_event_count(&fixture, delegation_id);
+            let mut updates = fixture.state.delegation_updates.subscribe();
+            let mut chats = fixture.state.chat_events.subscribe();
+            let mut ack =
+                late_chat_stop_ack_for(&fixture, child_req, child_id, StopOutcome::Accepted);
+            ack.request_id = "req_h199b_wrong_0123456789".into();
+            assert!(!crate::delegation::handle_chat_stop_ack(
+                &fixture.state,
+                &fixture.environment_id,
+                "alice",
+                fixture.generation,
+                &fixture.connection.stop_pending,
+                ack,
+            ));
+            let detail = fixture
+                .state
+                .store
+                .read_cancel_operation_detail(cancel_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(detail.targets[0].outcome, CancelTargetOutcome::Unconfirmed);
+            assert_eq!(
+                detail.targets[0].error_code.as_deref(),
+                Some("cancel_unconfirmed")
+            );
+            assert_eq!(
+                session_chat_event_count(&fixture, child_id),
+                before_chat_events
+            );
+            assert_eq!(
+                delegation_event_count(&fixture, delegation_id),
+                before_delegation_events
+            );
+            assert!(updates.try_recv().is_err());
+            assert!(chats.try_recv().is_err());
+        }
+
+        // Scenario C-4: ordinary ADR-0018 stop marker (`event_id IS NULL`) deactivates
+        // the exclusive binding; late ACK is strict no-op and never touches it.
+        {
+            let fixture = connection_fixture();
+            let delegation_id = "dlg_h199b_c4_0123456789abc";
+            let parent_id = "ses_h199b_pc4_0123456789ab";
+            let child_id = "ses_h199b_cc4_0123456789ab";
+            let child_req = "creq_h199b_c4_0123456789abcd";
+            let cancel_id = "can_h199b_c4_0123456789abcd";
+            seed_unconfirmed_current_turn_cancel(
+                &fixture,
+                delegation_id,
+                parent_id,
+                child_id,
+                child_req,
+                "rk-h199b-c4",
+                cancel_id,
+            );
+            fixture
+                .state
+                .store
+                .append_chat_event(NewChatEvent {
+                    session_id: child_id.to_owned(),
+                    request_id: child_req.to_owned(),
+                    daemon_seq: None,
+                    event_id: None,
+                    kind: "stop_requested".into(),
+                    payload: r#"{"kind":"stop_requested"}"#.into(),
+                    interaction: None,
+                    expire_interactions: false,
+                    now: 35,
+                })
+                .unwrap();
+            let ordinary_before: (i64, String) = fixture
+                .state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT seq, payload FROM chat_events
+                     WHERE session_id = ?1 AND request_id = ?2
+                       AND kind = 'stop_requested' AND event_id IS NULL
+                     ORDER BY seq DESC LIMIT 1",
+                    rusqlite::params![child_id, child_req],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let before_chat_events = session_chat_event_count(&fixture, child_id);
+            let before_delegation_events = delegation_event_count(&fixture, delegation_id);
+            let mut updates = fixture.state.delegation_updates.subscribe();
+            let mut chats = fixture.state.chat_events.subscribe();
+            let ack = late_chat_stop_ack_for(&fixture, child_req, child_id, StopOutcome::Failed);
+            assert!(!crate::delegation::handle_chat_stop_ack(
+                &fixture.state,
+                &fixture.environment_id,
+                "alice",
+                fixture.generation,
+                &fixture.connection.stop_pending,
+                ack,
+            ));
+            let detail = fixture
+                .state
+                .store
+                .read_cancel_operation_detail(cancel_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(detail.targets[0].outcome, CancelTargetOutcome::Unconfirmed);
+            assert_eq!(
+                detail.targets[0].error_code.as_deref(),
+                Some("cancel_unconfirmed")
+            );
+            assert_eq!(stop_failed_row_count(&fixture, child_id, cancel_id), 0);
+            let ordinary_after: (i64, String) = fixture
+                .state
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT seq, payload FROM chat_events
+                     WHERE session_id = ?1 AND request_id = ?2
+                       AND kind = 'stop_requested' AND event_id IS NULL
+                     ORDER BY seq DESC LIMIT 1",
+                    rusqlite::params![child_id, child_req],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(ordinary_after, ordinary_before);
+            assert_eq!(
+                session_chat_event_count(&fixture, child_id),
+                before_chat_events
+            );
+            assert_eq!(
+                delegation_event_count(&fixture, delegation_id),
+                before_delegation_events
+            );
+            assert!(updates.try_recv().is_err());
+            assert!(chats.try_recv().is_err());
+        }
+
+        // Scenario C-5: once target is no longer unconfirmed(cancel_unconfirmed)
+        // (here upgraded to cancelling), later late Failed is strict no-op.
+        {
+            let fixture = connection_fixture();
+            let delegation_id = "dlg_h199b_c5_0123456789abc";
+            let parent_id = "ses_h199b_pc5_0123456789ab";
+            let child_id = "ses_h199b_cc5_0123456789ab";
+            let child_req = "creq_h199b_c5_0123456789abcd";
+            let cancel_id = "can_h199b_c5_0123456789abcd";
+            seed_unconfirmed_current_turn_cancel(
+                &fixture,
+                delegation_id,
+                parent_id,
+                child_id,
+                child_req,
+                "rk-h199b-c5",
+                cancel_id,
+            );
+            let accepted =
+                late_chat_stop_ack_for(&fixture, child_req, child_id, StopOutcome::Accepted);
+            assert!(!crate::delegation::handle_chat_stop_ack(
+                &fixture.state,
+                &fixture.environment_id,
+                "alice",
+                fixture.generation,
+                &fixture.connection.stop_pending,
+                accepted,
+            ));
+            let before_detail = fixture
+                .state
+                .store
+                .read_cancel_operation_detail(cancel_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                before_detail.targets[0].outcome,
+                CancelTargetOutcome::Cancelling
+            );
+            let before_chat_events = session_chat_event_count(&fixture, child_id);
+            let before_delegation_events = delegation_event_count(&fixture, delegation_id);
+            let mut updates = fixture.state.delegation_updates.subscribe();
+            let mut chats = fixture.state.chat_events.subscribe();
+            let failed = late_chat_stop_ack_for(&fixture, child_req, child_id, StopOutcome::Failed);
+            assert!(!crate::delegation::handle_chat_stop_ack(
+                &fixture.state,
+                &fixture.environment_id,
+                "alice",
+                fixture.generation,
+                &fixture.connection.stop_pending,
+                failed,
+            ));
+            let after_detail = fixture
+                .state
+                .store
+                .read_cancel_operation_detail(cancel_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                after_detail.targets[0].outcome,
+                CancelTargetOutcome::Cancelling
+            );
+            assert_eq!(after_detail.targets[0].error_code, None);
+            assert_eq!(stop_failed_row_count(&fixture, child_id, cancel_id), 0);
+            assert_eq!(
+                session_chat_event_count(&fixture, child_id),
+                before_chat_events
+            );
+            assert_eq!(
+                delegation_event_count(&fixture, delegation_id),
+                before_delegation_events
+            );
+            assert!(updates.try_recv().is_err());
+            assert!(chats.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

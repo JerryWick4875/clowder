@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use clowder_protocol::{
-    DELEGATION_EVENT_ACK_TYPE, DelegationCancelAck, DelegationCancelAckOutcome,
+    ChatStopAck, DELEGATION_EVENT_ACK_TYPE, DelegationCancelAck, DelegationCancelAckOutcome,
     DelegationCancelScope, DelegationEventAck, DelegationEventData, DelegationEventFrame,
     DelegationPrincipalKind, DelegationResultDeliveryState, DelegationState, DelegationSyncBatch,
     DelegationSyncCursor, DelegationSyncDone, DelegationSyncState, DelegationTerminalState,
@@ -15,9 +15,9 @@ use clowder_protocol::{
     is_valid_delegation_event_identity, is_valid_delegation_id, is_valid_delegation_label,
     is_valid_delegation_task_text, is_valid_delegation_variant, is_valid_environment_id,
     is_valid_instance_id, is_valid_request_key, is_valid_sha256_hex, is_valid_system_account,
-    parse_chat_references_json, validate_delegation_cancel_ack, validate_delegation_event_data,
-    validate_delegation_result_summary, validate_delegation_sync_batch,
-    validate_delegation_sync_done,
+    parse_chat_references_json, validate_chat_stop_ack, validate_delegation_cancel_ack,
+    validate_delegation_event_data, validate_delegation_result_summary,
+    validate_delegation_sync_batch, validate_delegation_sync_done,
 };
 use rusqlite::{
     Connection, OptionalExtension, TransactionBehavior, params, params_from_iter, types::Value,
@@ -1641,6 +1641,8 @@ pub(crate) struct SettleCancelTargetResult {
     pub(crate) updated: bool,
     pub(crate) stop_failed_event: Option<(i64, ChatEventRecord)>,
 }
+
+pub(crate) type LateChatStopAckConvergence = (String, Option<(i64, ChatEventRecord)>);
 
 /// Delegation target / cancel_outcome error code whitelist (S5-100 §5.4).
 pub(crate) fn validate_cancel_target_error_code(
@@ -6678,6 +6680,81 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(settled.updated)
+    }
+
+    /// Monotonic late `chat_stop_ack` convergence after a same-generation
+    /// transport timeout, strictly limited to `#114` `current_turn` targets in
+    /// `unconfirmed(cancel_unconfirmed)`. Requires an exact exclusive
+    /// `cancel:{cancel_id}:stop_requested` marker ownership match (request_id
+    /// and still-active marker); never touches ordinary ADR-0018 `event_id IS
+    /// NULL` stop markers and never forges terminal state from an ACK.
+    pub(crate) fn apply_late_chat_stop_ack(
+        &self,
+        ack: &ChatStopAck,
+        now: i64,
+    ) -> Result<Option<LateChatStopAckConvergence>, DelegationDbError> {
+        if !validate_chat_stop_ack(ack) {
+            return Ok(None);
+        }
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let delegation_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM delegations WHERE child_session_id = ?1",
+                params![ack.session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(delegation_id) = delegation_id else {
+            return Ok(None);
+        };
+        let Some(delegation) = read_delegation_tx(&tx, &delegation_id)? else {
+            return Ok(None);
+        };
+        if delegation.target_environment_id != ack.environment_id
+            || delegation.target_connection_generation != ack.connection_generation
+            || delegation.target_system_account != ack.expected_system_account
+        {
+            return Ok(None);
+        }
+        let cancel_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT t.cancel_id
+                 FROM cancel_operation_targets t
+                 JOIN cancel_operations c ON c.cancel_id = t.cancel_id
+                 WHERE t.delegation_id = ?1
+                   AND c.scope = 'current_turn'
+                   AND t.outcome = 'unconfirmed'
+                   AND t.error_code = 'cancel_unconfirmed'
+                 ORDER BY c.created_at ASC, t.cancel_id ASC
+                 LIMIT 2",
+            )?;
+            stmt.query_map(params![delegation.id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if cancel_ids.len() != 1 {
+            return Ok(None);
+        }
+        let cancel_id = &cancel_ids[0];
+        let Some(binding) = lookup_current_turn_binding_tx(&tx, &delegation, cancel_id, false)?
+        else {
+            return Ok(None);
+        };
+        if binding.request_id != ack.request_id || !binding.is_marker_still_active {
+            return Ok(None);
+        }
+        let settled = Self::settle_cancel_operation_target_tx(
+            &tx,
+            cancel_id,
+            &delegation.id,
+            CancelTargetSettlementInput::ChatStopAck(ack.outcome),
+            now,
+        )?;
+        if !settled.updated {
+            return Ok(None);
+        }
+        tx.commit()?;
+        Ok(Some((delegation.id, settled.stop_failed_event)))
     }
 
     /// Converge an unsettled continuation-turn `current_turn` cancel operation

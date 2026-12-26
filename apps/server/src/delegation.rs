@@ -14,13 +14,14 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use clowder_protocol::{
     CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE, CatalogCapabilitiesPresence, CatalogDigestInput,
-    CatalogModelMember, ChatReference, ChatStop, ChatSubmit, DEFAULT_SYNC_WAIT_TIMEOUT_SECS,
-    DELEGATION_EVENT_ACK_TYPE, DELEGATION_EVENTS_DEFAULT_LIMIT, DELEGATION_EVENTS_MAX_LIMIT,
-    DELEGATION_RESULT_TYPE, DELEGATION_SUBMIT_TYPE, DELEGATION_SYNC_REQUEST_TYPE,
-    DELEGATION_TARGET_HANDLE_PREFIX, DELEGATION_TARGET_HANDLE_TTL_SECS,
-    DELEGATION_TARGET_RESOLVED_TYPE, DelegationCall, DelegationCallAction, DelegationCancel,
-    DelegationCancelAck, DelegationCancelScope, DelegationChatReferenceWire, DelegationEventAck,
-    DelegationEventFrame, DelegationFingerprintParams, DelegationPrincipalKind, DelegationResult,
+    CatalogModelMember, ChatReference, ChatStop, ChatStopAck, ChatSubmit,
+    DEFAULT_SYNC_WAIT_TIMEOUT_SECS, DELEGATION_EVENT_ACK_TYPE, DELEGATION_EVENTS_DEFAULT_LIMIT,
+    DELEGATION_EVENTS_MAX_LIMIT, DELEGATION_RESULT_TYPE, DELEGATION_SUBMIT_TYPE,
+    DELEGATION_SYNC_REQUEST_TYPE, DELEGATION_TARGET_HANDLE_PREFIX,
+    DELEGATION_TARGET_HANDLE_TTL_SECS, DELEGATION_TARGET_RESOLVED_TYPE, DelegationCall,
+    DelegationCallAction, DelegationCancel, DelegationCancelAck, DelegationCancelScope,
+    DelegationChatReferenceWire, DelegationEventAck, DelegationEventFrame,
+    DelegationFingerprintParams, DelegationPrincipalKind, DelegationResult,
     DelegationResultDeliveryState, DelegationResultSummary, DelegationState, DelegationSubmit,
     DelegationSyncBatch, DelegationSyncCursor, DelegationSyncDone, DelegationSyncRequest,
     DelegationSyncState, DelegationTargetResolve, DelegationTargetResolved, DelegationTargetSpec,
@@ -33,9 +34,9 @@ use clowder_protocol::{
     compact_delegation_target_resolved_error, compute_catalog_digest_bytes,
     compute_delegation_fingerprint, encode_hex_lower, is_known_tool, is_valid_canonical_directory,
     is_valid_delegation_id, is_valid_delegation_target_handle, is_valid_delegation_task_text,
-    is_valid_request_key, parse_chat_references_json, sha256_bytes, validate_delegation_call,
-    validate_delegation_cancel_ack, validate_delegation_event_frame, validate_delegation_result,
-    validate_delegation_sync_done, validate_delegation_target_resolve,
+    is_valid_request_key, parse_chat_references_json, sha256_bytes, validate_chat_stop_ack,
+    validate_delegation_call, validate_delegation_cancel_ack, validate_delegation_event_frame,
+    validate_delegation_result, validate_delegation_sync_done, validate_delegation_target_resolve,
     validate_delegation_target_resolved, validate_delegation_target_spec, validate_resolved_target,
 };
 use serde::{Deserialize, Serialize};
@@ -3034,6 +3035,54 @@ pub(crate) async fn cancel_delegation_http(
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
         }
     }
+}
+
+pub(crate) fn handle_chat_stop_ack(
+    state: &AppState,
+    conn_environment_id: &str,
+    conn_system_account: &str,
+    conn_generation: u64,
+    pending: &crate::targets::StopPendingResponses,
+    ack: ChatStopAck,
+) -> bool {
+    // In-flight Stage-3 waiter path is preserved verbatim: complete_stop has
+    // priority over any late same-generation convergence.
+    if state.targets.complete_stop(pending, ack.clone()) {
+        return true;
+    }
+    if !validate_chat_stop_ack(&ack)
+        || ack.environment_id != conn_environment_id
+        || ack.connection_generation != conn_generation
+        || ack.expected_system_account != conn_system_account
+    {
+        return false;
+    }
+    // No active waiter: late ACK after same-generation timeout converges only
+    // `#114` `current_turn` targets still in unconfirmed(cancel_unconfirmed).
+    let now = auth::now_unix_secs();
+    let outcome =
+        state
+            .targets
+            .with_generation_current(conn_environment_id, conn_generation, || {
+                state.store.apply_late_chat_stop_ack(&ack, now)
+            });
+    match outcome {
+        Some(Ok(Some((delegation_id, stop_failed_event)))) => {
+            if let Some((account_id, chat_event)) = stop_failed_event {
+                broadcast_chat_record(state, account_id, chat_event);
+            }
+            let _ = state.delegation_updates.send(delegation_id);
+        }
+        Some(Err(_)) => {
+            tracing::warn!(
+                environment_id = %conn_environment_id,
+                generation = conn_generation,
+                "late chat_stop_ack convergence persistence failed"
+            );
+        }
+        _ => {}
+    }
+    false
 }
 
 pub(crate) fn handle_delegation_cancel_ack(
