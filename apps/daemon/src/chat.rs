@@ -5852,9 +5852,13 @@ impl ChatService {
                 }
             }
         };
-        let outcome = match adapter
-            .interrupt(&active.native_session_id, &turn_handle)
-            .await
+        let interrupt = tokio::time::timeout(
+            self.turn_timeout,
+            adapter.interrupt(&active.native_session_id, &turn_handle),
+        )
+        .await;
+        let outcome = match interrupt
+            .unwrap_or_else(|_| Err(AdapterError::Unknown("interrupt timed out".into())))
         {
             Ok(true) => {
                 claim_guard.finish_forwarded();
@@ -6546,16 +6550,33 @@ impl ChatService {
         // including after a Daemon restart when the adapter has no in-memory
         // ownership entry yet.
         let adopt_generation = self.instance_capabilities.current_generation();
-        match adapter
-            .adopt_session(SessionAdoptRequest {
+        let deadline = tokio::time::Instant::now() + self.turn_timeout;
+        let adoption = tokio::time::timeout_at(
+            deadline,
+            adapter.adopt_session(SessionAdoptRequest {
                 native_session_id: native_session_id.to_owned(),
                 directory: canonical.to_path_buf(),
                 model: model.clone(),
                 config_options: options.config_options.clone(),
                 mcp_injection: options.mcp_injection.clone(),
-            })
-            .await
-        {
+            }),
+        )
+        .await;
+        let Ok(adoption) = adoption else {
+            let _ = adapter_tx.send(Some(None));
+            self.send_event(
+                submit,
+                ChatEventData::Terminal {
+                    status: "incomplete".to_owned(),
+                    error: Some("timeout".to_owned()),
+                },
+            );
+            if ephemeral {
+                adapter.shutdown().await;
+            }
+            return;
+        };
+        match adoption {
             Ok(Some(caps)) => {
                 self.instance_capabilities.set_session(
                     adopt_generation,
@@ -6593,11 +6614,9 @@ impl ChatService {
         // The turn deadline covers adapter turn opening (queue/write/response)
         // as well as event streaming, so a stopped reader cannot hold the
         // readiness handle and stop path open indefinitely.
-        let opened = tokio::time::timeout(
-            self.turn_timeout,
-            adapter.open_turn(native_session_id, turn_request),
-        )
-        .await;
+        let opened =
+            tokio::time::timeout_at(deadline, adapter.open_turn(native_session_id, turn_request))
+                .await;
         let mut turn = match opened {
             Ok(Ok(turn)) => turn,
             Ok(Err(error)) => {

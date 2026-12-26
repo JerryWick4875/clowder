@@ -92,6 +92,15 @@ impl CodexClientError {
 /// include credentials, stderr or raw frames in errors.
 pub trait CodexTransport: Send + Sync {
     fn send(&self, frame: Value) -> Result<(), CodexClientError>;
+    /// Synchronous rejection from the independent approval reader. Real
+    /// transports must bound both queue admission and the pipe write.
+    fn send_until(
+        &self,
+        frame: Value,
+        _deadline: std::time::Instant,
+    ) -> Result<(), CodexClientError> {
+        self.send(frame)
+    }
     /// Cancellable bounded send used by probe RPC paths. Implementations may
     /// abort the write and kill the unusable transport when `cancelled` is
     /// raised; the default forwards to `send` for test/synthetic transports.

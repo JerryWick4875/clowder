@@ -41,8 +41,7 @@ use crate::adapter::{
     AdapterLaunchRequest, AdapterPurpose, AdapterTurn, AgentAdapter, CleanupContext, CleanupHandle,
     CleanupOutcome, NativeTurnHandle, ProcessLifecyclePolicy, SessionAdoptRequest,
     SessionCreateOutcome, SessionCreateRequest, StdioShutdownPolicy, TurnRequest,
-    audit_managed_signal, current_cleanup_context, executable_present, register_cleanup,
-    validate_allowed_directory,
+    current_cleanup_context, executable_present, register_cleanup, validate_allowed_directory,
 };
 use crate::opencode::{
     AdapterError, AdapterEvent, FormDetail, ModelOption, ModelRef, ModelSelection,
@@ -286,34 +285,9 @@ fn parse_version_output(bytes: &[u8]) -> Option<String> {
     Some(version.to_owned())
 }
 
-#[cfg(unix)]
-fn kill_version_group_owned(pid: i32) {
-    if pid > 0 {
-        audit_managed_signal(-pid);
-        unsafe {
-            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_version_group_owned(_pid: i32) {}
-
-#[cfg(unix)]
-fn kill_version_pid_owned(pid: i32) {
-    if pid > 0 {
-        audit_managed_signal(pid);
-        unsafe {
-            let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_version_pid_owned(_pid: i32) {}
-
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct VersionCheckTestSeams {
+    observer: Option<Arc<()>>,
     publish_delay_ms: u64,
     worker_delay_ms: u64,
     fail_cleanup_thread: bool,
@@ -343,6 +317,7 @@ fn update_version_check_seam(binary: &Path, update: impl FnOnce(&mut VersionChec
     update(&mut entries[index].1);
     if entries[index].1.publish_delay_ms == 0
         && entries[index].1.worker_delay_ms == 0
+        && entries[index].1.observer.is_none()
         && !entries[index].1.fail_cleanup_thread
     {
         entries.remove(index);
@@ -356,8 +331,15 @@ fn version_check_seams(binary: &Path) -> VersionCheckTestSeams {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
         .find(|(path, _)| path == &key)
-        .map(|(_, seams)| *seams)
+        .map(|(_, seams)| seams.clone())
         .unwrap_or_default()
+}
+
+/// One token travels with each submitted closure. Count after cancelled
+/// launch futures have dropped, while the blocking pool is still gated.
+#[doc(hidden)]
+pub fn observe_version_jobs_for_test(binary: &Path, observer: Option<Arc<()>>) {
+    update_version_check_seam(binary, |seams| seams.observer = observer);
 }
 
 /// Test-only seam: delay PID publication after `spawn()` for one binary path.
@@ -639,7 +621,6 @@ impl Drop for VersionTaskFinishGuard {
 
 struct VersionChild {
     child: Option<std::process::Child>,
-    pid: i32,
     process_group: bool,
 }
 
@@ -651,10 +632,8 @@ enum VersionChildWait {
 
 impl VersionChild {
     fn new(child: std::process::Child, process_group: bool) -> Self {
-        let pid = child.id() as i32;
         Self {
             child: Some(child),
-            pid,
             process_group,
         }
     }
@@ -667,7 +646,7 @@ impl VersionChild {
         let Some(child) = self.child.as_mut() else {
             return VersionChildWait::Failed;
         };
-        match child.try_wait() {
+        match crate::adapter::try_reap_group(child, self.process_group, &mut None) {
             Ok(Some(status)) => {
                 self.child = None;
                 VersionChildWait::Exited(status)
@@ -685,24 +664,19 @@ impl VersionChild {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        if self.process_group {
-            kill_version_group_owned(self.pid);
-        }
-        kill_version_pid_owned(self.pid);
-        #[cfg(unix)]
-        {
-            let _ = child.kill();
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = child.kill();
-        }
-        let _ = child.wait();
+        crate::adapter::terminate_group(&mut child, self.process_group, &mut None);
     }
 }
+
+impl Drop for VersionChild {
+    fn drop(&mut self) {
+        self.terminate_and_reap();
+    }
+}
+
+// Hold the slot inside the submitted closure, even when its waiter is
+// cancelled. Saturation cannot accumulate more jobs in Tokio's blocking pool.
+static VERSION_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
 
 fn verify_codex_version(
     config: &CodexInstanceConfig,
@@ -751,151 +725,72 @@ fn verify_codex_version(
             "codex version check timed out".into(),
         ));
     }
-    let stdout = child.take_stdout();
-    let (output_tx, output_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-    let stop_reader = Arc::new(AtomicBool::new(false));
-    let reader_stop = Arc::clone(&stop_reader);
-    let reader_name = format!("clv-ver-{}", child.pid);
-    let reader = std::thread::Builder::new()
-        .name(reader_name)
-        .spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(stdout) = stdout {
-                #[cfg(unix)]
-                {
-                    let fd = stdout.as_raw_fd();
-                    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-                    if flags >= 0 {
-                        unsafe {
-                            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                        }
-                    }
-                    let limit = MAX_VERSION_OUTPUT_BYTES + 1;
-                    loop {
-                        if reader_stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
-                            break;
-                        }
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        let millis = remaining
-                            .min(Duration::from_millis(10))
-                            .as_millis()
-                            .max(1)
-                            .min(i32::MAX as u128) as i32;
-                        let mut pollfd = libc::pollfd {
-                            fd,
-                            events: libc::POLLIN,
-                            revents: 0,
-                        };
-                        let ready = unsafe { libc::poll(&mut pollfd, 1, millis) };
-                        if ready <= 0 {
-                            continue;
-                        }
-                        let mut chunk = [0u8; 4096];
-                        let read = unsafe {
-                            libc::read(fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len())
-                        };
-                        if read > 0 {
-                            let take = (read as usize).min(limit.saturating_sub(bytes.len()));
-                            bytes.extend_from_slice(&chunk[..take]);
-                            if bytes.len() >= limit {
-                                break;
-                            }
-                        } else if read == 0 {
-                            break;
-                        } else {
-                            let error = std::io::Error::last_os_error();
-                            match error.raw_os_error() {
-                                Some(code)
-                                    if code == libc::EAGAIN
-                                        || code == libc::EWOULDBLOCK
-                                        || code == libc::EINTR =>
-                                {
-                                    continue;
-                                }
-                                _ => break,
-                            }
-                        }
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    let mut limited = stdout.take((MAX_VERSION_OUTPUT_BYTES + 1) as u64);
-                    let _ = std::io::Read::read_to_end(&mut limited, &mut bytes);
-                }
-            }
-            let _ = output_tx.send(bytes);
-        })
-        .map_err(|_| {
-            child.terminate_and_reap();
-            AdapterError::StartFailed("codex version check could not start".into())
-        })?;
+    // Drain in the version worker itself. Keep the leader waitable until
+    // EOF, even when a descendant inherited the pipe and the leader exited.
+    let mut stdout = child
+        .take_stdout()
+        .ok_or_else(|| AdapterError::StartFailed("missing version output".into()))?;
+    let mut output = Vec::new();
+    let mut eof = false;
     let status = loop {
         if control.is_cancelled() {
-            stop_reader.store(true, Ordering::SeqCst);
-            child.terminate_and_reap();
-            let _ = reader.join();
             return Err(AdapterError::StartFailed(
                 "codex version check cancelled".into(),
             ));
         }
         if Instant::now() >= deadline {
-            stop_reader.store(true, Ordering::SeqCst);
-            child.terminate_and_reap();
-            let _ = reader.join();
             return Err(AdapterError::StartFailed(
                 "codex version check timed out".into(),
             ));
         }
-        match child.try_reap() {
-            VersionChildWait::Exited(status) => break status,
-            VersionChildWait::Alive => std::thread::sleep(Duration::from_millis(10)),
-            VersionChildWait::Failed => {
-                stop_reader.store(true, Ordering::SeqCst);
-                child.terminate_and_reap();
-                let _ = reader.join();
+        if eof {
+            match child.try_reap() {
+                VersionChildWait::Exited(status) => break status,
+                VersionChildWait::Alive => std::thread::sleep(Duration::from_millis(5)),
+                VersionChildWait::Failed => {
+                    return Err(AdapterError::StartFailed(
+                        "codex version check failed".into(),
+                    ));
+                }
+            }
+            continue;
+        }
+        let mut fd = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut fd, 1, 10) };
+        if ready == 0
+            || (ready < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted)
+        {
+            continue;
+        }
+        if ready < 0 {
+            return Err(AdapterError::StartFailed(
+                "codex version poll failed".into(),
+            ));
+        }
+        let mut chunk = [0u8; 4096];
+        match std::io::Read::read(&mut stdout, &mut chunk) {
+            Ok(0) => eof = true,
+            Ok(n) if output.len() + n <= MAX_VERSION_OUTPUT_BYTES => {
+                output.extend_from_slice(&chunk[..n])
+            }
+            Ok(_) => {
                 return Err(AdapterError::StartFailed(
-                    "codex version check failed".into(),
+                    "codex version output exceeded the bound".into(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return Err(AdapterError::StartFailed(
+                    "codex version read failed".into(),
                 ));
             }
         }
     };
-    // Direct child is now reaped. Output collection and its abnormal exits
-    // never signal the numeric PID/PGID again; only the bounded reader stops.
-    let output = loop {
-        if control.is_cancelled() {
-            stop_reader.store(true, Ordering::SeqCst);
-            let _ = reader.join();
-            return Err(AdapterError::StartFailed(
-                "codex version check cancelled".into(),
-            ));
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            stop_reader.store(true, Ordering::SeqCst);
-            let _ = reader.join();
-            return Err(AdapterError::StartFailed(
-                "codex version output timed out".into(),
-            ));
-        }
-        match output_rx.recv_timeout(remaining.min(Duration::from_millis(10))) {
-            Ok(output) => break output,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                stop_reader.store(true, Ordering::SeqCst);
-                let _ = reader.join();
-                return Err(AdapterError::StartFailed(
-                    "codex version output was unavailable".into(),
-                ));
-            }
-        }
-    };
-    stop_reader.store(true, Ordering::SeqCst);
-    let _ = reader.join();
-    if output.len() > MAX_VERSION_OUTPUT_BYTES {
-        return Err(AdapterError::StartFailed(
-            "codex version output exceeded the bound".into(),
-        ));
-    }
     if !status.success() {
         return Err(AdapterError::VersionUnsupported {
             found: "unknown".into(),
@@ -940,6 +835,8 @@ struct AdapterState {
 }
 
 struct SessionLaunchGuard {
+    worker: crate::adapter::CleanupWorker,
+    client: Option<Arc<CodexClient>>,
     env: Option<CodexSessionEnvironment>,
     transport: Option<Arc<dyn CodexTransport>>,
     cleanup: Option<CleanupContext>,
@@ -947,8 +844,10 @@ struct SessionLaunchGuard {
 }
 
 impl SessionLaunchGuard {
-    fn new(env: &CodexSessionEnvironment) -> Self {
+    fn new(env: &CodexSessionEnvironment, worker: crate::adapter::CleanupWorker) -> Self {
         Self {
+            worker,
+            client: None,
             env: Some(env.clone()),
             transport: None,
             cleanup: current_cleanup_context(),
@@ -998,21 +897,19 @@ impl Drop for SessionLaunchGuard {
                     .complete_if_pending(CleanupOutcome::failed("codex_launch_cancel"));
             }
         }
-        let spawned = std::thread::Builder::new()
-            .name("clowder-codex-launch-cleanup".to_owned())
-            .spawn(move || {
-                let _finish = FinishGuard(Arc::clone(&thread_handle));
-                if let Some(transport) = transport {
-                    transport.stop_blocking();
-                }
-                if let Some(env) = env {
-                    env.cleanup_on_failure();
-                }
-                thread_handle.complete(CleanupOutcome::ok("codex_launch_cancel"));
-            });
-        if spawned.is_err() {
-            handle.complete(CleanupOutcome::failed("codex_launch_cancel"));
-        }
+        let client = self.client.take();
+        self.worker.submit(move |runtime| {
+            let _finish = FinishGuard(Arc::clone(&thread_handle));
+            if let Some(client) = client {
+                runtime.block_on(client.shutdown());
+            } else if let Some(transport) = transport {
+                transport.stop_blocking();
+            }
+            if let Some(env) = env {
+                env.cleanup_on_failure();
+            }
+            thread_handle.complete(CleanupOutcome::ok("codex_launch_cancel"));
+        });
         if let Some(context) = &self.cleanup {
             context.register(handle);
         } else {
@@ -1022,9 +919,10 @@ impl Drop for SessionLaunchGuard {
 }
 
 struct FailClosedScope {
+    worker: crate::adapter::CleanupWorker,
     client: Arc<CodexClient>,
     state: Arc<Mutex<AdapterState>>,
-    env: CodexSessionEnvironment,
+    env: Option<CodexSessionEnvironment>,
     interactions: Arc<InteractionRegistry>,
     interrupts: Arc<InterruptCoordinator>,
     lock: tokio::sync::Mutex<()>,
@@ -1037,10 +935,6 @@ impl FailClosedScope {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn mark_retired(&self) {
-        Self::mark_retired_parts(&self.state, &self.interactions, &self.interrupts);
     }
 
     fn mark_retired_parts(
@@ -1110,28 +1004,15 @@ impl FailClosedScope {
                     .complete_if_pending(CleanupOutcome::failed("codex_shutdown"));
             }
         }
-        let spawned = std::thread::Builder::new()
-            .name("clowder-codex-adapter-shutdown".to_owned())
-            .spawn(move || {
-                let _finish = FinishGuard(Arc::clone(&thread_handle));
-                FailClosedScope::mark_retired_parts(&state, &interactions, &interrupts);
-                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    runtime.block_on(client.shutdown());
-                } else {
-                    client.shutdown_blocking();
-                }
+        self.worker.submit(move |runtime| {
+            let _finish = FinishGuard(Arc::clone(&thread_handle));
+            FailClosedScope::mark_retired_parts(&state, &interactions, &interrupts);
+            runtime.block_on(client.shutdown());
+            if let Some(env) = env {
                 env.cleanup_after_shutdown();
-                thread_handle.complete(CleanupOutcome::ok("codex_shutdown"));
-            });
-        if spawned.is_err() {
-            self.mark_retired();
-            self.client.shutdown_blocking();
-            self.env.cleanup_after_shutdown();
-            handle.complete(CleanupOutcome::failed("codex_shutdown"));
-        }
+            }
+            thread_handle.complete(CleanupOutcome::ok("codex_shutdown"));
+        });
         handle
     }
 
@@ -1143,11 +1024,6 @@ impl FailClosedScope {
         let _guard = self.lock.lock().await;
         let handle = self.ensure_shutdown();
         let _outcome = handle.wait().await;
-    }
-
-    pub(super) fn shutdown_blocking(&self) {
-        let handle = self.ensure_shutdown();
-        let _outcome = handle.wait_blocking();
     }
 }
 
@@ -1215,6 +1091,7 @@ impl CodexAdapter {
     /// Launch the real app-server binary in an isolated environment and
     /// complete `initialize` / `initialized`.
     pub async fn launch(config: CodexInstanceConfig) -> Result<Arc<Self>, AdapterError> {
+        let worker = crate::adapter::CleanupWorker::reserve().await?;
         let env = prepare_environment(&config)?;
         let version_config = config.clone();
         let version_env = env.clone();
@@ -1236,7 +1113,14 @@ impl CodexAdapter {
             control: Arc::clone(&version_control),
             env: env.clone(),
         };
-        let version_result = tokio::task::spawn_blocking(move || {
+        let deadline = tokio::time::Instant::from_std(version_deadline);
+        let timed_out = || AdapterError::StartFailed("codex version check timed out".into());
+        let slot = tokio::time::timeout_at(deadline, VERSION_SLOTS.acquire())
+            .await
+            .map_err(|_| timed_out())?
+            .expect("static semaphore remains open");
+        let version_task = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             let _finish = finish_guard;
             if !version_task_control.try_start() {
                 return Err(AdapterError::StartFailed(
@@ -1247,8 +1131,13 @@ impl CodexAdapter {
                 std::thread::sleep(Duration::from_millis(seams.worker_delay_ms));
             }
             verify_codex_version(&version_config, &version_env, &version_task_control, seams)
-        })
-        .await;
+        });
+        let version_result = tokio::time::timeout_at(deadline, version_task)
+            .await
+            .map_err(|_| timed_out())?;
+        if Instant::now() >= version_deadline {
+            return Err(timed_out());
+        }
         // The awaited result means the worker already finished; cancellation
         // before this point dropped the future and armed the cleanup guard.
         version_guard.disarm();
@@ -1269,15 +1158,29 @@ impl CodexAdapter {
                 ));
             }
         }
-        let mut guard = SessionLaunchGuard::new(&env);
+        let mut guard = SessionLaunchGuard::new(&env, worker);
         let cmd = StdioTransport::command_for(&config.binary, &config.launch_args, &env);
-        let mut stdio_transport = match StdioTransport::spawn(cmd, StdioShutdownPolicy::default()) {
+        let mut policy = StdioShutdownPolicy::default();
+        let temporary_turn = !config.probe && !env.persistent;
+        if temporary_turn {
+            // Keep temporary turns within the two-second cancellation
+            // bound including EOF grace, escalation and directory cleanup.
+            policy.term_grace = Duration::from_millis(1500);
+        }
+        let mut stdio_transport = match StdioTransport::spawn(cmd, policy) {
             Ok(transport) => transport,
             Err(error) => {
                 guard.cleanup_after_shutdown();
                 return Err(error);
             }
         };
+        if temporary_turn {
+            // Direct callers observe termination via the PID. Probe cleanup
+            // stays on its reserved worker and persistent launch rollback
+            // stays with the guard.
+            stdio_transport
+                .own_temporary_environment(guard.env.take().expect("launch environment"));
+        }
         stdio_transport.set_probe_mode(config.probe);
         let transport: Arc<dyn CodexTransport> = Arc::new(stdio_transport);
         guard.set_transport(Arc::clone(&transport));
@@ -1290,8 +1193,9 @@ impl CodexAdapter {
         config: CodexInstanceConfig,
         transport: Arc<dyn CodexTransport>,
     ) -> Result<Arc<Self>, AdapterError> {
+        let worker = crate::adapter::CleanupWorker::reserve().await?;
         let env = prepare_environment(&config)?;
-        let mut guard = SessionLaunchGuard::new(&env);
+        let mut guard = SessionLaunchGuard::new(&env, worker);
         guard.set_transport(Arc::clone(&transport));
         Self::finish_launch(config, env, transport, guard).await
     }
@@ -1305,6 +1209,7 @@ impl CodexAdapter {
         let interactions = Arc::new(InteractionRegistry::new_with_probe_mode(
             Arc::clone(&transport),
             config.probe,
+            config.request_timeout,
         ));
         let interaction_transport: Arc<dyn CodexTransport> = Arc::new(InteractionTransport::new(
             Arc::clone(&transport),
@@ -1320,6 +1225,7 @@ impl CodexAdapter {
             ApprovalFailClosedPolicy::MethodNotFound,
             config.probe,
         ));
+        guard.client = Some(client.clone());
         let init_params = json!({
             "clientInfo": {
                 "name": CODEX_CLIENT_NAME,
@@ -1365,9 +1271,10 @@ impl CodexAdapter {
             env.session_root.clone(),
         ));
         let cleanup = Arc::new(FailClosedScope {
+            worker: guard.worker.clone(),
             client: Arc::clone(&client),
             state: Arc::clone(&state),
-            env: env.clone(),
+            env: guard.env.take(),
             interactions: Arc::clone(&interactions),
             interrupts: Arc::clone(&interrupts),
             lock: tokio::sync::Mutex::new(()),
@@ -2212,7 +2119,8 @@ impl AgentAdapter for CodexAdapter {
                 }
                 state.active_turn = Some("pending".to_owned());
             }
-            self.interactions.begin_turn(native_session_id);
+            self.interactions
+                .begin_turn_until(native_session_id, turn_deadline);
             let mut pending_guard = PendingTurnGuard {
                 cleanup: Arc::clone(&self.cleanup),
                 armed: true,
@@ -3013,9 +2921,9 @@ impl CodexTurn {
         let missing_terminal = self.terminal.is_none() || incomplete_reason.is_some();
         if missing_terminal {
             if !self.cleaned_up {
-                // Synchronous bounded cleanup covers ChatService outer
-                // timeouts that call finish(None) after publishing incomplete.
-                self.cleanup.shutdown_blocking();
+                // finish() runs on the daemon runtime. The registered owner
+                // retains the process and session until shutdown converges.
+                self.cleanup.start_background_shutdown();
                 self.cleaned_up = true;
             }
         } else {

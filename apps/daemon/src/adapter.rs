@@ -1672,6 +1672,48 @@ impl CleanupOutcome {
     }
 }
 
+type CleanupJob = Box<dyn FnOnce(&tokio::runtime::Runtime) + Send>;
+
+/// Reserve a single-use cleanup worker *before* acquiring a child or
+/// home. Launch fails if either resource is unavailable. No thread
+/// creation, runtime construction or shared queue is needed on Drop.
+#[derive(Clone)]
+pub(crate) struct CleanupWorker(std::sync::mpsc::SyncSender<CleanupJob>);
+
+impl CleanupWorker {
+    pub(crate) async fn reserve() -> Result<Self, AdapterError> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CleanupJob>(1);
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let unavailable = || AdapterError::StartFailed("cleanup worker unavailable".into());
+        std::thread::Builder::new()
+            .name("clowder-cleanup".into())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                if ready.send(()).is_ok()
+                    && let Ok(job) = rx.recv()
+                {
+                    job(&runtime);
+                }
+            })
+            .map_err(|_| unavailable())?;
+        wait.await.map_err(|_| unavailable())?;
+        Ok(Self(tx))
+    }
+
+    pub(crate) fn submit(&self, job: impl FnOnce(&tokio::runtime::Runtime) + Send + 'static) {
+        // The launch guard transfers this single submission right to
+        // the adapter only after a successful handshake.
+        self.0
+            .try_send(Box::new(job))
+            .expect("unique cleanup owner");
+    }
+}
+
 pub struct CleanupHandle {
     done: AtomicBool,
     outcome: Mutex<Option<CleanupOutcome>>,
@@ -1982,38 +2024,63 @@ fn stdin_nonblock_failure_configured(cmd: &Command) -> bool {
         .contains(&program)
 }
 
-/// Shared signal-audit recorder. `begin` returns a monotonic mark instead of
-/// clearing earlier records, so parallel tests never erase each other's
-/// evidence; each test reads only the suffix after its own mark.
-static PROCESS_SIGNAL_AUDIT: Mutex<Option<Vec<i32>>> = Mutex::new(None);
-
-/// Test-only seam: mark the start of an audit slice and enable recording once.
+/// Ownership is sampled at the signal site, independent of lifecycle state.
 #[doc(hidden)]
-pub fn begin_process_signal_audit_for_test() -> usize {
-    let mut guard = PROCESS_SIGNAL_AUDIT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.get_or_insert_with(Vec::new).len()
+#[derive(Clone, Copy, Debug)]
+pub struct ManagedSignal {
+    pub target: i32,
+    pub owned: bool,
 }
 
 #[doc(hidden)]
-pub fn take_process_signal_audit_for_test(start: usize) -> Vec<i32> {
-    PROCESS_SIGNAL_AUDIT
+pub struct SignalAudit(Arc<Mutex<Vec<ManagedSignal>>>);
+type AuditObserver = std::sync::Weak<Mutex<Vec<ManagedSignal>>>;
+static PROCESS_SIGNAL_AUDIT: Mutex<Vec<AuditObserver>> = Mutex::new(Vec::new());
+
+#[doc(hidden)]
+pub fn begin_process_signal_audit_for_test() -> SignalAudit {
+    let audit = SignalAudit(Arc::default());
+    let mut observers = PROCESS_SIGNAL_AUDIT
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .map(|records| records[start.min(records.len())..].to_vec())
-        .unwrap_or_default()
+        .unwrap_or_else(|e| e.into_inner());
+    observers.retain(|entry| entry.strong_count() > 0);
+    observers.push(Arc::downgrade(&audit.0));
+    audit
+}
+#[doc(hidden)]
+pub fn take_process_signal_audit_for_test(audit: SignalAudit) -> Vec<ManagedSignal> {
+    audit.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-pub(crate) fn audit_managed_signal(target: i32) {
-    if let Some(records) = PROCESS_SIGNAL_AUDIT
+fn audit_managed_signal(target: i32) {
+    let mut observers = PROCESS_SIGNAL_AUDIT
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_mut()
-    {
-        records.push(target);
+        .unwrap_or_else(|e| e.into_inner());
+    if observers.is_empty() {
+        return;
     }
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            target.unsigned_abs(),
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    observers.retain(|entry| {
+        let Some(observer) = entry.upgrade() else {
+            return false;
+        };
+        observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ManagedSignal {
+                target,
+                owned: rc == 0,
+            });
+        true
+    });
 }
 
 struct ProcessLifecycle {
@@ -2025,6 +2092,81 @@ struct LifecycleState {
     process_group: bool,
     original_pid: i32,
     reaped: bool,
+    before_reap: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// Observe exit without releasing the PID. Only the child owner may
+/// sweep the group, finish temporary resource cleanup and finally reap.
+fn child_exited(pid: u32, blocking: bool) -> std::io::Result<bool> {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: waitid fills the supplied siginfo and does not reap the child.
+    loop {
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT | if blocking { 0 } else { libc::WNOHANG },
+            )
+        };
+        if result == 0 {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    // SAFETY: waitid succeeded and the buffer was zero-initialized.
+    Ok(unsafe { info.assume_init().si_pid() } != 0)
+}
+
+pub(crate) fn try_reap_group(
+    child: &mut Child,
+    group: bool,
+    cleanup: &mut Option<Box<dyn FnOnce() + Send>>,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let pid = child.id();
+    if !child_exited(pid, false)? {
+        return Ok(None);
+    }
+    if group {
+        let target = -(pid as i32);
+        audit_managed_signal(target);
+        unsafe {
+            libc::kill(target, libc::SIGKILL);
+        }
+    }
+    if let Some(cleanup) = cleanup.take() {
+        cleanup();
+    }
+    child.wait().map(Some)
+}
+
+pub(crate) fn terminate_group(
+    child: &mut Child,
+    group: bool,
+    cleanup: &mut Option<Box<dyn FnOnce() + Send>>,
+) {
+    if !matches!(try_reap_group(child, group, cleanup), Ok(None)) {
+        return;
+    }
+    let pid = child.id() as i32;
+    if group {
+        audit_managed_signal(-pid);
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    audit_managed_signal(pid);
+    let _ = child.kill();
+    if cleanup.is_some()
+        && child_exited(child.id(), true).unwrap_or(false)
+        && let Some(cleanup) = cleanup.take()
+    {
+        cleanup();
+    }
+    let _ = child.wait();
 }
 
 impl ProcessLifecycle {
@@ -2036,6 +2178,7 @@ impl ProcessLifecycle {
                 process_group,
                 original_pid,
                 reaped: false,
+                before_reap: None,
             }),
         }
     }
@@ -2067,28 +2210,22 @@ impl ProcessLifecycle {
         state.reaped || state.child.is_none()
     }
 
-    /// Reap immediately if the child has already exited. Never signals.
     fn try_reap(&self) -> bool {
-        let mut state = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.reaped || state.child.is_none() {
-            return true;
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let group = state.process_group;
+        let LifecycleState {
+            child, before_reap, ..
+        } = &mut *state;
+        if let Some(child) = child.as_mut() {
+            match try_reap_group(child, group, before_reap) {
+                Ok(None) => return false,
+                Err(e) if e.raw_os_error() != Some(libc::ECHILD) => return false,
+                _ => {}
+            }
         }
-        let exited = match state.child.as_mut() {
-            Some(child) => match child.try_wait() {
-                Ok(Some(_)) => true,
-                Ok(None) => false,
-                Err(_) => true,
-            },
-            None => true,
-        };
-        if exited {
-            state.child = None;
-            state.reaped = true;
-        }
-        exited
+        state.child = None;
+        state.reaped = true;
+        true
     }
 
     fn send_signal_locked(state: &mut LifecycleState, signal: libc::c_int) {
@@ -2129,8 +2266,12 @@ impl ProcessLifecycle {
         if state.reaped || state.child.is_none() {
             return false;
         }
-        let exited = match state.child.as_mut() {
-            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+        let group = state.process_group;
+        let LifecycleState {
+            child, before_reap, ..
+        } = &mut *state;
+        let exited = match child.as_mut() {
+            Some(child) => !matches!(try_reap_group(child, group, before_reap), Ok(None)),
             None => true,
         };
         if exited {
@@ -2154,29 +2295,7 @@ impl ProcessLifecycle {
             state.reaped = true;
             return;
         };
-        if !matches!(child.try_wait(), Ok(Some(_))) {
-            #[cfg(unix)]
-            {
-                let pid = child.id() as i32;
-                if pid > 0 {
-                    if state.process_group {
-                        audit_managed_signal(-pid);
-                        unsafe {
-                            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                        }
-                    }
-                    audit_managed_signal(pid);
-                    unsafe {
-                        let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
-                    }
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = child.kill();
-            }
-            let _ = child.wait();
-        }
+        terminate_group(&mut child, state.process_group, &mut state.before_reap);
         state.reaped = true;
         state.child = None;
     }
@@ -2289,7 +2408,7 @@ struct ProcessInner {
     close_requested: AtomicBool,
     force_terminate: AtomicBool,
     stdin_closed: AtomicBool,
-    unsettled_probe_writes: std::sync::atomic::AtomicUsize,
+    probe_in_progress: Mutex<bool>,
     queue: Mutex<StdioQueueState>,
     actor_cv: std::sync::Condvar,
     space_cv: std::sync::Condvar,
@@ -2310,9 +2429,6 @@ impl ProcessInner {
         let drained: Vec<StdioWriteJob> = queue.jobs.drain(..).collect();
         drop(queue);
         for job in drained {
-            if job.policy == StdioWritePolicy::Probe {
-                self.unsettled_probe_writes.fetch_sub(1, Ordering::SeqCst);
-            }
             job.reply
                 .send(Err(StdioWriteError::new(StdioWriteErrorKind::Closed)));
         }
@@ -2345,13 +2461,6 @@ impl ProcessInner {
             return;
         }
         for job in drained {
-            if job.policy == StdioWritePolicy::Probe {
-                let _ = self.unsettled_probe_writes.try_update(
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                    |value| value.checked_sub(1),
-                );
-            }
             job.reply.send(Err(StdioWriteError::new(error)));
         }
         self.space_cv.notify_all();
@@ -2480,7 +2589,7 @@ impl BoundedStdioProcess {
             close_requested: AtomicBool::new(false),
             force_terminate: AtomicBool::new(false),
             stdin_closed: AtomicBool::new(false),
-            unsettled_probe_writes: std::sync::atomic::AtomicUsize::new(0),
+            probe_in_progress: Mutex::new(false),
             queue: Mutex::new(StdioQueueState {
                 jobs: std::collections::VecDeque::new(),
                 closed: false,
@@ -2506,6 +2615,23 @@ impl BoundedStdioProcess {
         Ok(Self { inner })
     }
 
+    /// Transfer temporary resource ownership before the handshake.
+    /// A child that exited during spawn may already have been reaped.
+    pub(crate) fn before_reap(&self, cleanup: impl FnOnce() + Send + 'static) {
+        let mut state = self
+            .inner
+            .lifecycle
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.reaped {
+            drop(state);
+            cleanup();
+        } else {
+            state.before_reap = Some(Box::new(cleanup));
+        }
+    }
+
     pub fn pid(&self) -> Option<u32> {
         if self.inner.shutdown_started.load(Ordering::SeqCst) {
             return None;
@@ -2525,6 +2651,12 @@ impl BoundedStdioProcess {
         }
     }
 
+    pub(crate) fn write_stdin_until(&self, bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
+        self.inner
+            .submit_sync(bytes, StdioWritePolicy::Chat, Some(deadline), None)
+            .map_err(write_error_to_io)
+    }
+
     /// Legacy bounded/cancellable synchronous write. Probe budget includes
     /// queue wait; cancellation before any byte is written leaves the child
     /// reusable, while a blocked/partial write kills it via the serialized
@@ -2538,7 +2670,7 @@ impl BoundedStdioProcess {
         match self.inner.submit_sync(
             bytes,
             StdioWritePolicy::Probe,
-            Some(timeout),
+            Some(Instant::now() + timeout),
             Some(cancelled),
         ) {
             Ok(()) => Ok(()),
@@ -2626,7 +2758,12 @@ impl BoundedStdioProcess {
         {
             return true;
         }
-        if self.inner.unsettled_probe_writes.load(Ordering::SeqCst) > 0 {
+        if *self
+            .inner
+            .probe_in_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
             return true;
         }
         self.inner.reap_and_mark_exited()
@@ -2672,14 +2809,12 @@ impl ProcessInner {
         &self,
         bytes: &[u8],
         policy: StdioWritePolicy,
-        timeout: Option<Duration>,
+        deadline: Option<Instant>,
         external_cancel: Option<&AtomicBool>,
     ) -> Result<(), StdioWriteError> {
         if self.write_admission_closed() {
             return Err(StdioWriteError::new(StdioWriteErrorKind::Closed));
         }
-        let deadline = (policy == StdioWritePolicy::Probe)
-            .then(|| Instant::now() + timeout.unwrap_or(STDIN_WRITE_TIMEOUT));
         let cancel = Arc::new(AtomicBool::new(false));
         let wait = SyncWriteWait::new();
         let job = StdioWriteJob {
@@ -2740,9 +2875,7 @@ impl ProcessInner {
         {
             return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
         }
-        if policy == StdioWritePolicy::Probe {
-            self.unsettled_probe_writes.fetch_add(1, Ordering::SeqCst);
-        }
+
         queue.jobs.push_back(job);
         drop(queue);
         self.actor_cv.notify_all();
@@ -2806,9 +2939,6 @@ impl ProcessInner {
                     return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
                 }
                 if queue.jobs.len() < STDIO_WRITE_QUEUE_CAPACITY {
-                    if policy == StdioWritePolicy::Probe {
-                        self.unsettled_probe_writes.fetch_add(1, Ordering::SeqCst);
-                    }
                     queue.jobs.push_back(StdioWriteJob {
                         bytes: pending_bytes.take().expect("bytes pushed once"),
                         policy,
@@ -2958,30 +3088,7 @@ fn stdio_actor_main(inner: Arc<ProcessInner>, mut stdin: Option<std::os::fd::Own
         let Some(job) = job else {
             continue;
         };
-        let result = if inner.force_terminate.load(Ordering::SeqCst)
-            || inner.dead.load(Ordering::SeqCst)
-            || inner.shutdown_requested.load(Ordering::SeqCst)
-            || inner.exited.load(Ordering::SeqCst)
-            || inner.close_requested.load(Ordering::SeqCst)
-        {
-            Err(StdioWriteError::new(StdioWriteErrorKind::Closed))
-        } else if job.cancel.load(Ordering::SeqCst) {
-            // Cancellation of a queued, not-yet-attempted job is always safe
-            // and must be checked before any deadline kill.
-            Err(StdioWriteError::new(
-                StdioWriteErrorKind::CancelledBeforeWrite,
-            ))
-        } else if job.policy == StdioWritePolicy::Probe
-            && job
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            inner.lifecycle.terminate_and_reap();
-            inner.mark_failed_closed();
-            Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut))
-        } else {
-            run_stdio_write(&inner, stdin.as_ref().map(|fd| fd.as_raw_fd()), &job)
-        };
+        let result = run_stdio_write(&inner, stdin.as_ref().map(|fd| fd.as_raw_fd()), &job);
         if matches!(
             result,
             Err(error) if matches!(
@@ -2995,11 +3102,10 @@ fn stdio_actor_main(inner: Arc<ProcessInner>, mut stdin: Option<std::os::fd::Own
             inner.mark_failed_closed();
         }
         if job.policy == StdioWritePolicy::Probe {
-            let _ = inner.unsettled_probe_writes.try_update(
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-                |value| value.checked_sub(1),
-            );
+            *inner
+                .probe_in_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = false;
         }
         if inner.close_requested.load(Ordering::SeqCst) && stdin.is_some() {
             if let Some(fd) = stdin.take() {
@@ -3038,6 +3144,14 @@ fn run_stdio_write(
         let mut written = 0usize;
         let mut attempted = false;
         while written < job.bytes.len() {
+            // Serialize the first nonblocking syscall with a post-cancel
+            // status query. A queued job can never publish a late attempt.
+            let mut probe = (job.policy == StdioWritePolicy::Probe).then(|| {
+                inner
+                    .probe_in_progress
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
             if job.cancel.load(Ordering::SeqCst) {
                 let tainted = written > 0 || (job.policy == StdioWritePolicy::Probe && attempted);
                 if tainted {
@@ -3050,6 +3164,9 @@ fn run_stdio_write(
                 return Err(StdioWriteError::new(
                     StdioWriteErrorKind::CancelledBeforeWrite,
                 ));
+            }
+            if let Some(active) = probe.as_mut() {
+                **active = true;
             }
             if inner.shutdown_requested.load(Ordering::SeqCst)
                 || inner.close_requested.load(Ordering::SeqCst)
@@ -3075,9 +3192,15 @@ fn run_stdio_write(
             };
             if rc > 0 {
                 written += rc as usize;
+                if written == job.bytes.len()
+                    && let Some(active) = probe.as_mut()
+                {
+                    **active = false;
+                }
                 continue;
             }
             let error = std::io::Error::last_os_error();
+            drop(probe);
             match error.raw_os_error() {
                 Some(libc::EINTR) => continue,
                 Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
@@ -3444,6 +3567,7 @@ pub const MAX_CONSECUTIVE_EMPTY_FRAMES: usize = 64;
 /// instead of growing memory.
 pub struct BoundedFrameReader {
     stdout: ChildStdout,
+    stop: Option<Arc<AtomicBool>>,
     buffer: Vec<u8>,
     max_frame_bytes: usize,
 }
@@ -3452,9 +3576,15 @@ impl BoundedFrameReader {
     pub fn new(stdout: ChildStdout, max_frame_bytes: usize) -> Self {
         Self {
             stdout,
+            stop: None,
             buffer: Vec::new(),
             max_frame_bytes,
         }
+    }
+
+    pub(crate) fn with_stop(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
     }
 
     /// Blocking read of the next frame (call via `spawn_blocking`). Returns
@@ -3474,6 +3604,29 @@ impl BoundedFrameReader {
             }
             if self.buffer.len() > self.max_frame_bytes {
                 return Err(StdioRpcError::FrameTooLarge);
+            }
+            if let Some(stop) = &self.stop {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                // Sole reader of this pipe. POLLIN/HUP guarantees a read
+                // won't wait for a full frame or a descendant to close it.
+                let mut fd = libc::pollfd {
+                    fd: self.stdout.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut fd, 1, 10) };
+                if ready == 0
+                    || (ready < 0
+                        && std::io::Error::last_os_error().kind()
+                            == std::io::ErrorKind::Interrupted)
+                {
+                    continue;
+                }
+                if ready < 0 {
+                    return Err(StdioRpcError::PeerClosed);
+                }
             }
             let mut chunk = [0u8; 8192];
             let read = self

@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -75,6 +76,7 @@ struct InteractionState {
     /// in-flight window and have no public id yet.
     staged: VecDeque<StagedApproval>,
     next_seq: u64,
+    turn_deadline: Option<Instant>,
 }
 
 /// Per-adapter registry for pending Codex approvals and their turn bindings.
@@ -83,6 +85,7 @@ pub(super) struct InteractionRegistry {
     state: Mutex<InteractionState>,
     signals: broadcast::Sender<String>,
     probe_mode: bool,
+    request_timeout: Duration,
 }
 
 impl std::fmt::Debug for InteractionRegistry {
@@ -96,17 +99,29 @@ impl std::fmt::Debug for InteractionRegistry {
 impl InteractionRegistry {
     #[cfg(test)]
     pub(super) fn new(inner: Arc<dyn CodexTransport>) -> Self {
-        Self::new_with_probe_mode(inner, false)
+        Self::new_with_probe_mode(inner, false, Duration::from_secs(30))
     }
 
-    pub(super) fn new_with_probe_mode(inner: Arc<dyn CodexTransport>, probe_mode: bool) -> Self {
+    pub(super) fn new_with_probe_mode(
+        inner: Arc<dyn CodexTransport>,
+        probe_mode: bool,
+        request_timeout: Duration,
+    ) -> Self {
         let (signals, _) = broadcast::channel(SIGNAL_CAPACITY);
         Self {
             inner,
             state: Mutex::new(InteractionState::default()),
             signals,
             probe_mode,
+            request_timeout,
         }
+    }
+
+    fn reply_deadline(&self) -> Instant {
+        let request = Instant::now() + self.request_timeout;
+        self.lock()
+            .turn_deadline
+            .map_or(request, |turn| turn.min(request))
     }
 
     fn write_policy(&self) -> StdioWritePolicy {
@@ -133,8 +148,14 @@ impl InteractionRegistry {
 
     /// Record that `turn/start` is in flight for an owned session. Any stale
     /// staged/pending state for the same session is discarded without reply.
-    pub(super) fn begin_turn(&self, native_session_id: &str) {
+    #[cfg(test)]
+    fn begin_turn(&self, native_session_id: &str) {
+        self.begin_turn_until(native_session_id, Instant::now() + self.request_timeout);
+    }
+
+    pub(super) fn begin_turn_until(&self, native_session_id: &str, deadline: Instant) {
         let mut state = self.lock();
+        state.turn_deadline = Some(deadline);
         state.turns.insert(native_session_id.to_owned(), None);
         state
             .staged
@@ -303,7 +324,11 @@ impl InteractionRegistry {
         }
         for request_id in fail_closed {
             self.inner
-                .send_with_policy(fail_closed_response(request_id), self.write_policy())
+                .send_with_policy_deadline(
+                    fail_closed_response(request_id),
+                    self.write_policy(),
+                    Some(self.reply_deadline()),
+                )
                 .await
                 .map_err(|_| CodexClientError::WriteFailed)?;
         }
@@ -323,6 +348,7 @@ impl InteractionRegistry {
             Some(Some(active)) if active == turn_id
         ) {
             state.turns.remove(native_session_id);
+            state.turn_deadline = None;
         }
         state.pending.retain(|(session, _), entry| {
             !(session == native_session_id && entry.turn_id == turn_id)
@@ -337,6 +363,7 @@ impl InteractionRegistry {
     pub(super) fn clear_all(&self) {
         let mut state = self.lock();
         state.turns.clear();
+        state.turn_deadline = None;
         state.pending.clear();
         state.staged.clear();
     }
@@ -521,7 +548,7 @@ impl InteractionRegistry {
             "result": {"decision": wire_decision}
         });
         self.inner
-            .send_with_policy(response, self.write_policy())
+            .send_with_policy_deadline(response, self.write_policy(), Some(self.reply_deadline()))
             .await
             .map_err(|_| {
                 AdapterError::Unknown("codex approval reply could not be delivered".into())
@@ -629,7 +656,7 @@ impl InteractionRegistry {
             && command.is_some_and(valid_command);
         if !valid_params {
             self.inner
-                .send(fail_closed_response(request_id))
+                .send_until(fail_closed_response(request_id), self.reply_deadline())
                 .map_err(|_| CodexClientError::WriteFailed)?;
             return Ok(true);
         }
@@ -733,7 +760,7 @@ impl InteractionRegistry {
         }
         if fail_closed {
             self.inner
-                .send(fail_closed_response(request_id))
+                .send_until(fail_closed_response(request_id), self.reply_deadline())
                 .map_err(|_| CodexClientError::WriteFailed)?;
         }
         Ok(true)
@@ -840,6 +867,12 @@ impl CodexTransport for InteractionTransport {
         policy: StdioWritePolicy,
         deadline: Option<std::time::Instant>,
     ) -> AdapterFuture<'a, Result<(), CodexClientError>> {
+        let deadline = if frame.get("method").is_none() {
+            let reply = self.registry.reply_deadline();
+            Some(deadline.map_or(reply, |limit| limit.min(reply)))
+        } else {
+            deadline
+        };
         self.inner
             .send_with_policy_deadline(frame, policy, deadline)
     }

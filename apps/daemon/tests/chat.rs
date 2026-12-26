@@ -1901,6 +1901,7 @@ async fn recv_stop_acks_and_terminal(
             && let Ok(ChatEventData::Terminal { status, error }) =
                 serde_json::from_value(value["event"].clone())
         {
+            assert!(terminal.is_none(), "duplicate terminal");
             terminal = Some(json!({"status": status, "error": error}));
         }
     }
@@ -1909,6 +1910,17 @@ async fn recv_stop_acks_and_terminal(
 
 #[tokio::test]
 async fn codex_stopped_stdin_turn_start_chat_converges_stop_concurrent_and_next_session_recovers() {
+    codex_stall(false, false).await;
+}
+#[tokio::test]
+async fn codex_opened_turn_missing_terminal_does_not_stall_runtime() {
+    codex_stall(true, false).await;
+}
+#[tokio::test]
+async fn codex_partial_prompt_recovers_original_session() {
+    codex_stall(false, true).await;
+}
+async fn codex_stall(opened: bool, retry: bool) {
     let work = TempDir::new().unwrap();
     let state_dir = work.path().join("codex-state");
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -1957,22 +1969,31 @@ for line in sys.stdin:
         continue
     elif method == 'model/list':
         send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'data': [{{'id': 'gpt-5', 'displayName': 'GPT-5', 'isDefault': True, 'hidden': False, 'defaultReasoningEffort': 'high', 'supportedReasoningEfforts': [{{'reasoningEffort': 'high'}}]}}]}}}})
+    elif method == 'thread/resume':
+        assert message['params']['threadId']=='thr_native_chat_stop'
+        open(LOG+'.resumed','w').close()
+        send({{'id':mid,'result':{{'thread':{{'id':'thr_native_chat_stop'}},'cwd':{cwd:?},'model':'gpt-5'}}}})
     elif method == 'thread/start':
         params = message.get('params', {{}})
         send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'thread': {{'id': 'thr_native_chat_stop', 'historyMode': 'paginated', 'ephemeral': False}}, 'model': params.get('model'), 'cwd': params.get('cwd'), 'approvalPolicy': 'on-request', 'sandbox': {{'type': 'readOnly', 'networkAccess': False}}}}}})
-        if launch == 1:
+        if launch == 1 and not {opened}:
             break
     elif method == 'turn/start':
         turn_id = 'turn_native_1'
         send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'turn': {{'id': turn_id}}}}}})
         send({{'jsonrpc': '2.0', 'method': 'turn/started', 'params': {{'threadId': 'thr_native_chat_stop', 'turn': {{'id': turn_id}}}}}})
+        if launch == 1:
+            import signal
+            signal.signal(signal.SIGTERM,signal.SIG_IGN)
+            open(LOG+'.opened','w').close()
+            break
         send({{'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {{'threadId': 'thr_native_chat_stop', 'turn': {{'id': turn_id, 'status': 'completed'}}}}}})
     elif mid is not None:
         send({{'jsonrpc': '2.0', 'id': mid, 'error': {{'code': -32601, 'message': 'unknown'}}}})
 if launch == 1:
     time.sleep(120)
 "#,
-            log = launch_log.display().to_string()
+            cwd=project.to_str().unwrap(),opened=if opened{"True"}else{"False"}, log = launch_log.display().to_string()
         ),
     )
     .unwrap();
@@ -2030,6 +2051,23 @@ if launch == 1:
     let pid = wait_pid_file(&launch_log, "codex chat launch pid").await;
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(!pid_reaped(pid));
+    if opened {
+        let start = std::time::Instant::now();
+        let terminal = timeout(Duration::from_secs(2), recv_terminal(&mut rx, req))
+            .await
+            .unwrap();
+        assert_eq!(terminal["error"], "timeout", "{terminal}");
+        assert!(work.path().join("codex-chat-launch.log.opened").exists());
+        assert!(
+            start.elapsed() < Duration::from_millis(1400),
+            "finish blocked runtime for {:?}",
+            start.elapsed()
+        );
+        assert!(!pid_reaped(pid));
+        chat.shutdown().await;
+        wait_pid_reaped(pid, "opened codex").await;
+        return;
+    }
     let stop = ChatStop {
         message_type: "chat_stop".into(),
         request_id: req.into(),
@@ -2059,6 +2097,8 @@ if launch == 1:
     assert_eq!(acks.len(), 2);
     for ack in &acks {
         assert_eq!(ack["request_id"], json!(req));
+        assert_eq!(ack["ok"], false, "{ack}");
+        assert_eq!(ack["outcome"], "failed", "{ack}");
     }
     assert_eq!(terminal["status"], json!("incomplete"), "{terminal}");
     assert_eq!(terminal["error"], json!("timeout"), "{terminal}");
@@ -2067,7 +2107,11 @@ if launch == 1:
     wait_pid_reaped(pid, "first codex chat stopped-reader process").await;
 
     let second_req = "req_codex_chat_stop_2";
-    let second_session = "clw_ses_codex_recover";
+    let second_session = if retry {
+        session
+    } else {
+        "clw_ses_codex_recover"
+    };
     let second = ChatSubmit {
         message_type: "chat_submit".into(),
         request_id: second_req.into(),
@@ -2094,6 +2138,9 @@ if launch == 1:
         json!("succeeded"),
         "{second_terminal}"
     );
+    if retry {
+        assert!(work.path().join("codex-chat-launch.log.resumed").exists());
+    }
     let launches = std::fs::read_to_string(&launch_log)
         .unwrap()
         .lines()
@@ -2113,6 +2160,25 @@ if launch == 1:
 
 #[tokio::test]
 async fn hermes_stopped_stdin_prompt_chat_converges_stop_concurrent_and_next_session_recovers() {
+    hermes_stall("prompt", false).await;
+}
+#[tokio::test]
+async fn hermes_prompt_timeout_sweeps_gateway_and_recovers_original_session() {
+    hermes_stall("prompt", true).await;
+}
+#[tokio::test]
+async fn hermes_immediate_retry_waits_for_previous_gateway_before_launch() {
+    hermes_stall("immediate", true).await;
+}
+#[tokio::test]
+async fn hermes_reverse_request_during_load_cannot_stall_stops() {
+    hermes_stall("reverse", true).await;
+}
+#[tokio::test]
+async fn hermes_ready_stops_converge_after_normal_terminal_with_full_pipe() {
+    hermes_stall("ready", true).await;
+}
+async fn hermes_stall(mode: &str, retry: bool) {
     let work = TempDir::new().unwrap();
     let state_dir = work.path().join("hermes-state");
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -2152,6 +2218,14 @@ with open(LOG, 'a', encoding='utf-8') as handle:
     handle.write(str(os.getpid()) + '\n')
 with open(LOG, encoding='utf-8') as handle:
     launch = sum(1 for line in handle if line.strip())
+if launch==2 and {mode:?}=='immediate':
+    # Relaunch must wait for the old home sweep, even on immediate retry.
+    for path in (LOG, LOG+'.gateway'):
+        pid=open(path).readline().strip()
+        try:
+            assert open('/proc/'+pid+'/stat').read().split()[2]=='Z'
+        except FileNotFoundError:
+            pass
 def send(obj):
     sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\n')
     sys.stdout.flush()
@@ -2177,12 +2251,35 @@ for line in sys.stdin:
             'models': {{'currentModelId': 'fake-model', 'availableModels': [{{'modelId': 'fake-model', 'name': 'Fake'}}]}},
             'configOptions': [],
         }}}})
+    elif method == 'session/list':
+        send({{'jsonrpc':'2.0','id':mid,'result':{{'sessions':[{{'sessionId':'fake-native-session','cwd':{cwd:?}}}]}}}})
     elif method == 'session/load':
+        if launch==1:
+            import subprocess
+            gateway=subprocess.Popen(['sleep','12'],start_new_session=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            open(LOG+'.home','w').write(os.environ['HERMES_HOME'])
+            open(LOG+'.gateway','w').write(str(gateway.pid))
+            if {mode:?}=='reverse':
+                send({{'jsonrpc':'2.0','method':'unknown','id':'r'*8192}})
+                break
+        elif message['params']['sessionId']=='fake-native-session':
+            open(LOG+'.loaded','w').close()
+            for kind in ('user_message_chunk','agent_message_chunk'):
+                update={{'sessionUpdate':kind,'content':{{'type':'text','text':'prior'}}}}
+                send({{'jsonrpc':'2.0','method':'session/update','params':{{'sessionId':'fake-native-session','update':update}}}})
         send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'sessionId': 'fake-native-session'}}}})
-        if launch == 1:
+        if launch == 1 and {mode:?}!='ready':
             break
     elif method == 'session/prompt':
+        if launch==1:
+            fd=os.open('/proc/self/fd/0',os.O_WRONLY|os.O_NONBLOCK)
+            assert os.write(fd,b'p'*4096)==4096
+            os.close(fd)
+            open(LOG+'.full','w').close()
+            while not os.path.exists(LOG+'.complete'):
+                time.sleep(0.005)
         send({{'jsonrpc': '2.0', 'id': mid, 'result': {{'stopReason': 'end_turn'}}}})
+        if launch==1: break
     elif method == 'session/cancel':
         continue
     elif mid is not None:
@@ -2190,7 +2287,7 @@ for line in sys.stdin:
 if launch == 1:
     time.sleep(120)
 "#,
-            log = launch_log.display().to_string()
+            cwd=project.to_str().unwrap(),log = launch_log.display().to_string()
         ),
     )
     .unwrap();
@@ -2260,6 +2357,20 @@ if launch == 1:
     let pid = wait_pid_file(&launch_log, "hermes chat launch pid").await;
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(!pid_reaped(pid));
+    let gateway = wait_pid_file(
+        &work.path().join("hermes-chat-launch.log.gateway"),
+        "gateway",
+    )
+    .await;
+    if mode == "ready" {
+        timeout(Duration::from_secs(1), async {
+            while !work.path().join("hermes-chat-launch.log.full").exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     let stop = ChatStop {
         message_type: "chat_stop".into(),
         request_id: req.into(),
@@ -2280,6 +2391,11 @@ if launch == 1:
         let stop = stop.clone();
         async move { chat.handle_stop(stop, replies).await }
     });
+    if mode == "ready" {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!stop_one.is_finished() && !stop_two.is_finished());
+        std::fs::write(work.path().join("hermes-chat-launch.log.complete"), "done").unwrap();
+    }
     let (acks, terminal) = timeout(
         Duration::from_secs(3),
         recv_stop_acks_and_terminal(&mut rx, req, 2),
@@ -2289,15 +2405,36 @@ if launch == 1:
     assert_eq!(acks.len(), 2);
     for ack in &acks {
         assert_eq!(ack["request_id"], json!(req));
+        assert_eq!(ack["ok"], false, "{ack}");
+        assert_eq!(ack["outcome"], "failed", "{ack}");
     }
-    assert_eq!(terminal["status"], json!("incomplete"), "{terminal}");
-    assert_eq!(terminal["error"], json!("timeout"), "{terminal}");
+    if mode == "ready" {
+        assert_eq!(terminal["status"], "succeeded", "{terminal}");
+    } else {
+        assert_eq!(terminal["status"], json!("incomplete"), "{terminal}");
+        assert_eq!(terminal["error"], json!("timeout"), "{terminal}");
+    }
     stop_one.await.unwrap();
     stop_two.await.unwrap();
-    wait_pid_reaped(pid, "first hermes chat stopped-reader process").await;
+    let check_cleanup = async {
+        wait_pid_reaped(pid, "first hermes chat stopped-reader process").await;
 
+        wait_pid_reaped(gateway, "isolated Hermes gateway").await;
+        let home =
+            std::fs::read_to_string(work.path().join("hermes-chat-launch.log.home")).unwrap();
+        assert!(clowder_daemon::acp::find_hermes_home_processes(Path::new(&home)).is_empty());
+    };
+    tokio::pin!(check_cleanup);
+    if mode != "immediate" {
+        check_cleanup.as_mut().await;
+    }
+    assert!(rx.try_recv().is_err());
     let second_req = "req_hermes_chat_stop_2";
-    let second_session = "clw_ses_hermes_recover";
+    let second_session = if retry {
+        session
+    } else {
+        "clw_ses_hermes_recover"
+    };
     let second = ChatSubmit {
         message_type: "chat_submit".into(),
         request_id: second_req.into(),
@@ -2324,6 +2461,9 @@ if launch == 1:
         json!("succeeded"),
         "{second_terminal}"
     );
+    if retry {
+        assert!(work.path().join("hermes-chat-launch.log.loaded").exists());
+    }
     let launches = std::fs::read_to_string(&launch_log)
         .unwrap()
         .lines()
@@ -2342,4 +2482,8 @@ if launch == 1:
         .unwrap();
     chat.shutdown().await;
     wait_pid_reaped(latest_pid, "second hermes chat process").await;
+    if mode == "immediate" {
+        check_cleanup.await;
+    }
+    assert!(rx.try_recv().is_err());
 }

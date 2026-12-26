@@ -141,6 +141,7 @@ enum FrameEvent {
 }
 
 struct AcpClientInner {
+    turn_deadline: std::sync::Mutex<Option<Instant>>,
     process: Arc<BoundedStdioProcess>,
     frames: Mutex<Receiver<FrameEvent>>,
     request_gate: Arc<Mutex<()>>,
@@ -341,6 +342,7 @@ impl AcpClient {
         });
         Self {
             inner: Arc::new(AcpClientInner {
+                turn_deadline: std::sync::Mutex::new(None),
                 process: Arc::new(process),
                 frames: Mutex::new(rx),
                 request_gate: Arc::new(Mutex::new(())),
@@ -433,10 +435,20 @@ impl AcpClient {
         } else {
             StdioWritePolicy::Chat
         };
+        let turn = *self
+            .inner
+            .turn_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deadline = deadline
+            .into_iter()
+            .chain(turn)
+            .min()
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
         match self
             .inner
             .process
-            .write_async_until(bytes, policy, deadline)
+            .write_async_until(bytes, policy, Some(deadline))
             .await
         {
             Ok(()) => Ok(()),
@@ -515,9 +527,9 @@ impl AcpClient {
     /// still in flight (`initialized` is not yet set), so it deliberately does
     /// not go through the public `reply_error`, which keeps its
     /// `ensure_initialized` gate.
-    async fn reject_server_request(&self, id: &Value) -> Result<(), AcpError> {
+    async fn reject_server_request(&self, id: &Value, deadline: Instant) -> Result<(), AcpError> {
         let frame = error_response_frame(id, RPC_METHOD_NOT_FOUND, "Method not found")?;
-        self.write_bytes_async(frame).await?;
+        self.write_bytes_async_until(frame, Some(deadline)).await?;
         self.inner
             .rejected_server_requests
             .fetch_add(1, Ordering::SeqCst);
@@ -626,7 +638,7 @@ impl AcpClient {
             match self.read_message(remaining).await? {
                 RpcMessage::Request { id: request_id, .. } => {
                     // No client-side interactions are supported in #97.
-                    self.reject_server_request(&request_id).await?;
+                    self.reject_server_request(&request_id, deadline).await?;
                 }
                 RpcMessage::Notification { .. } => {
                     // Unknown notifications before the handshake response are
@@ -668,7 +680,8 @@ impl AcpClient {
                         .load_session
                         .store(load_session, Ordering::SeqCst);
                     let initialized = notification_frame("initialized", None)?;
-                    self.write_bytes_async(initialized).await?;
+                    self.write_bytes_async_until(initialized, Some(deadline))
+                        .await?;
                     self.inner.initialized.store(true, Ordering::SeqCst);
                     return Ok(AcpInitialize {
                         protocol_version: ACP_PROTOCOL_VERSION,
@@ -733,7 +746,7 @@ impl AcpClient {
             }
             match self.read_message(remaining).await? {
                 RpcMessage::Request { id: request_id, .. } => {
-                    self.reject_server_request(&request_id).await?;
+                    self.reject_server_request(&request_id, deadline).await?;
                 }
                 RpcMessage::Notification { method, params } => {
                     if method == "session/update"
@@ -826,6 +839,11 @@ impl AcpClient {
         let id = self
             .send_request_bytes_until(method, params, deadline)
             .await?;
+        *self
+            .inner
+            .turn_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = deadline;
         Ok(AcpTurnHandle {
             client: self.clone(),
             response_id: id,
@@ -839,6 +857,18 @@ pub struct AcpTurnHandle {
     client: AcpClient,
     response_id: u64,
     _gate: OwnedMutexGuard<()>,
+}
+
+impl Drop for AcpTurnHandle {
+    fn drop(&mut self) {
+        // Clear before releasing the exclusive request gate.
+        *self
+            .client
+            .inner
+            .turn_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 impl AcpTurnHandle {
@@ -892,7 +922,7 @@ impl AcpTurnHandle {
                     if SURFACED_SERVER_REQUEST_METHODS.contains(&method.as_str()) {
                         return Ok(AcpTurnFrame::ServerRequest { id, method, params });
                     }
-                    self.client.reject_server_request(&id).await?;
+                    self.client.reject_server_request(&id, deadline).await?;
                     return Ok(AcpTurnFrame::ServerRequestRejected { method });
                 }
                 RpcMessage::Notification { method, params } => {
