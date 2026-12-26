@@ -1922,6 +1922,61 @@ async fn group7_nested_parent_resolve_takeover_create_rejected_and_post_create_n
     let nested_parent_ses = outer_body["child_session_id"].as_str().unwrap().to_owned();
     assert_eq!(outer_body["controller_epoch"], 1);
 
+    // Browser detail distinguishes a confirmed child before opening any tree.
+    for (session_id, is_child) in [(root_ses, false), (nested_parent_ses.as_str(), true)] {
+        let detail = client
+            .get(server.url(&format!("/api/sessions/{session_id}")))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(detail.status(), 200);
+        assert_eq!(
+            detail.json::<Value>().await.unwrap()["is_delegation_child"],
+            is_child
+        );
+    }
+    let missing = client
+        .get(server.url("/api/sessions/ses_missing_0123456789abcdef"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    assert!(
+        missing
+            .json::<Value>()
+            .await
+            .unwrap()
+            .get("is_delegation_child")
+            .is_none()
+    );
+
+    let (_, token) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "reader",
+        json!(["read_targets"]),
+    )
+    .await;
+    let external = client
+        .get(server.url(&format!("/api/sessions/{root_ses}")))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(external.status(), 200);
+    assert!(
+        external
+            .json::<Value>()
+            .await
+            .unwrap()
+            .get("is_delegation_child")
+            .is_none()
+    );
+
     // Initial controller of a newly created delegation is ParentSession (epoch 1);
     // browser takes over (1 -> 2) to become the active controller of the nested parent.
     let take_init = client

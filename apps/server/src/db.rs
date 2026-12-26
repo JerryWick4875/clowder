@@ -917,6 +917,7 @@ pub struct ChatEventPage {
 }
 
 pub struct ChatSessionDetail {
+    pub is_delegation_child: bool,
     pub session: ChatSessionRecord,
     pub requests: Vec<ChatRequestRecord>,
     pub events: Vec<ChatEventRecord>,
@@ -4863,6 +4864,11 @@ impl Store {
         let Some(session) = Self::read_chat_session(&tx, session_id, account_id)? else {
             return Ok(None);
         };
+        let is_delegation_child = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM delegations WHERE child_session_id = ?1)",
+            [session_id],
+            |row| row.get(0),
+        )?;
         let requests = Self::read_session_requests(&tx, session_id)?;
         let page = Self::read_event_page(
             &tx,
@@ -4917,6 +4923,7 @@ impl Store {
         let continuation_unavailable_reason = session.continuation_unavailable_reason.clone();
         let continuation_available = continuation_unavailable_reason.is_none();
         Ok(Some(ChatSessionDetail {
+            is_delegation_child,
             session,
             requests,
             events: page.events,
