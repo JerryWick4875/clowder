@@ -32,9 +32,9 @@ import {
   ShieldAlert,
   Wrench,
 } from 'lucide-react'
-import { groups, useSessionActivity } from './useSessionActivity'
+import { groups, useSessionActivity, type Pending } from './useSessionActivity'
 import { useChatRecovery } from './useChatRecovery'
-import { DelegationTree } from './DelegationTree'
+import { DelegationTree, readPendingChild } from './DelegationTree'
 import { DelegationPreview } from './DelegationPreview'
 import { SessionDiff } from './SessionDiff'
 import { AgentReply } from './AgentReply'
@@ -404,6 +404,7 @@ interface InteractionUiState {
   overrideOutcome?: string | null
   blocked?: boolean
   blockedPermanent?: boolean
+  rejectedEpoch?: number
   blockedReason?: string
 }
 
@@ -3013,6 +3014,7 @@ function InteractionLocation({
 
 function InteractionCard({
   interaction,
+  destination,
   session,
   capabilities,
   environmentStatus,
@@ -3025,6 +3027,7 @@ function InteractionCard({
   onRefresh,
 }: {
   interaction: ChatInteraction
+  destination: boolean
   session: ChatSession
   capabilities: string[] | null
   environmentStatus: TargetEnvironment['status'] | null
@@ -3331,6 +3334,7 @@ function InteractionCard({
   return (
     <article
       ref={cardRef}
+      data-destination={destination || undefined}
       tabIndex={-1}
       className={styles.interactionCard}
       data-tone={cardTone}
@@ -3864,6 +3868,14 @@ export function Chat({
   const draftVersionSeq = useRef(0)
   const detailEpoch = useRef(0)
   const selectionEpoch = useRef(0)
+  const destination = useRef<{ selection: number; item: Pending } | null>(null)
+  const jump = destination.current?.selection === selectionEpoch.current ? destination.current.item : null
+  const [inspection, setInspection] = useState<{ selection: number; pending: Set<string> }>()
+  const jumpChecked = inspection?.selection === selectionEpoch.current
+  const treeRead = useRef<AbortController | null>(null)
+  useEffect(() => () => treeRead.current?.abort(), [])
+  const jumpNotice = useRef<HTMLParagraphElement>(null)
+  const focusedSelection = useRef(-1)
   const processedEventNonce = useRef(0)
   const observedSeq = useRef(0)
   useLayoutEffect(() => {
@@ -4500,6 +4512,7 @@ export function Chat({
 
   const loadSessionDetail = useCallback(
     async (sessionId: string, mode: 'snapshot' | 'incremental' | 'recovery') => {
+      const selection = selectionEpoch.current
       const recovering = mode === 'recovery'
       const incrementalRequested = mode !== 'snapshot'
       const epoch = ++detailEpoch.current
@@ -4516,6 +4529,16 @@ export function Chat({
       setHistoryLoading(false)
       let syncResolved = false
       try {
+        treeRead.current?.abort()
+        const item = destination.current?.selection === selection ? destination.current.item : null
+        const controller = new AbortController()
+        treeRead.current = controller
+        const child = item?.delegation_id ? await readPendingChild(sessionId, item, controller.signal) : null
+        if (controller.signal.aborted || epoch !== detailEpoch.current) return
+        if (child === 'expired') {
+          expireSession()
+          return
+        }
         let incremental: {
           events: ChatHistoryEvent[]
           latestSeq: number
@@ -4612,6 +4635,9 @@ export function Chat({
             return next
           })
         }
+        const verified = child && isRecord(data) && data.is_delegation_child === true &&
+          Object.entries(child.target_snapshot).every(([key, value]) =>
+            snapshot.session[key as keyof ChatSession] === value)
         // A refreshed snapshot is authoritative: transient blocks (for example
         // a 409 without a final state) clear once the interaction is still pending.
         setInteractionUi((current) => {
@@ -4619,13 +4645,18 @@ export function Chat({
           const next = { ...current }
           const prefix = `${sessionId}::`
           for (const [key, entry] of Object.entries(current)) {
-            if (!key.startsWith(prefix) || !entry.blocked || entry.blockedPermanent) continue
+            if (!key.startsWith(prefix) || !entry.blocked) continue
+            const newerControl = verified && entry.rejectedEpoch !== undefined &&
+              child.controller_epoch > entry.rejectedEpoch
+            if (entry.blockedPermanent && !newerControl) continue
             const interactionId = key.slice(prefix.length)
             const fresh = snapshot.interactions.find(
               (item) => item.interaction_id === interactionId,
             )
             if (fresh && fresh.state === 'pending') {
-              next[key] = { ...entry, blocked: false, blockedReason: '' }
+              next[key] = newerControl
+                ? { ...entry, blocked: false, blockedReason: '', blockedPermanent: false, rejectedEpoch: undefined, error: '' }
+                : { ...entry, blocked: false, blockedReason: '' }
               changed = true
             }
           }
@@ -4654,6 +4685,28 @@ export function Chat({
         }
         detailRef.current = nextDetail
         setDetail(nextDetail)
+        if (item && destination.current?.selection === selection) {
+          if (item.delegation_id) {
+            handleDelegationSnapshot({
+              sourceSessionId: item.parent_session_id, knownChildSessionIds: [sessionId],
+              invalidateChildSessionIds: verified ? [] : [sessionId],
+              snapshots: verified ? [{
+                delegationId: child.delegation_id, childSessionId: sessionId,
+                controllerKind: child.controller_kind, controllerId: child.controller_id,
+                controllerEpoch: child.controller_epoch,
+              }] : [],
+            })
+          }
+          // Merging history preserves earlier events, including prompts that no
+          // longer have a corresponding actionable record in this snapshot.
+          const pending = snapshot.interactions.filter((item) =>
+            item.request_id === snapshot.active_request_id && item.state === 'pending' &&
+            item.environment_id === environmentId && item.connection_generation === sessionEnvironment?.connection_generation &&
+            snapshot.requests.some((request) => request.request_id === item.request_id &&
+              request.session_id === sessionId && request.state === 'accepted'),
+          )
+          setInspection({ selection, pending: new Set(pending.map((item) => item.interaction_id)) })
+        }
         // Clear a previous incremental sync error only after the detail
         // snapshot parsed and merged successfully; a failed detail refresh
         // must keep the error entry and retry affordance visible.
@@ -4676,10 +4729,11 @@ export function Chat({
         if (epoch === detailEpoch.current) setDetailLoading(false)
       }
     },
-    [expireSession, confirmSubmission, fetchIncrementalEvents, loadOlderPages],
+    [expireSession, confirmSubmission, fetchIncrementalEvents, loadOlderPages, handleDelegationSnapshot],
   )
 
   const invalidateDetail = useCallback(() => {
+    treeRead.current?.abort()
     detailEpoch.current += 1
     focusHistoryAfterLoad.current = false
     setDetailLoading(false)
@@ -5069,8 +5123,11 @@ export function Chat({
     void loadSessionDetail(activeSessionId, incremental ? 'incremental' : 'snapshot')
   }, [activeSessionId, detailReload, loadSessionDetail])
 
-  const selectSession = (sessionId: string) => {
+  const selectSession = (sessionId: string, item?: Pending) => {
     selectionEpoch.current += 1
+    setDetailError('')
+    destination.current = item ? { selection: selectionEpoch.current, item } : null
+    if (item?.delegation_id) invalidateControllerSnapshot(sessionId, 'stale_controller_epoch')
     setNotice('')
     setSyncError('')
     setShowDelegations(false)
@@ -5460,6 +5517,60 @@ export function Chat({
   }
 
   const { viewport, thread, reading, jumpToEnd } = useHistoryScroll(activeSessionId)
+  const currentItems = activeSessionId ? byId.get(activeSessionId)?.pending : undefined
+  function listed(interaction: Pick<Pending, 'interaction_id' | 'kind'>) {
+    return currentItems?.some((item) =>
+      item.interaction_id === interaction.interaction_id && item.kind === interaction.kind &&
+      (item.delegation_id
+        ? item.delegation_id === jump?.delegation_id && item.controller_epoch === jump.controller_epoch &&
+          item.parent_session_id === jump.parent_session_id
+        : !jump?.delegation_id))
+  }
+  const targetInteraction = jump && sessionInteractions.find((i) =>
+    i.interaction_id === jump.interaction_id && i.kind === jump.kind)
+  const targetView = targetInteraction && activeSessionId
+    ? effectiveInteraction(targetInteraction, interactionUi[interactionUiKey(activeSessionId, targetInteraction.interaction_id)])
+    : null
+  const controlLost = jump && jumpChecked && activeSessionId && (jump.delegation_id
+    ? controllerHeader(activeSessionId).epoch !== jump.controller_epoch
+    : !visibleDetail?.isRootSession)
+  function canReplyFromInbox(interaction: ChatInteraction) {
+    return !jump || (jumpChecked && !controlLost && listed(interaction) &&
+      inspection.pending.has(interaction.interaction_id))
+  }
+  const removed = !!jump && !listed(jump)
+  // The summary may drop a pending item before its first detail resolves.
+  // Keep actions closed and reserve focus until one newer inspection arrives.
+  const [rechecking, setRechecking] = useState<typeof inspection>()
+  const needsRecheck = removed && jumpChecked && !controlLost && !detailError &&
+    inspection.pending.has(jump.interaction_id) && targetView?.state === 'pending' &&
+    !targetView.blocked && !targetView.busy && rechecking?.selection !== inspection.selection
+  const awaitingRecheck = !detailError && (needsRecheck || (jumpChecked && rechecking === inspection))
+  useEffect(() => {
+    if (!removed) setRechecking(undefined)
+    else if (needsRecheck && !checking && !detailLoading) {
+      setRechecking(inspection)
+      setDetailReload((value) => value + 1)
+    }
+  }, [removed, needsRecheck, checking, detailLoading, inspection])
+  const jumpMissing = jump && jumpChecked &&
+    (!targetView || (targetView.state === 'pending' && (!inspection.pending.has(jump.interaction_id) || removed)))
+  const jumpMessage = jump && detailError ? '无法核对待办，请重试。'
+    : jump && jumpChecked && activeEnvironment?.status !== 'online' ? '待办所属环境离线或不可用，暂不能处理。'
+    : controlLost ? '无法确认子会话控制权，请重新核对待办。'
+    : awaitingRecheck ? '正在核对待办…'
+    : jumpMissing ? '待办已处理或失效，请查看最新状态。' : ''
+
+  useLayoutEffect(() => {
+    if (!jump || awaitingRecheck || (!jumpChecked && !jumpMessage) || focusedSelection.current === selectionEpoch.current) return
+    const element = jumpNotice.current ?? viewport.current?.querySelector<HTMLElement>('[data-destination]')
+    if (!element) return
+    if (!detailError) focusedSelection.current = selectionEpoch.current
+    element.focus({ preventScroll: true })
+    element.scrollIntoView?.({ block: 'start' })
+    viewport.current?.dispatchEvent(new Event('scroll'))
+    if (jumpMessage || targetView?.state !== 'pending') activity.refresh()
+  }, [jump, jumpChecked, jumpMessage, awaitingRecheck, detailError, viewport, activity.refresh])
   useEffect(() => {
     if (
       visibleDetail &&
@@ -5696,6 +5807,7 @@ export function Chat({
   ) {
     const key = interactionUiKey(sessionId, interaction.interaction_id)
     if (recovery.blocked.current || interactionInFlight.current.has(key)) return
+    if (!canReplyFromInbox(interaction)) return
     const controller = controllerHeader(sessionId)
     if (controller.blocked) {
       setInteractionUi((current) => ({
@@ -5808,6 +5920,7 @@ export function Chat({
             overrideOutcome: info.outcome ?? previous.overrideOutcome ?? null,
             blocked,
             blockedPermanent: blocked ? permanentConflict : false,
+            rejectedEpoch: info.code === 'stale_controller_epoch' ? controller.epoch : undefined,
             blockedReason: blocked ? reason : '',
             error: blocked ? reason : '',
             notice: blocked
@@ -5911,6 +6024,10 @@ export function Chat({
   const delegationsPanelOpen = showDelegations && activeSessionId !== null
 
   const offlineEnvironments = new Set(environments?.filter((env) => env.status === 'offline').map((env) => env.id))
+  const pending = (sessions ?? []).flatMap((session) =>
+    (byId.get(session.id)?.pending ?? []).map((item) => ({ session, item })),
+  )
+  const incomplete = activity.missing || sessions?.some((session) => !byId.has(session.id))
   const sessionList = (
       <aside className={styles.sessionList} aria-label="会话导航">
         <div className={styles.statusRow}>
@@ -5939,6 +6056,37 @@ export function Chat({
               <Button variant="quiet" onClick={activity.refresh}>重试任务状态</Button>
             )}
           </div>
+        )}
+        {!sessionsError && !!sessions?.length && recovery.accountReady && phase !== 'loading' && (
+          <section className={styles.inbox} aria-label="集中待办">
+            <strong aria-live="polite">
+              {phase !== 'ready' ? '待办 · 待核对'
+                : incomplete ? '已核对待办 ' + pending.length + ' · 部分会话未核对' : '待办 ' + pending.length}
+            </strong>
+            {pending.map(({ session, item }) => (
+              <button
+                key={interactionUiKey(session.id, item.interaction_id)}
+                type="button"
+                disabled={checking || connection !== 'connected' || phase !== 'ready' ||
+                  !environments?.some((env) => env.id === session.environment_id && env.status === 'online')}
+                className={styles.sessionButton}
+                aria-current={session.id === activeSessionId && jump?.interaction_id === item.interaction_id
+                  ? 'location' : undefined}
+                onClick={() => {
+                  nav.close()
+                  selectSession(session.id, item)
+                }}
+              >
+                {item.kind === 'permission' ? <ShieldAlert aria-hidden /> : <MessageSquare aria-hidden />}
+                {item.kind === 'permission' ? '审批' : '提问'}
+                <span className={styles.sessionText}>
+                  <strong>{session.first_message?.trim() || session.id}</strong>
+                  <small>{item.interaction_id}</small>
+                  <span className={styles.visuallyHidden}>{session.id}</span>
+                </span>
+              </button>
+            ))}
+          </section>
         )}
         {!sessionsError && sessions?.length ? sessionFilter.controls : null}
         {sessionsError ? (
@@ -6135,6 +6283,9 @@ export function Chat({
               <Button onClick={recovery.recover}>重新核对</Button>
             )}
           </div>
+        )}
+        {jumpMessage && (
+          <p ref={jumpNotice} tabIndex={-1} role="status" className={styles.historyStatus}>{jumpMessage}</p>
         )}
         {activeSessionId && detailError && (
           <div className={styles.environmentError}>
@@ -6509,14 +6660,17 @@ export function Chat({
                               <InteractionCard
                                 key={interaction.interaction_id}
                                 interaction={interaction}
+                                destination={jump?.interaction_id === interaction.interaction_id}
                                 session={visibleDetail.session}
                                 capabilities={activeInteractionCapabilities}
                                 environmentStatus={activeEnvironment?.status ?? null}
                                 connection={connection}
-                                checking={checking}
+                                checking={checking || (!!jump && (!jumpChecked || !!detailError || detailLoading || phase !== 'ready'))}
                                 generation={activeEnvironment?.connection_generation ?? null}
                                 archived={continuationUnavailable}
-                                ui={interactionUi[uiKey]}
+                                ui={jumpChecked && !canReplyFromInbox(interaction)
+                                  ? { ...interactionUi[uiKey], blocked: true }
+                                  : interactionUi[uiKey]}
                                 onSubmit={(payload) => {
                                   void submitInteraction(
                                     visibleDetail.session.id,

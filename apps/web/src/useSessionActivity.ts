@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { TargetEnvironment } from './TargetSelection'
 import type { ChatSession } from './Chat'
 
-type Pending = { interaction_id: string; kind: 'permission' | 'question' } & (
+export type Pending = { interaction_id: string; kind: 'permission' | 'question' } & (
   | { delegation_id?: never }
   | { delegation_id: string; parent_session_id: string; controller_epoch: number }
 )

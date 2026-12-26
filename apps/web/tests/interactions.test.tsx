@@ -1605,3 +1605,349 @@ test('web_interaction_environment_unavailable_conflict_uses_specific_copy', asyn
   expect(within(card).queryByRole('button', { name: '仅允许这一次' })).toBeNull()
   expect(within(card).getByRole('button', { name: '重新核对状态' })).toBeTruthy()
 })
+
+const approval = { interaction_id: 'permission:per_1', kind: 'permission' }
+const question = { interaction_id: 'question:frm_1', kind: 'question' }
+
+function activity(session_id: string, pending: unknown[]) {
+  return {
+    session_id, pending, phase: pending.length ? 'waiting' : 'running',
+    updated_at: 101, processing_count: 0, needs_verification: false,
+  }
+}
+
+function pendingChat(
+  items: () => ReturnType<typeof activity>[],
+  read: (url: string, init?: RequestInit) => Response | Promise<Response>,
+) {
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA, sessionB] })
+    if (url === '/api/session-activity') {
+      const snapshot = items()
+      if (!snapshot.some((item) => item.session_id === sessionB.id)) snapshot.push(activity(sessionB.id, []))
+      return json(200, { items: snapshot })
+    }
+    return read(url, init)
+  })
+  return render(<Chat {...props} />)
+}
+
+const pendingDetail = (interactions: unknown[]) => detailA(interactions, {
+  active_request_id: requestA.request_id, is_delegation_child: false,
+})
+
+test('jump_to_exact_interaction', async () => {
+  const user = userEvent.setup()
+  pendingChat(
+    () => [activity(sessionA.id, [approval, question]), activity(sessionB.id, [question])],
+    (url) => url.endsWith(sessionA.id)
+      ? json(200, pendingDetail([permissionInteraction(), questionInteraction()]))
+      : json(200, detailA([questionInteraction({ request_id: requestB.request_id })], {
+          session: sessionB, requests: [requestB], events: [], active_request_id: requestB.request_id,
+          is_delegation_child: false,
+        })),
+  )
+  const inbox = await screen.findByRole('region', { name: '集中待办' })
+  expect(inbox.textContent).toContain('待办 3')
+  expect(within(inbox).getAllByRole('button', { name: /^提问/ })).toHaveLength(2)
+  expect(within(inbox).getAllByRole('button', { name: /^审批/ })).toHaveLength(1)
+  await user.click(within(inbox).getByRole('button', { name: /提问.*另一个会话/ }))
+  await screen.findByText(requestB.text)
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '保留来源草稿')
+  await user.click(within(inbox).getByRole('button', { name: /提问.*需要审批与回答/ }))
+  await screen.findByText(requestA.text)
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('article', { name: '提问' })))
+  await user.click(within(inbox).getByRole('button', { name: /审批.*需要审批与回答/ }))
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('article', { name: '权限审批' })))
+  await user.click(within(inbox).getByRole('button', { name: /提问.*另一个会话/ }))
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '保留来源草稿')
+})
+
+test('two_tabs_one_claim', async () => {
+  const user = userEvent.setup()
+  const posts: string[] = []
+  const tabs = [1, 2].map(() => within(pendingChat(
+    () => [{ ...activity(sessionA.id, posts.length ? [] : [approval]), processing_count: posts.length ? 1 : 0 }],
+    (url, init) => {
+      if (init?.method === 'POST') {
+        posts.push(url)
+        return json(posts.length === 1 ? 202 : 409, { state: 'claimed' })
+      }
+      return json(200, pendingDetail([permissionInteraction({ state: posts.length ? 'claimed' : 'pending' })]))
+    },
+  ).container))
+  for (const tab of tabs) await user.click(await tab.findByRole('button', { name: /^审批/ }))
+  for (const tab of tabs) {
+    await user.click(await tab.findByRole('button', { name: '仅允许这一次' }))
+    await tab.findByText('待办 0')
+    expect(tab.getByText('已提交，等待确认')).toBeTruthy()
+    expect(tab.queryByRole('button', { name: '拒绝' })).toBeNull()
+    expect(document.activeElement).toBe(tab.getByRole('article', { name: '权限审批' }))
+  }
+  expect(tabs[1]!.getByText(/已被其他页面处理/)).toBeTruthy()
+  expect(posts).toEqual(Array(2).fill('/api/sessions/clw_ses_a/interactions/permission%3Aper_1/reply'))
+})
+
+test('pending_removed_during_navigation', async () => {
+  const user = userEvent.setup()
+  const gate = deferred<Response>()
+  let reads = 0
+  pendingChat(
+    () => [activity(sessionA.id, reads++ ? [] : [approval])],
+    () => gate.promise,
+  )
+  await user.click(await screen.findByRole('button', { name: /^审批/ }))
+  await screen.findByText('正在加载会话历史…')
+  // A permission event in the history must not resurrect a removed interaction.
+  gate.resolve(json(200, pendingDetail([])))
+  const notice = await screen.findByText(/待办已处理或失效/)
+  expect(document.activeElement).toBe(notice)
+  await screen.findByText('待办 0')
+  expect(screen.queryByRole('button', { name: '仅允许这一次' })).toBeNull()
+  expect(reads).toBe(2)
+})
+
+const childApproval = {
+  ...approval, delegation_id: 'dlg_child', parent_session_id: sessionB.id, controller_epoch: 3,
+}
+
+const childDetail = { ...pendingDetail([permissionInteraction()]), is_delegation_child: true }
+
+function tree(overrides: Record<string, unknown> = {}) {
+  return json(200, {
+    session_id: sessionB.id, has_more: false, next_cursor: null,
+    roots: [{
+      ...childApproval, parent_delegation_id: null, root_delegation_id: 'dlg_child', depth: 1,
+      caller_kind: 'parent_session', state: 'running', uncertain_reason: null, needs_verification: false,
+      error_code: null, result_delivery_state: 'none', result_summary: null, target_snapshot: sessionA,
+      child_session_id: sessionA.id, child_request_id: requestA.request_id, controller_kind: 'http_browser',
+      controller_id: 'account:1', next_action: null, created_at: 1, updated_at: 100, terminal_at: null,
+      result_delivered_at: null, queued_supplements: [], cancel_operations: [], children: [], ...overrides,
+    }],
+  })
+}
+
+test.each([
+  { controller_kind: 'parent_session', controller_id: sessionB.id },
+  { controller_epoch: 4 },
+  { child_session_id: 'clw_ses_other' },
+  { controller_id: 'account:0' },
+  { state: 'cancelled', terminal_at: 103 },
+])('revoked_control_disables_card %o', async (overrides) => {
+  const user = userEvent.setup()
+  let reads = 0
+  pendingChat(
+    () => [activity(sessionA.id, reads++ ? [] : [childApproval])],
+    (url) => url.includes('delegations') ? tree(overrides) : json(200, childDetail),
+  )
+  await user.click(await screen.findByRole('button', { name: /^审批/ }))
+  await screen.findByText(/无法确认子会话控制权/)
+  await screen.findByText('待办 0')
+  expect(screen.queryByRole('button', { name: '仅允许这一次' })).toBeNull()
+  expect(reads).toBe(2)
+})
+
+test('cold_child_jump_rechecks_tree_epoch', async () => {
+  const user = userEvent.setup()
+  const reads: string[] = []
+  const epochs: (string | null)[] = []
+  pendingChat(
+    () => [activity(sessionA.id, epochs.length ? [] : [childApproval])],
+    (url, init) => {
+      if (init?.method === 'POST') {
+        epochs.push(new Headers(init.headers).get('X-Controller-Epoch'))
+        return json(409, { error: 'stale_controller_epoch', state: 'pending' })
+      }
+      reads.push(url)
+      if (url.endsWith('limit=20')) {
+        return json(200, { session_id: sessionB.id, roots: [], has_more: true, next_cursor: 'page2' })
+      }
+      return url.includes('delegations') ? tree({ controller_epoch: epochs.length ? 4 : 3 }) : json(200, childDetail)
+    },
+  )
+  await user.click(await screen.findByRole('button', { name: /^审批/ }))
+  const allow = await screen.findByRole('button', { name: '仅允许这一次' })
+  expect(reads).toEqual([
+    '/api/sessions/clw_ses_b/delegations?limit=20',
+    '/api/sessions/clw_ses_b/delegations?limit=20&cursor=page2',
+    '/api/sessions/clw_ses_a',
+  ])
+  await user.click(allow)
+  await screen.findByText(/无法确认子会话控制权/)
+  await screen.findByText('待办 0')
+  expect(reads.filter((url) => url.endsWith(sessionA.id))).toHaveLength(2)
+  expect(screen.queryByRole('button', { name: '拒绝' })).toBeNull()
+  expect(epochs).toEqual(['3'])
+})
+
+test('lost_child_control_refreshes_detail_without_a_reply', async () => {
+  const user = userEvent.setup()
+  let revoked = false
+  const reads: string[] = []
+  const view = pendingChat(
+    () => [activity(sessionA.id, revoked ? [] : [childApproval])],
+    (url) => {
+      reads.push(url)
+      return url.includes('delegations')
+        ? tree({ controller_epoch: revoked ? 4 : 3 }) : json(200, childDetail)
+    },
+  )
+  await user.click(await screen.findByRole('button', { name: /^审批/ }))
+  await screen.findByRole('button', { name: '拒绝' })
+  revoked = true
+  view.rerender(<Chat {...props} chatEvents={[{
+    nonce: 1, data: { type: 'chat_event', request_id: requestB.request_id, session_id: sessionB.id,
+      seq: 2, event: { kind: 'status', status: 'running' } },
+  }]} />)
+  await screen.findByText('待办 0')
+  expect(screen.queryByRole('button', { name: '拒绝' })).toBeNull()
+  await screen.findByText(/无法确认子会话控制权/)
+  await waitFor(() => expect(reads.filter((url) => url.endsWith(sessionA.id))).toHaveLength(2))
+  expect(reads.some((url) => url.includes('reply'))).toBe(false)
+})
+
+test('offline_rechecks_pending_without_replaying_a_decision', async () => {
+  const user = userEvent.setup()
+  let online = true
+  const calls: string[] = []
+  const view = pendingChat(
+    () => [activity(sessionA.id, online ? [approval] : [])],
+    (url) => {
+      calls.push(url)
+      return json(200, pendingDetail([permissionInteraction()]))
+    },
+  )
+  await user.click(await screen.findByRole('button', { name: /^审批/ }))
+  await screen.findByRole('button', { name: '拒绝' })
+  online = false
+  view.rerender(<Chat {...props} environments={environments.map((env) => ({ ...env, status: 'offline' }))} />)
+  await screen.findByText('待办 0')
+  await waitFor(() => expect(calls).toEqual(Array(2).fill('/api/sessions/clw_ses_a')))
+  expect(screen.queryByRole('button', { name: '拒绝' })).toBeNull()
+  expect(screen.getByText(/待办所属环境离线/)).toBeTruthy()
+})
+
+test('after_conflict_only_a_newly_verified_epoch_can_reopen_the_card', async () => {
+  const user = userEvent.setup()
+  const epochs: (string | null)[] = []
+  let epoch = 3
+  pendingChat(
+    () => [activity(sessionA.id, [{ ...childApproval, controller_epoch: epoch }])],
+    (url, init) => {
+      if (init?.method === 'POST') {
+        epochs.push(new Headers(init.headers).get('X-Controller-Epoch'))
+        epoch = 4
+        return json(409, { error: 'stale_controller_epoch', state: 'pending' })
+      }
+      return url.includes('delegations') ? tree({ controller_epoch: epoch }) : json(200, childDetail)
+    },
+  )
+  await user.click(await screen.findByRole('button', { name: /^审批/ }))
+  await user.click(await screen.findByRole('button', { name: '拒绝' }))
+  await screen.findByText(/无法确认子会话控制权/)
+  expect(screen.queryByRole('button', { name: '拒绝' })).toBeNull()
+  await user.click(await screen.findByRole('button', { name: /^审批/ }))
+  await waitFor(() => expect(screen.getByRole('button', { name: '拒绝' })).toHaveProperty('disabled', false))
+  expect(epochs).toEqual(['3'])
+})
+
+async function nestedChild(overrides: Record<string, unknown> = {}) {
+  const nested = (await tree({
+    depth: 2, parent_delegation_id: 'dlg_root', root_delegation_id: 'dlg_root', ...overrides,
+  }).json()).roots[0]
+  const root = (await tree({
+    delegation_id: 'dlg_root', root_delegation_id: 'dlg_root', parent_session_id: 'clw_source',
+    child_session_id: sessionB.id, child_request_id: requestB.request_id, children: [nested],
+  }).json()).roots[0]
+  const epochs: (string | null)[] = []
+  pendingChat(
+    () => [activity(sessionA.id, epochs.length ? [] : [childApproval])],
+    (url, init) => {
+      if (init?.method === 'POST') {
+        epochs.push(new Headers(init.headers).get('X-Controller-Epoch'))
+        return json(202, { state: 'claimed' })
+      }
+      if (url === '/api/delegations/dlg_child/tree') return json(200, { root_delegation_id: 'dlg_root', tree: root })
+      if (url.includes('/delegations')) return json(200, {
+        session_id: sessionB.id, has_more: false, next_cursor: null, roots: [],
+      })
+      return json(200, childDetail)
+    },
+  )
+  await userEvent.click(await screen.findByRole('button', { name: /^审批/ }))
+  return epochs
+}
+
+test('nested_current_rechecks_the_complete_tree_before_posting', async () => {
+  const epochs = await nestedChild()
+  const allow = await screen.findByRole('button', { name: '仅允许这一次' })
+  expect(document.activeElement).toBe(screen.getByRole('article', { name: '权限审批' }))
+  await userEvent.click(allow)
+  await screen.findByText('已提交，等待确认')
+  expect(epochs).toEqual(['3'])
+})
+
+test.each([
+  { parent_delegation_id: 'dlg_other' },
+  { root_delegation_id: 'dlg_other' },
+  { parent_session_id: 'clw_other' },
+  { depth: 3 },
+  { controller_epoch: 4 },
+  { controller_kind: 'parent_session', controller_id: sessionB.id },
+])('nested_child_rejects_a_mismatched_path_or_controller %o', async (overrides) => {
+  const epochs = await nestedChild(overrides)
+  await screen.findByText(/无法确认子会话控制权/)
+  expect(screen.queryByRole('button', { name: '仅允许这一次' })).toBeNull()
+  expect(epochs).toEqual([])
+})
+
+test('peer_claim_during_navigation_rechecks_a_late_pending_snapshot_once', async () => {
+  const first = deferred<Response>()
+  const followup = deferred<Response>()
+  let claimed = false
+  const calls: string[] = []
+  const view = pendingChat(
+    () => [{ ...activity(sessionA.id, claimed ? [] : [approval]), processing_count: claimed ? 1 : 0 }],
+    (url) => {
+      calls.push(url)
+      return calls.length === 1 ? first.promise : followup.promise
+    },
+  )
+  await userEvent.click(await screen.findByRole('button', { name: /^审批/ }))
+  await screen.findByText('正在加载会话历史…')
+  claimed = true
+  view.rerender(<Chat {...props} chatEvents={[{
+    nonce: 1, data: { type: 'chat_event', request_id: requestB.request_id, session_id: sessionB.id,
+      seq: 2, event: { kind: 'status', status: 'running' } },
+  }]} />)
+  await screen.findByText('待办 0')
+  first.resolve(json(200, pendingDetail([permissionInteraction()])))
+  await waitFor(() => expect(calls).toHaveLength(2))
+  expect(screen.queryByText(/待办已处理或失效/)).toBeNull()
+  expect(screen.queryByRole('button', { name: '拒绝' })).toBeNull()
+  followup.resolve(json(200, pendingDetail([permissionInteraction({ state: 'claimed' })])))
+  await screen.findByText('已提交，等待确认')
+  expect(document.activeElement).toBe(screen.getByRole('article', { name: '权限审批' }))
+  expect(screen.queryByRole('button', { name: '拒绝' })).toBeNull()
+  expect(calls).toEqual(Array(2).fill('/api/sessions/clw_ses_a'))
+})
+
+test('detail_retry_restores_focus_to_the_selected_interaction', async () => {
+  const calls: string[] = []
+  pendingChat(
+    () => [activity(sessionA.id, [approval, question])],
+    (url) => {
+      calls.push(url)
+      return calls.length === 1 ? json(500, {}) :
+        json(200, pendingDetail([permissionInteraction(), questionInteraction()]))
+    },
+  )
+  await userEvent.click(await screen.findByRole('button', { name: /^提问/ }))
+  const notice = await screen.findByText(/无法核对待办/)
+  expect(document.activeElement).toBe(notice)
+  await userEvent.click(screen.getByRole('button', { name: '重试' }))
+  const target = await screen.findByRole('article', { name: '提问' })
+  expect(document.activeElement).toBe(target)
+  expect(calls).toEqual(Array(2).fill('/api/sessions/clw_ses_a'))
+})

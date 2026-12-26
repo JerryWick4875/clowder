@@ -713,6 +713,7 @@ body {
 .interactionCard[data-tone='neutral'] {
   border-left-color: var(--muted);
 }
+.interactionCard[data-destination]:focus,
 .interactionCard:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -1251,4 +1252,11 @@ body:has(.workspace) [role='option'] small {
   .interactionActionGroup button {
     flex: 1 1 auto;
   }
+}
+.inbox {
+  flex: none;
+  max-height: min(32vh, 18rem);
+  overflow: auto;
+  border-bottom: 1px solid var(--divider);
+  padding-bottom: var(--space-2);
 }

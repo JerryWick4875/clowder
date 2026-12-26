@@ -26,7 +26,8 @@ import {
 import styles from './DelegationTree.module.css'
 import { DelegationTakeover } from './DelegationTakeover'
 import { DelegationCancel, type ChildSnapshot } from './DelegationCancel'
-import { DelegationSupplement } from './DelegationSupplement'
+import type { Pending } from './useSessionActivity'
+import { DelegationSupplement, isBrowserAccountController } from './DelegationSupplement'
 
 const DELEGATION_STATES = [
   'submitting',
@@ -522,6 +523,71 @@ const invalidRequestError: LoadError = {
   kind: 'malformed',
   message: '调用树请求无效，无法显示。',
   retryable: true,
+}
+
+async function readNestedDelegation(id: string, signal: AbortSignal) {
+  let data: unknown
+  try {
+    const response = await fetch(`/api/delegations/${encodeURIComponent(id)}/tree`, {
+      credentials: 'same-origin', signal,
+    })
+    if (response.status === 401) return 'expired' as const
+    if (!response.ok) return null
+    data = await response.json()
+  } catch {
+    return null
+  }
+  if (signal.aborted || !isRecord(data)) return null
+  const root = parseDelegationNode(data.tree, 1)
+  if (!root || root.delegation_id !== data.root_delegation_id || root.depth !== 1 ||
+      root.parent_delegation_id !== null) return null
+
+  const nodes = new Map<string, DelegationNode>()
+  function visit(node: DelegationNode): boolean {
+    if (nodes.has(node.delegation_id) || node.root_delegation_id !== root?.delegation_id) return false
+    nodes.set(node.delegation_id, node)
+    return node.children.every((child) =>
+      child.depth === node.depth + 1 && child.parent_delegation_id === node.delegation_id &&
+      child.parent_session_id === node.child_session_id && visit(child))
+  }
+  if (!visit(root)) return null
+  const match = nodes.get(id)
+  return match?.parent_delegation_id ? match : null
+}
+
+export async function readPendingChild(
+  childId: string,
+  item: Pending & { delegation_id: string },
+  signal: AbortSignal,
+): Promise<DelegationNode | 'expired' | null> {
+  let cursor: string | null = null
+  const seen = new Set<string>()
+  do {
+    const result = await fetchDelegationPage(item.parent_session_id, cursor, signal)
+    if (result.kind !== 'ok') {
+      return result.kind === 'error' && result.error.kind === 'expired' ? 'expired' : null
+    }
+    let node = result.page.roots.find((root) => root.delegation_id === item.delegation_id)
+    if (node) {
+      if (node.depth !== 1 || node.parent_delegation_id !== null ||
+          node.root_delegation_id !== item.delegation_id) return null
+    } else if (result.page.has_more) {
+      cursor = result.page.next_cursor
+      if (!cursor || seen.has(cursor)) return null
+      seen.add(cursor)
+      continue
+    } else {
+      // Session pages contain only root delegations. A nested delegation
+      // belongs to the ancestor's tree, accessible by the delegation ID.
+      const nested = await readNestedDelegation(item.delegation_id, signal)
+      if (!nested || nested === 'expired') return nested
+      node = nested
+    }
+    return node.parent_session_id === item.parent_session_id && node.child_session_id === childId &&
+      node.controller_epoch === item.controller_epoch && isBrowserAccountController(node) &&
+      node.terminal_at === null && !TERMINAL_STATES.has(node.state) ? node : null
+  } while (!signal.aborted)
+  return null
 }
 
 async function fetchDelegationPage(

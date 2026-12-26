@@ -180,7 +180,7 @@ function hasControlChars(value: string): boolean {
   return false
 }
 
-function isBrowserAccountController(node: SupplementNode): boolean {
+export function isBrowserAccountController(node: SupplementNode): boolean {
   return node.controller_kind === 'http_browser' && BROWSER_ACCOUNT_ID_RE.test(node.controller_id)
 }
 
