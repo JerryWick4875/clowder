@@ -1,6 +1,7 @@
+import { ExcerptConfirmation } from '../src/Excerpt'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, expect, test, vi } from 'vitest'
+import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
 import {
   Chat,
   MAX_REFERENCE_OBSERVATIONS,
@@ -3666,6 +3667,52 @@ function scriptedReferenceFetch(
   })
   return { fetchMock, reads }
 }
+
+function mockDialog() {
+  const proto = HTMLDialogElement.prototype
+  if (typeof proto.showModal === 'function') return
+  proto.showModal = function () { this.open = true }
+  proto.close = function () { this.open = false }
+  onTestFinished(() => {
+    Reflect.deleteProperty(proto, 'showModal')
+    Reflect.deleteProperty(proto, 'close')
+  })
+}
+
+test('explicit_excerpt_sent_once：取消不发送，重新确认只提交选中行原文一次，保留整文件核对', async () => {
+  mockDialog()
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  vi.stubGlobal('fetch', referenceFetchMock((_init, body) => { posts.push(body) }, {
+    reads: { 'a.txt': { content: 'before\n  选中\r\nafter' } },
+  }))
+  render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '请检查 ')
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  expect(await within(panel).findByText(/仅核对版本/)).toBeTruthy()
+  for (const label of ['起始行', '结束行']) {
+    fireEvent.change(within(panel).getByLabelText(label), { target: { value: '2' } })
+  }
+  const preview = within(panel).getByRole('button', { name: '预览片段消息' })
+  await user.click(preview)
+  await user.click(screen.getByRole('button', { name: '取消发送' }))
+  expect(posts).toHaveLength(0)
+  expect(textbox).toHaveProperty('value', '请检查 ')
+  expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
+  await user.click(preview)
+  const dialog = within(screen.getByRole('dialog', { name: '确认片段消息' }))
+  expect(dialog.getByText(/laptop.*alice.*clw_ses_a/)).toBeTruthy()
+  expect(dialog.getByText(/对话历史/)).toBeTruthy()
+  const text = '请检查 \n\n{"device":"laptop","path":"a.txt","start_line":2,"end_line":2,"kind":"file","copy":false}\n  选中\r\n'
+  expect(dialog.getByLabelText('完整消息').textContent).toBe(text)
+  expect(posts).toHaveLength(0)
+  await user.dblClick(dialog.getByRole('button', { name: '确认发送' }))
+  expect(posts).toHaveLength(1)
+  expect(posts[0]).toMatchObject({ session_id: 'clw_ses_a', text, references: [fileReference('a.txt', DIGEST_A)] })
+  await waitFor(() => expect(textbox).toHaveProperty('value', ''))
+})
 
 test('完整文件与完整差异可加入已有会话草稿并发送到续聊提交体（kind/path/digest/七维 binding），重复加入不重复，可移除，切换会话各自保留引用', async () => {
   const user = userEvent.setup()
@@ -7974,4 +8021,179 @@ test('迟到的常规目录不清除补查后选中的会话与草稿，下一�
   await waitFor(() => expect(nav.queryByText('会话乙的问题')).toBeNull())
   expect(nav.queryByRole('button', { current: 'page' })).toBeNull()
   expect(lists).toBe(4)
+})
+
+test('stale_diff_keeps_draft：拒绝后保留原稿、整项差异核对和范围，重新读取前不能再确认', async () => {
+  mockDialog()
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  vi.stubGlobal('fetch', referenceFetchMock((_init, body) => {
+    posts.push(body)
+    return json(409, { error: 'request_conflict', state: 'failed' })
+  }))
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  await user.click(await screen.findByRole('button', { name: '差异' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '解释改动')
+  const preview = await screen.findByRole('button', { name: '预览片段消息' })
+  fireEvent.change(screen.getByLabelText('起始行'), { target: { value: '2' } })
+  fireEvent.change(screen.getByLabelText('结束行'), { target: { value: '2' } })
+  await user.click(preview)
+  await user.click(screen.getByRole('button', { name: '确认发送' }))
+  expect(posts[0]?.text).toBe('解释改动\n\n{"device":"laptop","path":"","start_line":2,"end_line":2,"kind":"diff","copy":false}\n+A_DIFF\n')
+  expect(posts[0]?.references).toEqual([diffReference('', DIGEST_D)])
+  expect(await screen.findByText(/消息未提交/)).toBeTruthy()
+  expect(textbox).toHaveProperty('value', '解释改动')
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+  await user.click(screen.getByRole('button', { name: /移除引用/ }))
+  await user.click(preview)
+  expect(screen.getByRole('dialog').textContent).toContain('重新读取')
+  expect(screen.queryByRole('button', { name: '确认发送' })).toBeNull()
+  expect(posts).toHaveLength(1)
+})
+
+test('changed_target_invalidates_confirmation：草稿、范围、目标和离线变化使旧确认永久失效，切回不复活', async () => {
+  mockDialog()
+  const user = userEvent.setup()
+  const post = vi.fn()
+  vi.stubGlobal('fetch', referenceFetchMock(post, { reads: { 'a.txt': { content: 'first\nsecond' } } }))
+  const view = render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '草稿')
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  const preview = await within(panel).findByRole('button', { name: '预览片段消息' })
+  const confirm = () => screen.queryByRole('button', { name: '确认发送' })
+  const cancel = () => user.click(screen.getByRole('button', { name: '取消发送' }))
+  await user.click(preview)
+  fireEvent.change(textbox, { target: { value: '另一条' } })
+  fireEvent.change(textbox, { target: { value: '草稿' } })
+  expect(confirm()).toBeNull()
+  await cancel()
+  await user.click(preview)
+  fireEvent.change(screen.getByLabelText('结束行'), { target: { value: '2' } })
+  fireEvent.change(screen.getByLabelText('结束行'), { target: { value: '1' } })
+  expect(confirm()).toBeNull()
+  await cancel()
+  await user.click(preview)
+  view.rerender(<Chat {...props} environments={[{ ...environments[0]!, status: 'offline' }]} />)
+  expect(confirm()).toBeNull()
+  view.rerender(<Chat {...props} />)
+  expect(confirm()).toBeNull()
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  await user.click(await within(panel).findByRole('button', { name: '预览片段消息' }))
+  expect(confirm()).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  expect(confirm()).toBeNull()
+  await user.click(screen.getByRole('button', { name: /会话甲的问题/ }))
+  expect(confirm()).toBeNull()
+  expect(textbox).toHaveProperty('value', '草稿')
+  expect(post).not.toHaveBeenCalled()
+})
+
+test('copy_requires_confirmation：跨会话仅在再次确认后交回文字，标明来源和无法核对版本', async () => {
+  mockDialog()
+  const user = userEvent.setup()
+  const send = vi.fn()
+  const input = {
+    draft: { text: '原问题', version: 3 },
+    target: { sessionId: 'parent', device: 'laptop', systemAccount: 'alice', environmentId: 'parent-env', instanceId: 'parent-agent', generation: 3 },
+    selection: {
+      device: 'desktop', startLine: 2, endLine: 2,
+      source: {
+        path: 'a.txt', status: 'ready', complete: true, truncated: false, contentKind: 'text',
+        content: 'hidden\nselected', digest: DIGEST_A, binding: { ...refBinding('child'), environment_id: 'child-env' },
+      },
+    },
+  } as const
+  const view = render(<ExcerptConfirmation input={input} cancel={() => view.unmount()} send={send} />)
+  expect(screen.getByText(/文本副本.*无法.*核对/)).toBeTruthy()
+  expect(screen.getByText(/desktop.*a.txt.*2–2/)).toBeTruthy()
+  expect(screen.getByText(/laptop.*alice.*parent/)).toBeTruthy()
+  expect(send).not.toHaveBeenCalled()
+  await user.click(screen.getByRole('button', { name: '确认发送' }))
+  expect(send.mock.calls).toEqual([['原问题\n\n{"device":"desktop","path":"a.txt","start_line":2,"end_line":2,"kind":"file","copy":true}\nselected']])
+})
+
+test('excerpt_retry：丢响应后重新确认相同正文和引用复用原请求，编辑后使用新请求，迟到成功不清掉新草稿', async () => {
+  mockDialog()
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const late = deferred<Response>()
+  vi.stubGlobal('fetch', referenceFetchMock((_init, body) => {
+    posts.push(body)
+    if (posts.length < 4) throw new Error('offline')
+    return late.promise
+  }))
+  render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '提问')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  const submit = async () => {
+    await user.click(await within(panel).findByRole('button', { name: '预览片段消息' }))
+    await user.click(screen.getByRole('button', { name: '确认发送' }))
+  }
+  await submit()
+  expect(await screen.findByText(/提交结果不确定/)).toBeTruthy()
+  expect(posts).toHaveLength(2)
+  expect(posts[0]?.request_id).not.toBe(posts[1]?.request_id)
+  await submit()
+  expect(posts[2]).toEqual(posts[1])
+  await user.type(textbox, '新')
+  await submit()
+  expect(posts[3]?.request_id).not.toBe(posts[2]?.request_id)
+  await user.type(textbox, '编辑')
+  await act(async () => late.resolve(json(202, { session: sessionA, request: {} })))
+  expect(textbox).toHaveProperty('value', '提问新编辑')
+  expect(posts).toHaveLength(4)
+})
+
+test('excerpt_limit：6001 字节不截断，缩选后 6000 字节可发送，原料仍只在浏览器里', async () => {
+  mockDialog()
+  const user = userEvent.setup()
+  const label = '\n\n{"device":"laptop","path":"a.txt","start_line":1,"end_line":1,"kind":"file","copy":false}\n'
+  const line = '片'.repeat(1900) + 'x'.repeat(6000 - label.length - 5701) + '\n'
+  const posts: Record<string, unknown>[] = []
+  vi.stubGlobal('fetch', referenceFetchMock((_init, body) => { posts.push(body) }, {
+    reads: { 'a.txt': { content: line + 'z' } },
+  }))
+  render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  const preview = await within(panel).findByRole('button', { name: '预览片段消息' })
+  const end = within(panel).getByLabelText('结束行')
+  expect(end).toHaveProperty('max', '2')
+  fireEvent.change(end, { target: { value: '2' } })
+  await user.click(preview)
+  expect(screen.getByRole('dialog').textContent).toContain('超过 6000 字节')
+  expect(screen.queryByRole('button', { name: '确认发送' })).toBeNull()
+  await user.click(screen.getByRole('button', { name: '取消发送' }))
+  expect(posts).toHaveLength(0)
+  fireEvent.change(end, { target: { value: '1' } })
+  await user.click(preview)
+  await user.click(screen.getByRole('button', { name: '确认发送' }))
+  expect(posts[0]?.text).toBe(label + line)
+  expect(posts).toHaveLength(1)
+})
+
+test('excerpt_preview_lines：文件空行、CRLF、末尾换行及差异都从预览第 1 行定位，正文不含行号', async () => {
+  mockDialog()
+  const user = userEvent.setup()
+  const content = 'before\r\n\nselected\n'
+  const post = vi.fn()
+  vi.stubGlobal('fetch', referenceFetchMock(post, { reads: { 'a.txt': { content } } }))
+  render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+  await user.click(await within(panel).findByRole('treeitem', { name: 'a.txt' }))
+  const file = await screen.findByRole('region', { name: '文件内容：a.txt' })
+  expect(file.textContent).toBe(content)
+  expect(screen.getByRole('spinbutton', { name: '起始行', description: /预览行号.*3 行/ })).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '差异' }))
+  const diff = await screen.findByRole('region', { name: '差异内容：全部改动' })
+  expect(diff.textContent).toBe('diff --git a/a.txt b/a.txt\n+A_DIFF\n')
+  expect(screen.getByRole('spinbutton', { name: '结束行', description: /预览行号.*2 行.*补丁/ })).toBeTruthy()
+  expect(post).not.toHaveBeenCalled()
 })
