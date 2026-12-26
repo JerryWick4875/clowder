@@ -130,16 +130,10 @@ async fn wait_for_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
     let _ = rx.changed().await;
 }
 
-/// Remove only the deterministic Codex child session directory after the
-/// PerSession child adapter has been shut down for a failed/aborted child.
-/// Successful child Session directories stay for normal continuation/recovery.
-fn cleanup_codex_child_directory(def: &InstanceDef, child_session_id: &str) {
-    let Ok(base) = std::fs::canonicalize(&def.root) else {
-        return;
-    };
+fn codex_child_directory(root: &Path, instance_id: &str, child_session_id: &str) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.update(b"clowder-codex-chat-session-v1\0");
-    hasher.update(def.id.as_bytes());
+    hasher.update(instance_id.as_bytes());
     hasher.update(b"\0");
     hasher.update(child_session_id.as_bytes());
     let digest = hasher.finalize();
@@ -147,17 +141,21 @@ fn cleanup_codex_child_directory(def: &InstanceDef, child_session_id: &str) {
     for byte in digest {
         hex.push_str(&format!("{byte:02x}"));
     }
-    let path = base
-        .join("sessions")
-        .join(format!("session-{}", &hex[..32]));
-    if !path.starts_with(&base) {
-        return;
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(&path)
-        && meta.is_dir()
-        && !meta.file_type().is_symlink()
-    {
-        let _ = std::fs::remove_dir_all(&path);
+    root.join("sessions")
+        .join(format!("session-{}", &hex[..32]))
+}
+
+fn remove_codex_child_directory(path: &Path) -> std::io::Result<()> {
+    let result = (|| {
+        let parent = path.parent().expect("Codex child directory has a parent");
+        if std::fs::canonicalize(parent)? != parent || !std::fs::symlink_metadata(path)?.is_dir() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        std::fs::remove_dir_all(path)
+    })();
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -1619,6 +1617,20 @@ pub struct ChildChatSubmit {
     pub task_text: String,
 }
 
+/// Ownership recorded during admission under the ChatService session lock.
+#[derive(Default)]
+pub(crate) struct DelegationChildPreparation {
+    pub pending: bool,
+    session_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    owned_adapter: Option<DelegationChildAdapter>,
+}
+
+struct DelegationChildAdapter {
+    adapter: std::sync::Arc<dyn AgentAdapter>,
+    cache_key: Option<String>,
+    new_codex_directory: Option<PathBuf>,
+}
+
 /// Persisted child session row returned by `begin_delegation_child` only when
 /// a brand-new native mapping was created. `finish_delegation_child_accepted`
 /// inserts this row atomically with the accepted request update.
@@ -2131,6 +2143,7 @@ pub struct ChatService {
     session_locks: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     native_turn_locks: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     active_requests: std::sync::Arc<std::sync::Mutex<HashMap<ActiveRequestKey, ActiveRequest>>>,
+    delegation_rollbacks: Mutex<Vec<tokio::task::AbortHandle>>,
     turn_tasks: Mutex<HashMap<ActiveRequestKey, tokio::task::AbortHandle>>,
     request_tasks: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
     next_request_task: AtomicU64,
@@ -2188,6 +2201,7 @@ impl ChatService {
             session_locks: tokio::sync::Mutex::new(HashMap::new()),
             native_turn_locks: tokio::sync::Mutex::new(HashMap::new()),
             active_requests: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            delegation_rollbacks: Mutex::new(Vec::new()),
             turn_tasks: Mutex::new(HashMap::new()),
             request_tasks: Mutex::new(HashMap::new()),
             next_request_task: AtomicU64::new(1),
@@ -2508,14 +2522,14 @@ impl ChatService {
         }
     }
 
-    /// Begin (or adopt) the child mapping and persist the pending request row.
-    /// The caller must later call `finish_delegation_child_accepted` or
-    /// `finish_delegation_child_failed`; no chat_ack/chat_event is emitted here
-    /// and ordinary reference content verification is intentionally bypassed.
-    pub async fn begin_delegation_child(
+    /// Insert the pending request and prepare its native session under the
+    /// session lock. Admission keeps that lock through ACK and initial Status
+    /// so another submit cannot adopt a mapping while it is being rolled back.
+    pub(crate) async fn begin_delegation_child(
         &self,
         submit: ChildChatSubmit,
         canonical_references_json: &str,
+        preparation: &mut DelegationChildPreparation,
     ) -> Result<DelegationChildWrite, ChatError> {
         if canonical_references_json.len() > MAX_DELEGATION_REFERENCES_JSON_BYTES
             || canonical_references_json.contains('\0')
@@ -2551,14 +2565,14 @@ impl ChatService {
             Ok(BeginOutcome::Existing(_)) => return Err(ChatError::RequestKeyConflict),
             Err(_) => return Err(ChatError::QueryFailed),
         }
-        let launch_options = AdapterLaunchOptions::default();
+        preparation.pending = true;
         let session_lock = self.session_lock(&submit.child_session_id).await;
-        let _session_guard = session_lock.lock().await;
+        preparation.session_guard = Some(session_lock.lock_owned().await);
         let stored_session = self
             .store
             .find_session(&submit.child_session_id)
             .map_err(|_| ChatError::QueryFailed)?;
-        let (native_session_id, session_row) = if let Some(session) = stored_session {
+        if let Some(session) = &stored_session {
             let binding_matches = session.environment_id == submit.environment_id
                 && session.instance_id == submit.instance_id
                 && session.directory == submit.directory
@@ -2568,27 +2582,64 @@ impl ChatService {
             if !binding_matches {
                 return Err(ChatError::SessionMappingMissing);
             }
-            let (adapter, ephemeral) = self
-                .adapter_for(
-                    &target.def,
-                    &target.model,
-                    Some(&submit.child_session_id),
-                    &launch_options,
-                )
-                .await
-                .map_err(|error| Self::map_delegation_adapter_error(&error))?;
-            if let Err(error) = self.revalidate_delegation_directory(
+        } else if !submit.allow_create_session {
+            return Err(ChatError::SessionMappingMissing);
+        }
+
+        // The Codex factory may create the instance root during its first launch.
+        let codex_directory_was_absent = stored_session.is_none()
+            && target.def.tool == TOOL_CODEX
+            && std::fs::symlink_metadata(codex_child_directory(
+                &target.def.root,
+                &target.def.id,
+                &submit.child_session_id,
+            ))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        let (adapter, ephemeral, new_cache_key) = self
+            .acquire_adapter(
                 &target.def,
-                &submit.directory,
-                &target.canonical_directory,
-            ) {
-                if ephemeral {
-                    adapter.shutdown().await;
-                }
-                return Err(error);
-            }
-            let adopt_generation = self.instance_capabilities.current_generation();
-            match adapter
+                &target.model,
+                Some(&submit.child_session_id),
+                &AdapterLaunchOptions::default(),
+            )
+            .await
+            .map_err(|error| Self::map_delegation_adapter_error(&error))?;
+        if ephemeral {
+            preparation.owned_adapter = Some(DelegationChildAdapter {
+                adapter: adapter.clone(),
+                cache_key: None,
+                new_codex_directory: None,
+            });
+        } else if let Some(cache_key) = new_cache_key
+            && self
+                .adapter_registry
+                .get(&target.def.tool)
+                .is_some_and(|factory| {
+                    factory.process_policy() == ProcessLifecyclePolicy::PerSession
+                })
+        {
+            // Only claim an adapter launched by this request. An existing
+            // mapping keeps its directory even if this request starts a process.
+            preparation.owned_adapter = Some(DelegationChildAdapter {
+                adapter: adapter.clone(),
+                cache_key: Some(cache_key),
+                new_codex_directory: if codex_directory_was_absent {
+                    std::fs::canonicalize(&target.def.root).ok().map(|root| {
+                        codex_child_directory(&root, &target.def.id, &submit.child_session_id)
+                    })
+                } else {
+                    None
+                },
+            });
+        }
+        self.revalidate_delegation_directory(
+            &target.def,
+            &submit.directory,
+            &target.canonical_directory,
+        )?;
+        let generation = self.instance_capabilities.current_generation();
+        let (native_session_id, session_row, capabilities) = if let Some(session) = stored_session {
+            let capabilities = adapter
                 .adopt_session(SessionAdoptRequest {
                     native_session_id: session.native_session_id.clone(),
                     directory: target.canonical_directory.clone(),
@@ -2597,59 +2648,10 @@ impl ChatService {
                     mcp_injection: None,
                 })
                 .await
-            {
-                Ok(Some(caps)) => {
-                    self.instance_capabilities.set_session(
-                        adopt_generation,
-                        &submit.instance_id,
-                        &submit.child_session_id,
-                        caps,
-                    );
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    if ephemeral {
-                        adapter.shutdown().await;
-                    }
-                    return Err(Self::map_delegation_adapter_error(&error));
-                }
-            }
-            if !self
-                .instance_capabilities
-                .effective_for_session_current(&submit.instance_id, &submit.child_session_id)
-                .supports_delegation
-            {
-                if ephemeral {
-                    adapter.shutdown().await;
-                }
-                return Err(ChatError::CapabilityUnsupported);
-            }
-            (session.native_session_id.clone(), None)
-        } else {
-            if !submit.allow_create_session {
-                return Err(ChatError::SessionMappingMissing);
-            }
-            let (adapter, ephemeral) = self
-                .adapter_for(
-                    &target.def,
-                    &target.model,
-                    Some(&submit.child_session_id),
-                    &launch_options,
-                )
-                .await
                 .map_err(|error| Self::map_delegation_adapter_error(&error))?;
-            if let Err(error) = self.revalidate_delegation_directory(
-                &target.def,
-                &submit.directory,
-                &target.canonical_directory,
-            ) {
-                if ephemeral {
-                    adapter.shutdown().await;
-                }
-                return Err(error);
-            }
-            let create_generation = self.instance_capabilities.current_generation();
-            let outcome = match adapter
+            (session.native_session_id, None, capabilities)
+        } else {
+            let outcome = adapter
                 .create_session(SessionCreateRequest {
                     directory: target.canonical_directory.clone(),
                     model: target.model.clone(),
@@ -2657,39 +2659,10 @@ impl ChatService {
                     mcp_injection: None,
                 })
                 .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    if ephemeral {
-                        adapter.shutdown().await;
-                    }
-                    return Err(Self::map_delegation_adapter_error(&error));
-                }
-            };
+                .map_err(|error| Self::map_delegation_adapter_error(&error))?;
             let info = outcome.info;
             if !valid_opaque(&info.id, MAX_ID_CHARS) {
-                if ephemeral {
-                    adapter.shutdown().await;
-                }
                 return Err(ChatError::QueryFailed);
-            }
-            if let Some(caps) = outcome.capabilities {
-                self.instance_capabilities.set_session(
-                    create_generation,
-                    &submit.instance_id,
-                    &submit.child_session_id,
-                    caps,
-                );
-            }
-            if !self
-                .instance_capabilities
-                .effective_for_session_current(&submit.instance_id, &submit.child_session_id)
-                .supports_delegation
-            {
-                if ephemeral {
-                    adapter.shutdown().await;
-                }
-                return Err(ChatError::CapabilityUnsupported);
             }
             let created_at = ChatStore::now();
             let session_row = DelegationChildSession {
@@ -2704,8 +2677,23 @@ impl ChatService {
                 created_at,
                 updated_at: created_at,
             };
-            (info.id, Some(session_row))
+            (info.id, Some(session_row), outcome.capabilities)
         };
+        if let Some(caps) = capabilities {
+            self.instance_capabilities.set_session(
+                generation,
+                &submit.instance_id,
+                &submit.child_session_id,
+                caps,
+            );
+        }
+        if !self
+            .instance_capabilities
+            .effective_for_session_current(&submit.instance_id, &submit.child_session_id)
+            .supports_delegation
+        {
+            return Err(ChatError::CapabilityUnsupported);
+        }
         Ok(DelegationChildWrite {
             native_session_id,
             session_row,
@@ -2742,79 +2730,84 @@ impl ChatService {
         }
     }
 
-    /// Deterministically fail an accepted child request when the single success
-    /// ACK or the following Status(running) event cannot be sent before the
-    /// turn opens. The accepted row transitions to `failed`, a newly created
-    /// session mapping is rolled back, and child-only PerSession resources are
-    /// detached/shut down with isolated directory cleanup while shared
-    /// LongLivedShared adapters are never shut down.
-    pub async fn finish_delegation_child_failed_after_accept(
+    /// Fail the accepted request and roll back a mapping created by that write.
+    pub(crate) fn finish_delegation_child_failed_after_accept(
         &self,
         request_id: &str,
-        error: &str,
         session_row: Option<&DelegationChildSession>,
     ) -> Result<(), ChatError> {
         let row = self
             .store
             .find_request(request_id)
             .map_err(|_| ChatError::QueryFailed)?;
-        let Some(row) = row else {
-            return Ok(());
-        };
-        let internal = session_row.map(Self::delegation_session_row);
-        if row.status == "accepted" {
-            self.store
-                .finish_failed_after_accept(request_id, error, internal.as_ref())
+        if row.is_some_and(|row| row.status == "accepted") {
+            let internal = session_row.map(Self::delegation_session_row);
+            let changed = self
+                .store
+                .finish_failed_after_accept(request_id, "query_failed", internal.as_ref())
                 .map_err(|_| ChatError::QueryFailed)?;
-        }
-        let model = ModelSelection::new(
-            row.provider_id.clone(),
-            row.model_id.clone(),
-            row.variant.clone(),
-        );
-        if let Some(def) = self
-            .definitions
-            .iter()
-            .find(|def| def.id == row.instance_id)
-            .cloned()
-        {
-            self.teardown_delegation_child_adapter(&def, &model, &row.clowder_session_id, true)
-                .await;
+            if !changed {
+                return Err(ChatError::QueryFailed);
+            }
         }
         Ok(())
     }
 
-    /// Deterministically fail a pre-ACK pending child request and release
-    /// child-only PerSession resources without touching shared adapters.
-    pub async fn finish_delegation_child_failed(
+    pub(crate) fn finish_delegation_child_failed(
         &self,
         request_id: &str,
         error: &str,
     ) -> Result<(), ChatError> {
-        let row = self
-            .store
-            .find_request(request_id)
-            .map_err(|_| ChatError::QueryFailed)?;
-        if let Some(row) = row
-            && row.status == "pending"
-        {
-            self.store
-                .finish_failed(request_id, error)
-                .map_err(|_| ChatError::QueryFailed)?;
-            let model = ModelSelection::new(
-                row.provider_id.clone(),
-                row.model_id.clone(),
-                row.variant.clone(),
-            );
-            if let Some(def) = self
-                .definitions
-                .iter()
-                .find(|def| def.id == row.instance_id)
-                .cloned()
+        self.store
+            .finish_failed(request_id, error)
+            .map_err(|_| ChatError::QueryFailed)
+    }
+
+    /// Keep the rollback alive when disconnect aborts its waiting submit.
+    /// Terminal ChatService shutdown also waits for work that detached an adapter.
+    pub(crate) fn spawn_delegation_rollback(
+        &self,
+        rollback: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut tasks = self
+            .delegation_rollbacks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        let task = tokio::spawn(rollback);
+        tasks.push(task.abort_handle());
+        task
+    }
+
+    pub(crate) async fn rollback_delegation_child_resources(
+        &self,
+        preparation: DelegationChildPreparation,
+    ) -> std::io::Result<()> {
+        let Some(owned) = preparation.owned_adapter else {
+            return Ok(());
+        };
+        // Serialize eviction and shutdown with relaunches on the same key.
+        let _launch_guard = if let Some(key) = owned.cache_key {
+            let guard = self.adapter_launch_lock(&key).await.lock_owned().await;
             {
-                self.teardown_delegation_child_adapter(&def, &model, &row.clowder_session_id, true)
-                    .await;
+                let mut adapters = self.adapters.lock().await;
+                if !adapters.get(&key).is_some_and(|cached| {
+                    // Another turn may already have acquired the new adapter.
+                    // The cache and this rollback must hold the only references.
+                    std::sync::Arc::ptr_eq(cached, &owned.adapter)
+                        && std::sync::Arc::strong_count(cached) == 2
+                }) {
+                    return Ok(());
+                }
+                adapters.remove(&key);
             }
+            Some(guard)
+        } else {
+            None
+        };
+        owned.adapter.shutdown().await;
+        if let Some(path) = owned.new_codex_directory {
+            remove_codex_child_directory(&path)?;
         }
         Ok(())
     }
@@ -2841,8 +2834,12 @@ impl ChatService {
                 if let Some(adapter) = removed {
                     adapter.shutdown().await;
                 }
-                if cleanup_codex_dir && def.tool == TOOL_CODEX {
-                    cleanup_codex_child_directory(def, child_session_id);
+                if cleanup_codex_dir
+                    && def.tool == TOOL_CODEX
+                    && let Ok(root) = std::fs::canonicalize(&def.root)
+                {
+                    let path = codex_child_directory(&root, &def.id, child_session_id);
+                    let _ = remove_codex_child_directory(&path);
                 }
             }
             ProcessLifecyclePolicy::PerTurn | ProcessLifecyclePolicy::LongLivedShared => {
@@ -4680,6 +4677,16 @@ impl ChatService {
             .unwrap_or_else(|p| p.into_inner())
             .clear();
         self.pending_interactions.lock().await.clear();
+        let rollbacks = {
+            let mut tasks = self
+                .delegation_rollbacks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *tasks)
+        };
+        while rollbacks.iter().any(|task| !task.is_finished()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         let adapters: Vec<std::sync::Arc<dyn AgentAdapter>> = self
             .adapters
             .lock()
@@ -5093,6 +5100,20 @@ impl ChatService {
         session_id: Option<&str>,
         launch_options: &AdapterLaunchOptions,
     ) -> Result<(std::sync::Arc<dyn AgentAdapter>, bool), AdapterError> {
+        let (adapter, ephemeral, _) = self
+            .acquire_adapter(def, model, session_id, launch_options)
+            .await?;
+        Ok((adapter, ephemeral))
+    }
+
+    /// The key is returned only if this acquisition inserted the cache entry.
+    async fn acquire_adapter(
+        &self,
+        def: &InstanceDef,
+        model: &ModelSelection,
+        session_id: Option<&str>,
+        launch_options: &AdapterLaunchOptions,
+    ) -> Result<(std::sync::Arc<dyn AgentAdapter>, bool, Option<String>), AdapterError> {
         let factory = self
             .adapter_registry
             .get(&def.tool)
@@ -5107,7 +5128,7 @@ impl ChatService {
                     launch_options,
                 })
                 .await?;
-            return Ok((launched, true));
+            return Ok((launched, true, None));
         }
         let key = factory.adapter_cache_key(def, AdapterPurpose::Chat, Some(model), session_id);
         {
@@ -5115,7 +5136,7 @@ impl ChatService {
             if let Some(existing) = adapters.get(&key)
                 && !existing.process_exited()
             {
-                return Ok((std::sync::Arc::clone(existing), false));
+                return Ok((std::sync::Arc::clone(existing), false, None));
             }
         }
         // Launch per factory-determined cache key so distinct keys may start
@@ -5126,7 +5147,7 @@ impl ChatService {
             let mut adapters = self.adapters.lock().await;
             if let Some(existing) = adapters.get(&key) {
                 if !existing.process_exited() {
-                    return Ok((std::sync::Arc::clone(existing), false));
+                    return Ok((std::sync::Arc::clone(existing), false, None));
                 }
                 adapters.remove(&key)
             } else {
@@ -5152,10 +5173,10 @@ impl ChatService {
             let existing = std::sync::Arc::clone(existing);
             drop(adapters);
             adapter.shutdown().await;
-            return Ok((existing, false));
+            return Ok((existing, false, None));
         }
-        adapters.insert(key, std::sync::Arc::clone(&adapter));
-        Ok((adapter, false))
+        adapters.insert(key.clone(), std::sync::Arc::clone(&adapter));
+        Ok((adapter, false, Some(key)))
     }
 
     async fn session_lock(&self, session_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
@@ -5322,19 +5343,6 @@ impl ChatService {
             request_id,
             true,
         )
-    }
-
-    pub(crate) async fn clear_delegation_child_active_by_request(&self, request_id: &str) {
-        let key = self
-            .active_requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .keys()
-            .find(|key| key.request_id == request_id)
-            .cloned();
-        if let Some(key) = key {
-            self.clear_active_request(&key).await;
-        }
     }
 
     fn interaction_ack(

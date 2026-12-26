@@ -33,8 +33,8 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::chat::{
-    ChatError, ChatService, ChildChatSubmit, DelegationChildTurn, DelegationEventCallback,
-    DelegationSyncMapping,
+    ChatError, ChatService, ChildChatSubmit, DelegationChildPreparation, DelegationChildTurn,
+    DelegationChildWrite, DelegationEventCallback, DelegationSyncMapping,
 };
 use crate::opencode::{AdapterEvent, TurnResult, TurnStatus};
 
@@ -603,23 +603,15 @@ impl DelegationService {
             self.send_failure_ack(&submit, "limit_exceeded").await;
             return;
         }
+        let mut preparation = DelegationChildPreparation::default();
         let write = match self
             .chat
-            .begin_delegation_child(child_submit, &references_json)
+            .begin_delegation_child(child_submit, &references_json, &mut preparation)
             .await
         {
             Ok(write) => write,
             Err(error) => {
-                let code = chat_error_wire_code(error);
-                let local_code = chat_error_local_code(error);
-                if error != ChatError::RequestKeyConflict {
-                    let _ = self
-                        .chat
-                        .finish_delegation_child_failed(&submit.child_request_id, local_code)
-                        .await;
-                }
-                self.release_active(&submit.child_request_id);
-                self.send_failure_ack(&submit, code).await;
+                self.fail_pending_child(&submit, preparation, error).await;
                 return;
             }
         };
@@ -627,30 +619,8 @@ impl DelegationService {
             .chat
             .effective_capabilities(&submit.instance_id, Some(&submit.child_session_id));
         if !effective.supports_delegation {
-            let _ = self
-                .chat
-                .finish_delegation_child_failed(&submit.child_request_id, "capability_unsupported")
+            self.fail_pending_child(&submit, preparation, ChatError::CapabilityUnsupported)
                 .await;
-            self.release_active(&submit.child_request_id);
-            self.send_failure_ack(&submit, "capability_unsupported")
-                .await;
-            return;
-        }
-        if self
-            .chat
-            .finish_delegation_child_accepted(
-                &submit.child_request_id,
-                &write.native_session_id,
-                write.session_row.as_ref(),
-            )
-            .is_err()
-        {
-            let _ = self
-                .chat
-                .finish_delegation_child_failed(&submit.child_request_id, "query_failed")
-                .await;
-            self.release_active(&submit.child_request_id);
-            self.send_failure_ack(&submit, "query_failed").await;
             return;
         }
         let success_ack = DelegationSubmitAck {
@@ -666,13 +636,18 @@ impl DelegationService {
             supports_interrupt: effective.supports_interrupt,
             supports_delegation: true,
         };
-        if !validate_delegation_submit_ack(&success_ack) {
-            let _ = self
+        if !validate_delegation_submit_ack(&success_ack)
+            || self
                 .chat
-                .finish_delegation_child_failed(&submit.child_request_id, "query_failed")
+                .finish_delegation_child_accepted(
+                    &submit.child_request_id,
+                    &write.native_session_id,
+                    write.session_row.as_ref(),
+                )
+                .is_err()
+        {
+            self.fail_pending_child(&submit, preparation, ChatError::QueryFailed)
                 .await;
-            self.release_active(&submit.child_request_id);
-            self.send_failure_ack(&submit, "query_failed").await;
             return;
         }
         // Reserve the cancellable request before publishing the ACK or the
@@ -706,8 +681,14 @@ impl DelegationService {
             );
         }
         if !self.send_ack(success_ack).await {
-            self.fail_accepted_child(&submit.child_request_id, write.session_row.as_ref())
-                .await;
+            drop(active_guard);
+            self.rollback_child(
+                &submit.child_request_id,
+                preparation,
+                Some(write),
+                "query_failed",
+            )
+            .await;
             return;
         }
         // The first event after a successful ACK must always be Status(running)
@@ -722,12 +703,19 @@ impl DelegationService {
             .await
             .is_err()
         {
-            self.fail_accepted_child(&submit.child_request_id, write.session_row.as_ref())
-                .await;
+            drop(active_guard);
+            self.rollback_child(
+                &submit.child_request_id,
+                preparation,
+                Some(write),
+                "query_failed",
+            )
+            .await;
             return;
         }
         // Serialize submit admission only; the turn itself runs concurrently
         // with other active children.
+        drop(preparation);
         drop(submit_guard);
         let child_turn = DelegationChildTurn {
             child_request_id: submit.child_request_id.clone(),
@@ -946,27 +934,78 @@ impl DelegationService {
         state.active.remove(child_request_id);
     }
 
-    /// Post-accept, pre-open-turn failure closeout: deterministically fail the
-    /// accepted request row and clean per-child resources per lifecycle policy,
-    /// then discard every local in-memory trace of the child so no replay ACK
-    /// or stale outbox row can survive. The connection is already dead or its
-    /// delegation channel closed when this path runs, so no wire frame is sent.
-    async fn fail_accepted_child(
-        &self,
-        child_request_id: &str,
-        session_row: Option<&crate::chat::DelegationChildSession>,
+    async fn fail_pending_child(
+        self: &Arc<Self>,
+        submit: &DelegationSubmit,
+        preparation: DelegationChildPreparation,
+        error: ChatError,
     ) {
-        self.chat
-            .clear_delegation_child_active_by_request(child_request_id)
-            .await;
-        let _ = self
-            .chat
-            .finish_delegation_child_failed_after_accept(
-                child_request_id,
-                "query_failed",
-                session_row,
+        if preparation.pending {
+            self.rollback_child(
+                &submit.child_request_id,
+                preparation,
+                None,
+                chat_error_local_code(error),
             )
             .await;
+        } else {
+            self.release_active(&submit.child_request_id);
+        }
+        self.send_failure_ack(submit, chat_error_wire_code(error))
+            .await;
+    }
+
+    /// Hand off the pre-turn rollback before awaiting anything. A disconnect
+    /// may abort this submit's wait while SQLite or shutdown is still pending.
+    async fn rollback_child(
+        self: &Arc<Self>,
+        request_id: &str,
+        preparation: DelegationChildPreparation,
+        accepted: Option<DelegationChildWrite>,
+        pending_error: &'static str,
+    ) {
+        let service = Arc::clone(self);
+        let child_request_id = request_id.to_owned();
+        let task = self.chat.spawn_delegation_rollback(async move {
+            let chat = Arc::clone(&service.chat);
+            let db_request_id = child_request_id.clone();
+            let diagnostic = if accepted.is_some() {
+                "accept_rollback_failed"
+            } else {
+                "pending_rollback_failed"
+            };
+            let rollback = tokio::task::spawn_blocking(move || {
+                if let Some(write) = accepted {
+                    chat.finish_delegation_child_failed_after_accept(
+                        &db_request_id,
+                        write.session_row.as_ref(),
+                    )
+                } else {
+                    chat.finish_delegation_child_failed(&db_request_id, pending_error)
+                }
+            })
+            .await
+            .unwrap_or(Err(ChatError::QueryFailed));
+            if let Err(error) = rollback {
+                service
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .last_local_diagnostic = Some(diagnostic);
+                let category = chat_error_local_code(error);
+                eprintln!(
+                    "delegation rollback persistence failed (child_request_id={child_request_id}, diagnostic={diagnostic}, category={category})"
+                );
+            }
+            if service.chat.rollback_delegation_child_resources(preparation).await.is_err() {
+                eprintln!("delegation rollback directory cleanup failed (child_request_id={child_request_id})");
+            }
+            service.discard_rolled_back_child(&child_request_id);
+        });
+        let _ = task.await;
+    }
+
+    fn discard_rolled_back_child(&self, child_request_id: &str) {
         let mut state = self
             .state
             .lock()
