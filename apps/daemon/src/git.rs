@@ -539,6 +539,18 @@ mod linux_git {
     // the filesystem; never uses hardlinks (which would expose in-place writes).
     const FICLONE: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
 
+    pub(super) fn ficlone_file(
+        dst_fd: BorrowedFd<'_>,
+        src_fd: BorrowedFd<'_>,
+    ) -> std::io::Result<()> {
+        // SAFETY: Both file descriptors are live for the duration of the ioctl.
+        if unsafe { libc::ioctl(dst_fd.as_raw_fd(), FICLONE, src_fd.as_raw_fd()) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
     /// Snapshot of a scanned regular file (or confirmed absence) retained across
     /// the Git request lifetime so pre-exec and post-exec checks detect any
     /// creation, rename replacement, symlink swap, or in-place modification.
@@ -1018,7 +1030,7 @@ mod linux_git {
             if let Some(hook) = &self.ficlone_override {
                 return hook(dst_fd, src_fd);
             }
-            unsafe { libc::ioctl(dst_fd.as_raw_fd(), FICLONE, src_fd.as_raw_fd()) == 0 }
+            ficlone_file(dst_fd, src_fd).is_ok()
         }
 
         fn check_time(&self) -> Result<(), GitOpError> {
@@ -1149,13 +1161,15 @@ mod linux_git {
             Ok(())
         };
 
-        // Try O(1) copy-on-write reflink (`FICLONE`) first; on unsupported filesystems or
+        // Try copy-on-write reflink (`FICLONE`) first; on unsupported filesystems or
         // cross-device copies, fall back to bounded streaming copy. Always bill against
         // the actual destination FD `fstat` size so concurrent source growth during
         // `FICLONE` can never bypass the snapshot byte budget.
+        // The worker retains the snapshot and its concurrency permit while ioctl blocks.
         budget.check_time()?;
-        if budget.try_ficlone(dst_fd.as_fd(), src_fd.as_fd()) {
-            budget.check_time()?;
+        let cloned = budget.try_ficlone(dst_fd.as_fd(), src_fd.as_fd());
+        budget.check_time()?;
+        if cloned {
             let dst_st = fstat_fd(dst_fd.as_fd())?;
             if (dst_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
                 return Err(GitOpError::GitFailed);
@@ -5745,12 +5759,13 @@ mod unit_tests {
                 assert!(!shadow_root.exists());
             }
 
-            // Case 4: Cancellation raised during FICLONE fails closed with `Timeout` and cleans up.
-            {
+            // Case 4: Cancellation or deadline expiry during the call fails closed once it returns.
+            for (cancel, clone_succeeded) in [(true, true), (true, false), (false, true)] {
                 let captured_root = Arc::new(Mutex::new(None::<PathBuf>));
                 let captured_hook = Arc::clone(&captured_root);
                 let cancel_flag = Arc::new(AtomicBool::new(false));
                 let cancel_hook = Arc::clone(&cancel_flag);
+                let deadline = Instant::now() + Duration::from_secs(1);
                 let mut budget = linux_git::ShadowCopyBudget::with_limits(
                     MAX_SHADOW_TOTAL_BYTES,
                     MAX_SHADOW_FILES,
@@ -5758,10 +5773,18 @@ mod unit_tests {
                     &cancel_flag,
                 )
                 .with_ficlone_override(Arc::new(move |dst_fd, src_fd| {
-                    *captured_hook.lock().unwrap() = Some(capture_shadow_root(dst_fd));
-                    copy_fd_contents(dst_fd, src_fd);
-                    cancel_hook.store(true, Ordering::Release);
-                    true
+                    let shadow_root = capture_shadow_root(dst_fd);
+                    if clone_succeeded {
+                        copy_fd_contents(dst_fd, src_fd);
+                    }
+                    if cancel {
+                        cancel_hook.store(true, Ordering::Release);
+                    } else {
+                        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    }
+                    assert!(shadow_root.is_dir());
+                    *captured_hook.lock().unwrap() = Some(shadow_root);
+                    clone_succeeded
                 }));
 
                 let res =
@@ -5769,6 +5792,95 @@ mod unit_tests {
                 assert_eq!(res.err(), Some(GitOpError::Timeout));
                 let shadow_root = captured_root.lock().unwrap().clone().unwrap();
                 assert!(!shadow_root.exists());
+            }
+        }
+
+        #[test]
+        fn real_ficlone_charges_cloned_index_size_and_keeps_snapshot_private() {
+            use std::io::Write;
+            use std::os::fd::AsFd;
+            use std::os::unix::fs::MetadataExt;
+
+            let _iso_guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
+            // Both the repository fixture and the shadow are on the test's TMPDIR mount.
+            let source_dir = tempfile::tempdir().unwrap();
+            let head = b"ref: refs/heads/main\n";
+            std::fs::write(source_dir.path().join("HEAD"), head).unwrap();
+            std::fs::create_dir(source_dir.path().join("objects")).unwrap();
+            let index_path = source_dir.path().join("index");
+            let initial = [b'I'; 8192];
+            let extra = [b'X'; 8192];
+            std::fs::write(&index_path, initial).unwrap();
+            let index = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&index_path)
+                .unwrap();
+            index
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_500_000_000))
+                .unwrap();
+            let index_mtime = index.metadata().unwrap().modified().unwrap();
+            let dir = std::fs::File::open(source_dir.path()).unwrap();
+            let dev = dir.metadata().unwrap().dev();
+            let src = linux_git::ShadowSource {
+                gitdir_fd: dir.as_fd(),
+                gitdir_dev: dev,
+                commondir_fd: dir.as_fd(),
+                commondir_dev: dev,
+                is_worktree: false,
+            };
+            let cfg = SafeGitConfigSummary::default();
+            let cancelled = AtomicBool::new(false);
+            let cloned = Arc::new(AtomicBool::new(false));
+            let clone_observed = Arc::clone(&cloned);
+            let mut budget = linux_git::ShadowCopyBudget::with_limits(
+                (cfg.render_shadow_config().len() + head.len() + initial.len() + extra.len())
+                    as u64,
+                3,
+                Instant::now() + Duration::from_secs(5),
+                &cancelled,
+            )
+            .with_ficlone_override(Arc::new(move |dst_fd, src_fd| {
+                // Grow the only file on this copy path after its initial fstat, then clone it.
+                (&index).write_all(&extra).unwrap();
+                match linux_git::ficlone_file(dst_fd, src_fd) {
+                    Ok(()) => {
+                        clone_observed.store(true, Ordering::Release);
+                        true
+                    }
+                    Err(err)
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(libc::EOPNOTSUPP | libc::ENOTTY | libc::EXDEV)
+                        ) =>
+                    {
+                        eprintln!(
+                            "SKIP real FICLONE success path on the test temp filesystem: {err}"
+                        );
+                        false
+                    }
+                    Err(err) => panic!("unexpected FICLONE failure: {err}"),
+                }
+            }));
+
+            let shadow = linux_git::build_shadow_git_dir_with_budget(&src, &cfg, &mut budget)
+                .expect("exact post-copy byte and file budgets must succeed");
+            assert_eq!(budget.bytes_remaining, 0);
+            assert_eq!(budget.files_remaining, 0);
+            let shadow_index = shadow.path.join("index");
+            let metadata = shadow_index.metadata().unwrap();
+            assert_eq!(metadata.modified().unwrap(), index_mtime);
+            assert_eq!(metadata.nlink(), 1);
+            std::fs::write(&index_path, b"rewritten source").unwrap();
+            assert_eq!(
+                std::fs::read(&shadow_index).unwrap(),
+                [initial, extra].concat()
+            );
+            let shadow_root = shadow.path.clone();
+            drop(shadow);
+            assert!(!shadow_root.exists());
+
+            if cloned.load(Ordering::Acquire) {
+                eprintln!("real FICLONE succeeded on the test temp filesystem");
             }
         }
 
