@@ -3445,3 +3445,147 @@ async fn group13_h01_ok_false_present_invalid_and_m03_model_unavailable_http_and
     assert_eq!(target.submit_count.load(Ordering::SeqCst), 0);
     target.task.abort();
 }
+
+struct LookupFixture {
+    _server: TestServer,
+    fixture: Fixture,
+    target: TargetDaemonHarness,
+    create: reqwest::RequestBuilder,
+    lookup: reqwest::RequestBuilder,
+}
+
+async fn lookup_fixture() -> LookupFixture {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env, cred) = pair_daemon(&server, &client, &cookie, &csrf, "lookup", "dev_os").await;
+    let parent = "ses_lookup_parent_0123456789abcd";
+    seed_parent_session(
+        &fixture.db,
+        parent,
+        1,
+        &env,
+        "opencode-work",
+        "/workspace/repo",
+    );
+    let (ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let target = spawn_target_daemon(
+        ws,
+        TargetBehavior::new(&env, "dev_os", ready.connection_generation.unwrap()),
+    );
+    let post = |path| {
+        client
+            .post(server.url(path))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+    };
+    let resolved: Value = post("/api/delegations/target/resolve")
+        .json(&json!({"parent_session_id": parent, "target": target_spec_json(&env)}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let create = post("/api/delegations")
+        .header("Idempotency-Key", "lost-response")
+        .json(
+            &json!({"parent_session_id": parent, "target_handle": resolved["target_handle"],
+            "task_text":"Run checks", "wait_timeout_secs":0}),
+        );
+    let lookup = post("/api/delegations/lookup")
+        .header("Idempotency-Key", "lost-response")
+        .json(&json!({"parent_session_id":parent}));
+    LookupFixture {
+        _server: server,
+        fixture,
+        target,
+        create,
+        lookup,
+    }
+}
+
+#[tokio::test]
+async fn browser_lookup_after_response_loss() {
+    let f = lookup_fixture().await;
+    let created = f.create.send().await.unwrap();
+    assert_eq!(created.status(), 202);
+    drop(created);
+    let response = f.lookup.send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let id = f.target.behavior.lock().unwrap().received_submits[0]
+        .delegation_id
+        .clone();
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"delegation_id":id,"state":"running"})
+    );
+    f.target.task.abort();
+}
+
+#[tokio::test]
+async fn lookup_creation_race() {
+    let f = lookup_fixture().await;
+    let (entered, release) = {
+        let mut target = f.target.behavior.lock().unwrap();
+        target.hold_next_check = true;
+        (target.check_entered.clone(), target.check_release.clone())
+    };
+    let creating = tokio::spawn(f.create.send());
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    let pending = f.lookup.try_clone().unwrap().send().await.unwrap();
+    assert_eq!(pending.status(), 404);
+    assert_eq!(
+        pending.json::<Value>().await.unwrap(),
+        json!({"error":"not_found"})
+    );
+    assert_eq!(f.target.submit_count.load(Ordering::SeqCst), 0);
+    release.notify_one();
+    let created = creating.await.unwrap().unwrap();
+    assert_eq!(created.status(), 202);
+    let id = created.json::<Value>().await.unwrap()["delegation_id"].clone();
+    let committed = f.lookup.send().await.unwrap();
+    assert_eq!(committed.status(), 200);
+    assert_eq!(
+        committed.json::<Value>().await.unwrap(),
+        json!({"delegation_id": id, "state":"running"})
+    );
+    assert_eq!(f.target.submit_count.load(Ordering::SeqCst), 1);
+    f.target.task.abort();
+}
+
+#[tokio::test]
+async fn lookup_no_dispatch() {
+    let f = lookup_fixture().await;
+    let db = Connection::open(&f.fixture.db).unwrap();
+    let version = || {
+        db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    for expected in [404, 200] {
+        let before = version();
+        let probes = f.target.probe_count.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            let response = f.lookup.try_clone().unwrap().send().await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        assert_eq!(version(), before);
+        assert_eq!(
+            f.target.submit_count.load(Ordering::SeqCst),
+            usize::from(expected == 200)
+        );
+        assert_eq!(f.target.probe_count.load(Ordering::SeqCst), probes);
+        if expected == 404 {
+            assert_eq!(
+                f.create.try_clone().unwrap().send().await.unwrap().status(),
+                202
+            );
+        }
+    }
+    f.target.task.abort();
+}

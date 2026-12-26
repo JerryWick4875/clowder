@@ -4818,6 +4818,60 @@ pub(crate) async fn create_delegation_http(
     delegation_detail_response(&final_record, has_files_scope(&context))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserLookup {
+    parent_session_id: String,
+}
+
+pub(crate) async fn lookup_delegation_http(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Body,
+) -> Response {
+    let Some(browser) = context.browser() else {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    };
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    let key = match parse_required_idempotency_key(&headers) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_DELEGATION_HTTP_BODY_BYTES).await else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    // Serde also accepts a positional array for a struct. Only objects are valid here.
+    if !bytes.trim_ascii_start().starts_with(b"{")
+        || uri.query().is_some()
+        || headers.contains_key("x-controller-epoch")
+    {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let Ok(payload) = serde_json::from_slice::<BrowserLookup>(&bytes) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    if !is_valid_delegation_id(&payload.parent_session_id) {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+
+    let (_, caller_id, _) = controller_from_auth_context(&context);
+    match state.store.lookup_browser_delegation(
+        context.account_id,
+        browser.session_id,
+        &browser.csrf_token,
+        &caller_id,
+        &payload.parent_session_id,
+        &key,
+    ) {
+        Ok((id, state)) => Json(json!({"delegation_id": id, "state": state})).into_response(),
+        Err(error) => delegation_db_error_response(error),
+    }
+}
+
 /// Endpoint 2: `GET /api/delegations/{id}` (read-only, zero side effects).
 pub(crate) async fn get_delegation_http(
     State(state): State<AppState>,
