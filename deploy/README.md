@@ -1,4 +1,12 @@
-# Linux 离线诊断
+# Linux 部署
+
+## systemd 用户服务
+
+从源码安装后，按[自用启动说明](../docs/self-hosting.md#systemd-用户服务)分别启用 [Server](clowder-server.service.in) 和 [Daemon](clowder-daemon.service.in)。`render-service.py` 只读取模板并向标准输出写入单元，不注册服务。
+
+回归测试**仅限隔离虚拟机的临时普通账号**，需要运行中的 systemd 用户管理器、可读的本用户服务日志、空闲的回环端口 8443、Python 3.11+ 和 OpenSSL 3。把本次安装根传给 `python3 deploy/test-services.py --isolated-user "$CLOWDER"`。测试校验安装摘要，在临时目录创建独立证书、账号和配对身份，加载随机命名的用户单元并执行 `daemon-reload`、启停和重启，结束时停掉并移除测试单元。不要在日常账号下运行。
+
+## Linux 离线诊断
 
 从与安装版本匹配的源码目录，用原系统账号运行 `deploy/doctor.sh`。需要 Python 3.11 及以上（含 ssl）、支持 openat2 的 Linux 和 /proc。只检查自己从可信源码构建的安装目录。脚本先逐项比对 `SHA256SUMS`、清单和目录，再运行安装的 Server、Daemon 核对协议和版本。CLI 没有版本入口，只检查可执行权限和摘要。清单能发现混装或损坏，无法证明发布者身份。
 

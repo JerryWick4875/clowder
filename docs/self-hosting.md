@@ -112,6 +112,52 @@ set -a; . "$HOME/.config/litellm/client.env"; set +a
   --instances "$HOME/clowder-self/instances.json"
 ```
 
+## systemd 用户服务
+
+如需关掉终端后继续运行，可用 systemd 用户管理器分别托管两个角色。每台机器都在原系统账号下操作，先完成相应的初始化或配对。等任务结束，停止这个角色的前台进程，确认没有其他进程使用同一数据库或身份。不要运行两份相同身份的 Daemon。
+
+从匹配安装版本的源码目录，用 Python 3.11+ 生成所需的单元。下面每次安装一个角色。脚本只输出文本，示例先验证再创建新文件。已有同名单元（含其他搜索路径中的单元）时先停止操作，用 `systemctl --user cat clowder-server.service` 或对应 Daemon 名称检查来源。
+
+```bash
+(
+  set -eu
+  umask 077
+  role=server  # 在运行环境所在账号下改为 daemon
+  CLOWDER="$HOME/clowder-$(git rev-parse HEAD)"
+  data="$HOME/clowder-self"
+  unit="clowder-$role.service"
+  dest="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  test "$(systemctl --user show "$unit" -p LoadState --value)" = not-found
+  test ! -e "$dest/$unit" && test ! -L "$dest/$unit" || exit 1
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  python3 deploy/render-service.py "$role" --prefix "$CLOWDER" --data-dir "$data" > "$tmp/$unit"
+  systemd-analyze --user verify "$tmp/$unit"
+  mkdir -p "$dest"
+  (set -C; cat "$tmp/$unit" > "$dest/$unit")
+  systemctl --user daemon-reload
+  systemctl --user enable --now "$unit"
+)
+```
+
+- 填写实际安装根和私有工作目录的绝对路径，允许空格。不要使用控制字符、双引号、反斜杠、末尾空格或 `..`。单元绑定生成时的 UID。程序在安装根的 `bin/`，其余路径沿用上面的目录布局。
+- Server 读取 `clowder.db`、`server.pem`、`server.key` 和安装根的 `web/`。Daemon 使用 `ca.pem`、`daemon-state/` 和 `instances.json`，仅验证连接时可将实例配置设为 `{"instances":[]}`。使用模型时，用户管理器通常不会加载终端中的环境变量。可在 Daemon 单元的 `[Service]` 下添加 `EnvironmentFile=%h/.config/litellm/client.env`，文件限本人读取，逐行写 `名称=值`，不要用 shell 命令。不要把密码、邀请、凭据或密钥写进单元、参数或日志。
+- 默认只用回环地址。在局域网中，验证前按证书和配对时的地址修改生成文件中的 `--bind`、`--port` 或 `--server`。修改后重验，再执行 `daemon-reload` 并单独重启对应服务。
+- `enable` 让服务随该账号的用户管理器启动。无人登录时开机启动和注销后常驻要求系统已允许该账号的用户管理器持续运行（例如已启用 linger），且启动时配置、证书和状态目录已经挂载可读。可用 `loginctl show-user "$USER" -p Linger` 查询。未满足时通常要先登录，最后一个会话退出后服务可能停止。模板不修改主机策略。
+
+### 检查和停用
+
+```bash
+unit=clowder-daemon.service  # 或 clowder-server.service
+systemctl --user status "$unit"
+journalctl --user-unit "$unit" -n 30 --no-pager
+systemctl --user restart "$unit"
+```
+
+重启后打开受信的 HTTPS 入口，检查原有环境恢复在线且没有新增设备。服务独立启停，Server 暂停时 Daemon 会等待重连。正常停止给进程 30 秒清理。Server 配置错误（退出 2）和 Daemon 明确报错（退出 1 或 2，包括身份被撤销）直接停止。其他异常失败间隔 10 秒重试，每 60 秒最多启动 3 次，手动启动也计入。若显示 `failed`，按日志中的参数名检查账号、目录、文件权限和证书。修复后运行 `systemctl --user reset-failed "$unit"` 和 `systemctl --user start "$unit"`，不要重新初始化或配对。
+
+临时停止可执行 `systemctl --user stop "$unit"`，取消自动启动并立即停用可执行 `systemctl --user disable --now "$unit"`。停用保留配置和状态。退回前台运行前确认服务已停止。
+
 ## 验收与日常使用
 
 - Web 目标选择：选择在线运行环境、实例 `opencode-work`、`$HOME/clowder-self/work`，校验目录后选择真实模型（如 GLM 5.4）。只使用正式入口；没有模拟会话或虚构进度。隔离的 OpenCode 首次启动时插件仍在加载，第一次立即校验可能暂时返回 0 个模型，稍等约 1 秒再点一次「校验目录」即会返回真实模型目录。

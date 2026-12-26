@@ -2,6 +2,8 @@
 
 Server 是浏览器和 Daemon 的统一入口，职责见[整体架构](../../docs/architecture.md)。当前实现了本机首次账号初始化、SQLite 持久账号、HTTPS 同源静态资源与 REST/WSS API、配对邀请、运行环境身份与实时目录。协议版本见[共享协议](../../packages/protocol/README.md)，整体决策见 [ADR-0004](../../docs/adr/0004-sqlite.md)、[ADR-0009](../../docs/adr/0009-https-websocket.md)、[ADR-0010](../../docs/adr/0010-login-and-pairing.md) 和 [ADR-0013](../../docs/adr/0013-pairing-and-environment-identity.md)；提问与审批见 [ADR-0017](../../docs/adr/0017-interaction-approval.md)，外部 token 与 Bearer scope 见 [ADR-0021](../../docs/adr/0021-external-token-authentication.md)。
 
+Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](../../docs/self-hosting.md#systemd-用户服务)。模板只运行 `serve`，启用前先完成账号初始化。
+
 ## 离线检查
 
 `clowder-server check-db --snapshot /mnt/cold/clowder.db` 只核对停写后隔离、只读挂载的副本，检查当前结构和内置账号是否存在。含证书、安装产物的完整检查见[离线诊断](../../deploy/README.md)。

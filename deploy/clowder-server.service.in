@@ -1,0 +1,21 @@
+[Unit]
+Description=Clowder Server
+AssertUser={uid}
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=exec
+UMask=0077
+WorkingDirectory={data}
+ExecStart=":{prefix}/bin/clowder-server" serve \
+    --database "{data}/clowder.db" --bind 127.0.0.1 --port 8443 \
+    --cert "{data}/server.pem" --key "{data}/server.key" --web-dir "{prefix}/web"
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=10
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

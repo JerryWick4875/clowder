@@ -2,6 +2,8 @@
 
 每个运行环境在对应系统账号下运行自己的 Daemon，职责见[整体架构](../../docs/architecture.md)。当前实现配对和主动 WSS 接入：`pair` 用短期一次性邀请登记候选设备与系统账号，等待已登录用户在 Web 核对并批准后保存独立可撤销的运行环境身份；`connect` 用该身份主动连接中心服务，断线自动重连，身份被撤销后停止。工具接入通过统一 Adapter seam（`src/adapter.rs`）解耦，内置 OpenCode v2.5.1 原生适配器工厂（`src/opencode.rs`）；CLI `--instances` 配置当前仍只接受 `opencode`（后续工具白名单与受控启动由 S6-1b 接管）。
 
+Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](../../docs/self-hosting.md#systemd-用户服务)。模板只运行 `connect`，启用前先完成配对并准备实例配置。
+
 ## 离线检查
 
 `clowder-daemon check-db --snapshot /mnt/cold/state/chat.sqlite` 只校验停写后隔离、只读挂载的聊天库，不建库或清理待处理请求。诊断脚本内部调用 `clowder-daemon check-instances`，从标准输入读取公开实例 JSON，检查格式、当前账号和路径元数据，不读取引用配置正文或启动实例。两个命令通过时退出 0，不通过或未检查退出 1，用法错误退出 2。完整用法和首次连接前的例外见[离线诊断](../../deploy/README.md)。
