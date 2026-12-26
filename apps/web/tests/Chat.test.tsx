@@ -166,6 +166,187 @@ const props = {
   onSessionExpired: vi.fn(),
 }
 
+test('search_first_message：只按首条消息或会话 ID 做字面子串匹配', async () => {
+  const sessions = [
+    session('build_a', '今晚检查 API[2] 延时'),
+    session('build_b', '今晚检查 API2 延时'),
+    { ...session('build_c', ''), first_message: null },
+  ]
+  const fetchMock = vi.fn(async (url: string) => json(200, url === '/api/sessions' ? { sessions } : { items: [] }))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const search = await screen.findByRole('searchbox', { name: '搜索会话' })
+  fireEvent.change(search, { target: { value: '  检查 api[2]  ' } })
+  expect(screen.getByText('build_a')).toBeTruthy()
+  expect(screen.queryByText('build_b')).toBeNull()
+  expect(screen.queryByText('build_c')).toBeNull()
+  fireEvent.change(search, { target: { value: 'ILD_C' } })
+  expect(screen.getByText('build_c')).toBeTruthy()
+  expect(screen.queryByText('build_a')).toBeNull()
+  fireEvent.change(search, { target: { value: 'laptop' } })
+  expect(screen.queryByRole('listitem')).toBeNull()
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/sessions', '/api/session-activity'])
+})
+
+test('intersect_device_bot：按稳定 ID 区分同名设备与 Bot，和搜索取交集，可单选普通会话', async () => {
+  const user = userEvent.setup()
+  const sessions = [
+    { ...session('a', '修复甲'), bot_id: 'bot1' },
+    { ...session('b', '修复乙'), bot_id: 'bot2' },
+    { ...session('c', '修复丙'), bot_id: 'bot1', environment_id: 'env_two' },
+    { ...session('d', '查看丁'), bot_id: 'bot1' },
+    session('e', '修复戊'),
+  ]
+  const bots = ['bot1', 'bot2'].map((id) => ({ id, name: '助手', status: 'enabled' }))
+  const fetchMock = vi.fn(async (url: string) => json(200, url === '/api/sessions' ? { sessions } : { bots }))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  await user.type(await nav.findByRole('searchbox'), '修复')
+  await user.click(nav.getByRole('button', { name: '筛选设备和 Bot' }))
+  await user.selectOptions(
+    nav.getByRole('combobox', { name: '设备' }),
+    await screen.findByRole('option', { name: /laptop.*env_laptop_alice/ }),
+  )
+  await user.selectOptions(
+    nav.getByRole('combobox', { name: 'Bot' }),
+    await screen.findByRole('option', { name: /助手.*bot1/ }),
+  )
+  expect(nav.getAllByRole('listitem')).toHaveLength(1)
+  expect(nav.getByText('修复甲')).toBeTruthy()
+  await user.selectOptions(
+    nav.getByRole('combobox', { name: 'Bot' }),
+    await screen.findByRole('option', { name: '普通会话' }),
+  )
+  expect(nav.getAllByRole('listitem')).toHaveLength(1)
+  expect(nav.getByText('修复戊')).toBeTruthy()
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/sessions', '/api/session-activity', '/api/bots'])
+})
+
+test.each(['设备', 'Bot'])('重连后只清除已无会话的%s筛选，保留搜索和另一筛选条件', async (removed) => {
+  const user = userEvent.setup()
+  const sessions = [
+    { ...session('a', '检查甲'), bot_id: 'b1' },
+    { ...session('b', '检查乙'), bot_id: 'b1', environment_id: 'env_two' },
+    { ...session('c', '检查丙'), bot_id: 'b2' },
+    { ...session('d', '普通任务'), bot_id: 'b1' },
+  ]
+  const bots = ['b1', 'b2'].map((id) => ({ id, name: id, status: 'enabled' }))
+  vi.stubGlobal('fetch', async (url: string) => json(200, url === '/api/sessions' ? { sessions } : { bots }))
+  const view = render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  const search = await nav.findByRole('searchbox')
+  await user.type(search, '检查')
+  await user.click(nav.getByRole('button', { name: '筛选设备和 Bot' }))
+  const device = nav.getByRole('combobox', { name: '设备' })
+  const bot = nav.getByRole('combobox', { name: 'Bot' })
+  const dropDevice = removed === '设备'
+  await user.selectOptions(device, dropDevice ? 'env_two' : 'env_laptop_alice')
+  await user.selectOptions(bot, dropDevice ? 'bot:b1' : 'bot:b2')
+  expect(nav.getByText(dropDevice ? '检查乙' : '检查丙')).toBeTruthy()
+
+  view.rerender(<Chat {...props} connection="reconnecting" />)
+  sessions.splice(dropDevice ? 1 : 2, 1)
+  view.rerender(<Chat {...props} connection="connected" />)
+  expect(await nav.findByText('检查甲')).toBeTruthy()
+  expect(nav.getAllByRole('listitem')).toHaveLength(1)
+  expect(search).toHaveProperty('value', '检查')
+  expect(device).toHaveProperty('value', dropDevice ? '' : 'env_laptop_alice')
+  expect(bot).toHaveProperty('value', dropDevice ? 'bot:b1' : 'all')
+})
+
+test('deleted_bot_history：已删除和已禁用的 Bot 历史可筛选，缺项不推断删除，不读提示词', async () => {
+  const user = userEvent.setup()
+  const sessions = ['old', 'idle', 'unknown'].map((bot_id) => ({
+    ...session('session_' + bot_id, '任务 ' + bot_id),
+    bot_id,
+    bot_snapshot: { ...sessionA, bot_id, version: 1, connection_generation: 1, prompt: '隐藏的词' },
+  }))
+  const bots = [
+    { id: 'old', name: '旧助手', status: 'deleted' },
+    { id: 'idle', name: '暂停助手', status: 'disabled' },
+    { id: 'other', name: '目录外助手', status: 'enabled' },
+  ]
+  vi.stubGlobal('fetch', async (url: string) => json(200, url === '/api/sessions' ? { sessions } : { bots }))
+  render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  expect(await nav.findByRole('button', { name: /任务 old.*已删除.*旧助手/ })).toBeTruthy()
+  expect(nav.getByRole('button', { name: /任务 idle.*已禁用.*暂停助手/ })).toBeTruthy()
+  expect(nav.getByRole('button', { name: /任务 unknown.*身份不可用/ })).toBeTruthy()
+  await user.click(nav.getByRole('button', { name: '筛选设备和 Bot' }))
+  expect(screen.queryByRole('option', { name: /目录外助手/ })).toBeNull()
+  await user.selectOptions(
+    nav.getByRole('combobox', { name: 'Bot' }),
+    await screen.findByRole('option', { name: /已删除.*旧助手.*old/ }),
+  )
+  expect(nav.getAllByRole('listitem')).toHaveLength(1)
+  expect(nav.getByText('任务 old')).toBeTruthy()
+  await user.type(nav.getByRole('searchbox'), '隐藏的词')
+  expect(nav.queryByRole('listitem')).toBeNull()
+})
+
+test('clearing_keeps_selection：清空组合筛选按原序恢复，不改变当前目标或草稿', async () => {
+  const user = userEvent.setup()
+  const sessions = [sessionB, sessionA]
+  const fetchMock = vi.fn(async (url: string) => json(200, url === '/api/sessions' ? { sessions } : detailA))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  await user.click(await nav.findByRole('button', { name: /会话甲的问题/ }))
+  await screen.findByText('甲的中文回答')
+  const draft = screen.getByRole('textbox', { name: '消息' })
+  await user.type(draft, '保留草稿')
+  await user.click(nav.getByRole('button', { name: '筛选设备和 Bot' }))
+  await user.selectOptions(
+    nav.getByRole('combobox', { name: '设备' }),
+    await screen.findByRole('option', { name: /laptop/ }),
+  )
+  await user.type(nav.getByRole('searchbox'), '无匹配')
+  expect(nav.getByText('没有匹配的会话')).toBeTruthy()
+  expect(screen.getByText('甲的中文回答')).toBeTruthy()
+  expect(draft).toHaveProperty('value', '保留草稿')
+  await user.click(nav.getByRole('button', { name: '清空筛选' }))
+  expect(nav.getByRole('searchbox')).toHaveProperty('value', '')
+  expect(nav.getByText('全部设备')).toBeTruthy()
+  expect(nav.getAllByRole('listitem').map((item) => within(item).getByText(/会话.的问题/).textContent))
+    .toEqual(['会话乙的问题', '会话甲的问题'])
+  expect(nav.getByRole('button', { current: 'page' }).textContent).toContain('会话甲的问题')
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '保留草稿')
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/sessions', '/api/session-activity', '/api/sessions/clw_ses_a'])
+})
+
+test('Bot 目录无权限时仅显示身份不可用，不查询详情或显示响应中的配置', async () => {
+  const sessions = [{ ...sessionA, bot_id: 'bot_a' }]
+  const fetchMock = vi.fn(async (url: string) => url === '/api/sessions'
+    ? json(200, { sessions })
+    : json(403, { bots: [{ id: 'bot_a', status: 'deleted', name: '不应显示' }] }))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  expect(await screen.findByRole('button', { name: /会话甲.*身份不可用/ })).toBeTruthy()
+  expect(screen.queryByText(/已删除|不应显示/)).toBeNull()
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/sessions', '/api/session-activity', '/api/bots'])
+})
+
+test('换账号后不沿用筛选，忽略上次登录的迟到结果，只响应当前登录的 401', async () => {
+  const sessions = [{ ...sessionA, bot_id: 'bot_a' }]
+  const old = deferred<Response>()
+  const current = deferred<Response>()
+  const expire = vi.fn()
+  let reads = 0
+  vi.stubGlobal('fetch', async (url: string) => url === '/api/sessions'
+    ? json(200, { sessions })
+    : url === '/api/session-activity' ? json(200, { items: [] }) : ++reads === 1 ? old.promise : current.promise)
+  const first = render(<Chat {...props} onSessionExpired={expire} />)
+  await userEvent.type(await screen.findByRole('searchbox'), '前一账号')
+  first.unmount()
+  render(<Chat {...props} onSessionExpired={expire} />)
+  expect(await screen.findByRole('searchbox')).toHaveProperty('value', '')
+  await act(async () => old.resolve(json(401, {})))
+  expect(expire).not.toHaveBeenCalled()
+  await act(async () => current.resolve(json(401, {})))
+  expect(expire).toHaveBeenCalledTimes(1)
+})
+
 test('会话列表可重新打开历史、显示工具终态但不在界面展示原生标识，切换会话保留各自草稿且不串消息', async () => {
   const user = userEvent.setup()
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -207,6 +388,128 @@ test('会话列表可重新打开历史、显示工具终态但不在界面展�
   unmount()
   expect(fetchMock.mock.calls.every(([url]) => !String(url).includes('cancel'))).toBe(true)
   expect(fetchMock.mock.calls.every(([url]) => !String(url).includes('interrupt'))).toBe(true)
+})
+
+async function openAgentReply(initial: string) {
+  const request = detailA.requests[0]!
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (url !== '/api/sessions/' + sessionA.id) throw new Error('Unexpected request')
+    return json(200, {
+      ...detailA,
+      requests: [{ ...request, text: '[原文](https://example.org)' }],
+      events: [
+        { ...detailA.events[2], seq: 1, event: { ...detailA.events[2]!.event, name: '**工具**' } },
+        { request_id: request.request_id, seq: 2, event: { kind: 'delta', message_id: 'a', delta: initial } },
+      ],
+    })
+  })
+  const { rerender } = render(<Chat {...props} />)
+  fireEvent.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  await screen.findByText('正在输出…')
+  let seq = 2
+  return (event: object) => {
+    const data = {
+      type: 'chat_event', session_id: sessionA.id, request_id: request.request_id,
+      seq: ++seq, event: { message_id: 'a', ...event },
+    }
+    rerender(<Chat {...props} chatEvents={[{ nonce: seq, data }]} />)
+  }
+}
+
+test('markdown_stream_fence 分段围栏闭合前显示原文，完整回复替换增量且不重复代码', async () => {
+  const first = '```ts\n  const x = 1\n``'
+  const send = await openAgentReply(first)
+  const turn = within(screen.getByRole('article', { name: '一轮对话' }))
+  expect(turn.getByText(/const x/).textContent).toContain(first)
+  expect(turn.queryByRole('code')).toBeNull()
+  send({ kind: 'delta', delta: '`' })
+  expect(await turn.findByRole('code')).toHaveProperty('textContent', '  const x = 1\n')
+  send({ kind: 'text', text: first + '`\n\n执行完毕' })
+  expect(await turn.findByText('执行完毕')).toBeTruthy()
+  expect(turn.getAllByRole('code')).toHaveLength(1)
+  expect(turn.queryByText('正在输出…')).toBeNull()
+})
+
+test('scroll_anchor_fence 长代码围栏闭合后横向阅读位置保留，后续输出不重置', async () => {
+  const code = Array.from({ length: 120 }, (_, i) => 'line ' + i + ' : ' + 'x'.repeat(180) + '\n').join('')
+  const source = '~~~txt\n' + code
+  const send = await openAgentReply(source)
+  const turn = within(screen.getByRole('article', { name: '一轮对话' }))
+  const raw = turn.getByText(/line 40 :/).closest('pre')
+  expect(raw).toHaveProperty('textContent', source)
+  expect(turn.queryByRole('button', { name: '复制代码' })).toBeNull()
+  raw!.scrollLeft = 40
+  send({ kind: 'delta', delta: '~~~' })
+  const rendered = await turn.findByRole('code')
+  expect(rendered.textContent).toBe(code)
+  expect(rendered.closest('pre')).toHaveProperty('scrollLeft', 40)
+  send({ kind: 'delta', delta: '\n\n继续输出' })
+  expect(await turn.findByText('继续输出')).toBeTruthy()
+  expect(turn.getByRole('code').closest('pre')).toHaveProperty('scrollLeft', 40)
+})
+
+test('copy_preserves_code 点击才复制，保留缩进、换行和空行，复制期间继续输出', async () => {
+  const pending = deferred<void>()
+  const writeText = vi.fn().mockReturnValueOnce(pending.promise).mockRejectedValueOnce(new Error())
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const code = '  first\r\n\tsecond  \r\n\r\n'
+  const send = await openAgentReply('~~~~sh\r\n' + code + '~~~~')
+  const copy = screen.getByRole('button', { name: '复制代码' })
+  expect(writeText).not.toHaveBeenCalled()
+  copy.focus()
+  fireEvent.click(copy)
+  expect(writeText).toHaveBeenCalledWith(code)
+  send({ kind: 'delta', delta: '\n\n更多内容' })
+  expect(await screen.findByText('更多内容')).toBeTruthy()
+  expect(document.activeElement).toBe(copy)
+  pending.resolve()
+  expect(await screen.findByText('已复制')).toBeTruthy()
+  fireEvent.click(copy)
+  expect(await screen.findByText(/请手动选择代码复制/)).toBeTruthy()
+  expect(screen.getByText(/first/)).toHaveProperty('textContent', code)
+  expect(writeText).toHaveBeenCalledTimes(2)
+})
+
+test('unsafe_markup_inert 只让 Agent 正文中的 HTTP(S) 链接可操作，原始标记与图片不加载', async () => {
+  await openAgentReply([
+    '<img src="https://example.org/photo"><script>noop()</script>',
+    '![图片](https://example.org/pic) [无效](//example.org) [本地](/api)',
+    '[未知](javascript:void) [数据](data:text/html,example) [坏地址](https://)',
+    '[帮助](https://example.org/docs) [状态](http://example.org/health)',
+  ].join('\n'))
+  const article = screen.getByRole('article', { name: '一轮对话' })
+  const turn = within(article)
+  expect(turn.getByText('[原文](https://example.org)')).toBeTruthy()
+  expect(turn.getByText('工具调用：**工具**')).toBeTruthy()
+  expect(article.querySelector('img, script, iframe')).toBeNull()
+  expect(turn.getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual([
+    'https://example.org/docs', 'http://example.org/health',
+  ])
+  expect(turn.getByRole('link', { name: '帮助' }).getAttribute('rel')).toContain('noreferrer')
+})
+
+test('scroll_anchor_stable 向上阅读时流式列表和表格更新不跳底，主动返回才继续跟随', async () => {
+  let resize!: () => void
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: () => void) { resize = callback }
+    observe() {}
+    disconnect() {}
+  })
+  const send = await openAgentReply('**操作建议**\n\n- 查看日志\n- 运行 `pwd`')
+  const history = screen.getByRole('region', { name: '消息历史' })
+  Object.defineProperties(history, { scrollHeight: { value: 800 }, clientHeight: { value: 200 } })
+  history.scrollTop = 55
+  fireEvent.scroll(history)
+  send({ kind: 'delta', delta: '\n\n服务 | 状态\n--- | ---\nWeb | 正常' })
+  expect(await within(history).findByRole('cell', { name: '正常' })).toBeTruthy()
+  expect(within(history).getByText('操作建议').tagName).toBe('STRONG')
+  expect(within(history).getByText('pwd').tagName).toBe('CODE')
+  expect(within(history).getByText('查看日志').tagName).toBe('LI')
+  resize()
+  expect(history.scrollTop).toBe(55)
+  fireEvent.click(screen.getByRole('button', { name: '回到底部' }))
+  expect(history.scrollTop).toBe(history.scrollHeight)
 })
 
 test('Chat 真实接线调用树与取消控制：只发 body epoch 与完整 snapshot header，仅触发一次共享树 GET 不重拉详情', async () => {
@@ -2495,6 +2798,7 @@ test.each([
         requestId = JSON.parse(String(init.body)).request_id
         return post.promise
       }
+      if (input === '/api/session-activity') return json(200, { items: [] })
       if (input === '/api/sessions') return json(200, { sessions: [sessionA] })
       detailCalls++
       if (detailCalls === 1) return json(200, detailA)
@@ -2697,6 +3001,7 @@ test('详情包含提前收到的同序号事件但请求仍在提交时补查�
   const event = detailA.events[0]!
   let loads = 0
   vi.stubGlobal('fetch', async (input: string) => {
+    if (input === '/api/session-activity') return json(200, { items: [] })
     if (input === '/api/sessions') return json(200, { sessions: [sessionA] })
     loads++
     if (loads === 1) return gate.promise
@@ -2737,6 +3042,7 @@ test('执行事件先确认尚未列入历史的本次提交，详情失败仍�
       if (ids.length === 1) return post.promise
       return json(503, { error: 'request_timeout', state: 'uncertain' })
     }
+    if (input === '/api/session-activity') return json(200, { items: [] })
     if (input === '/api/sessions') return json(200, { sessions: [sessionA] })
     return ++loads === 1 ? json(200, detailA) : json(500, { error: 'internal_error' })
   })
@@ -7361,3 +7667,311 @@ test('移除草稿引用后切换到其他会话观察 64 个目标，「恢复�
   await waitFor(() => expect(posts).toHaveLength(2))
   expectFreshRequest(posts, 1, [fileReference('a.txt', DIGEST_C)])
 }, 30_000)
+
+test('回到前台后，调用树等会话与控制权均核对完才允许操作', async () => {
+  const user = userEvent.setup()
+  const auth = deferred<boolean>()
+  const tree = deferred<Response>()
+  const page = chatDelegationPage(sessionA.id, CHAT_ROOT, sessionB.id)
+  page.roots[0]!.controller_id = 'account:1'
+  let treeReads = 0
+  const writes: string[] = []
+  vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+    if (init?.method === 'POST') writes.push(input)
+    if (input === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (input === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (input.includes('/events?')) return json(200, { events: [], latest_seq: 4, last_seq: 0 })
+    if (input.includes('/delegations?')) return ++treeReads === 1 ? json(200, page) : tree.promise
+    throw new Error(input)
+  })
+  render(<Chat {...props} revalidate={() => auth.promise} />)
+  const panel = await openParentTreeSnapshot(user)
+  await user.click(within(panel).getByRole('treeitem', { name: new RegExp(CHAT_ROOT) }))
+  await user.type(within(panel).getByLabelText('补充到下一轮'), '保留补充')
+  const takeover = within(panel).getByRole('button', { name: /接管控制权/ })
+  const cancel = within(panel).getByRole('button', { name: /取消控制/ })
+  expect(takeover).toHaveProperty('disabled', false)
+  expect(cancel).toHaveProperty('disabled', false)
+  act(() => window.dispatchEvent(new Event('pagehide')))
+  act(() => document.dispatchEvent(new Event('visibilitychange')))
+  expect(takeover).toHaveProperty('disabled', true)
+  expect(cancel).toHaveProperty('disabled', true)
+  expect(treeReads).toBe(1)
+  await act(async () => auth.resolve(true))
+  expect(treeReads).toBe(2)
+  expect(takeover).toHaveProperty('disabled', true)
+  expect(cancel).toHaveProperty('disabled', true)
+  await act(async () => tree.resolve(json(200, page)))
+  expect(takeover).toHaveProperty('disabled', false)
+  expect(cancel).toHaveProperty('disabled', false)
+  expect(within(panel).getByLabelText('补充到下一轮')).toHaveProperty('value', '保留补充')
+  expect(writes).toEqual([])
+})
+
+function activity(session_id: string, phase: string) {
+  const pending = phase === 'waiting'
+    ? [{ kind: 'question', interaction_id: 'q' }, { kind: 'permission', interaction_id: 'p' }]
+    : []
+  return { session_id, phase, updated_at: 2, needs_verification: false, processing_count: 0, pending }
+}
+
+test('activity_group_counts：十个会话按状态计数，待核对优先，离线和处理中独立展示', async () => {
+  const phases = ['waiting', 'running', 'running', 'completed', 'failed', 'interrupted', 'unknown', 'idle', 'waiting', 'unknown']
+  const sessions = phases.map((_, i) => session('task_' + i, '任务' + i))
+  sessions[2]!.environment_id = 'offline'
+  const items = phases.map((phase, i) => activity('task_' + i, phase))
+  items[8]!.needs_verification = true
+  items[1]!.processing_count = 2
+  vi.stubGlobal('fetch', async (url: string) =>
+    json(200, url === '/api/session-activity' ? { items } : { sessions }))
+  render(<Chat {...props} environments={[...environments, { ...environments[0]!, id: 'offline', status: 'offline' }]} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  const groups = await nav.findByRole('combobox', { name: '任务状态' })
+  await waitFor(() => expect(within(groups).getAllByRole('option').map((o) => o.textContent)).toEqual([
+    '全部状态 · 10', '待核对 · 1', '等待处理 · 1', '运行中 · 2', '已结束 · 2', '异常 · 1', '空闲 · 1', '未知 · 2', '未核对 · 0',
+  ]))
+  expect(nav.getByRole('button', { name: /任务1.*运行中.*处理中 2/ })).toBeTruthy()
+  expect(nav.getByRole('button', { name: /任务2.*运行中.*离线/ })).toBeTruthy()
+  expect(nav.getByRole('button', { name: /任务5.*已中断/ })).toBeTruthy()
+  expect(nav.getByRole('button', { name: /任务8.*待核对/ })).toBeTruthy()
+})
+
+test('stale_refresh_ignored：同一次读取中的多条事件合并补查，失效结果不闪现', async () => {
+  const old = deferred<Response>()
+  const fresh = deferred<Response>()
+  let reads = 0
+  vi.stubGlobal('fetch', async (url: string) => url === '/api/sessions'
+    ? json(200, { sessions: [sessionA] }) : ++reads === 1 ? old.promise : fresh.promise)
+  const view = render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  expect(await nav.findByText('正在加载任务状态…')).toBeTruthy()
+  for (const seq of [1, 2, 3]) {
+    const data = { type: 'chat_event', session_id: sessionA.id, request_id: 'req_a', seq, event: { kind: 'delta' } }
+    view.rerender(<Chat {...props} chatEvents={[{ nonce: seq, data }]} />)
+  }
+  expect(reads).toBe(1)
+  await act(async () => old.resolve(json(200, { items: [activity(sessionA.id, 'completed')] })))
+  expect(reads).toBe(2)
+  expect(nav.queryByRole('button', { name: /已结束/ })).toBeNull()
+  expect(nav.getByText(/已过期/)).toBeTruthy()
+  await act(async () => fresh.resolve(json(200, { items: [activity(sessionA.id, 'running')] })))
+  expect(nav.getByRole('button', { name: /会话甲.*运行中/ })).toBeTruthy()
+  expect(nav.queryByText(/已过期/)).toBeNull()
+})
+
+test('filter_preserves_draft：状态计数与其他条件取交集，隐藏当前会话和清空筛选均保留草稿', async () => {
+  const user = userEvent.setup()
+  const sessions = [sessionA, sessionB, session('c', '其他任务')]
+  const items = sessions.map((s) => activity(s.id, s === sessionA ? 'completed' : 'running'))
+  vi.stubGlobal('fetch', async (url: string) => json(200,
+    url === '/api/sessions' ? { sessions } : url === '/api/session-activity' ? { items } : detailA))
+  render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  await user.click(await nav.findByRole('button', { name: /会话甲的问题/ }))
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '保留内容')
+  await user.type(nav.getByRole('searchbox'), '问题')
+  const groups = nav.getByRole('combobox', { name: '任务状态' })
+  await user.selectOptions(groups, nav.getByRole('option', { name: '运行中 · 1' }))
+  expect(nav.getByText('匹配 1 条会话')).toBeTruthy()
+  expect(nav.queryByText('会话甲的问题')).toBeNull()
+  expect(nav.getByText('会话乙的问题')).toBeTruthy()
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '保留内容')
+  await user.click(nav.getByRole('button', { name: '清空筛选' }))
+  expect(nav.getAllByRole('listitem')).toHaveLength(3)
+  expect(nav.getByRole('button', { current: 'page' }).textContent).toContain('会话甲的问题')
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '保留内容')
+})
+
+test('reconnect_refreshes_once：先复核登录，重连只补查一次，旧请求失效', async () => {
+  const gate = deferred<boolean>()
+  const old = deferred<Response>()
+  const signals: AbortSignal[] = []
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+    signals.push(init.signal!)
+    if (signals.length === 1) return old.promise
+    return json(200, { items: [activity(sessionA.id, 'running')] })
+  })
+  const revalidate = () => gate.promise
+  const view = render(<Chat {...props} revalidate={revalidate} />)
+  await screen.findByText('会话甲的问题')
+  view.rerender(<Chat {...props} revalidate={revalidate} connection="reconnecting" />)
+  expect(signals[0]?.aborted).toBe(true)
+  expect(screen.getByText(/任务状态已过期/)).toBeTruthy()
+  view.rerender(<Chat {...props} revalidate={revalidate} />)
+  expect(signals).toHaveLength(1)
+  await act(async () => gate.resolve(true))
+  await act(async () => old.resolve(json(200, { items: [activity(sessionA.id, 'failed')] })))
+  expect(signals).toHaveLength(2)
+  expect(screen.getByRole('button', { name: /会话甲.*运行中/ })).toBeTruthy()
+})
+
+test('摘要新增多个 ID 只补查一次目录，部分匹配时保留当前会话并提示过期', async () => {
+  const user = userEvent.setup()
+  let lists = 0
+  let reads = 0
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url === '/api/sessions') return json(200, { sessions: ++lists === 1 ? [sessionA] : [sessionB] })
+    if (url !== '/api/session-activity') return json(200, detailA)
+    const items = [activity(sessionA.id, 'completed')]
+    if (++reads > 1) items.push(activity(sessionB.id, 'running'), activity('not_matched', 'idle'))
+    return json(200, { items })
+  })
+  const view = render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  await user.click(await nav.findByRole('button', { name: /会话甲的问题/ }))
+  await screen.findByText('甲的中文回答')
+  view.rerender(<Chat {...props} chatResync={1} />)
+  expect(await nav.findByRole('button', { name: /会话乙.*运行中/ })).toBeTruthy()
+  expect(nav.getByText(/已过期/)).toBeTruthy()
+  expect(nav.getByRole('button', { current: 'page' }).textContent).toContain('会话甲的问题')
+  expect(lists).toBe(2)
+  expect(reads).toBe(2)
+})
+
+test('前台每 15 秒补查，目录连通性改变立即刷新，停留后台不轮询', async () => {
+  vi.useFakeTimers()
+  try {
+    let reads = 0
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+      reads++
+      return json(200, { items: [activity(sessionA.id, 'running')] })
+    })
+    const revalidate = async () => true
+    const view = render(<Chat {...props} revalidate={revalidate} />)
+    await act(async () => vi.advanceTimersByTimeAsync(14_999))
+    expect(reads).toBe(1)
+    await act(async () => vi.advanceTimersByTimeAsync(1))
+    expect(reads).toBe(2)
+    await act(async () => view.rerender(
+      <Chat {...props} revalidate={revalidate} environments={[{ ...environments[0]!, status: 'offline' }]} />,
+    ))
+    expect(reads).toBe(3)
+    act(() => { window.dispatchEvent(new Event('pagehide')) })
+    await act(async () => vi.advanceTimersByTimeAsync(45_000))
+    expect(reads).toBe(3)
+    await act(async () => { window.dispatchEvent(new Event('pageshow')) })
+    expect(reads).toBe(4)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+test('无效子待办或读取失败时不展示为最新，重试后缺少摘要的会话显示未核对', async () => {
+  const invalid = { ...activity(sessionA.id, 'waiting'),
+    pending: [{ kind: 'question', interaction_id: 'q', parent_session_id: 'p', delegation_id: 'd' }] }
+  const responses = [json(200, { items: [invalid] }), json(500, {}), json(200, { items: [] })]
+  vi.stubGlobal('fetch', async (url: string) => url === '/api/sessions'
+    ? json(200, { sessions: [sessionA] }) : responses.shift())
+  render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  for (let i = 0; i < 2; i++) {
+    expect(await nav.findByText(/任务状态加载失败/)).toBeTruthy()
+    expect(nav.queryByRole('button', { name: /会话甲.*等待处理/ })).toBeNull()
+    await userEvent.click(nav.getByRole('button', { name: '重试任务状态' }))
+  }
+  expect(nav.queryByText(/任务状态加载失败/)).toBeNull()
+  expect(nav.getByRole('button', { name: /会话甲.*未核对/ })).toBeTruthy()
+})
+
+test('提交新会话后即使还没有实时事件，也会补查任务状态', async () => {
+  const user = userEvent.setup()
+  let submitted = false
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      submitted = true
+      return json(202, { session: sessionA, request: detailA.requests[0] })
+    }
+    if (url === '/api/sessions') return json(200, { sessions: [] })
+    if (url === '/api/session-activity') {
+      return json(200, { items: submitted ? [activity(sessionA.id, 'unknown')] : [] })
+    }
+    return json(200, detailA)
+  })
+  render(<Chat {...props} />)
+  await screen.findByText('暂无会话')
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '会话甲的问题')
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  expect(await screen.findByRole('button', { name: /会话甲的问题.*未知/ })).toBeTruthy()
+})
+
+test('目录补查失败时已加载的任务仍可导航，下一次真实刷新再试', async () => {
+  let lists = 0
+  const items = [activity(sessionA.id, 'running'), activity(sessionB.id, 'unknown')]
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url === '/api/session-activity') return json(200, { items })
+    if (++lists === 2) throw new Error('offline')
+    return json(200, { sessions: lists === 1 ? [sessionA] : [sessionA, sessionB] })
+  })
+  const view = render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  expect(await nav.findByText(/补查失败/)).toBeTruthy()
+  expect(nav.getByRole('button', { name: /会话甲.*运行中/ })).toBeTruthy()
+  expect(lists).toBe(2)
+  view.rerender(<Chat {...props} chatResync={1} />)
+  expect(await nav.findByRole('button', { name: /会话乙.*未知/ })).toBeTruthy()
+  expect(nav.queryByText(/已过期/)).toBeNull()
+  expect(lists).toBe(3)
+})
+
+test('新登录不沿用活动快照，忽略旧账号迟到的响应，只处理本次登录的 401', async () => {
+  const old = deferred<Response>()
+  const current = deferred<Response>()
+  const expire = vi.fn()
+  let reads = 0
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (++reads === 1) return json(200, { items: [activity(sessionA.id, 'running')] })
+    return reads === 2 ? old.promise : current.promise
+  })
+  const first = render(<Chat {...props} onSessionExpired={expire} />)
+  await screen.findByRole('button', { name: /会话甲.*运行中/ })
+  first.rerender(<Chat {...props} onSessionExpired={expire} chatResync={1} />)
+  first.unmount()
+  render(<Chat {...props} onSessionExpired={expire} />)
+  await screen.findByRole('button', { name: /会话甲.*未核对/ })
+  await act(async () => old.resolve(json(200, { items: [activity(sessionA.id, 'completed')] })))
+  expect(screen.getByRole('button', { name: /会话甲.*未核对/ })).toBeTruthy()
+  expect(expire).not.toHaveBeenCalled()
+  await act(async () => current.resolve(json(401, {})))
+  expect(expire).toHaveBeenCalledTimes(1)
+})
+
+test('迟到的常规目录不清除补查后选中的会话与草稿，下一次权威读取仍可移除会话', async () => {
+  const old = deferred<Response>()
+  const user = userEvent.setup()
+  let lists = 0
+  let activities = 0
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url === '/api/sessions') {
+      if (++lists === 2) return old.promise
+      return json(200, { sessions: lists === 3 ? [sessionA, sessionB] : [sessionA] })
+    }
+    if (url === '/api/session-activity') {
+      const items = [activity(sessionA.id, 'running')]
+      if (++activities === 2) items.push(activity(sessionB.id, 'completed'))
+      return json(200, { items })
+    }
+    return json(200, detailB)
+  })
+  const view = render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  const reconnect = () => {
+    view.rerender(<Chat {...props} connection="reconnecting" />)
+    view.rerender(<Chat {...props} />)
+  }
+  await nav.findByText('会话甲的问题')
+  reconnect()
+  await user.click(await nav.findByRole('button', { name: /会话乙.*已结束/ }))
+  await screen.findByText('乙的中文回答')
+  await user.type(screen.getByRole('textbox', { name: '消息' }), '乙的草稿')
+  await act(async () => old.resolve(json(200, { sessions: [sessionA] })))
+  expect(nav.getByRole('button', { current: 'page' }).textContent).toContain('会话乙的问题')
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '乙的草稿')
+  expect(lists).toBe(3)
+  reconnect()
+  await waitFor(() => expect(nav.queryByText('会话乙的问题')).toBeNull())
+  expect(nav.queryByRole('button', { current: 'page' })).toBeNull()
+  expect(lists).toBe(4)
+})

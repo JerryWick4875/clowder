@@ -142,7 +142,7 @@ fn parse_limit(value: &str) -> Result<usize, &'static str> {
 }
 
 #[derive(Debug)]
-struct Prepared {
+pub(crate) struct Prepared {
     method: Method,
     route: String,
     body: Option<Value>,
@@ -179,7 +179,10 @@ fn allowed_flags(command: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-fn prepare(command: &str, flags: &BTreeMap<String, String>) -> Result<Prepared, &'static str> {
+pub(crate) fn prepare(
+    command: &str,
+    flags: &BTreeMap<String, String>,
+) -> Result<Prepared, &'static str> {
     let Some(allowed) = allowed_flags(command) else {
         return Err("unknown_query");
     };
@@ -348,7 +351,7 @@ pub(crate) struct Outcome {
 }
 
 impl Outcome {
-    fn error(exit_code: i32, code: &'static str, token: Option<&str>) -> Self {
+    pub(crate) fn error(exit_code: i32, code: &'static str, token: Option<&str>) -> Self {
         Self {
             exit_code,
             body: json!({"error": code}),
@@ -420,6 +423,14 @@ async fn execute(command: &str, flags: &BTreeMap<String, String>) -> Outcome {
     let Ok(http) = client(&profile, flags.get("ca-cert").map(String::as_str)) else {
         return Outcome::error(EXIT_NETWORK, "client_init_failed", Some(&profile.token));
     };
+    send_prepared(prepared, &http, &profile).await
+}
+
+pub(crate) async fn send_prepared(
+    prepared: Prepared,
+    http: &reqwest::Client,
+    profile: &profile::Profile,
+) -> Outcome {
     let mut request = http
         .request(
             prepared.method,

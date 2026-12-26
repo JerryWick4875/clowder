@@ -878,6 +878,7 @@ pub struct SyncSessionCursorRecord {
 }
 
 pub struct AppliedSyncStatus {
+    pub(crate) rebound_pending: bool,
     pub account_id: i64,
     pub instance_id: String,
     pub events: Vec<ChatEventRecord>,
@@ -917,6 +918,7 @@ pub struct ChatEventPage {
 }
 
 pub struct ChatSessionDetail {
+    pub is_delegation_child: bool,
     pub session: ChatSessionRecord,
     pub requests: Vec<ChatRequestRecord>,
     pub events: Vec<ChatEventRecord>,
@@ -970,13 +972,6 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        crate::delegation_db::ensure_session_controller_tx(
-            &tx,
-            &session.id,
-            request.account_id,
-            expectation,
-            request.updated_at,
-        )?;
         let result = Self::start_chat_request_tx(
             &tx,
             session,
@@ -988,6 +983,18 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(result)
+    }
+
+    // Binding a key, recovering and retrying each acquire their own writer.
+    // Recheck the Bot Bearer's lifetime at that boundary as well.
+    fn existing_chat_control_time(authorization: Option<&BearerControlAuth<'_>>, now: i64) -> i64 {
+        if authorization
+            .is_some_and(|auth| auth.capabilities.contains(&crate::token::Capability::Bot))
+        {
+            crate::auth::now_unix_secs()
+        } else {
+            now
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1006,6 +1013,7 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Self::existing_chat_control_time(authorization.as_ref(), now);
         crate::delegation_db::ensure_session_controller_tx(
             &tx,
             session_id,
@@ -1052,6 +1060,7 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Self::existing_chat_control_time(authorization.as_ref(), now);
         crate::delegation_db::ensure_session_controller_tx(
             &tx,
             session_id,
@@ -1086,6 +1095,7 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Self::existing_chat_control_time(authorization.as_ref(), now);
         crate::delegation_db::ensure_session_controller_tx(
             &tx,
             session_id,
@@ -2197,6 +2207,16 @@ impl Store {
             return Err(StoreError::Uninitialized);
         }
         Ok(())
+    }
+
+    pub fn check_snapshot(path: &Path) -> std::process::ExitCode {
+        clowder_offline::check(path, "clowder.db", |conn| {
+            Self::check_serve_connection(conn).map_err(|e| match e {
+                StoreError::UnsupportedSchema(_) => clowder_offline::VERSION,
+                StoreError::Uninitialized => "尚未初始化，请核对内置账号备份",
+                _ => clowder_offline::STRUCTURE,
+            })
+        })
     }
 
     fn inspect_for_serve(path: &Path) -> Result<(), StoreError> {
@@ -3936,6 +3956,7 @@ impl Store {
         now: i64,
         authorization: Option<BearerControlAuth<'_>>,
     ) -> Result<(), StoreError> {
+        let token_id = authorization.as_ref().map(|auth| auth.token_id);
         Self::authorize_bearer_control_tx(tx, account_id, authorization, now)?;
         let existing = Self::read_chat_request(tx, request_id, Some(account_id))?
             .ok_or(StoreError::RequestConflict)?;
@@ -3949,6 +3970,16 @@ impl Store {
             .optional()?;
         if let Some((stored, mapped_request)) = mapped {
             if stored != fingerprint || mapped_request != request_id {
+                let mapped_existing =
+                    Self::read_chat_request(tx, &mapped_request, Some(account_id))?
+                        .ok_or(StoreError::RequestConflict)?;
+                Self::authorize_existing_chat_scope_tx(
+                    tx,
+                    account_id,
+                    token_id,
+                    &mapped_existing,
+                    now,
+                )?;
                 return Err(StoreError::IdempotencyConflict);
             }
         } else {
@@ -4295,32 +4326,37 @@ impl Store {
         let owned_active: i64 = tx.query_row(
             "SELECT COUNT(*) FROM environments e
              JOIN environment_identities i ON i.environment_id = e.id
-             WHERE e.id = ?1 AND i.status = 'active'
+             WHERE e.id = ?1 AND i.status = 'active' AND i.system_account = ?3
                AND EXISTS (SELECT 1 FROM pairing_invitations p
                            WHERE p.environment_id = e.id
                              AND p.created_by_account_id = ?2
+                             AND p.system_account = i.system_account
                              AND p.status = 'consumed')",
-            params![session.environment_id, session.account_id],
+            params![
+                session.environment_id,
+                session.account_id,
+                session.system_account
+            ],
             |row| row.get(0),
         )?;
         if owned_active == 0 {
             return Err(StoreError::EnvironmentNotFound);
         }
         if !create_session {
-            let existing: Option<(Option<String>, Option<String>)> = tx
-                .query_row(
-                    "SELECT bot_id, bot_snapshot FROM chat_sessions
-                     WHERE id = ?1 AND account_id = ?2",
-                    params![session.id, session.account_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if existing.as_ref().and_then(|value| value.0.as_deref()) != Some(bot_id)
-                || existing
-                    .as_ref()
-                    .and_then(|value| value.1.as_deref())
-                    .is_none()
-            {
+            let unchanged: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM chat_sessions
+                  WHERE id = ?1 AND account_id = ?2 AND bot_id = ?3
+                    AND bot_snapshot = ?4 AND directory = ?5)",
+                params![
+                    session.id,
+                    session.account_id,
+                    bot_id,
+                    snapshot,
+                    session.directory
+                ],
+                |row| row.get(0),
+            )?;
+            if !unchanged {
                 return Err(StoreError::BotSessionInvalid);
             }
         }
@@ -4366,13 +4402,25 @@ impl Store {
         idempotency: Option<(&str, &str)>,
         enforce_controller: Option<Option<crate::delegation_db::ControllerExpectation<'_>>>,
     ) -> Result<StartChatRequestResult, ControlWriteError> {
+        // The Bot probe, generation gate and SQLite writer can all delay a
+        // submit. Check both the requested and any matched session as of this
+        // transaction, independently of the request's creation timestamp.
+        let now = if enforce_controller.is_some() && session.bot_id.is_some() {
+            crate::auth::now_unix_secs()
+        } else {
+            request.updated_at
+        };
+        if let Some(expectation) = enforce_controller {
+            crate::delegation_db::ensure_session_controller_tx(
+                tx,
+                &session.id,
+                request.account_id,
+                expectation,
+                now,
+            )?;
+        }
         let token_id = authorization.as_ref().map(|auth| auth.token_id);
-        Self::authorize_bearer_control_tx(
-            tx,
-            request.account_id,
-            authorization,
-            request.updated_at,
-        )?;
+        Self::authorize_bearer_control_tx(tx, request.account_id, authorization, now)?;
         Self::validate_bot_session_tx(tx, session, create_session)?;
         if let Some((client_key, fingerprint)) = idempotency {
             let mapped = tx
@@ -4392,7 +4440,7 @@ impl Store {
                     request.account_id,
                     token_id,
                     &existing,
-                    request.updated_at,
+                    now,
                 )?;
                 if let Some(expectation) = enforce_controller {
                     crate::delegation_db::ensure_session_controller_tx(
@@ -4400,7 +4448,7 @@ impl Store {
                         &existing.session_id,
                         request.account_id,
                         expectation,
-                        request.updated_at,
+                        now,
                     )?;
                 }
                 if stored_fingerprint != fingerprint {
@@ -4418,7 +4466,7 @@ impl Store {
                 request.account_id,
                 token_id,
                 &existing,
-                request.updated_at,
+                now,
             )?;
             if let Some(expectation) = enforce_controller {
                 crate::delegation_db::ensure_session_controller_tx(
@@ -4426,7 +4474,7 @@ impl Store {
                     &existing.session_id,
                     request.account_id,
                     expectation,
-                    request.updated_at,
+                    now,
                 )?;
             }
             return Ok(StartChatRequestResult::RequestIdHit(existing));
@@ -4852,6 +4900,11 @@ impl Store {
         let Some(session) = Self::read_chat_session(&tx, session_id, account_id)? else {
             return Ok(None);
         };
+        let is_delegation_child = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM delegations WHERE child_session_id = ?1)",
+            [session_id],
+            |row| row.get(0),
+        )?;
         let requests = Self::read_session_requests(&tx, session_id)?;
         let page = Self::read_event_page(
             &tx,
@@ -4906,6 +4959,7 @@ impl Store {
         let continuation_unavailable_reason = session.continuation_unavailable_reason.clone();
         let continuation_available = continuation_unavailable_reason.is_none();
         Ok(Some(ChatSessionDetail {
+            is_delegation_child,
             session,
             requests,
             events: page.events,
@@ -5724,8 +5778,9 @@ impl Store {
             tx.commit()?;
             return Ok(None);
         };
+        let mut rebound_pending = false;
         for interaction_id in active_interactions {
-            tx.execute(
+            rebound_pending |= tx.execute(
                 "UPDATE chat_interactions
                  SET connection_generation = ?1, updated_at = ?2
                  WHERE session_id = ?3 AND environment_id = ?4
@@ -5737,7 +5792,7 @@ impl Store {
                     environment_id,
                     interaction_id
                 ],
-            )?;
+            )? > 0;
         }
         let mut events = Vec::new();
         let continuation_failure = matches!(
@@ -5835,6 +5890,7 @@ impl Store {
         }
         tx.commit()?;
         Ok(Some(AppliedSyncStatus {
+            rebound_pending,
             account_id,
             instance_id,
             events,
@@ -6598,10 +6654,10 @@ mod chat_state_tests {
                     ('env_b', 'bob-device', 'bob-os', 'active', X'02', 1, 1);
                  INSERT INTO pairing_invitations
                     (id, token_hash, created_by_account_id, created_at, expires_at,
-                     status, environment_id, consumed_at)
+                     status, environment_id, consumed_at, system_account)
                  VALUES
-                    ('pair-a', X'11', 1, 1, 100, 'consumed', 'env', 1),
-                    ('pair-b', X'12', 2, 1, 100, 'consumed', 'env_b', 1);",
+                    ('pair-a', X'11', 1, 1, 100, 'consumed', 'env', 1, 'alice-os'),
+                    ('pair-b', X'12', 2, 1, 100, 'consumed', 'env_b', 1, 'bob-os');",
             )
             .unwrap();
         }
@@ -8095,5 +8151,476 @@ mod chat_state_tests {
             request_id_hit,
             StartChatRequestResult::RequestIdHit(_)
         ));
+    }
+
+    #[test]
+    fn bind_chat_idempotency_conflict_rechecks_live_scope() {
+        let (_dir, store) = bot_fixture();
+        let bot = store
+            .create_bot(new_bot("bot_bind_scope", 1, "bind-scope-bot"))
+            .unwrap();
+        let write_only =
+            std::collections::BTreeSet::from([crate::token::Capability::WriteSessions]);
+        let high_scopes = std::collections::BTreeSet::from([
+            crate::token::Capability::WriteSessions,
+            crate::token::Capability::Files,
+            crate::token::Capability::Bot,
+        ]);
+        for (id, hash, scopes) in [
+            ("tok_bind_low", [31u8; 32], write_only.clone()),
+            ("tok_bind_high", [32u8; 32], high_scopes.clone()),
+            ("tok_bind_revoked", [33u8; 32], high_scopes.clone()),
+        ] {
+            store
+                .create_external_token(NewExternalToken {
+                    id,
+                    token_hash: &hash,
+                    account_id: 1,
+                    name: id,
+                    selection: &crate::token::ScopeSelection::Explicit(scopes),
+                    caller_token_id: None,
+                    now: 1,
+                })
+                .unwrap();
+        }
+        store
+            .revoke_external_token("tok_bind_revoked", 1, 2)
+            .unwrap();
+
+        let files_session = ChatSessionRecord {
+            id: "ses_bind_files_0001".into(),
+            account_id: 1,
+            environment_id: "env".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/work".into(),
+            canonical_directory: "/work".into(),
+            provider_id: "openai".into(),
+            model_id: "gpt".into(),
+            variant: "default".into(),
+            created_at: 2,
+            updated_at: 2,
+            device_name: "alice-device".into(),
+            system_account: "alice-os".into(),
+            first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
+            bot_id: None,
+            bot_snapshot: None,
+        };
+        let files_request = ChatRequestRecord {
+            request_id: "req_bind_files_0001".into(),
+            session_id: files_session.id.clone(),
+            account_id: 1,
+            environment_id: "env".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/work".into(),
+            canonical_directory: "/work".into(),
+            provider_id: "openai".into(),
+            model_id: "gpt".into(),
+            variant: "default".into(),
+            text: "bind files seed".into(),
+            references_json: "[{\"kind\":\"file\"}]".into(),
+            state: "submitting".into(),
+            error: None,
+            attempt_id: "att_bind_files_seed".into(),
+            created_at: 2,
+            updated_at: 2,
+        };
+        assert!(matches!(
+            store
+                .start_chat_request(
+                    &files_session,
+                    &files_request,
+                    true,
+                    None,
+                    Some(("bind-file-key", "fp-A")),
+                )
+                .unwrap(),
+            StartChatRequestResult::Created(_)
+        ));
+
+        let snapshot = serde_json::json!({
+            "bot_id": bot.id,
+            "version": bot.version,
+            "environment_id": bot.environment_id,
+            "instance_id": bot.instance_id,
+            "directory": bot.directory,
+            "canonical_directory": bot.canonical_directory,
+            "connection_generation": bot.connection_generation,
+            "provider_id": bot.provider_id,
+            "model_id": bot.model_id,
+            "variant": bot.variant,
+            "prompt": bot.prompt
+        })
+        .to_string();
+        let bot_session = ChatSessionRecord {
+            id: "ses_bind_bot_000001".into(),
+            account_id: 1,
+            environment_id: bot.environment_id.clone(),
+            instance_id: bot.instance_id.clone(),
+            directory: bot.directory.clone(),
+            canonical_directory: bot.canonical_directory.clone(),
+            provider_id: bot.provider_id.clone(),
+            model_id: bot.model_id.clone(),
+            variant: bot.variant.clone(),
+            created_at: 2,
+            updated_at: 2,
+            device_name: "alice-device".into(),
+            system_account: "alice-os".into(),
+            first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
+            bot_id: Some(bot.id.clone()),
+            bot_snapshot: Some(snapshot),
+        };
+        let bot_request = ChatRequestRecord {
+            request_id: "req_bind_bot_000001".into(),
+            session_id: bot_session.id.clone(),
+            account_id: 1,
+            environment_id: bot.environment_id.clone(),
+            instance_id: bot.instance_id.clone(),
+            directory: bot.directory.clone(),
+            canonical_directory: bot.canonical_directory.clone(),
+            provider_id: bot.provider_id.clone(),
+            model_id: bot.model_id.clone(),
+            variant: bot.variant.clone(),
+            text: "bind bot seed".into(),
+            references_json: "[]".into(),
+            state: "submitting".into(),
+            error: None,
+            attempt_id: "att_bind_bot_seed".into(),
+            created_at: 2,
+            updated_at: 2,
+        };
+        assert!(matches!(
+            store
+                .start_chat_request(
+                    &bot_session,
+                    &bot_request,
+                    true,
+                    None,
+                    Some(("bind-bot-key", "fp-A")),
+                )
+                .unwrap(),
+            StartChatRequestResult::Created(_)
+        ));
+
+        let plain_session = ChatSessionRecord {
+            id: "ses_bind_plain_0001".into(),
+            account_id: 1,
+            environment_id: "env".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/work".into(),
+            canonical_directory: "/work".into(),
+            provider_id: "openai".into(),
+            model_id: "gpt".into(),
+            variant: "default".into(),
+            created_at: 2,
+            updated_at: 2,
+            device_name: "alice-device".into(),
+            system_account: "alice-os".into(),
+            first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
+            bot_id: None,
+            bot_snapshot: None,
+        };
+        let plain_request = ChatRequestRecord {
+            request_id: "req_bind_plain_0001".into(),
+            session_id: plain_session.id.clone(),
+            account_id: 1,
+            environment_id: "env".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/work".into(),
+            canonical_directory: "/work".into(),
+            provider_id: "openai".into(),
+            model_id: "gpt".into(),
+            variant: "default".into(),
+            text: "bind plain seed".into(),
+            references_json: "[]".into(),
+            state: "submitting".into(),
+            error: None,
+            attempt_id: "att_bind_plain_seed".into(),
+            created_at: 2,
+            updated_at: 2,
+        };
+        assert!(matches!(
+            store
+                .start_chat_request(
+                    &plain_session,
+                    &plain_request,
+                    true,
+                    None,
+                    Some(("bind-plain-key", "fp-A")),
+                )
+                .unwrap(),
+            StartChatRequestResult::Created(_)
+        ));
+
+        let table_counts = |store: &Store| -> (i64, i64, i64, i64, i64) {
+            let conn = store.conn.lock().unwrap();
+            let chat_requests: i64 = conn
+                .query_row("SELECT COUNT(*) FROM chat_requests", [], |row| row.get(0))
+                .unwrap();
+            let idempotency: i64 = conn
+                .query_row("SELECT COUNT(*) FROM chat_idempotency", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let chat_events: i64 = conn
+                .query_row("SELECT COUNT(*) FROM chat_events", [], |row| row.get(0))
+                .unwrap();
+            let delegation_events: i64 = conn
+                .query_row("SELECT COUNT(*) FROM delegation_events", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let supplements: i64 = conn
+                .query_row("SELECT COUNT(*) FROM queued_supplements", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            (
+                chat_requests,
+                idempotency,
+                chat_events,
+                delegation_events,
+                supplements,
+            )
+        };
+        let before = table_counts(&store);
+
+        let low_auth = || {
+            Some(BearerControlAuth {
+                token_id: "tok_bind_low",
+                capabilities: vec![crate::token::Capability::WriteSessions],
+            })
+        };
+        let high_auth = || {
+            Some(BearerControlAuth {
+                token_id: "tok_bind_high",
+                capabilities: vec![crate::token::Capability::WriteSessions],
+            })
+        };
+
+        // Files request: low-privilege tokens get 403 scope, high-privilege get
+        // the existing 409 conflict for mapped-request and fingerprint branches.
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-B",
+                &plain_request.request_id,
+                10,
+                low_auth(),
+            ),
+            Err(StoreError::TokenScopeExceeded)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-A",
+                &plain_request.request_id,
+                10,
+                low_auth(),
+            ),
+            Err(StoreError::TokenScopeExceeded)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-B",
+                &files_request.request_id,
+                10,
+                low_auth(),
+            ),
+            Err(StoreError::TokenScopeExceeded)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-B",
+                &plain_request.request_id,
+                10,
+                high_auth(),
+            ),
+            Err(StoreError::IdempotencyConflict)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-A",
+                &plain_request.request_id,
+                10,
+                high_auth(),
+            ),
+            Err(StoreError::IdempotencyConflict)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-B",
+                &files_request.request_id,
+                10,
+                high_auth(),
+            ),
+            Err(StoreError::IdempotencyConflict)
+        ));
+
+        // Bot request: same live Bot-scope recheck on both conflict branches.
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-bot-key",
+                "fp-B",
+                &plain_request.request_id,
+                11,
+                low_auth(),
+            ),
+            Err(StoreError::TokenScopeExceeded)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-bot-key",
+                "fp-A",
+                &plain_request.request_id,
+                11,
+                low_auth(),
+            ),
+            Err(StoreError::TokenScopeExceeded)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-bot-key",
+                "fp-B",
+                &bot_request.request_id,
+                11,
+                low_auth(),
+            ),
+            Err(StoreError::TokenScopeExceeded)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-bot-key",
+                "fp-B",
+                &plain_request.request_id,
+                11,
+                high_auth(),
+            ),
+            Err(StoreError::IdempotencyConflict)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-bot-key",
+                "fp-A",
+                &plain_request.request_id,
+                11,
+                high_auth(),
+            ),
+            Err(StoreError::IdempotencyConflict)
+        ));
+
+        // A mapped request with no Files/Bot resources still yields 409 for
+        // every token that passes the bearer baseline check.
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-plain-key",
+                "fp-A",
+                &files_request.request_id,
+                12,
+                low_auth(),
+            ),
+            Err(StoreError::IdempotencyConflict)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-plain-key",
+                "fp-B",
+                &plain_request.request_id,
+                12,
+                high_auth(),
+            ),
+            Err(StoreError::IdempotencyConflict)
+        ));
+
+        // Revoked tokens remain unauthenticated on the conflict branch.
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-B",
+                &plain_request.request_id,
+                13,
+                Some(BearerControlAuth {
+                    token_id: "tok_bind_revoked",
+                    capabilities: vec![crate::token::Capability::WriteSessions],
+                }),
+            ),
+            Err(StoreError::TokenNotFound)
+        ));
+
+        // Same request + same fingerprint stays idempotently successful.
+        store
+            .bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-A",
+                &files_request.request_id,
+                14,
+                high_auth(),
+            )
+            .unwrap();
+        store
+            .bind_chat_idempotency(
+                1,
+                "bind-bot-key",
+                "fp-A",
+                &bot_request.request_id,
+                14,
+                high_auth(),
+            )
+            .unwrap();
+        store
+            .bind_chat_idempotency(
+                1,
+                "bind-plain-key",
+                "fp-A",
+                &plain_request.request_id,
+                14,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(table_counts(&store), before);
+        assert_eq!(
+            store
+                .find_chat_idempotency_for_account(1, "bind-file-key")
+                .unwrap()
+                .unwrap()
+                .1,
+            files_request.request_id
+        );
+        assert_eq!(
+            store
+                .find_chat_idempotency_for_account(1, "bind-bot-key")
+                .unwrap()
+                .unwrap()
+                .1,
+            bot_request.request_id
+        );
     }
 }

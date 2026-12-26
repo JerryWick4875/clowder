@@ -1325,6 +1325,18 @@ pub trait AdapterTurn: Send {
     fn finish(self: Box<Self>, incomplete_reason: Option<String>) -> TurnResult;
 }
 
+/// Session request routed by the Daemon's verified delegation path.
+/// The wrapper keeps the source separate from the public model selection
+/// and cannot be constructed from a caller-supplied request.
+///
+/// ```compile_fail
+/// use clowder_daemon::adapter::{DelegationSessionRequest, SessionCreateRequest};
+/// fn forge(request: SessionCreateRequest) {
+///     let _ = DelegationSessionRequest(request);
+/// }
+/// ```
+pub struct DelegationSessionRequest<T>(pub(crate) T);
+
 /// Tool-neutral Daemon Agent Adapter contract.
 ///
 /// All upstream protocol details (HTTP/SSE, JSON-RPC stdio, ACP), native IDs,
@@ -1350,6 +1362,23 @@ pub trait AgentAdapter: Send + Sync {
         &'a self,
         request: SessionAdoptRequest,
     ) -> AdapterFuture<'a, Result<Option<AdapterCapabilities>, AdapterError>>;
+
+    /// Adapters whose catalog semantics are the same for delegation and
+    /// direct chat can keep their existing session implementations.
+    fn create_delegation_session<'a>(
+        &'a self,
+        request: DelegationSessionRequest<SessionCreateRequest>,
+    ) -> AdapterFuture<'a, Result<SessionCreateOutcome, AdapterError>> {
+        self.create_session(request.0)
+    }
+
+    /// Re-verify a persisted child binding using the adapter's delegation rules.
+    fn adopt_delegation_session<'a>(
+        &'a self,
+        request: DelegationSessionRequest<SessionAdoptRequest>,
+    ) -> AdapterFuture<'a, Result<Option<AdapterCapabilities>, AdapterError>> {
+        self.adopt_session(request.0)
+    }
 
     /// Open a correlated live turn for `native_session_id`.
     fn open_turn<'a>(
