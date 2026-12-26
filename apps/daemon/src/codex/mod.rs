@@ -1875,6 +1875,60 @@ struct CodexTurn {
     finished: bool,
 }
 
+fn idle_expired_at(
+    last_progress: tokio::time::Instant,
+    idle_timeout: Duration,
+    now: tokio::time::Instant,
+) -> bool {
+    now.saturating_duration_since(last_progress) >= idle_timeout
+}
+
+fn event_renews_idle(event: &AdapterEvent) -> bool {
+    matches!(
+        event,
+        AdapterEvent::ExecutionStarted { .. }
+            | AdapterEvent::TextDelta { .. }
+            | AdapterEvent::TextEnded { .. }
+            | AdapterEvent::ToolInputStarted { .. }
+            | AdapterEvent::ToolCalled { .. }
+            | AdapterEvent::ToolSuccess { .. }
+            | AdapterEvent::ToolFailed { .. }
+            | AdapterEvent::PermissionAsked(_)
+            | AdapterEvent::PermissionReplied { .. }
+    )
+}
+
+fn event_is_terminal(event: &AdapterEvent) -> bool {
+    matches!(
+        event,
+        AdapterEvent::ExecutionSucceeded { .. }
+            | AdapterEvent::ExecutionFailed { .. }
+            | AdapterEvent::ExecutionInterrupted { .. }
+    )
+}
+
+fn deliver_queued_event_with_clock(
+    pending_events: &mut VecDeque<AdapterEvent>,
+    last_progress: &mut tokio::time::Instant,
+    idle_timeout: Duration,
+    mut sample_now: impl FnMut() -> tokio::time::Instant,
+) -> Option<AdapterEvent> {
+    let event = pending_events.pop_front()?;
+    // Renew once per event actually delivered while the window is still
+    // valid. One monotonic sample decides both whether the event is inside the
+    // window and the renewal timestamp; sampling again after preemption could
+    // fall past the deadline and revive an already expired window. Queued
+    // events taken after expiry stay FIFO but do not restart an expired
+    // window; terminal events never renew.
+    if event_renews_idle(&event) {
+        let now = sample_now();
+        if !idle_expired_at(*last_progress, idle_timeout, now) {
+            *last_progress = now;
+        }
+    }
+    Some(event)
+}
+
 impl CodexTurn {
     fn item_public_id(&mut self, native_id: &str, kind: &str) -> String {
         if let Some(existing) = self.item_ids.get(native_id) {
@@ -1923,7 +1977,11 @@ impl CodexTurn {
     }
 
     fn is_idle_expired(&self) -> bool {
-        self.last_progress.elapsed() >= self.idle_timeout
+        idle_expired_at(
+            self.last_progress,
+            self.idle_timeout,
+            tokio::time::Instant::now(),
+        )
     }
 
     fn idle_remaining(&self) -> Duration {
@@ -1931,35 +1989,27 @@ impl CodexTurn {
             .saturating_sub(self.last_progress.elapsed())
     }
 
-    fn event_renews_idle(event: &AdapterEvent) -> bool {
-        matches!(
-            event,
-            AdapterEvent::ExecutionStarted { .. }
-                | AdapterEvent::TextDelta { .. }
-                | AdapterEvent::TextEnded { .. }
-                | AdapterEvent::ToolInputStarted { .. }
-                | AdapterEvent::ToolCalled { .. }
-                | AdapterEvent::ToolSuccess { .. }
-                | AdapterEvent::ToolFailed { .. }
-                | AdapterEvent::PermissionAsked(_)
-                | AdapterEvent::PermissionReplied { .. }
-        )
+    fn prune_pending_after_cleanup(&mut self) {
+        if self.terminal.is_some() {
+            // A confirmed terminal event is still delivered exactly once.
+            self.pending_events.retain(event_is_terminal);
+        } else {
+            self.pending_events.clear();
+        }
     }
 
     fn deliver_pending_event(&mut self) -> Option<AdapterEvent> {
-        if self.cleaned_up {
-            // Once cleanup completed no stale progress may be delivered.
-            self.pending_events.clear();
-            return None;
+        if self.cleaned_up || self.cleanup.is_retired() {
+            // Once cleanup completed or retired the shared scope no stale
+            // progress may be delivered; only a confirmed terminal event stays.
+            self.prune_pending_after_cleanup();
         }
-        let event = self.pending_events.pop_front()?;
-        // Renew once per event actually delivered while the window is still
-        // valid. Queued events taken after expiry stay FIFO but do not restart
-        // an already expired window; terminal events never renew.
-        if Self::event_renews_idle(&event) && !self.is_idle_expired() {
-            self.last_progress = tokio::time::Instant::now();
-        }
-        Some(event)
+        deliver_queued_event_with_clock(
+            &mut self.pending_events,
+            &mut self.last_progress,
+            self.idle_timeout,
+            tokio::time::Instant::now,
+        )
     }
 
     async fn timeout_idle_turn(&mut self) -> Result<(), AdapterError> {
@@ -2301,6 +2351,19 @@ impl CodexTurn {
         let pending = self
             .interactions
             .pending_for_turn(&self.native_session_id, &self.native_turn_id);
+        if pending.is_empty() {
+            return false;
+        }
+        // Copying the pending approvals may cross the idle boundary while the
+        // shared registry lock is held; re-check once after the candidates are
+        // fetched and before admitting any new approval to the delivery queue.
+        let now = tokio::time::Instant::now();
+        if self.cleaned_up
+            || self.cleanup.is_retired()
+            || idle_expired_at(self.last_progress, self.idle_timeout, now)
+        {
+            return false;
+        }
         let mut emitted = false;
         for request in pending {
             if self.emitted_permissions.insert(request.id.clone()) {
@@ -2438,14 +2501,10 @@ impl AdapterTurn for CodexTurn {
     fn next_event(&mut self) -> AdapterFuture<'_, Result<Option<AdapterEvent>, AdapterError>> {
         Box::pin(async move {
             loop {
-                // Already queued events keep FIFO even if the caller polls
-                // after expiry; delivering them does not restart the window.
-                if let Some(event) = self.deliver_pending_event() {
-                    return Ok(Some(event));
-                }
-                if self.terminal.is_some() || self.cleaned_up {
-                    return Ok(None);
-                }
+                // Shared cleanup state has priority over queued progress:
+                // another task may have started or settled cleanup without
+                // updating this turn's local cleanup flag yet. Confirmed
+                // terminal or cleanup states still win before progress.
                 let directive = self.interrupt_coordinator.turn_directive(
                     self.interrupt_generation,
                     &self.native_session_id,
@@ -2491,6 +2550,17 @@ impl AdapterTurn for CodexTurn {
                     TurnDirective::Wait(deadline) => deadline,
                     TurnDirective::Continue => None,
                 };
+                // Already queued events keep FIFO for a healthy turn even if
+                // the caller polls after expiry; delivering them does not
+                // restart the window. After cleanup only a confirmed terminal
+                // event is still delivered exactly once; stale progress is
+                // pruned inside delivery using the shared retired state.
+                if let Some(event) = self.deliver_pending_event() {
+                    return Ok(Some(event));
+                }
+                if self.terminal.is_some() || self.cleaned_up {
+                    return Ok(None);
+                }
                 // Expiry is checked before accepting new progress such as
                 // frames or approvals, and before renewing the idle window.
                 if self.is_idle_expired() {
@@ -2680,5 +2750,80 @@ mod launch_arg_tests {
                 "arg {arg} must stay allowed"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod idle_delivery_tests {
+    use super::*;
+
+    fn renewing_event() -> AdapterEvent {
+        AdapterEvent::ExecutionStarted {
+            session_id: "codex-session-test".into(),
+        }
+    }
+
+    #[test]
+    fn delivery_uses_one_clock_sample_at_expiry_boundary() {
+        let timeout = Duration::from_secs(180);
+        let zero = tokio::time::Instant::now();
+
+        // Just before expiry, a second clock read would already be past the
+        // deadline. The delivery decision and renewal timestamp must both use
+        // the first sample.
+        let mut last_progress = zero;
+        let mut pending = VecDeque::from([renewing_event()]);
+        let first_sample = zero + timeout - Duration::from_nanos(1);
+        let second_sample = zero + timeout;
+        let mut calls = 0;
+        let delivered =
+            deliver_queued_event_with_clock(&mut pending, &mut last_progress, timeout, || {
+                calls += 1;
+                if calls == 1 {
+                    first_sample
+                } else {
+                    second_sample
+                }
+            })
+            .expect("queued event");
+        assert!(event_renews_idle(&delivered));
+        assert_eq!(calls, 1, "delivery must sample the monotonic clock once");
+        assert_eq!(
+            last_progress, first_sample,
+            "renewal must use the same sample as the delivery decision"
+        );
+
+        // Exactly at expiry the same sample rejects renewal while preserving
+        // FIFO delivery of an already admitted event.
+        let mut last_progress = zero + timeout;
+        let mut pending = VecDeque::from([renewing_event()]);
+        let mut calls = 0;
+        let delivered =
+            deliver_queued_event_with_clock(&mut pending, &mut last_progress, timeout, || {
+                calls += 1;
+                zero + timeout
+            })
+            .expect("expired backlog stays FIFO");
+        assert!(event_renews_idle(&delivered));
+        assert!(pending.is_empty());
+        assert_eq!(calls, 1);
+        assert_eq!(
+            last_progress,
+            zero + timeout,
+            "an expired window must not be restarted"
+        );
+
+        // Terminal events never renew and never sample the clock.
+        let mut last_progress = zero;
+        let mut pending = VecDeque::from([AdapterEvent::ExecutionSucceeded {
+            session_id: "codex-session-test".into(),
+        }]);
+        let delivered =
+            deliver_queued_event_with_clock(&mut pending, &mut last_progress, timeout, || {
+                panic!("terminal events must not sample the idle clock")
+            })
+            .expect("terminal event");
+        assert!(event_is_terminal(&delivered));
+        assert_eq!(last_progress, zero);
     }
 }

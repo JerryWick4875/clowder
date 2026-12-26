@@ -1723,7 +1723,7 @@ fn codex_submit(request_id: &str, session_id: &str, project: &Path, text: &str) 
     }
 }
 
-async fn collect_chat_until_terminal(
+async fn collect_chat_after_task(
     chat: &Arc<ChatService>,
     submit: ChatSubmit,
     timeout: Duration,
@@ -1731,32 +1731,44 @@ async fn collect_chat_until_terminal(
     let (tx, mut rx) = mpsc::unbounded_channel();
     chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
     let task = tokio::spawn(Arc::clone(chat).handle_submit(submit, tx.clone()));
+    // Wait for the submit task to finish before draining the unbounded FIFO
+    // outbound queue so every terminal frame is counted, not only the first.
+    tokio::time::timeout(timeout, task)
+        .await
+        .expect("chat submit timeout")
+        .expect("chat submit task panicked");
     let mut frames = Vec::new();
-    loop {
-        let message = tokio::time::timeout(timeout, rx.recv())
-            .await
-            .expect("chat frame timeout")
-            .expect("chat channel closed");
-        let Message::Text(text) = message else {
-            continue;
-        };
-        let value: Value = serde_json::from_str(text.as_str()).unwrap();
-        frames.push(value.clone());
-        if value["type"] == json!("chat_event") && value["event"]["kind"] == json!("terminal") {
-            break;
-        }
-    }
-    task.await.unwrap();
+    drain_chat_frames(&mut rx, &mut frames);
     frames
 }
 
-fn terminal_event(frames: &[Value]) -> &Value {
-    frames
+fn single_terminal_for_request<'a>(frames: &'a [Value], request_id: &str) -> &'a Value {
+    let terminals: Vec<&Value> = frames
         .iter()
-        .find(|frame| {
+        .filter(|frame| {
+            frame["type"] == json!("chat_event")
+                && frame["request_id"] == json!(request_id)
+                && frame["event"]["kind"] == json!("terminal")
+        })
+        .collect();
+    let all_terminals = frames
+        .iter()
+        .filter(|frame| {
             frame["type"] == json!("chat_event") && frame["event"]["kind"] == json!("terminal")
         })
-        .expect("terminal event")
+        .count();
+    assert_eq!(
+        terminals.len(),
+        1,
+        "request {request_id} must publish exactly one terminal, got {}",
+        terminals.len()
+    );
+    assert_eq!(
+        all_terminals,
+        terminals.len(),
+        "only request {request_id} may publish a terminal"
+    );
+    terminals[0]
 }
 
 fn wait_pid_gone(pid: u32) {
@@ -1917,13 +1929,15 @@ struct ManualFixture {
 
 async fn manual_fixture(
     work: &TempDir,
-    turn_timeout: Duration,
+    turn_timeout: Option<Duration>,
     persistent_session: bool,
 ) -> ManualFixture {
     let (_auth_source, auth) = make_auth_file(work);
     let project = make_project(work);
     let mut config = base_config(work, script_binary(), auth, Vec::new());
-    config.turn_timeout = turn_timeout;
+    if let Some(turn_timeout) = turn_timeout {
+        config.turn_timeout = turn_timeout;
+    }
     config.persistent_session = persistent_session;
     let session_root = config.session_root.clone();
     let (transport, handle, state) = fake_pair(&config, FakeTurnMode::Manual);
@@ -2208,7 +2222,7 @@ fn drain_chat_frames(rx: &mut mpsc::UnboundedReceiver<Message>, frames: &mut Vec
 async fn codex_active_turn_outlives_initial_deadline() {
     let guard = inhibit_paused_auto_advance().await;
     let work = TempDir::new().unwrap();
-    let mut h = manual_fixture(&work, Duration::from_secs(180), false).await;
+    let mut h = manual_fixture(&work, None, false).await;
     let thread_id = create_manual_session(&h).await;
     let mut turn = open_manual_turn(&h, &thread_id).await;
     let (frame_thread, turn_id) = current_turn_binding(&h);
@@ -2426,7 +2440,7 @@ async fn codex_active_turn_outlives_initial_deadline() {
 async fn codex_chat_progress_survives_multiple_idle_windows() {
     let guard = inhibit_paused_auto_advance().await;
     let work = TempDir::new().unwrap();
-    let mut h = manual_fixture(&work, Duration::from_secs(180), false).await;
+    let mut h = manual_fixture(&work, None, false).await;
     let adapter = Arc::clone(&h.adapter);
     let chat = build_prebuilt_chat(&work, Arc::clone(&adapter), &h.project, None);
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2629,7 +2643,7 @@ async fn codex_idle_expiry_is_since_last_event() {
     // re-polling must not renew anything.
     {
         let work = TempDir::new().unwrap();
-        let mut h = manual_fixture(&work, Duration::from_secs(10), false).await;
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
         let thread_id = create_manual_session(&h).await;
         let mut turn = open_manual_turn(&h, &thread_id).await;
         let (thread, turn_id) = current_turn_binding(&h);
@@ -2679,7 +2693,7 @@ async fn codex_idle_expiry_is_since_last_event() {
     // No frames at all: still waiting at 9.999s, expired at 10s.
     {
         let work = TempDir::new().unwrap();
-        let mut h = manual_fixture(&work, Duration::from_secs(10), false).await;
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
         let thread_id = create_manual_session(&h).await;
         let mut turn = open_manual_turn(&h, &thread_id).await;
         let zero = tokio::time::Instant::now();
@@ -2716,7 +2730,7 @@ async fn codex_idle_expiry_is_since_last_event() {
     // even if a valid frame was already broadcast.
     {
         let work = TempDir::new().unwrap();
-        let mut h = manual_fixture(&work, Duration::ZERO, false).await;
+        let mut h = manual_fixture(&work, Some(Duration::ZERO), false).await;
         let thread_id = create_manual_session(&h).await;
         let mut turn = open_manual_turn(&h, &thread_id).await;
         let (thread, turn_id) = current_turn_binding(&h);
@@ -2749,7 +2763,7 @@ async fn codex_idle_expiry_is_since_last_event() {
     // A valid completion accepted at 17.999 still succeeds.
     {
         let work = TempDir::new().unwrap();
-        let mut h = manual_fixture(&work, Duration::from_secs(10), false).await;
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
         let thread_id = create_manual_session(&h).await;
         let mut turn = open_manual_turn(&h, &thread_id).await;
         let (thread, turn_id) = current_turn_binding(&h);
@@ -2795,7 +2809,7 @@ async fn codex_idle_expiry_is_since_last_event() {
     // the expiry check happens before parsing the new frame.
     {
         let work = TempDir::new().unwrap();
-        let mut h = manual_fixture(&work, Duration::from_secs(10), false).await;
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
         let thread_id = create_manual_session(&h).await;
         let mut turn = open_manual_turn(&h, &thread_id).await;
         let (thread, turn_id) = current_turn_binding(&h);
@@ -2840,6 +2854,144 @@ async fn codex_idle_expiry_is_since_last_event() {
         .await;
     }
 
+    // A suspended next_event woken by a progress frame at the exact deadline
+    // must not accept or renew it; either select branch must converge on
+    // timeout without relying on real-clock scheduling.
+    {
+        let work = TempDir::new().unwrap();
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
+        let thread_id = create_manual_session(&h).await;
+        let mut turn = open_manual_turn(&h, &thread_id).await;
+        let (thread, turn_id) = current_turn_binding(&h);
+        let zero = tokio::time::Instant::now();
+        push_and_wait(
+            &mut h,
+            frame_turn_started(&thread, &turn_id),
+            "turn/started",
+        )
+        .await;
+        let _ = await_turn_event(&mut turn, "suspended boundary started")
+            .await
+            .unwrap()
+            .unwrap();
+        advance_to(zero, Duration::from_secs(8)).await;
+        push_and_wait(
+            &mut h,
+            frame_delta(&thread, &turn_id, "item_native_secret_b1_suspended", "part"),
+            "item/agentMessage/delta",
+        )
+        .await;
+        let _ = await_turn_event(&mut turn, "suspended boundary delta at 8")
+            .await
+            .unwrap()
+            .unwrap();
+
+        advance_to(zero, Duration::from_millis(17_999)).await;
+        let mut wait = turn.next_event();
+        assert_turn_pending(&mut wait, "suspended wait at 17.999").await;
+        advance_to(zero, Duration::from_secs(18)).await;
+        push_and_wait(
+            &mut h,
+            frame_delta(&thread, &turn_id, "item_native_secret_b1_boundary", "late"),
+            "item/agentMessage/delta",
+        )
+        .await;
+        let error = with_real_watchdog("suspended boundary frame at 18", wait.as_mut())
+            .await
+            .expect_err("frame at the exact deadline must not revive the suspended wait");
+        assert!(
+            matches!(&error, AdapterError::Protocol(detail) if detail == "codex turn timed out"),
+            "unexpected suspended boundary error: {error:?}"
+        );
+        drop(wait);
+        assert!(turn.terminal().is_none());
+        let result = turn.finish(None);
+        assert!(matches!(result.status, TurnStatus::Incomplete { .. }));
+        assert_timeout_cleanup(
+            &h.adapter,
+            &h.transport,
+            &mut h.bypass,
+            &h.project,
+            &h.session_root,
+        )
+        .await;
+    }
+
+    // A progress frame delivered to the same suspended wait just before the
+    // deadline renews from that delivery sample, then expires exactly one
+    // window later.
+    {
+        let work = TempDir::new().unwrap();
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
+        let thread_id = create_manual_session(&h).await;
+        let mut turn = open_manual_turn(&h, &thread_id).await;
+        let (thread, turn_id) = current_turn_binding(&h);
+        let zero = tokio::time::Instant::now();
+        push_and_wait(
+            &mut h,
+            frame_turn_started(&thread, &turn_id),
+            "turn/started",
+        )
+        .await;
+        let _ = await_turn_event(&mut turn, "pre-boundary started")
+            .await
+            .unwrap()
+            .unwrap();
+        advance_to(zero, Duration::from_secs(8)).await;
+        push_and_wait(
+            &mut h,
+            frame_delta(&thread, &turn_id, "item_native_secret_b1_pre", "first"),
+            "item/agentMessage/delta",
+        )
+        .await;
+        let _ = await_turn_event(&mut turn, "pre-boundary delta at 8")
+            .await
+            .unwrap()
+            .unwrap();
+
+        advance_to(zero, Duration::from_millis(17_999)).await;
+        let mut wait = turn.next_event();
+        assert_turn_pending(&mut wait, "pre-boundary suspended wait").await;
+        push_and_wait(
+            &mut h,
+            frame_delta(&thread, &turn_id, "item_native_secret_b1_pre2", "second"),
+            "item/agentMessage/delta",
+        )
+        .await;
+        let delivered = with_real_watchdog("pre-boundary delivery", wait.as_mut())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(delivered, AdapterEvent::TextDelta { .. }));
+        drop(wait);
+
+        advance_to(zero, Duration::from_millis(27_998)).await;
+        let mut wait = turn.next_event();
+        assert_turn_pending(&mut wait, "one tick before renewed deadline").await;
+        drop(wait);
+        advance_to(zero, Duration::from_millis(27_999)).await;
+        let mut wait = turn.next_event();
+        let error = with_real_watchdog("renewed deadline at 27.999", wait.as_mut())
+            .await
+            .expect_err("window renewed at delivery must expire one window later");
+        assert!(
+            matches!(&error, AdapterError::Protocol(detail) if detail == "codex turn timed out"),
+            "unexpected renewed deadline error: {error:?}"
+        );
+        drop(wait);
+        assert!(turn.terminal().is_none());
+        let result = turn.finish(None);
+        assert!(matches!(result.status, TurnStatus::Incomplete { .. }));
+        assert_timeout_cleanup(
+            &h.adapter,
+            &h.transport,
+            &mut h.bypass,
+            &h.project,
+            &h.session_root,
+        )
+        .await;
+    }
+
     guard.finish().await;
 }
 
@@ -2852,7 +3004,7 @@ async fn codex_noise_does_not_extend_idle() {
     // expires at the original deadline.
     {
         let work = TempDir::new().unwrap();
-        let mut h = manual_fixture(&work, Duration::from_secs(10), false).await;
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
         let thread_id = create_manual_session(&h).await;
         let mut turn = open_manual_turn(&h, &thread_id).await;
         let (thread, turn_id) = current_turn_binding(&h);
@@ -2974,7 +3126,7 @@ async fn codex_noise_does_not_extend_idle() {
     // is preserved FIFO but must not restart the expired window.
     {
         let work = TempDir::new().unwrap();
-        let mut h = manual_fixture(&work, Duration::from_secs(10), false).await;
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
         let thread_id = create_manual_session(&h).await;
         let mut turn = open_manual_turn(&h, &thread_id).await;
         let (thread, turn_id) = current_turn_binding(&h);
@@ -3037,6 +3189,84 @@ async fn codex_noise_does_not_extend_idle() {
         .await;
     }
 
+    // Delaying pickup of the second tool event while the window is still
+    // valid makes that delivery time the new baseline for expiry.
+    {
+        let work = TempDir::new().unwrap();
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
+        let thread_id = create_manual_session(&h).await;
+        let mut turn = open_manual_turn(&h, &thread_id).await;
+        let (thread, turn_id) = current_turn_binding(&h);
+        let zero = tokio::time::Instant::now();
+
+        push_and_wait(
+            &mut h,
+            frame_turn_started(&thread, &turn_id),
+            "turn/started",
+        )
+        .await;
+        let _ = await_turn_event(&mut turn, "delayed second event started")
+            .await
+            .unwrap()
+            .unwrap();
+        advance_to(zero, Duration::from_secs(2)).await;
+        push_and_wait(
+            &mut h,
+            frame_tool_started(&thread, &turn_id, "item_native_secret_delayed_tool"),
+            "item/started",
+        )
+        .await;
+        let first = await_turn_event(&mut turn, "first tool event at 2")
+            .await
+            .unwrap()
+            .unwrap();
+        let tool_id = match &first {
+            AdapterEvent::ToolInputStarted { tool_call_id, .. } => tool_call_id.clone(),
+            other => panic!("expected ToolInputStarted, got {other:?}"),
+        };
+
+        advance_to(zero, Duration::from_secs(9)).await;
+        let second = await_turn_event(&mut turn, "second tool event picked up at 9")
+            .await
+            .unwrap()
+            .unwrap();
+        match second {
+            AdapterEvent::ToolCalled { tool_call_id, .. } => assert_eq!(tool_call_id, tool_id),
+            other => panic!("expected queued ToolCalled, got {other:?}"),
+        }
+        // Without the second delivery renewal the first baseline would expire
+        // at 12; the renewed window lasts until 19.
+        advance_to(zero, Duration::from_secs(12)).await;
+        let mut wait = turn.next_event();
+        assert_turn_pending(&mut wait, "renewed from second delivery past 12").await;
+        drop(wait);
+        advance_to(zero, Duration::from_millis(18_999)).await;
+        let mut wait = turn.next_event();
+        assert_turn_pending(&mut wait, "one tick before second delivery deadline").await;
+        drop(wait);
+        advance_to(zero, Duration::from_secs(19)).await;
+        let mut wait = turn.next_event();
+        let error = with_real_watchdog("second delivery deadline at 19", wait.as_mut())
+            .await
+            .expect_err("second delivery must define the renewed deadline");
+        assert!(
+            matches!(&error, AdapterError::Protocol(detail) if detail == "codex turn timed out"),
+            "unexpected second delivery timeout error: {error:?}"
+        );
+        drop(wait);
+        assert!(turn.terminal().is_none());
+        let result = turn.finish(None);
+        assert!(matches!(result.status, TurnStatus::Incomplete { .. }));
+        assert_timeout_cleanup(
+            &h.adapter,
+            &h.transport,
+            &mut h.bypass,
+            &h.project,
+            &h.session_root,
+        )
+        .await;
+    }
+
     guard.finish().await;
 }
 
@@ -3048,7 +3278,7 @@ async fn codex_approval_resets_idle_once_then_expires() {
     // path; duplicate requests and late replies never renew or write upstream.
     {
         let work = TempDir::new().unwrap();
-        let mut h = manual_fixture(&work, Duration::from_secs(10), false).await;
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
         let thread_id = create_manual_session(&h).await;
         let mut turn = open_manual_turn(&h, &thread_id).await;
         let (thread, turn_id) = current_turn_binding(&h);
@@ -3138,7 +3368,7 @@ async fn codex_approval_resets_idle_once_then_expires() {
     // the queued-notification delivery path and extends the window across 18s.
     {
         let work = TempDir::new().unwrap();
-        let mut h = manual_fixture(&work, Duration::from_secs(10), false).await;
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
         let thread_id = create_manual_session(&h).await;
         let mut turn = open_manual_turn(&h, &thread_id).await;
         let (thread, turn_id) = current_turn_binding(&h);
@@ -3227,6 +3457,228 @@ async fn codex_approval_resets_idle_once_then_expires() {
         assert!(!h.session_root.exists());
     }
 
+    // Approval registered exactly at the deadline cannot be admitted after the
+    // post-fetch boundary recheck; the suspended wait converges on timeout
+    // without emitting PermissionAsked or auto-replying.
+    {
+        let work = TempDir::new().unwrap();
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
+        let thread_id = create_manual_session(&h).await;
+        let mut turn = open_manual_turn(&h, &thread_id).await;
+        let (thread, turn_id) = current_turn_binding(&h);
+        let zero = tokio::time::Instant::now();
+        let sent_before = h.handle.sent_frames().len();
+
+        push_and_wait(
+            &mut h,
+            frame_turn_started(&thread, &turn_id),
+            "turn/started",
+        )
+        .await;
+        let _ = await_turn_event(&mut turn, "late approval baseline started")
+            .await
+            .unwrap()
+            .unwrap();
+
+        advance_to(zero, Duration::from_millis(9_999)).await;
+        let mut wait = turn.next_event();
+        assert_turn_pending(&mut wait, "wait before boundary approval").await;
+        advance_to(zero, Duration::from_secs(10)).await;
+        h.handle.push_inbound(frame_approval(
+            703,
+            &thread,
+            &turn_id,
+            "item_native_secret_approval_b3_late",
+            "echo approval-b3-late",
+        ));
+        h.handle.push_inbound(frame_marker(
+            &thread,
+            &turn_id,
+            "clouder/test/idle-marker-b3-late",
+        ));
+        let _ = wait_bypass_method(&mut h.bypass, "clouder/test/idle-marker-b3-late").await;
+
+        let error = with_real_watchdog("late approval expiry at 10", wait.as_mut())
+            .await
+            .expect_err("approval at the deadline must be rejected by expiry");
+        assert!(
+            matches!(&error, AdapterError::Protocol(detail) if detail == "codex turn timed out"),
+            "unexpected late approval timeout error: {error:?}"
+        );
+        drop(wait);
+        assert!(turn.terminal().is_none());
+        assert_eq!(
+            h.handle.sent_frames().len(),
+            sent_before,
+            "late approval must not write upstream"
+        );
+        let result = turn.finish(None);
+        assert!(matches!(result.status, TurnStatus::Incomplete { .. }));
+        assert_timeout_cleanup(
+            &h.adapter,
+            &h.transport,
+            &mut h.bypass,
+            &h.project,
+            &h.session_root,
+        )
+        .await;
+    }
+
+    guard.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_cleanup_from_other_route_suppresses_stale_backlog_progress() {
+    let guard = inhibit_paused_auto_advance().await;
+
+    // Pause between the two events produced by one tool start; a stop request
+    // ACK failure completes cleanup on another route and settles the shared
+    // coordinator. The next poll must drop the queued ToolCalled instead of
+    // delivering it or renewing the idle clock, and project the coordinated
+    // Incomplete outcome once.
+    {
+        let work = TempDir::new().unwrap();
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
+        let thread_id = create_manual_session(&h).await;
+        let mut turn = open_manual_turn(&h, &thread_id).await;
+        let turn_handle = turn.turn_handle().clone();
+        let (thread, turn_id) = current_turn_binding(&h);
+        let zero = tokio::time::Instant::now();
+
+        push_and_wait(
+            &mut h,
+            frame_turn_started(&thread, &turn_id),
+            "turn/started",
+        )
+        .await;
+        let _ = await_turn_event(&mut turn, "cleanup scenario started")
+            .await
+            .unwrap()
+            .unwrap();
+        advance_to(zero, Duration::from_secs(2)).await;
+        push_and_wait(
+            &mut h,
+            frame_tool_started(&thread, &turn_id, "item_native_secret_cleanup_tool"),
+            "item/started",
+        )
+        .await;
+        let first = await_turn_event(&mut turn, "first tool event before cleanup")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, AdapterEvent::ToolInputStarted { .. }));
+
+        // The fake transport has no process leader, so the stop request ACK
+        // failure path retires cleanup as NeedsVerification.
+        let stop = with_real_watchdog(
+            "stop request cleanup",
+            h.adapter.interrupt(&thread_id, &turn_handle),
+        )
+        .await;
+        assert!(stop.is_err(), "ACK failure must fail closed after cleanup");
+        assert!(h.adapter.process_exited());
+        assert!(h.transport.is_exited());
+        assert!(!h.session_root.exists());
+        assert_eq!(
+            h.handle
+                .sent_frames()
+                .iter()
+                .filter(|frame| {
+                    frame.get("method").and_then(Value::as_str) == Some("turn/interrupt")
+                })
+                .count(),
+            1,
+            "the stop request must attempt exactly one upstream interrupt"
+        );
+
+        // Time is still inside the old idle window; the old implementation
+        // would leak ToolCalled and renew here.
+        advance_to(zero, Duration::from_secs(5)).await;
+        let next = await_turn_event(&mut turn, "post-cleanup poll")
+            .await
+            .unwrap();
+        assert_eq!(
+            next, None,
+            "cleanup settled by another route must suppress stale progress"
+        );
+        assert!(
+            matches!(
+                turn.terminal(),
+                Some(TurnStatus::Incomplete { reason }) if reason == "snapshot_unavailable"
+            ),
+            "coordinator NeedsVerification outcome must settle the turn once"
+        );
+        assert_eq!(
+            await_turn_event(&mut turn, "post-cleanup drained")
+                .await
+                .unwrap(),
+            None
+        );
+        let result = turn.finish(None);
+        assert!(
+            matches!(result.status, TurnStatus::Incomplete { reason } if reason == "snapshot_unavailable")
+        );
+        assert!(
+            result.final_texts.is_empty(),
+            "no residual progress/model data from stale backlog"
+        );
+        drain_bypass_closed(&mut h.bypass).await;
+        shutdown_twice(&h.adapter).await;
+    }
+
+    // Explicit concurrent shutdown also retires the shared scope while the
+    // second tool event is queued; the next poll must suppress it.
+    {
+        let work = TempDir::new().unwrap();
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), false).await;
+        let thread_id = create_manual_session(&h).await;
+        let mut turn = open_manual_turn(&h, &thread_id).await;
+        let (thread, turn_id) = current_turn_binding(&h);
+        let zero = tokio::time::Instant::now();
+
+        push_and_wait(
+            &mut h,
+            frame_turn_started(&thread, &turn_id),
+            "turn/started",
+        )
+        .await;
+        let _ = await_turn_event(&mut turn, "shutdown scenario started")
+            .await
+            .unwrap()
+            .unwrap();
+        advance_to(zero, Duration::from_secs(2)).await;
+        push_and_wait(
+            &mut h,
+            frame_tool_started(&thread, &turn_id, "item_native_secret_shutdown_tool"),
+            "item/started",
+        )
+        .await;
+        let first = await_turn_event(&mut turn, "first tool event before shutdown")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first, AdapterEvent::ToolInputStarted { .. }));
+
+        with_real_watchdog("concurrent adapter shutdown", h.adapter.shutdown()).await;
+        assert!(h.adapter.process_exited());
+        assert!(h.transport.is_exited());
+        assert!(!h.session_root.exists());
+
+        advance_to(zero, Duration::from_secs(5)).await;
+        let error = with_real_watchdog("post-shutdown poll", turn.next_event())
+            .await
+            .expect_err("retired running turn must fail closed, not deliver stale progress");
+        assert!(
+            matches!(&error, AdapterError::Protocol(detail) if detail == "codex notification stream closed"),
+            "unexpected post-shutdown error: {error:?}"
+        );
+        assert!(turn.terminal().is_none());
+        let result = turn.finish(None);
+        assert!(matches!(result.status, TurnStatus::Incomplete { .. }));
+        drain_bypass_closed(&mut h.bypass).await;
+        shutdown_twice(&h.adapter).await;
+    }
+
     guard.finish().await;
 }
 
@@ -3248,7 +3700,7 @@ async fn codex_chat_inner_and_outer_idle_cleanup() {
     ];
     for (index, (inner, outer, expected_error)) in cases.into_iter().enumerate() {
         let work = TempDir::new().unwrap();
-        let mut h = manual_fixture(&work, inner, false).await;
+        let mut h = manual_fixture(&work, Some(inner), false).await;
         let adapter = Arc::clone(&h.adapter);
         let chat = build_prebuilt_chat(&work, Arc::clone(&adapter), &h.project, Some(outer));
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -3340,7 +3792,7 @@ async fn codex_idle_timeout_preserves_recovery_expectation() {
     let guard = inhibit_paused_auto_advance().await;
     for persistent in [false, true] {
         let work = TempDir::new().unwrap();
-        let mut h = manual_fixture(&work, Duration::from_secs(10), persistent).await;
+        let mut h = manual_fixture(&work, Some(Duration::from_secs(10)), persistent).await;
         let thread_id = create_manual_session(&h).await;
         let mut turn = open_manual_turn(&h, &thread_id).await;
         let (_, turn_id) = current_turn_binding(&h);
@@ -3501,19 +3953,15 @@ async fn codex_active_turn_timeout_cleanup_and_next_round_isolation() {
     let env = adapter.session_environment().clone();
     assert!(env.session_root.exists());
     let chat = build_prebuilt_chat(&work, Arc::clone(&adapter), &project, None);
-    let frames = collect_chat_until_terminal(
+    let request_id = "req_codex_turn_timeout";
+    let frames = collect_chat_after_task(
         &chat,
-        codex_submit(
-            "req_codex_turn_timeout",
-            "clw_codex_timeout_1",
-            &project,
-            "silent",
-        ),
+        codex_submit(request_id, "clw_codex_timeout_1", &project, "silent"),
         Duration::from_secs(10),
     )
     .await;
     assert_eq!(
-        terminal_event(&frames)["event"]["status"],
+        single_terminal_for_request(&frames, request_id)["event"]["status"],
         json!("incomplete")
     );
     assert!(adapter.process_exited());
@@ -3598,19 +4046,15 @@ async fn codex_finish_without_terminal_and_chat_timeout_finish_cleanup() {
         &project,
         Some(Duration::from_millis(150)),
     );
-    let frames = collect_chat_until_terminal(
+    let request_id = "req_codex_chat_timeout";
+    let frames = collect_chat_after_task(
         &chat,
-        codex_submit(
-            "req_codex_chat_timeout",
-            "clw_codex_outer_timeout_1",
-            &project,
-            "silent",
-        ),
+        codex_submit(request_id, "clw_codex_outer_timeout_1", &project, "silent"),
         Duration::from_secs(10),
     )
     .await;
     assert_eq!(
-        terminal_event(&frames)["event"]["status"],
+        single_terminal_for_request(&frames, request_id)["event"]["status"],
         json!("incomplete")
     );
     assert!(adapter.process_exited());
@@ -3643,10 +4087,11 @@ async fn codex_active_turn_abnormal_exit_and_notification_lag_cleanup() {
         let pid = adapter.child_pid().expect("child pid");
         let env = adapter.session_environment().clone();
         let chat = build_prebuilt_chat(&work, Arc::clone(&adapter), &project, None);
-        let frames = collect_chat_until_terminal(
+        let request_id = format!("req_codex_{behavior}");
+        let frames = collect_chat_after_task(
             &chat,
             codex_submit(
-                &format!("req_codex_{behavior}"),
+                &request_id,
                 &format!("clw_codex_{behavior}"),
                 &project,
                 "abnormal",
@@ -3655,7 +4100,7 @@ async fn codex_active_turn_abnormal_exit_and_notification_lag_cleanup() {
         )
         .await;
         assert_eq!(
-            terminal_event(&frames)["event"]["status"],
+            single_terminal_for_request(&frames, &request_id)["event"]["status"],
             json!("incomplete"),
             "behavior {behavior} must publish incomplete"
         );
@@ -3813,10 +4258,11 @@ async fn codex_simultaneous_timeout_and_mid_cleanup_cancel_reaps_without_stall()
         Some(Duration::from_millis(200)),
     );
     let started = Instant::now();
-    let frames = collect_chat_until_terminal(
+    let request_id = "req_codex_simultaneous_timeout";
+    let frames = collect_chat_after_task(
         &chat,
         codex_submit(
-            "req_codex_simultaneous_timeout",
+            request_id,
             "clw_codex_simultaneous_1",
             &project,
             "simultaneous timeout",
@@ -3826,7 +4272,7 @@ async fn codex_simultaneous_timeout_and_mid_cleanup_cancel_reaps_without_stall()
     .await;
     let elapsed = started.elapsed();
     assert_eq!(
-        terminal_event(&frames)["event"]["status"],
+        single_terminal_for_request(&frames, request_id)["event"]["status"],
         json!("incomplete")
     );
     assert!(adapter.process_exited());
