@@ -62,6 +62,12 @@ CLI device confirmation 使用独立的 `/device/confirm` 路由和 `DeviceConfi
 
 - **Web 五态、停止与额度耗尽**：消息区明确区分运行中、等待（含等待处理/等待审批/已提交等待执行/正在停止等待确认）、已完成、失败与已中断，状态元素带 `data-state` 并按主题变量与 Lucide 图标呈现。仅当 `GET /api/sessions/{id}` 的 `target_capabilities.supports_interrupt === true` 且存在活跃运行/等待请求时显示「停止」按钮（缺省或旧端 fail-closed 隐藏）；新 Server 的 `target_capabilities.interrupt_capability` 以 `supported`/`unsupported`/`unknown` 区分明确能力与新代次未确认，Web 只用在线当前代次的前两者更新已确认能力，`unknown` 不清除历史确认值。此前已确认支持时，未知状态保留按钮但禁用，直到权威 `supported` 恢复或 `unsupported` 隐藏；无已知支持能力时不显示可用按钮。旧 Server 缺少三态字段时沿用在线有效代次布尔值为权威、离线/无代次保留已确认能力的回退。环境离线、能力未知或实时连接未就绪时禁用并说明原因，禁用原因通过 `id` 与按钮 `aria-describedby` 关联（错误提示同样关联）。点击后立即显示「正在停止，等待确认」、`aria-busy` 并阻止重复点击，携带当前 `connection_generation` 与 CSRF 调用 `POST /api/sessions/{id}/stop`；等待确认期间绝不显示「已中断」，只有权威详情或 WSS `terminal(interrupted)` 到达才收敛为「已中断」，自然完成先到则显示已完成并移除停止态，刷新或切换会话按服务端权威事件/能力恢复且不串会话。同账号其他页面/详情合并到服务端 `stop_requested`/`stop_failed` 生命周期事件时以服务端状态优先（按事件序号晚于本次点击判断），收到 `stop_failed` 会清除本地停止态、恢复可点击的停止按钮并显示白名单原因，不再停留在「正在停止，等待确认」。等待审批时停止在终态到达后把待办收敛为已过期/已失效，不自动授权。`rate_limited`/`quota_exhausted` 终态显示「执行失败（额度耗尽）」与不会自动切换账号、模型或自动重试的说明，不展示上游原始错误体。`target_capabilities.capabilities` 三态投影存在时，待办交互能力与停止能力按投影与当前连接代次核对；投影明确 `blocked`/`unsupported` 或代次不匹配时按不可用/`unknown` fail-closed，不扩大旧兼容字段声明。详见 [ADR-0018](../../docs/adr/0018-stop-status.md)。
 
+### 阅读 Agent 回复
+
+正式对话中的 Agent 回复支持 Markdown 段落、加粗、行内代码、单层列表、简单表格和围栏代码块。流式回复中未闭合的代码块按原文显示。长代码和宽表格可在各自区域横向滚动。向上阅读时新输出不会自动跳底，选择“回到底部”可继续跟随。
+
+点击“复制代码”会复制围栏之间的原文，保留缩进、换行和末尾空行。剪贴板不可用时可以手动选择代码复制。只有明确的 HTTP 或 HTTPS 链接可以点击打开，图片和原始 HTML 不会自动加载。用户消息与工具记录仍按纯文本显示。
+
 ## 工作台示例（仅 Storybook）
 
 在 Storybook 打开「工作台 → 会话与文件」，或进入「专注对话」「部署检查」。[示例入口](src/preview/Workbench.stories.tsx)组合共享组件，展示[会话列表与面板操作](src/preview/Workbench.tsx)、[消息和审批](src/preview/Conversation.tsx)、[文件树与原文](src/preview/Files.tsx)。顶部切换方案与密度，应用内的设置按钮调整可见内容。[视觉规范](../../docs/design/visual.md)给出了逐项比较的方法。
