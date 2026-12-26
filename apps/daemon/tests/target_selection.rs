@@ -6041,7 +6041,7 @@ time.sleep(120)
                     pid_b.display()
                 ),
             );
-            configure_version_check_worker_delay_for_test(&script_a, 700);
+            let running = configure_version_check_worker_delay_for_test(&script_a, 700);
             let _reset = DelayReset {
                 path: script_a.clone(),
             };
@@ -6079,6 +6079,9 @@ time.sleep(120)
                 m.active_requests == 1 && m.running_checks == 1
             })
             .await;
+            timeout(Duration::from_secs(3), running.notified())
+                .await
+                .expect("version worker never claimed the job");
             let started = Instant::now();
             assert!(coordinator.cancel_request("req_st_worker_a"));
             assert!(coordinator.dispatch(
@@ -7723,16 +7726,12 @@ while True:
                 Instant::now() + Duration::from_secs(8),
                 &mut tasks,
             ));
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while !pid_file.exists() {
-                assert!(Instant::now() < deadline, "write-probe pid timeout");
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            let old_pid: i32 = std::fs::read_to_string(&pid_file)
-                .unwrap()
-                .trim()
-                .parse()
-                .unwrap();
+            let old_pid = timeout(
+                Duration::from_secs(3),
+                wait_file_text(&pid_file, "write-probe pid"),
+            )
+            .await
+            .expect("write-probe pid timeout");
             tokio::time::sleep(Duration::from_millis(120)).await;
             assert!(coordinator.cancel_request("req_write_probe_a"));
             assert!(coordinator.dispatch(

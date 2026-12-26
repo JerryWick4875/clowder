@@ -289,7 +289,7 @@ fn parse_version_output(bytes: &[u8]) -> Option<String> {
 struct VersionCheckTestSeams {
     observer: Option<Arc<()>>,
     publish_delay_ms: u64,
-    worker_delay_ms: u64,
+    worker_delay: Option<(Duration, Arc<tokio::sync::Notify>)>,
     fail_cleanup_thread: bool,
 }
 
@@ -316,7 +316,7 @@ fn update_version_check_seam(binary: &Path, update: impl FnOnce(&mut VersionChec
     };
     update(&mut entries[index].1);
     if entries[index].1.publish_delay_ms == 0
-        && entries[index].1.worker_delay_ms == 0
+        && entries[index].1.worker_delay.is_none()
         && entries[index].1.observer.is_none()
         && !entries[index].1.fail_cleanup_thread
     {
@@ -348,11 +348,19 @@ pub fn configure_version_check_publish_delay_for_test(binary: &Path, delay_ms: u
     update_version_check_seam(binary, |seams| seams.publish_delay_ms = delay_ms);
 }
 
-/// Test-only seam: delay the start of the blocking version worker for one
-/// binary path to cover cancelled not-yet-started workers.
+/// Signal that the worker owns the job before delaying child creation.
+/// A queued cancellation has different permit semantics.
 #[doc(hidden)]
-pub fn configure_version_check_worker_delay_for_test(binary: &Path, delay_ms: u64) {
-    update_version_check_seam(binary, |seams| seams.worker_delay_ms = delay_ms);
+pub fn configure_version_check_worker_delay_for_test(
+    binary: &Path,
+    delay_ms: u64,
+) -> Arc<tokio::sync::Notify> {
+    let running = Arc::new(tokio::sync::Notify::new());
+    update_version_check_seam(binary, |seams| {
+        seams.worker_delay =
+            (delay_ms > 0).then(|| (Duration::from_millis(delay_ms), running.clone()));
+    });
+    running
 }
 
 /// Test-only seam: fail creation of the dedicated version cleanup thread for
@@ -1127,8 +1135,9 @@ impl CodexAdapter {
                     "codex version check cancelled".into(),
                 ));
             }
-            if seams.worker_delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(seams.worker_delay_ms));
+            if let Some((delay, running)) = &seams.worker_delay {
+                running.notify_one();
+                std::thread::sleep(*delay);
             }
             verify_codex_version(&version_config, &version_env, &version_task_control, seams)
         });
