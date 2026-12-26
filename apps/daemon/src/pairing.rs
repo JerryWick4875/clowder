@@ -5,9 +5,8 @@ use clowder_protocol::{
     DAEMON_CLAIM_PATH, DAEMON_COMPLETE_PATH, DAEMON_STATUS_PATH, DaemonClaimAuthRequest,
     DaemonClaimRequest, DaemonClaimResponse, DaemonCompleteResponse, PAIRING_STATUS_APPROVED,
     PAIRING_STATUS_CLAIMED, PAIRING_STATUS_CONSUMED, PAIRING_STATUS_EXPIRED,
-    PAIRING_STATUS_PENDING, PAIRING_STATUS_REJECTED,
+    PAIRING_STATUS_PENDING, PAIRING_STATUS_REJECTED, StrictJson, StrictValue,
 };
-use serde_json::Value;
 
 use crate::cli::PairArgs;
 use crate::error::DaemonError;
@@ -79,7 +78,7 @@ pub async fn run_pair(args: PairArgs, state_dir: std::path::PathBuf) -> Result<(
     if response.status() != reqwest::StatusCode::OK {
         return Err(status_error(response.status().as_u16()));
     }
-    let claimed: DaemonClaimResponse = response
+    let StrictJson(claimed): StrictJson<DaemonClaimResponse> = response
         .json()
         .await
         .map_err(|_| DaemonError::runtime("中心服务返回了无法识别的认领结果。"))?;
@@ -105,11 +104,15 @@ pub async fn run_pair(args: PairArgs, state_dir: std::path::PathBuf) -> Result<(
         match response {
             Ok(response) if response.status() == reqwest::StatusCode::OK => {
                 transient_failures = 0;
-                let body: Value = response
+                let body: StrictValue = response
                     .json()
                     .await
                     .map_err(|_| DaemonError::runtime("中心服务返回了无法识别的配对状态。"))?;
-                match body.get("status").and_then(|value| value.as_str()) {
+                match body
+                    .into_inner()
+                    .get("status")
+                    .and_then(|value| value.as_str())
+                {
                     Some(PAIRING_STATUS_APPROVED) => break,
                     Some(PAIRING_STATUS_PENDING) | Some(PAIRING_STATUS_CLAIMED) => {}
                     Some(PAIRING_STATUS_REJECTED) => {
@@ -161,7 +164,7 @@ pub async fn run_pair(args: PairArgs, state_dir: std::path::PathBuf) -> Result<(
     if response.status() != reqwest::StatusCode::OK {
         return Err(status_error(response.status().as_u16()));
     }
-    let completed: DaemonCompleteResponse = response
+    let StrictJson(completed): StrictJson<DaemonCompleteResponse> = response
         .json()
         .await
         .map_err(|_| DaemonError::runtime("中心服务返回了无法识别的配对结果。"))?;

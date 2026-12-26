@@ -692,7 +692,15 @@ pub struct CompletedInvitation {
     pub system_account: String,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for ChatSessionRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatSessionRecord")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 pub struct ChatSessionRecord {
     pub id: String,
     pub account_id: i64,
@@ -715,7 +723,15 @@ pub struct ChatSessionRecord {
     pub bot_snapshot: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for BotRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BotRecord")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 pub struct BotRecord {
     pub id: String,
     pub account_id: i64,
@@ -878,6 +894,7 @@ pub struct SyncSessionCursorRecord {
 }
 
 pub struct AppliedSyncStatus {
+    pub(crate) rebound_pending: bool,
     pub account_id: i64,
     pub instance_id: String,
     pub events: Vec<ChatEventRecord>,
@@ -917,6 +934,7 @@ pub struct ChatEventPage {
 }
 
 pub struct ChatSessionDetail {
+    pub is_delegation_child: bool,
     pub session: ChatSessionRecord,
     pub requests: Vec<ChatRequestRecord>,
     pub events: Vec<ChatEventRecord>,
@@ -946,12 +964,19 @@ impl Store {
         &self,
         hook: Option<std::sync::Arc<dyn Fn() + Send + Sync + 'static>>,
     ) {
-        *self.control_authorization_hook.lock().unwrap() = hook;
+        *self
+            .control_authorization_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     #[cfg(test)]
     pub(crate) fn run_control_authorization_hook(&self) {
-        let hook = self.control_authorization_hook.lock().unwrap().clone();
+        let hook = self
+            .control_authorization_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(hook) = hook {
             hook();
         }
@@ -970,13 +995,6 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        crate::delegation_db::ensure_session_controller_tx(
-            &tx,
-            &session.id,
-            request.account_id,
-            expectation,
-            request.updated_at,
-        )?;
         let result = Self::start_chat_request_tx(
             &tx,
             session,
@@ -988,6 +1006,18 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(result)
+    }
+
+    // Binding a key, recovering and retrying each acquire their own writer.
+    // Recheck the Bot Bearer's lifetime at that boundary as well.
+    fn existing_chat_control_time(authorization: Option<&BearerControlAuth<'_>>, now: i64) -> i64 {
+        if authorization
+            .is_some_and(|auth| auth.capabilities.contains(&crate::token::Capability::Bot))
+        {
+            crate::auth::now_unix_secs()
+        } else {
+            now
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1006,6 +1036,7 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Self::existing_chat_control_time(authorization.as_ref(), now);
         crate::delegation_db::ensure_session_controller_tx(
             &tx,
             session_id,
@@ -1052,6 +1083,7 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Self::existing_chat_control_time(authorization.as_ref(), now);
         crate::delegation_db::ensure_session_controller_tx(
             &tx,
             session_id,
@@ -1074,10 +1106,10 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn claim_chat_retry_with_controller(
         &self,
-        session_id: &str,
-        request_id: &str,
+        session: &ChatSessionRecord,
+        expected: &ChatRequestRecord,
         account_id: i64,
-        attempt_id: &str,
+        attempt_id: Option<&str>,
         authorization: Option<BearerControlAuth<'_>>,
         now: i64,
         expectation: Option<crate::delegation_db::ControllerExpectation<'_>>,
@@ -1086,15 +1118,41 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Self::existing_chat_control_time(authorization.as_ref(), now);
         crate::delegation_db::ensure_session_controller_tx(
             &tx,
-            session_id,
+            &session.id,
             account_id,
             expectation,
             now,
         )?;
-        let result =
-            Self::claim_chat_retry_tx(&tx, request_id, account_id, attempt_id, authorization, now)?;
+        let result = Self::claim_chat_retry_tx(
+            &tx,
+            &expected.request_id,
+            account_id,
+            Some(expected),
+            attempt_id,
+            authorization,
+            now,
+        )?;
+        if let Some((true, request)) = &result
+            && session.bot_id.is_some()
+        {
+            // The row claimed after the probe supplies the actual dispatch target.
+            // Roll back the claim if it differs from the session we checked.
+            if request.session_id != session.id
+                || request.environment_id != session.environment_id
+                || request.instance_id != session.instance_id
+                || request.directory != session.directory
+                || request.canonical_directory != session.canonical_directory
+                || request.provider_id != session.provider_id
+                || request.model_id != session.model_id
+                || request.variant != session.variant
+            {
+                return Err(StoreError::BotSessionInvalid.into());
+            }
+            Self::validate_bot_session_tx(&tx, session, false)?;
+        }
         tx.commit()?;
         Ok(result)
     }
@@ -2197,6 +2255,16 @@ impl Store {
             return Err(StoreError::Uninitialized);
         }
         Ok(())
+    }
+
+    pub fn check_snapshot(path: &Path) -> std::process::ExitCode {
+        clowder_offline::check(path, "clowder.db", |conn| {
+            Self::check_serve_connection(conn).map_err(|e| match e {
+                StoreError::UnsupportedSchema(_) => clowder_offline::VERSION,
+                StoreError::Uninitialized => "尚未初始化，请核对内置账号备份",
+                _ => clowder_offline::STRUCTURE,
+            })
+        })
     }
 
     fn inspect_for_serve(path: &Path) -> Result<(), StoreError> {
@@ -3936,6 +4004,7 @@ impl Store {
         now: i64,
         authorization: Option<BearerControlAuth<'_>>,
     ) -> Result<(), StoreError> {
+        let token_id = authorization.as_ref().map(|auth| auth.token_id);
         Self::authorize_bearer_control_tx(tx, account_id, authorization, now)?;
         let existing = Self::read_chat_request(tx, request_id, Some(account_id))?
             .ok_or(StoreError::RequestConflict)?;
@@ -3949,6 +4018,16 @@ impl Store {
             .optional()?;
         if let Some((stored, mapped_request)) = mapped {
             if stored != fingerprint || mapped_request != request_id {
+                let mapped_existing =
+                    Self::read_chat_request(tx, &mapped_request, Some(account_id))?
+                        .ok_or(StoreError::RequestConflict)?;
+                Self::authorize_existing_chat_scope_tx(
+                    tx,
+                    account_id,
+                    token_id,
+                    &mapped_existing,
+                    now,
+                )?;
                 return Err(StoreError::IdempotencyConflict);
             }
         } else {
@@ -4295,32 +4374,37 @@ impl Store {
         let owned_active: i64 = tx.query_row(
             "SELECT COUNT(*) FROM environments e
              JOIN environment_identities i ON i.environment_id = e.id
-             WHERE e.id = ?1 AND i.status = 'active'
+             WHERE e.id = ?1 AND i.status = 'active' AND i.system_account = ?3
                AND EXISTS (SELECT 1 FROM pairing_invitations p
                            WHERE p.environment_id = e.id
                              AND p.created_by_account_id = ?2
+                             AND p.system_account = i.system_account
                              AND p.status = 'consumed')",
-            params![session.environment_id, session.account_id],
+            params![
+                session.environment_id,
+                session.account_id,
+                session.system_account
+            ],
             |row| row.get(0),
         )?;
         if owned_active == 0 {
             return Err(StoreError::EnvironmentNotFound);
         }
         if !create_session {
-            let existing: Option<(Option<String>, Option<String>)> = tx
-                .query_row(
-                    "SELECT bot_id, bot_snapshot FROM chat_sessions
-                     WHERE id = ?1 AND account_id = ?2",
-                    params![session.id, session.account_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?;
-            if existing.as_ref().and_then(|value| value.0.as_deref()) != Some(bot_id)
-                || existing
-                    .as_ref()
-                    .and_then(|value| value.1.as_deref())
-                    .is_none()
-            {
+            let unchanged: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM chat_sessions
+                  WHERE id = ?1 AND account_id = ?2 AND bot_id = ?3
+                    AND bot_snapshot = ?4 AND directory = ?5)",
+                params![
+                    session.id,
+                    session.account_id,
+                    bot_id,
+                    snapshot,
+                    session.directory
+                ],
+                |row| row.get(0),
+            )?;
+            if !unchanged {
                 return Err(StoreError::BotSessionInvalid);
             }
         }
@@ -4357,6 +4441,80 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn find_concurrent_chat(
+        &self,
+        account_id: i64,
+        request_id: &str,
+        authorization: Option<BearerControlAuth<'_>>,
+        idempotency: Option<(&str, &str)>,
+        controller: crate::delegation_db::ControllerExpectation<'_>,
+    ) -> Result<Option<StartChatRequestResult>, ControlWriteError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        let result = Self::find_concurrent_chat_tx(
+            &tx,
+            account_id,
+            request_id,
+            authorization,
+            idempotency,
+            Some(Some(controller)),
+            crate::auth::now_unix_secs(),
+        )?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn find_concurrent_chat_tx(
+        tx: &rusqlite::Transaction<'_>,
+        account_id: i64,
+        request_id: &str,
+        authorization: Option<BearerControlAuth<'_>>,
+        idempotency: Option<(&str, &str)>,
+        enforce_controller: Option<Option<crate::delegation_db::ControllerExpectation<'_>>>,
+        now: i64,
+    ) -> Result<Option<StartChatRequestResult>, ControlWriteError> {
+        let token_id = authorization.as_ref().map(|auth| auth.token_id);
+        Self::authorize_bearer_control_tx(tx, account_id, authorization, now)?;
+        let mapped = if let Some((client_key, _)) = idempotency {
+            tx.query_row(
+                "SELECT fingerprint, request_id FROM chat_idempotency
+                 WHERE account_id = ?1 AND client_key = ?2",
+                params![account_id, client_key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        let id = mapped.as_ref().map_or(request_id, |(_, id)| id.as_str());
+        let Some(existing) = Self::read_chat_request(tx, id, None)? else {
+            if mapped.is_some() {
+                return Err(StoreError::RequestConflict.into());
+            }
+            return Ok(None);
+        };
+        if existing.account_id != account_id {
+            return Err(StoreError::RequestConflict.into());
+        }
+        Self::authorize_existing_chat_scope_tx(tx, account_id, token_id, &existing, now)?;
+        if let Some(expectation) = enforce_controller {
+            crate::delegation_db::ensure_session_controller_tx(
+                tx,
+                &existing.session_id,
+                account_id,
+                expectation,
+                now,
+            )?;
+        }
+        if let (Some((stored, _)), Some((_, fingerprint))) = (mapped, idempotency) {
+            if stored != fingerprint {
+                return Err(StoreError::IdempotencyConflict.into());
+            }
+            return Ok(Some(StartChatRequestResult::IdempotencyHit(existing)));
+        }
+        Ok(Some(StartChatRequestResult::RequestIdHit(existing)))
+    }
+
     fn start_chat_request_tx(
         tx: &rusqlite::Transaction<'_>,
         session: &ChatSessionRecord,
@@ -4366,71 +4524,36 @@ impl Store {
         idempotency: Option<(&str, &str)>,
         enforce_controller: Option<Option<crate::delegation_db::ControllerExpectation<'_>>>,
     ) -> Result<StartChatRequestResult, ControlWriteError> {
-        let token_id = authorization.as_ref().map(|auth| auth.token_id);
-        Self::authorize_bearer_control_tx(
+        // The Bot probe, generation gate and SQLite writer can all delay a
+        // submit. Check both the requested and any matched session as of this
+        // transaction, independently of the request's creation timestamp.
+        let now = if enforce_controller.is_some() && session.bot_id.is_some() {
+            crate::auth::now_unix_secs()
+        } else {
+            request.updated_at
+        };
+        if let Some(expectation) = enforce_controller {
+            crate::delegation_db::ensure_session_controller_tx(
+                tx,
+                &session.id,
+                request.account_id,
+                expectation,
+                now,
+            )?;
+        }
+        if let Some(hit) = Self::find_concurrent_chat_tx(
             tx,
             request.account_id,
+            &request.request_id,
             authorization,
-            request.updated_at,
-        )?;
+            idempotency,
+            enforce_controller,
+            now,
+        )? {
+            return Ok(hit);
+        }
+        // The current Bot version and lifecycle govern new writes only.
         Self::validate_bot_session_tx(tx, session, create_session)?;
-        if let Some((client_key, fingerprint)) = idempotency {
-            let mapped = tx
-                .query_row(
-                    "SELECT fingerprint, request_id FROM chat_idempotency
-                     WHERE account_id = ?1 AND client_key = ?2",
-                    params![request.account_id, client_key],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
-                .optional()?;
-            if let Some((stored_fingerprint, mapped_request_id)) = mapped {
-                let existing =
-                    Self::read_chat_request(tx, &mapped_request_id, Some(request.account_id))?
-                        .ok_or(StoreError::RequestConflict)?;
-                Self::authorize_existing_chat_scope_tx(
-                    tx,
-                    request.account_id,
-                    token_id,
-                    &existing,
-                    request.updated_at,
-                )?;
-                if let Some(expectation) = enforce_controller {
-                    crate::delegation_db::ensure_session_controller_tx(
-                        tx,
-                        &existing.session_id,
-                        request.account_id,
-                        expectation,
-                        request.updated_at,
-                    )?;
-                }
-                if stored_fingerprint != fingerprint {
-                    return Err(StoreError::IdempotencyConflict.into());
-                }
-                return Ok(StartChatRequestResult::IdempotencyHit(existing));
-            }
-        }
-        if let Some(existing) = Self::read_chat_request(tx, &request.request_id, None)? {
-            if existing.account_id != request.account_id {
-                return Err(StoreError::RequestConflict.into());
-            }
-            Self::authorize_existing_chat_scope_tx(
-                tx,
-                request.account_id,
-                token_id,
-                &existing,
-                request.updated_at,
-            )?;
-            if let Some(expectation) = enforce_controller {
-                crate::delegation_db::ensure_session_controller_tx(
-                    tx,
-                    &existing.session_id,
-                    request.account_id,
-                    expectation,
-                    request.updated_at,
-                )?;
-            }
-            return Ok(StartChatRequestResult::RequestIdHit(existing));
-        }
         if create_session {
             tx.execute(
                 "INSERT INTO chat_sessions
@@ -4681,23 +4804,42 @@ impl Store {
         tx: &rusqlite::Transaction<'_>,
         request_id: &str,
         account_id: i64,
-        attempt_id: &str,
+        expected: Option<&ChatRequestRecord>,
+        attempt_id: Option<&str>,
         authorization: Option<BearerControlAuth<'_>>,
         now: i64,
     ) -> Result<Option<(bool, ChatRequestRecord)>, StoreError> {
+        let token_id = authorization.as_ref().map(|auth| auth.token_id);
         Self::authorize_bearer_control_tx(tx, account_id, authorization, now)?;
-        Self::validate_request_bot_lifecycle_tx(tx, request_id, account_id)?;
         let Some(mut existing) = Self::read_chat_request(tx, request_id, Some(account_id))? else {
             return Ok(None);
         };
-        if existing.state != "uncertain" {
+        Self::authorize_existing_chat_scope_tx(tx, account_id, token_id, &existing, now)?;
+        // HTTP already matched the original text and canonical reference bytes.
+        // A retry cannot adopt a different payload while waiting on a probe.
+        if expected.is_some_and(|prior| {
+            prior.session_id != existing.session_id
+                || prior.text != existing.text
+                || prior.references_json != existing.references_json
+        }) {
+            return Err(StoreError::RequestConflict);
+        }
+        if existing.state != "uncertain"
+            || expected.is_some_and(|prior| prior.attempt_id != existing.attempt_id)
+        {
             return Ok(Some((false, existing)));
         }
+        // A failed probe still requires an authorized, current result, but it
+        // never grants the right to create an attempt.
+        let Some(attempt_id) = attempt_id else {
+            return Ok(Some((false, existing)));
+        };
+        Self::validate_request_bot_lifecycle_tx(tx, request_id, account_id)?;
         let changed = tx.execute(
             "UPDATE chat_requests
              SET state = 'submitting', error = NULL, attempt_id = ?1, updated_at = ?2
-             WHERE request_id = ?3 AND account_id = ?4 AND state = 'uncertain'",
-            params![attempt_id, now, request_id, account_id],
+             WHERE request_id = ?3 AND account_id = ?4 AND state = 'uncertain' AND attempt_id = ?5",
+            params![attempt_id, now, request_id, account_id, existing.attempt_id],
         )?;
         if changed == 1 {
             existing.state = "submitting".to_owned();
@@ -4723,8 +4865,15 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result =
-            Self::claim_chat_retry_tx(&tx, request_id, account_id, attempt_id, authorization, now)?;
+        let result = Self::claim_chat_retry_tx(
+            &tx,
+            request_id,
+            account_id,
+            None,
+            Some(attempt_id),
+            authorization,
+            now,
+        )?;
         tx.commit()?;
         Ok(result)
     }
@@ -4852,6 +5001,11 @@ impl Store {
         let Some(session) = Self::read_chat_session(&tx, session_id, account_id)? else {
             return Ok(None);
         };
+        let is_delegation_child = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM delegations WHERE child_session_id = ?1)",
+            [session_id],
+            |row| row.get(0),
+        )?;
         let requests = Self::read_session_requests(&tx, session_id)?;
         let page = Self::read_event_page(
             &tx,
@@ -4906,6 +5060,7 @@ impl Store {
         let continuation_unavailable_reason = session.continuation_unavailable_reason.clone();
         let continuation_available = continuation_unavailable_reason.is_none();
         Ok(Some(ChatSessionDetail {
+            is_delegation_child,
             session,
             requests,
             events: page.events,
@@ -5724,8 +5879,9 @@ impl Store {
             tx.commit()?;
             return Ok(None);
         };
+        let mut rebound_pending = false;
         for interaction_id in active_interactions {
-            tx.execute(
+            rebound_pending |= tx.execute(
                 "UPDATE chat_interactions
                  SET connection_generation = ?1, updated_at = ?2
                  WHERE session_id = ?3 AND environment_id = ?4
@@ -5737,7 +5893,7 @@ impl Store {
                     environment_id,
                     interaction_id
                 ],
-            )?;
+            )? > 0;
         }
         let mut events = Vec::new();
         let continuation_failure = matches!(
@@ -5835,6 +5991,7 @@ impl Store {
         }
         tx.commit()?;
         Ok(Some(AppliedSyncStatus {
+            rebound_pending,
             account_id,
             instance_id,
             events,
@@ -6124,10 +6281,9 @@ pub(crate) mod test_control_sync {
 
     #[derive(Debug)]
     struct GateState {
-        entered: bool,
         released: bool,
         cancelled: bool,
-        hook_exited: bool,
+        active_entries: usize,
         last_outcome: Option<HookWaitOutcome>,
         enter_count: usize,
     }
@@ -6141,10 +6297,9 @@ pub(crate) mod test_control_sync {
         pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self {
                 state: Mutex::new(GateState {
-                    entered: false,
                     released: false,
                     cancelled: false,
-                    hook_exited: false,
+                    active_entries: 0,
                     last_outcome: None,
                     enter_count: 0,
                 }),
@@ -6157,36 +6312,27 @@ pub(crate) mod test_control_sync {
         pub(crate) fn on_hook_enter(&self, release_timeout: Duration) -> HookWaitOutcome {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.enter_count += 1;
-            guard.entered = true;
+            guard.active_entries += 1;
             self.cv.notify_all();
 
             let deadline = Instant::now() + release_timeout;
-            while !guard.released && !guard.cancelled {
+            let outcome = loop {
+                if guard.cancelled {
+                    break HookWaitOutcome::Cancelled;
+                }
+                if guard.released {
+                    break HookWaitOutcome::Released;
+                }
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    guard.hook_exited = true;
-                    guard.last_outcome = Some(HookWaitOutcome::TimedOut);
-                    self.cv.notify_all();
-                    return HookWaitOutcome::TimedOut;
+                    break HookWaitOutcome::TimedOut;
                 };
-                let (next_guard, wait_res) = self
+                guard = self
                     .cv
                     .wait_timeout(guard, remaining)
-                    .unwrap_or_else(|e| e.into_inner());
-                guard = next_guard;
-                if wait_res.timed_out() && !guard.released && !guard.cancelled {
-                    guard.hook_exited = true;
-                    guard.last_outcome = Some(HookWaitOutcome::TimedOut);
-                    self.cv.notify_all();
-                    return HookWaitOutcome::TimedOut;
-                }
-            }
-
-            let outcome = if guard.cancelled {
-                HookWaitOutcome::Cancelled
-            } else {
-                HookWaitOutcome::Released
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             };
-            guard.hook_exited = true;
+            guard.active_entries -= 1;
             guard.last_outcome = Some(outcome);
             self.cv.notify_all();
             outcome
@@ -6196,7 +6342,7 @@ pub(crate) mod test_control_sync {
         pub(crate) fn wait_entered(&self, timeout: Duration) -> Result<(), &'static str> {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let deadline = Instant::now() + timeout;
-            while !guard.entered && !guard.cancelled {
+            while guard.enter_count == 0 && !guard.cancelled {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     return Err("control hook enter timeout");
                 };
@@ -6205,11 +6351,11 @@ pub(crate) mod test_control_sync {
                     .wait_timeout(guard, remaining)
                     .unwrap_or_else(|e| e.into_inner());
                 guard = next_guard;
-                if wait_res.timed_out() && !guard.entered && !guard.cancelled {
+                if wait_res.timed_out() && guard.enter_count == 0 && !guard.cancelled {
                     return Err("control hook enter timeout");
                 }
             }
-            if guard.entered {
+            if guard.enter_count > 0 {
                 Ok(())
             } else {
                 Err("control hook cancelled before entry")
@@ -6230,14 +6376,11 @@ pub(crate) mod test_control_sync {
             self.cv.notify_all();
         }
 
-        /// Bounded wait confirming the hook closure has exited (no-op if hook was never entered).
+        /// Bounded wait until all active entries have exited.
         pub(crate) fn wait_hook_exited(&self, timeout: Duration) -> bool {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.entered || guard.hook_exited {
-                return true;
-            }
             let deadline = Instant::now() + timeout;
-            while !guard.hook_exited {
+            while guard.active_entries > 0 {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     return false;
                 };
@@ -6246,7 +6389,7 @@ pub(crate) mod test_control_sync {
                     .wait_timeout(guard, remaining)
                     .unwrap_or_else(|e| e.into_inner());
                 guard = next_guard;
-                if wait_res.timed_out() && !guard.hook_exited {
+                if wait_res.timed_out() && guard.active_entries > 0 {
                     return false;
                 }
             }
@@ -6315,7 +6458,8 @@ pub(crate) mod test_control_sync {
     pub(crate) struct ControlHookResetGuard<'a> {
         store: &'a Store,
         gate: Arc<ControlHookGate>,
-        worker: Option<WorkerExitSignal>,
+        additional_gates: Vec<Arc<ControlHookGate>>,
+        workers: Vec<WorkerExitSignal>,
         reclaim_timeout: Duration,
         cleaned: bool,
     }
@@ -6330,7 +6474,8 @@ pub(crate) mod test_control_sync {
             Self {
                 store,
                 gate,
-                worker: None,
+                additional_gates: Vec::new(),
+                workers: Vec::new(),
                 reclaim_timeout: WORKER_RECLAIM_TIMEOUT,
                 cleaned: false,
             }
@@ -6340,9 +6485,14 @@ pub(crate) mod test_control_sync {
             Arc::clone(&self.gate)
         }
 
+        /// Track a gate used by another worker for cancellation and exit waiting.
+        pub(crate) fn register_gate(&mut self, gate: Arc<ControlHookGate>) {
+            self.additional_gates.push(gate);
+        }
+
         pub(crate) fn attach_worker(&mut self) -> (WorkerExitSignal, WorkerExitMark) {
             let (signal, mark) = WorkerExitSignal::pair();
-            self.worker = Some(signal.clone());
+            self.workers.push(signal.clone());
             (signal, mark)
         }
 
@@ -6373,23 +6523,163 @@ pub(crate) mod test_control_sync {
                 return (true, true);
             }
             self.cleaned = true;
-            // Step 1: Wake any paused worker in hook closure FIRST.
-            self.gate.cancel();
-            // Step 2: Bounded wait for hook exit + worker reclamation.
-            let hook_exited = self.gate.wait_hook_exited(self.reclaim_timeout);
-            let worker_reclaimed = self
-                .worker
-                .take()
-                .is_none_or(|w| w.wait_done(self.reclaim_timeout));
-            // Step 3: Clear Store hook pointer LAST.
+            let gates = std::iter::once(&self.gate).chain(&self.additional_gates);
+            for gate in gates.clone() {
+                gate.cancel();
+            }
+            // Each gate and worker gets its own bounded wait, even after a timeout.
+            let mut hooks_exited = true;
+            for gate in gates {
+                hooks_exited &= gate.wait_hook_exited(self.reclaim_timeout);
+            }
+            let mut workers_reclaimed = true;
+            for worker in self.workers.drain(..) {
+                workers_reclaimed &= worker.wait_done(self.reclaim_timeout);
+            }
             self.store.set_control_authorization_hook(None);
-            (hook_exited, worker_reclaimed)
+            (hooks_exited, workers_reclaimed)
         }
     }
 
     impl Drop for ControlHookResetGuard<'_> {
         fn drop(&mut self) {
             let _ = self.cleanup_in_order();
+        }
+    }
+
+    mod tests {
+        use super::*;
+        use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+        use std::thread;
+
+        fn open_store() -> (tempfile::TempDir, Arc<Store>) {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, _) = Store::open_for_init(&dir.path().join("db.sqlite")).unwrap();
+            (dir, Arc::new(store))
+        }
+
+        fn poison<T>(lock: &Mutex<T>) {
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    let _guard = lock.lock().unwrap();
+                    panic!("simulated mutex poisoning");
+                }))
+                .is_err()
+            );
+            assert!(lock.is_poisoned());
+        }
+
+        #[test]
+        fn hook_guard_finishes_when_worker_panics_and_locks_are_poisoned() {
+            let (_dir, store) = open_store();
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let gate = ControlHookGate::new();
+            guard.register_gate(Arc::clone(&gate));
+            let (normal_signal, normal_mark) = guard.attach_worker();
+            let (panic_signal, panic_mark) = guard.attach_worker();
+            poison(&store.control_authorization_hook);
+            poison(&gate.state);
+            let (exit_lock, _) = &*panic_signal.0;
+            poison(exit_lock);
+
+            let worker_store = Arc::clone(&store);
+            let normal_worker = thread::spawn(move || {
+                let _mark = normal_mark;
+                worker_store.run_control_authorization_hook();
+            });
+            let worker_gate = Arc::clone(&gate);
+            let panic_worker = thread::spawn(move || {
+                let _mark = panic_mark;
+                panic_any(worker_gate.on_hook_enter(HOOK_RELEASE_TIMEOUT));
+            });
+            guard.wait_entered(HOOK_ENTER_TIMEOUT).unwrap();
+            gate.wait_entered(HOOK_ENTER_TIMEOUT).unwrap();
+
+            assert_eq!(guard.finish(), (true, true));
+            assert!(normal_signal.is_done());
+            assert!(panic_signal.is_done());
+            normal_worker.join().unwrap();
+            let panic = panic_worker.join().unwrap_err();
+            assert_eq!(panic.downcast_ref(), Some(&HookWaitOutcome::Cancelled));
+            assert!(
+                store
+                    .control_authorization_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn hook_guard_drop_cancels_multiple_gates_and_reclaims_workers() {
+            let (_dir, store) = open_store();
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let primary = guard.gate();
+            let secondary = ControlHookGate::new();
+            let late = ControlHookGate::new();
+            guard.register_gate(Arc::clone(&secondary));
+            guard.register_gate(Arc::clone(&late));
+            let (primary_signal, primary_mark) = guard.attach_worker();
+            let (secondary_signal, secondary_mark) = guard.attach_worker();
+
+            let worker_store = Arc::clone(&store);
+            let primary_worker = thread::spawn(move || {
+                let _mark = primary_mark;
+                worker_store.run_control_authorization_hook();
+            });
+            let worker_gate = Arc::clone(&secondary);
+            let secondary_worker = thread::spawn(move || {
+                let _mark = secondary_mark;
+                worker_gate.on_hook_enter(HOOK_RELEASE_TIMEOUT)
+            });
+            guard.wait_entered(HOOK_ENTER_TIMEOUT).unwrap();
+            secondary.wait_entered(HOOK_ENTER_TIMEOUT).unwrap();
+            assert!(!primary_signal.is_done());
+            assert!(!secondary_signal.is_done());
+
+            let panic = catch_unwind(AssertUnwindSafe(move || {
+                let _guard = guard;
+                panic!("simulated test failure with multiple workers");
+            }))
+            .unwrap_err();
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"simulated test failure with multiple workers")
+            );
+            assert!(primary_signal.is_done());
+            assert!(secondary_signal.is_done());
+            primary_worker.join().unwrap();
+            assert_eq!(secondary_worker.join().unwrap(), HookWaitOutcome::Cancelled);
+            assert_eq!(primary.last_outcome(), Some(HookWaitOutcome::Cancelled));
+            assert_eq!(
+                late.on_hook_enter(Duration::ZERO),
+                HookWaitOutcome::Cancelled
+            );
+
+            store.run_control_authorization_hook();
+            assert_eq!(primary.enter_count(), 1);
+        }
+
+        #[test]
+        fn hook_guard_gives_each_stalled_worker_a_bounded_wait() {
+            let (_dir, store) = open_store();
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            guard.reclaim_timeout = TEST_SHORT_HOOK_TIMEOUT;
+
+            let (first, _first_mark) = guard.attach_worker();
+            let (second, _second_mark) = guard.attach_worker();
+            let (finished, finished_mark) = guard.attach_worker();
+            drop(finished_mark);
+
+            let started = Instant::now();
+            assert_eq!(guard.finish(), (true, false));
+            let elapsed = started.elapsed();
+            assert!(elapsed >= 2 * TEST_SHORT_HOOK_TIMEOUT, "took {elapsed:?}");
+            assert!(elapsed < WORKER_RECLAIM_TIMEOUT, "took {elapsed:?}");
+            assert!(!first.is_done());
+            assert!(!second.is_done());
+            assert!(finished.is_done());
+            assert!(store.control_authorization_hook.lock().unwrap().is_none());
         }
     }
 }
@@ -6440,6 +6730,30 @@ mod control_sync_tests {
             .unwrap();
         }
         (dir, Arc::new(store))
+    }
+
+    #[test]
+    fn hook_exit_wait_tracks_all_workers_sharing_a_gate() {
+        let gate = ControlHookGate::new();
+        let worker_gate = Arc::clone(&gate);
+        let (signal, mark) = WorkerExitSignal::pair();
+        let worker = thread::spawn(move || {
+            let _mark = mark;
+            worker_gate.on_hook_enter(HOOK_RELEASE_TIMEOUT)
+        });
+
+        gate.wait_entered(HOOK_ENTER_TIMEOUT).unwrap();
+        assert_eq!(
+            gate.on_hook_enter(Duration::ZERO),
+            HookWaitOutcome::TimedOut
+        );
+        let all_exited_before_release = gate.wait_hook_exited(Duration::ZERO);
+        gate.release();
+        assert!(signal.wait_done(WORKER_RECLAIM_TIMEOUT));
+        assert_eq!(worker.join().unwrap(), HookWaitOutcome::Released);
+        assert!(!all_exited_before_release);
+        assert!(gate.wait_hook_exited(Duration::ZERO));
+        assert_eq!(gate.enter_count(), 2);
     }
 
     #[test]
@@ -6598,10 +6912,10 @@ mod chat_state_tests {
                     ('env_b', 'bob-device', 'bob-os', 'active', X'02', 1, 1);
                  INSERT INTO pairing_invitations
                     (id, token_hash, created_by_account_id, created_at, expires_at,
-                     status, environment_id, consumed_at)
+                     status, environment_id, consumed_at, system_account)
                  VALUES
-                    ('pair-a', X'11', 1, 1, 100, 'consumed', 'env', 1),
-                    ('pair-b', X'12', 2, 1, 100, 'consumed', 'env_b', 1);",
+                    ('pair-a', X'11', 1, 1, 100, 'consumed', 'env', 1, 'alice-os'),
+                    ('pair-b', X'12', 2, 1, 100, 'consumed', 'env_b', 1, 'bob-os');",
             )
             .unwrap();
         }
@@ -8095,5 +8409,476 @@ mod chat_state_tests {
             request_id_hit,
             StartChatRequestResult::RequestIdHit(_)
         ));
+    }
+
+    #[test]
+    fn bind_chat_idempotency_conflict_rechecks_live_scope() {
+        let (_dir, store) = bot_fixture();
+        let bot = store
+            .create_bot(new_bot("bot_bind_scope", 1, "bind-scope-bot"))
+            .unwrap();
+        let write_only =
+            std::collections::BTreeSet::from([crate::token::Capability::WriteSessions]);
+        let high_scopes = std::collections::BTreeSet::from([
+            crate::token::Capability::WriteSessions,
+            crate::token::Capability::Files,
+            crate::token::Capability::Bot,
+        ]);
+        for (id, hash, scopes) in [
+            ("tok_bind_low", [31u8; 32], write_only.clone()),
+            ("tok_bind_high", [32u8; 32], high_scopes.clone()),
+            ("tok_bind_revoked", [33u8; 32], high_scopes.clone()),
+        ] {
+            store
+                .create_external_token(NewExternalToken {
+                    id,
+                    token_hash: &hash,
+                    account_id: 1,
+                    name: id,
+                    selection: &crate::token::ScopeSelection::Explicit(scopes),
+                    caller_token_id: None,
+                    now: 1,
+                })
+                .unwrap();
+        }
+        store
+            .revoke_external_token("tok_bind_revoked", 1, 2)
+            .unwrap();
+
+        let files_session = ChatSessionRecord {
+            id: "ses_bind_files_0001".into(),
+            account_id: 1,
+            environment_id: "env".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/work".into(),
+            canonical_directory: "/work".into(),
+            provider_id: "openai".into(),
+            model_id: "gpt".into(),
+            variant: "default".into(),
+            created_at: 2,
+            updated_at: 2,
+            device_name: "alice-device".into(),
+            system_account: "alice-os".into(),
+            first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
+            bot_id: None,
+            bot_snapshot: None,
+        };
+        let files_request = ChatRequestRecord {
+            request_id: "req_bind_files_0001".into(),
+            session_id: files_session.id.clone(),
+            account_id: 1,
+            environment_id: "env".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/work".into(),
+            canonical_directory: "/work".into(),
+            provider_id: "openai".into(),
+            model_id: "gpt".into(),
+            variant: "default".into(),
+            text: "bind files seed".into(),
+            references_json: "[{\"kind\":\"file\"}]".into(),
+            state: "submitting".into(),
+            error: None,
+            attempt_id: "att_bind_files_seed".into(),
+            created_at: 2,
+            updated_at: 2,
+        };
+        assert!(matches!(
+            store
+                .start_chat_request(
+                    &files_session,
+                    &files_request,
+                    true,
+                    None,
+                    Some(("bind-file-key", "fp-A")),
+                )
+                .unwrap(),
+            StartChatRequestResult::Created(_)
+        ));
+
+        let snapshot = serde_json::json!({
+            "bot_id": bot.id,
+            "version": bot.version,
+            "environment_id": bot.environment_id,
+            "instance_id": bot.instance_id,
+            "directory": bot.directory,
+            "canonical_directory": bot.canonical_directory,
+            "connection_generation": bot.connection_generation,
+            "provider_id": bot.provider_id,
+            "model_id": bot.model_id,
+            "variant": bot.variant,
+            "prompt": bot.prompt
+        })
+        .to_string();
+        let bot_session = ChatSessionRecord {
+            id: "ses_bind_bot_000001".into(),
+            account_id: 1,
+            environment_id: bot.environment_id.clone(),
+            instance_id: bot.instance_id.clone(),
+            directory: bot.directory.clone(),
+            canonical_directory: bot.canonical_directory.clone(),
+            provider_id: bot.provider_id.clone(),
+            model_id: bot.model_id.clone(),
+            variant: bot.variant.clone(),
+            created_at: 2,
+            updated_at: 2,
+            device_name: "alice-device".into(),
+            system_account: "alice-os".into(),
+            first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
+            bot_id: Some(bot.id.clone()),
+            bot_snapshot: Some(snapshot),
+        };
+        let bot_request = ChatRequestRecord {
+            request_id: "req_bind_bot_000001".into(),
+            session_id: bot_session.id.clone(),
+            account_id: 1,
+            environment_id: bot.environment_id.clone(),
+            instance_id: bot.instance_id.clone(),
+            directory: bot.directory.clone(),
+            canonical_directory: bot.canonical_directory.clone(),
+            provider_id: bot.provider_id.clone(),
+            model_id: bot.model_id.clone(),
+            variant: bot.variant.clone(),
+            text: "bind bot seed".into(),
+            references_json: "[]".into(),
+            state: "submitting".into(),
+            error: None,
+            attempt_id: "att_bind_bot_seed".into(),
+            created_at: 2,
+            updated_at: 2,
+        };
+        assert!(matches!(
+            store
+                .start_chat_request(
+                    &bot_session,
+                    &bot_request,
+                    true,
+                    None,
+                    Some(("bind-bot-key", "fp-A")),
+                )
+                .unwrap(),
+            StartChatRequestResult::Created(_)
+        ));
+
+        let plain_session = ChatSessionRecord {
+            id: "ses_bind_plain_0001".into(),
+            account_id: 1,
+            environment_id: "env".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/work".into(),
+            canonical_directory: "/work".into(),
+            provider_id: "openai".into(),
+            model_id: "gpt".into(),
+            variant: "default".into(),
+            created_at: 2,
+            updated_at: 2,
+            device_name: "alice-device".into(),
+            system_account: "alice-os".into(),
+            first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
+            bot_id: None,
+            bot_snapshot: None,
+        };
+        let plain_request = ChatRequestRecord {
+            request_id: "req_bind_plain_0001".into(),
+            session_id: plain_session.id.clone(),
+            account_id: 1,
+            environment_id: "env".into(),
+            instance_id: "opencode-work".into(),
+            directory: "/work".into(),
+            canonical_directory: "/work".into(),
+            provider_id: "openai".into(),
+            model_id: "gpt".into(),
+            variant: "default".into(),
+            text: "bind plain seed".into(),
+            references_json: "[]".into(),
+            state: "submitting".into(),
+            error: None,
+            attempt_id: "att_bind_plain_seed".into(),
+            created_at: 2,
+            updated_at: 2,
+        };
+        assert!(matches!(
+            store
+                .start_chat_request(
+                    &plain_session,
+                    &plain_request,
+                    true,
+                    None,
+                    Some(("bind-plain-key", "fp-A")),
+                )
+                .unwrap(),
+            StartChatRequestResult::Created(_)
+        ));
+
+        let table_counts = |store: &Store| -> (i64, i64, i64, i64, i64) {
+            let conn = store.conn.lock().unwrap();
+            let chat_requests: i64 = conn
+                .query_row("SELECT COUNT(*) FROM chat_requests", [], |row| row.get(0))
+                .unwrap();
+            let idempotency: i64 = conn
+                .query_row("SELECT COUNT(*) FROM chat_idempotency", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let chat_events: i64 = conn
+                .query_row("SELECT COUNT(*) FROM chat_events", [], |row| row.get(0))
+                .unwrap();
+            let delegation_events: i64 = conn
+                .query_row("SELECT COUNT(*) FROM delegation_events", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let supplements: i64 = conn
+                .query_row("SELECT COUNT(*) FROM queued_supplements", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            (
+                chat_requests,
+                idempotency,
+                chat_events,
+                delegation_events,
+                supplements,
+            )
+        };
+        let before = table_counts(&store);
+
+        let low_auth = || {
+            Some(BearerControlAuth {
+                token_id: "tok_bind_low",
+                capabilities: vec![crate::token::Capability::WriteSessions],
+            })
+        };
+        let high_auth = || {
+            Some(BearerControlAuth {
+                token_id: "tok_bind_high",
+                capabilities: vec![crate::token::Capability::WriteSessions],
+            })
+        };
+
+        // Files request: low-privilege tokens get 403 scope, high-privilege get
+        // the existing 409 conflict for mapped-request and fingerprint branches.
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-B",
+                &plain_request.request_id,
+                10,
+                low_auth(),
+            ),
+            Err(StoreError::TokenScopeExceeded)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-A",
+                &plain_request.request_id,
+                10,
+                low_auth(),
+            ),
+            Err(StoreError::TokenScopeExceeded)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-B",
+                &files_request.request_id,
+                10,
+                low_auth(),
+            ),
+            Err(StoreError::TokenScopeExceeded)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-B",
+                &plain_request.request_id,
+                10,
+                high_auth(),
+            ),
+            Err(StoreError::IdempotencyConflict)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-A",
+                &plain_request.request_id,
+                10,
+                high_auth(),
+            ),
+            Err(StoreError::IdempotencyConflict)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-B",
+                &files_request.request_id,
+                10,
+                high_auth(),
+            ),
+            Err(StoreError::IdempotencyConflict)
+        ));
+
+        // Bot request: same live Bot-scope recheck on both conflict branches.
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-bot-key",
+                "fp-B",
+                &plain_request.request_id,
+                11,
+                low_auth(),
+            ),
+            Err(StoreError::TokenScopeExceeded)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-bot-key",
+                "fp-A",
+                &plain_request.request_id,
+                11,
+                low_auth(),
+            ),
+            Err(StoreError::TokenScopeExceeded)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-bot-key",
+                "fp-B",
+                &bot_request.request_id,
+                11,
+                low_auth(),
+            ),
+            Err(StoreError::TokenScopeExceeded)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-bot-key",
+                "fp-B",
+                &plain_request.request_id,
+                11,
+                high_auth(),
+            ),
+            Err(StoreError::IdempotencyConflict)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-bot-key",
+                "fp-A",
+                &plain_request.request_id,
+                11,
+                high_auth(),
+            ),
+            Err(StoreError::IdempotencyConflict)
+        ));
+
+        // A mapped request with no Files/Bot resources still yields 409 for
+        // every token that passes the bearer baseline check.
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-plain-key",
+                "fp-A",
+                &files_request.request_id,
+                12,
+                low_auth(),
+            ),
+            Err(StoreError::IdempotencyConflict)
+        ));
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-plain-key",
+                "fp-B",
+                &plain_request.request_id,
+                12,
+                high_auth(),
+            ),
+            Err(StoreError::IdempotencyConflict)
+        ));
+
+        // Revoked tokens remain unauthenticated on the conflict branch.
+        assert!(matches!(
+            store.bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-B",
+                &plain_request.request_id,
+                13,
+                Some(BearerControlAuth {
+                    token_id: "tok_bind_revoked",
+                    capabilities: vec![crate::token::Capability::WriteSessions],
+                }),
+            ),
+            Err(StoreError::TokenNotFound)
+        ));
+
+        // Same request + same fingerprint stays idempotently successful.
+        store
+            .bind_chat_idempotency(
+                1,
+                "bind-file-key",
+                "fp-A",
+                &files_request.request_id,
+                14,
+                high_auth(),
+            )
+            .unwrap();
+        store
+            .bind_chat_idempotency(
+                1,
+                "bind-bot-key",
+                "fp-A",
+                &bot_request.request_id,
+                14,
+                high_auth(),
+            )
+            .unwrap();
+        store
+            .bind_chat_idempotency(
+                1,
+                "bind-plain-key",
+                "fp-A",
+                &plain_request.request_id,
+                14,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(table_counts(&store), before);
+        assert_eq!(
+            store
+                .find_chat_idempotency_for_account(1, "bind-file-key")
+                .unwrap()
+                .unwrap()
+                .1,
+            files_request.request_id
+        );
+        assert_eq!(
+            store
+                .find_chat_idempotency_for_account(1, "bind-bot-key")
+                .unwrap()
+                .unwrap()
+                .1,
+            bot_request.request_id
+        );
     }
 }

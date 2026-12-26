@@ -41,3 +41,9 @@ Clowder 通过 MCP 向 Agent 提供调度工具，通过 CLI 服务于人和脚�
 - **11 帧委派协议与 `supports_delegation`**：保持 `PROTOCOL_VERSION = 1`，所有委派 WSS 帧与嵌套 DTO 均严格拒绝未知字段（`deny_unknown_fields`），包含 `delegation_call`、`delegation_result`、`delegation_submit`、`delegation_submit_ack`、`delegation_event`、`delegation_event_ack`、`delegation_cancel`、`delegation_cancel_ack`、`delegation_sync_request`、`delegation_sync_batch`、`delegation_sync_done`；`TargetInstanceView`、`TargetResponse`、`DelegationSubmitAck` 与 `DelegationSyncStatus` 携带可选 `supports_delegation`（缺省 `false`，fail-closed）。
 - **3 个 HTTP 端点与 scope**：启用外部 token 的 `delegation` capability scope，提供 `POST /api/delegations`（请求体上限 `81,920 B`、`task_text` 上限 `6,000 B`，必填 `Idempotency-Key`，外部 Bearer 需 `delegation` + `write_sessions`）、`GET /api/delegations/{id}` 与 `GET /api/delegations/{id}/events`（外部 Bearer 需 `delegation` + `read_targets`，`limit` 范围 `1..=200` 默认 `50`，512 条 FIFO 留存与 `410 cursor_expired`）。非空 `references` 额外要求 `files` scope（`GET` 无 `files` 时隐藏 `references` 字段）。
 - **R1 规范化幂等指纹与 Schema v8**：11 字段固定键序指纹剥离 `target_connection_generation` 与 `references[*].binding.connection_generation`，跨代次与引用输入顺序不变；SQLite 升级到 schema v8，新增 5 张委派表（14 条 `ON DELETE CASCADE` 外键、18 个显式索引，保留 `chat_sessions` 既有 7 个目标列不变）。
+
+### 浏览器丢失创建响应后的核对（#254）
+
+浏览器用户可在原根会话通过 `POST /api/delegations/lookup` 核对原幂等键。沿用登录、同源和 CSRF 校验，在同一只读事务内复核登录、账号的委派权限和根会话归属，按账号、`http_browser`、服务端派生的 `account:{account_id}`、父会话和键精确匹配。仅返回已有委派的 ID 与状态，不支持 Bearer、嵌套委派或自动重发，不改变 [ADR-0031](0031-delegation-uncertain-lookup.md) 的父 Daemon 查询或控制权规则。
+
+查询不接收新任务参数，命中只能证明原键已有记录。创建若返回 `idempotency_conflict`，不可将旧记录关联到新意图。未命中也不能判断原请求执行失败。

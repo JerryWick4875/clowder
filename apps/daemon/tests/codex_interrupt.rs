@@ -805,6 +805,7 @@ impl Harness {
 
     fn turn_request(&self, text: &str) -> TurnRequest {
         TurnRequest {
+            bot_prompt: None,
             text: text.to_owned(),
             model: ModelSelection::new("codex", "gpt-6.3-astra", "default"),
             effort: None,
@@ -1721,6 +1722,7 @@ struct RebuiltHarness {
 impl RebuiltHarness {
     fn turn_request(&self, text: &str) -> TurnRequest {
         TurnRequest {
+            bot_prompt: None,
             text: text.to_owned(),
             model: ModelSelection::new("codex", "gpt-6.3-astra", "default"),
             effort: None,

@@ -22,11 +22,14 @@ use self::interrupt::{
     InterruptOutcome, TransportFailureDecision, TurnDirective,
 };
 
+use self::client::new_send_gate;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -35,9 +38,11 @@ use tokio::sync::broadcast;
 
 use crate::adapter::{
     AdapterCapabilities, AdapterDirectoryProbe, AdapterFactory, AdapterFuture,
-    AdapterLaunchRequest, AdapterPurpose, AdapterTurn, AgentAdapter, NativeTurnHandle,
-    ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest,
-    StdioShutdownPolicy, TurnRequest, executable_present, validate_allowed_directory,
+    AdapterLaunchRequest, AdapterPurpose, AdapterTurn, AgentAdapter, BoundedStdioProcess,
+    CleanupContext, CleanupHandle, CleanupOutcome, NativeTurnHandle, ProcessLifecyclePolicy,
+    ReclaimStatus, SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest,
+    StdioShutdownPolicy, TurnRequest, current_cleanup_context, executable_present,
+    register_cleanup, validate_allowed_directory,
 };
 use crate::opencode::{
     AdapterError, AdapterEvent, FormDetail, ModelOption, ModelRef, ModelSelection,
@@ -166,6 +171,7 @@ fn config_from_launch(
     );
     config.launch_args = def.args.clone();
     config.persistent_session = chat_session_id.is_some();
+    config.probe = request.purpose == AdapterPurpose::Probe;
     Ok(config)
 }
 
@@ -231,14 +237,167 @@ fn deterministic_session_root(base_root: &Path, instance_id: &str, session_id: &
         .join(format!("session-{}", &digest[..32]))
 }
 
-fn prepare_environment(
+/// Upper bound on concurrent `clw-prepare` OS threads so repeated launch +
+/// abort cycles while another session holds the directory ownership lock
+/// cannot accumulate unbounded prepare threads. Excess launches await the
+/// async semaphore and cancel cleanly without spawning an OS thread.
+const MAX_CONCURRENT_PREPARE_THREADS: usize = 4;
+
+fn prepare_concurrency_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEMAPHORE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEMAPHORE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PREPARE_THREADS)))
+}
+
+struct PreparedEnvironmentWait {
+    slot: Arc<Mutex<Option<CodexSessionEnvironment>>>,
+    cancelled: Arc<AtomicBool>,
+    rx: Option<tokio::sync::oneshot::Receiver<Result<(), AdapterError>>>,
+    armed: bool,
+}
+
+impl PreparedEnvironmentWait {
+    async fn finish(mut self) -> Result<CodexSessionEnvironment, AdapterError> {
+        let rx = self.rx.take().ok_or_else(|| {
+            AdapterError::StartFailed("codex environment preparation is unavailable".into())
+        })?;
+        match rx.await {
+            Ok(Ok(())) => {
+                let env = self
+                    .slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                match env {
+                    Some(env) => {
+                        self.armed = false;
+                        Ok(env)
+                    }
+                    None => Err(AdapterError::StartFailed(
+                        "codex environment preparation produced no environment".into(),
+                    )),
+                }
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(AdapterError::StartFailed(
+                "codex environment preparation task failed".into(),
+            )),
+        }
+    }
+}
+
+impl Drop for PreparedEnvironmentWait {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let env = {
+            let mut guard = self
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Mark cancelled under the slot lock so the prepare thread either
+            // observes `cancelled == true` before claiming ownership / placing
+            // the environment in the slot, or we take the already-produced
+            // environment here and hand it to rollback.
+            self.cancelled.store(true, Ordering::SeqCst);
+            self.rx.take();
+            guard.take()
+        };
+        if let Some(env) = env {
+            // Cancellation after the prepare thread produced a directory owns
+            // rollback responsibility; hand it to the independent executor
+            // instead of doing filesystem work on the cancellation caller.
+            submit_launch_rollback(env, None);
+        }
+    }
+}
+
+/// Establish the independent recovery executor and prepare the controlled
+/// session directory on a bounded pool of dedicated prepare threads so the
+/// global ownership lock and filesystem work can never block a Tokio worker or
+/// accumulate unbounded threads under repeated launch/cancel cycles.
+/// Cancellation before ownership claim aborts preparation without mutating or
+/// claiming a newer launch's directory; cancellation after ownership claim
+/// hands rollback responsibility to the independent executor.
+async fn prepare_environment(
     config: &CodexInstanceConfig,
 ) -> Result<CodexSessionEnvironment, AdapterError> {
-    if config.persistent_session {
-        CodexSessionEnvironment::prepare_or_reopen(config)
-    } else {
-        CodexSessionEnvironment::prepare(config)
+    let permit = Arc::clone(prepare_concurrency_semaphore())
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            AdapterError::StartFailed("codex environment preparation is unavailable".into())
+        })?;
+    let config = config.clone();
+    let slot = Arc::new(Mutex::new(None::<CodexSessionEnvironment>));
+    let thread_slot = Arc::clone(&slot);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let thread_cancelled = Arc::clone(&cancelled);
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), AdapterError>>();
+    let spawned = std::thread::Builder::new()
+        .name("clw-prepare".to_owned())
+        .spawn(move || {
+            let _permit = permit;
+            let cancel_check = Arc::clone(&thread_cancelled);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if config.persistent_session {
+                    CodexSessionEnvironment::prepare_or_reopen_cancellable(&config, || {
+                        cancel_check.load(Ordering::SeqCst)
+                    })
+                } else {
+                    CodexSessionEnvironment::prepare_cancellable(&config, || {
+                        cancel_check.load(Ordering::SeqCst)
+                    })
+                }
+            }));
+            match result {
+                Ok(Ok(env)) => {
+                    let rollback_env = {
+                        let mut guard = thread_slot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if thread_cancelled.load(Ordering::SeqCst) {
+                            Some(env)
+                        } else {
+                            *guard = Some(env);
+                            None
+                        }
+                    };
+                    if let Some(env) = rollback_env {
+                        submit_launch_rollback(env, None);
+                    } else if tx.send(Ok(())).is_err() {
+                        let env = thread_slot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
+                        if let Some(env) = env {
+                            submit_launch_rollback(env, None);
+                        }
+                    }
+                }
+                Ok(Err(error)) => {
+                    let _ = tx.send(Err(error));
+                }
+                Err(_) => {
+                    let _ = tx.send(Err(AdapterError::StartFailed(
+                        "codex environment preparation task failed".into(),
+                    )));
+                }
+            }
+        });
+    if spawned.is_err() {
+        return Err(AdapterError::StartFailed(
+            "codex environment preparation could not start".into(),
+        ));
     }
+    PreparedEnvironmentWait {
+        slot,
+        cancelled,
+        rx: Some(rx),
+        armed: true,
+    }
+    .finish()
+    .await
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -280,10 +439,103 @@ fn parse_version_output(bytes: &[u8]) -> Option<String> {
     Some(version.to_owned())
 }
 
+#[derive(Debug, Clone, Default)]
+struct VersionCheckTestSeams {
+    observer: Option<Arc<()>>,
+    publish_delay_ms: u64,
+    worker_delay: Option<(Duration, Arc<tokio::sync::Notify>)>,
+    fail_cleanup_thread: bool,
+}
+
+/// Per-executable test seams: keyed by launch binary path so parallel tests
+/// never change another test's launch conditions.
+static VERSION_CHECK_TEST_SEAMS: Mutex<Vec<(PathBuf, VersionCheckTestSeams)>> =
+    Mutex::new(Vec::new());
+
+fn version_seam_key(binary: &Path) -> PathBuf {
+    std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf())
+}
+
+fn update_version_check_seam(binary: &Path, update: impl FnOnce(&mut VersionCheckTestSeams)) {
+    let key = version_seam_key(binary);
+    let mut entries = VERSION_CHECK_TEST_SEAMS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = match entries.iter().position(|(path, _)| path == &key) {
+        Some(index) => index,
+        None => {
+            entries.push((key, VersionCheckTestSeams::default()));
+            entries.len() - 1
+        }
+    };
+    update(&mut entries[index].1);
+    if entries[index].1.publish_delay_ms == 0
+        && entries[index].1.worker_delay.is_none()
+        && entries[index].1.observer.is_none()
+        && !entries[index].1.fail_cleanup_thread
+    {
+        entries.remove(index);
+    }
+}
+
+fn version_check_seams(binary: &Path) -> VersionCheckTestSeams {
+    let key = version_seam_key(binary);
+    VERSION_CHECK_TEST_SEAMS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(path, _)| path == &key)
+        .map(|(_, seams)| seams.clone())
+        .unwrap_or_default()
+}
+
+/// One token travels with each submitted closure. Count after cancelled
+/// launch futures have dropped, while the blocking pool is still gated.
+#[doc(hidden)]
+pub fn observe_version_jobs_for_test(binary: &Path, observer: Option<Arc<()>>) {
+    update_version_check_seam(binary, |seams| seams.observer = observer);
+}
+
+/// Test-only seam: delay PID publication after `spawn()` for one binary path.
+#[doc(hidden)]
+pub fn configure_version_check_publish_delay_for_test(binary: &Path, delay_ms: u64) {
+    update_version_check_seam(binary, |seams| seams.publish_delay_ms = delay_ms);
+}
+
+/// Signal that the worker owns the job before delaying child creation.
+/// A queued cancellation has different permit semantics.
+#[doc(hidden)]
+pub fn configure_version_check_worker_delay_for_test(
+    binary: &Path,
+    delay_ms: u64,
+) -> Arc<tokio::sync::Notify> {
+    let running = Arc::new(tokio::sync::Notify::new());
+    update_version_check_seam(binary, |seams| {
+        seams.worker_delay =
+            (delay_ms > 0).then(|| (Duration::from_millis(delay_ms), running.clone()));
+    });
+    running
+}
+
+/// Test-only seam: fail creation of the dedicated version cleanup thread for
+/// one binary path so the worker-owned completion fallback can be verified.
+#[doc(hidden)]
+pub fn configure_version_check_cleanup_thread_failure_for_test(binary: &Path, fail: bool) {
+    update_version_check_seam(binary, |seams| seams.fail_cleanup_thread = fail);
+}
+
+const VERSION_PHASE_QUEUED: u8 = 0;
+const VERSION_PHASE_RUNNING: u8 = 1;
+const VERSION_PHASE_CANCELLED_QUEUED: u8 = 3;
+// Hold the slot inside the submitted closure, even when its waiter is
+// cancelled. Saturation cannot accumulate more jobs in Tokio's blocking pool.
+static VERSION_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+
 fn kill_version_group(pid: i32) {
     #[cfg(unix)]
     {
         if pid > 0 {
+            crate::adapter::audit_managed_signal(-pid);
             unsafe {
                 let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
             }
@@ -295,16 +547,268 @@ fn kill_version_group(pid: i32) {
     }
 }
 
-fn terminate_version_child(child: &mut std::process::Child) {
-    let pid = child.id() as i32;
-    kill_version_group(pid);
-    let _ = child.kill();
-    let _ = child.wait();
+enum VersionPhase {
+    Pending,
+    Running(std::process::Child, Option<u64>),
+    IdentityLost,
+    /// The group was swept and the leader reaped after EOF. The reader
+    /// still needs to be joined before cleanup can complete.
+    Output,
+    Draining,
+    Reclaiming,
+    Reaped,
+}
+
+struct VersionCheckShared {
+    phase: AtomicU8,
+    fail_cleanup_thread: bool,
+    state: Mutex<VersionPhase>,
+    ready: Condvar,
+    cancelled: AtomicBool,
+    task_done: AtomicBool,
+    reader_drained: AtomicBool,
+}
+
+struct VersionStopLease<'a> {
+    shared: &'a VersionCheckShared,
+    start_time: Option<u64>,
+    child: Option<std::process::Child>,
+}
+
+impl<'a> VersionStopLease<'a> {
+    fn finish(mut self, lost: bool) {
+        self.child.take();
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = if lost {
+            VersionPhase::IdentityLost
+        } else if self.shared.reader_drained.load(Ordering::SeqCst) {
+            VersionPhase::Reaped
+        } else {
+            VersionPhase::Draining
+        };
+        self.shared.ready.notify_all();
+    }
+}
+
+impl Drop for VersionStopLease<'_> {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = VersionPhase::Running(child, self.start_time);
+            self.shared.ready.notify_all();
+        }
+    }
+}
+
+impl VersionCheckShared {
+    fn new(fail_cleanup_thread: bool) -> Self {
+        Self {
+            phase: AtomicU8::new(VERSION_PHASE_QUEUED),
+            fail_cleanup_thread,
+            state: Mutex::new(VersionPhase::Pending),
+            ready: Condvar::new(),
+            cancelled: AtomicBool::new(false),
+            task_done: AtomicBool::new(false),
+            reader_drained: AtomicBool::new(false),
+        }
+    }
+
+    /// Mark the whole version-check resource safe only after the direct child
+    /// is reaped, the process group has been killed, and the stdout reader has
+    /// finished/drained. Never overwrite an in-progress reclamation owned by
+    /// another path.
+    fn mark_drained_reaped(&self) {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(*guard, VersionPhase::Output | VersionPhase::Draining) {
+                *guard = VersionPhase::Reaped;
+            }
+        }
+        self.ready.notify_all();
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if self
+            .phase
+            .compare_exchange(
+                VERSION_PHASE_QUEUED,
+                VERSION_PHASE_CANCELLED_QUEUED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            self.task_done.store(true, Ordering::SeqCst);
+        }
+        self.ready.notify_all();
+    }
+    fn cancel_and_stop(&self) -> ReclaimStatus {
+        self.cancel();
+        let confirmed = self.stop_confirmed();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !confirmed && !matches!(*guard, VersionPhase::IdentityLost) {
+            return ReclaimStatus::Failed;
+        }
+        while !self.task_done.load(Ordering::SeqCst) {
+            guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        match *guard {
+            VersionPhase::IdentityLost => ReclaimStatus::IdentityLost,
+            VersionPhase::Reaped => ReclaimStatus::Reclaimed,
+            _ => ReclaimStatus::Incomplete,
+        }
+    }
+
+    fn stop_confirmed(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while matches!(*guard, VersionPhase::Reclaiming) {
+            guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        match *guard {
+            VersionPhase::Pending => {
+                *guard = VersionPhase::Reaped;
+                return true;
+            }
+            VersionPhase::IdentityLost => return false,
+            // The resource guard owns descendant cleanup after a normal exit.
+            VersionPhase::Reaped | VersionPhase::Output | VersionPhase::Draining => return true,
+            VersionPhase::Running(..) | VersionPhase::Reclaiming => {}
+        }
+        let VersionPhase::Running(child, start_time) =
+            std::mem::replace(&mut *guard, VersionPhase::Reclaiming)
+        else {
+            unreachable!()
+        };
+        drop(guard);
+        let pid = child.id();
+        let mut lease = VersionStopLease {
+            shared: self,
+            start_time,
+            child: Some(child),
+        };
+        let child = lease.child.as_mut().expect("version lease owns child");
+        let result = match crate::adapter::try_reap_group(child, true) {
+            Ok(Some(status)) => Ok(status),
+            Ok(None) => {
+                kill_version_group(pid as i32);
+                let _ = child.kill();
+                child.wait()
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(_) => {
+                lease.finish(false);
+                true
+            }
+            Err(error) => {
+                if crate::adapter::is_identity_lost_after_wait_error(&error, pid, start_time) {
+                    lease.finish(true);
+                }
+                false
+            }
+        }
+    }
+}
+
+struct VersionTaskGuard {
+    version: Arc<VersionCheckShared>,
+}
+
+impl Drop for VersionTaskGuard {
+    fn drop(&mut self) {
+        let _guard = self
+            .version
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.version.task_done.store(true, Ordering::SeqCst);
+        self.version.ready.notify_all();
+    }
+}
+
+/// Read bounded version stdout while remaining cancellable and bounded even
+/// when a descendant that left the original process group keeps the write end
+/// of the pipe open.
+fn read_version_stdout(
+    mut stdout: Option<std::process::ChildStdout>,
+    cancel: Arc<AtomicBool>,
+) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut stdout = stdout.take()?;
+    #[cfg(unix)]
+    {
+        let fd = stdout.as_raw_fd();
+        let mut buf = [0u8; 4096];
+        while !cancel.load(Ordering::SeqCst) && bytes.len() <= MAX_VERSION_OUTPUT_BYTES {
+            let mut poll_fd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut poll_fd, 1, 10) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if rc == 0 {
+                continue;
+            }
+            if poll_fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) == 0 {
+                continue;
+            }
+            match stdout.read(&mut buf) {
+                Ok(0) => return Some(bytes),
+                Ok(n) => {
+                    let remaining = (MAX_VERSION_OUTPUT_BYTES + 1).saturating_sub(bytes.len());
+                    if remaining > 0 {
+                        bytes.extend_from_slice(&buf[..n.min(remaining)]);
+                    }
+                    if bytes.len() > MAX_VERSION_OUTPUT_BYTES {
+                        break;
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cancel;
+        let mut limited = (&mut stdout).take((MAX_VERSION_OUTPUT_BYTES + 1) as u64);
+        let _ = limited.read_to_end(&mut bytes);
+    }
+    (bytes.len() > MAX_VERSION_OUTPUT_BYTES).then_some(bytes)
 }
 
 fn verify_codex_version(
+    version: &VersionCheckShared,
     config: &CodexInstanceConfig,
     env: &CodexSessionEnvironment,
+    deadline: Instant,
+    seams: &VersionCheckTestSeams,
 ) -> Result<(), AdapterError> {
     let mut cmd = std::process::Command::new(&config.binary);
     cmd.arg("--version");
@@ -313,70 +817,191 @@ fn verify_codex_version(
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::null());
     let _ = crate::adapter::configure_isolated_process_group(&mut cmd);
-    let mut child = cmd.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            AdapterError::NotInstalled
-        } else {
-            AdapterError::StartFailed("codex version check could not start".into())
+
+    // Spawn while holding the lifecycle slot lock so cancellation rollback can
+    // never miss the child or delete its directory before ownership is known.
+    let stdout = {
+        let mut guard = version
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if Instant::now() >= deadline {
+            return Err(AdapterError::StartFailed(
+                "codex version check timed out".into(),
+            ));
         }
-    })?;
-    let child_pid = child.id() as i32;
-    let stdout = child.stdout.take();
-    let (output_tx, output_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(stdout) = stdout {
-            let mut limited = stdout.take((MAX_VERSION_OUTPUT_BYTES + 1) as u64);
-            let _ = limited.read_to_end(&mut bytes);
+        if version.cancelled.load(Ordering::SeqCst) || !matches!(*guard, VersionPhase::Pending) {
+            return Err(AdapterError::StartFailed(
+                "codex version check cancelled".into(),
+            ));
         }
-        let _ = output_tx.send(bytes);
-    });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                *guard = VersionPhase::Reaped;
+                version.ready.notify_all();
+                return Err(if error.kind() == std::io::ErrorKind::NotFound {
+                    AdapterError::NotInstalled
+                } else {
+                    AdapterError::StartFailed("codex version check could not start".into())
+                });
             }
-            Ok(None) => {
-                terminate_version_child(&mut child);
-                // Never join the reader on the abnormal branch: a descendant
-                // may inherit stdout and keep the pipe open forever.
-                return Err(AdapterError::StartFailed(
-                    "codex version check timed out".into(),
-                ));
-            }
-            Err(_) => {
-                terminate_version_child(&mut child);
-                return Err(AdapterError::StartFailed(
-                    "codex version check failed".into(),
-                ));
-            }
+        };
+        if seams.publish_delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(seams.publish_delay_ms));
+        }
+        let pid = child.id() as i32;
+        let stdout = child.stdout.take();
+        *guard = VersionPhase::Running(
+            child,
+            crate::adapter::read_child_start_time_ticks(pid as u32),
+        );
+        stdout
+    };
+    let (output_tx, output_rx) = std::sync::mpsc::sync_channel::<Option<Vec<u8>>>(1);
+    let reader_cancel = Arc::new(AtomicBool::new(false));
+    let reader_cancel_thread = Arc::clone(&reader_cancel);
+    let reader = std::thread::Builder::new()
+        .name("clowder-vread".to_owned())
+        .spawn(move || {
+            let bytes = read_version_stdout(stdout, reader_cancel_thread);
+            let _ = output_tx.send(bytes);
+        });
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(_) => {
+            version.reader_drained.store(true, Ordering::SeqCst);
+            let _ = version.stop_confirmed();
+            return Err(AdapterError::StartFailed(
+                "codex version check could not start".into(),
+            ));
         }
     };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let output = match output_rx.recv_timeout(remaining) {
-        Ok(output) => output,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            kill_version_group(child_pid);
+    // From this point every exit path (including cancellation and panics)
+    // retains process-group cleanup and stdout reader join responsibility.
+    // Reaching `Output` alone only means the direct child was reaped; the
+    // whole version-check resource is not safe until this guard finishes.
+
+    let resources = VersionResourceGuard {
+        version,
+        reader: Some(reader),
+        reader_cancel,
+    };
+    // Never release the leader PID while a descendant still owns stdout.
+    // Cancellation owns the very same child lease as normal completion.
+    let output = loop {
+        if version.cancelled.load(Ordering::SeqCst) {
+            return Err(AdapterError::StartFailed(
+                "codex version check cancelled".into(),
+            ));
+        }
+        if Instant::now() >= deadline {
+            let _ = version.stop_confirmed();
             return Err(AdapterError::StartFailed(
                 "codex version output timed out".into(),
             ));
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            kill_version_group(child_pid);
-            return Err(AdapterError::StartFailed(
-                "codex version output was unavailable".into(),
-            ));
+        match output_rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(Some(bytes)) => break bytes,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            _ => {
+                return Err(AdapterError::StartFailed(
+                    "codex version output was unavailable".into(),
+                ));
+            }
         }
     };
-    let _ = reader.join();
     if output.len() > MAX_VERSION_OUTPUT_BYTES {
         return Err(AdapterError::StartFailed(
             "codex version output exceeded the bound".into(),
         ));
     }
-    if !status.success() {
+    let exit = loop {
+        if version.cancelled.load(Ordering::SeqCst) {
+            return Err(AdapterError::StartFailed(
+                "codex version check cancelled".into(),
+            ));
+        }
+        enum Step {
+            Exited(bool),
+            Running,
+            Failed,
+            Aborted,
+        }
+        let step = {
+            let mut guard = version
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let step = match &mut *guard {
+                VersionPhase::Running(child, start_time) => {
+                    match crate::adapter::try_reap_group(child, true) {
+                        Ok(Some(status)) => Step::Exited(status.success()),
+                        Ok(None) => Step::Running,
+                        Err(error) => {
+                            if crate::adapter::is_identity_lost_after_wait_error(
+                                &error,
+                                child.id(),
+                                *start_time,
+                            ) {
+                                *guard = VersionPhase::IdentityLost;
+                                version.ready.notify_all();
+                            }
+                            Step::Failed
+                        }
+                    }
+                }
+                VersionPhase::Pending
+                | VersionPhase::Output
+                | VersionPhase::Draining
+                | VersionPhase::Reclaiming
+                | VersionPhase::IdentityLost
+                | VersionPhase::Reaped => Step::Aborted,
+            };
+            if let Step::Exited(_) = step {
+                // The owned group was swept before wait. Join the reader next.
+                *guard = VersionPhase::Output;
+                version.ready.notify_all();
+            }
+            step
+        };
+        match step {
+            Step::Exited(success) => break success,
+            Step::Running => {
+                if Instant::now() >= deadline {
+                    let confirmed = version.stop_confirmed();
+                    return Err(AdapterError::StartFailed(
+                        if confirmed {
+                            "codex version check timed out"
+                        } else {
+                            "codex version check failed"
+                        }
+                        .into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Step::Failed => {
+                let _ = version.stop_confirmed();
+                return Err(AdapterError::StartFailed(
+                    "codex version check failed".into(),
+                ));
+            }
+            Step::Aborted => {
+                return Err(AdapterError::StartFailed(
+                    "codex version check cancelled".into(),
+                ));
+            }
+        }
+    };
+
+    drop(resources);
+    if Instant::now() >= deadline {
+        return Err(AdapterError::StartFailed(
+            "codex version check timed out".into(),
+        ));
+    }
+    if !exit {
         return Err(AdapterError::VersionUnsupported {
             found: "unknown".into(),
         });
@@ -386,6 +1011,24 @@ fn verify_codex_version(
         Ok(())
     } else {
         Err(AdapterError::VersionUnsupported { found })
+    }
+}
+
+/// Join the bounded reader even on errors and cancellation.
+struct VersionResourceGuard<'a> {
+    version: &'a VersionCheckShared,
+    reader: Option<std::thread::JoinHandle<()>>,
+    reader_cancel: Arc<AtomicBool>,
+}
+
+impl Drop for VersionResourceGuard<'_> {
+    fn drop(&mut self) {
+        self.reader_cancel.store(true, Ordering::SeqCst);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        self.version.reader_drained.store(true, Ordering::SeqCst);
+        self.version.mark_drained_reaped();
     }
 }
 
@@ -420,47 +1063,1458 @@ struct AdapterState {
 }
 
 struct SessionLaunchGuard {
+    worker: crate::adapter::CleanupWorker,
+    context: Option<CleanupContext>,
     env: Option<CodexSessionEnvironment>,
-    transport: Option<Arc<dyn CodexTransport>>,
+    owner: Option<LaunchProcessOwner>,
 }
 
-impl SessionLaunchGuard {
-    fn new(env: &CodexSessionEnvironment) -> Self {
+enum LaunchProcessOwner {
+    Version(Arc<VersionCheckShared>),
+    Transport(Arc<dyn CodexTransport>),
+    RawStdio(Arc<BoundedStdioProcess>),
+    IdentityLost,
+}
+
+const BLOCKING_FALLBACK_STOP_BUDGET: Duration = Duration::from_millis(650);
+
+impl LaunchProcessOwner {
+    fn stop(&self) -> ReclaimStatus {
+        match self {
+            Self::Version(version) => version.cancel_and_stop(),
+            Self::Transport(transport) => {
+                if transport.stop_blocking_confirmed() {
+                    ReclaimStatus::Reclaimed
+                } else if transport.identity_lost() {
+                    ReclaimStatus::IdentityLost
+                } else {
+                    ReclaimStatus::Failed
+                }
+            }
+            Self::RawStdio(process) => process.force_kill_blocking_checked(),
+            Self::IdentityLost => ReclaimStatus::IdentityLost,
+        }
+    }
+}
+
+struct RollbackJobState {
+    running: bool,
+    driver_active: bool,
+    completed: bool,
+    outcome: ReclaimStatus,
+}
+
+/// RAII reset for a single rollback attempt: a panic in stop/reap or cleanup
+/// must never leave `running` stuck and hide the retained owner from retries.
+struct RollbackRunGuard<'a> {
+    state: &'a Mutex<RollbackJobState>,
+}
+
+impl Drop for RollbackRunGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.running = false;
+    }
+}
+
+/// Retryable launch rollback owner: process first (confirmed stop/reap), then
+/// session directory cleanup. A failed attempt never drops the environment or
+/// releases its directory while the process/cleanup outcome is unconfirmed.
+struct LaunchRollbackJob {
+    env: Option<CodexSessionEnvironment>,
+    process: Option<LaunchProcessOwner>,
+    state: Mutex<RollbackJobState>,
+    not_before: Mutex<Instant>,
+}
+
+impl LaunchRollbackJob {
+    fn new(env: Option<CodexSessionEnvironment>, process: Option<LaunchProcessOwner>) -> Self {
         Self {
-            env: Some(env.clone()),
-            transport: None,
+            env,
+            process,
+            state: Mutex::new(RollbackJobState {
+                running: false,
+                driver_active: false,
+                completed: false,
+                outcome: ReclaimStatus::Incomplete,
+            }),
+            not_before: Mutex::new(Instant::now()),
         }
     }
 
+    fn is_completed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .completed
+    }
+
+    fn is_driver_active(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .driver_active
+    }
+
+    fn is_due(&self) -> bool {
+        Instant::now()
+            >= *self
+                .not_before
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn schedule_retry_after(&self, delay: Duration) {
+        *self
+            .not_before
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now() + delay;
+    }
+
+    fn begin_driver(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.completed || state.driver_active {
+            return false;
+        }
+        state.driver_active = true;
+        true
+    }
+
+    fn end_driver(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .driver_active = false;
+    }
+
+    fn try_attempt(&self, allow_directory_cleanup: bool) -> bool {
+        let mut outcome = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.completed {
+                return true;
+            }
+            if state.running {
+                return false;
+            }
+            state.running = true;
+            state.outcome
+        };
+        let _run_guard = RollbackRunGuard { state: &self.state };
+        if !outcome.is_terminal() {
+            outcome = self
+                .process
+                .as_ref()
+                .map_or(ReclaimStatus::Reclaimed, LaunchProcessOwner::stop);
+            if !outcome.is_terminal() {
+                return false;
+            }
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).outcome = outcome;
+        }
+        if !allow_directory_cleanup {
+            return false;
+        }
+        let done = self.env.as_ref().is_none_or(|env| {
+            if outcome.is_identity_lost() {
+                env.preserve_after_identity_loss();
+                true
+            } else {
+                env.cleanup_on_failure_status().is_done()
+            }
+        });
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.running = false;
+        if done {
+            state.completed = true;
+        }
+        done
+    }
+}
+
+static PENDING_LAUNCH_ROLLBACKS: std::sync::OnceLock<Mutex<Vec<Arc<LaunchRollbackJob>>>> =
+    std::sync::OnceLock::new();
+
+fn pending_launch_rollbacks() -> &'static Mutex<Vec<Arc<LaunchRollbackJob>>> {
+    PENDING_LAUNCH_ROLLBACKS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn prune_pending_launch_rollbacks() {
+    pending_launch_rollbacks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|job| !job.is_completed());
+}
+
+fn register_launch_rollback(job: Arc<LaunchRollbackJob>) {
+    pending_launch_rollbacks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(job);
+}
+
+struct RollbackDriverGuard {
+    job: Arc<LaunchRollbackJob>,
+}
+
+impl Drop for RollbackDriverGuard {
+    fn drop(&mut self) {
+        self.job.end_driver();
+        prune_pending_launch_rollbacks();
+    }
+}
+
+fn drive_launch_rollback(job: Arc<LaunchRollbackJob>) {
+    if !job.begin_driver() {
+        return;
+    }
+    let _driver = RollbackDriverGuard {
+        job: Arc::clone(&job),
+    };
+    let mut delay = Duration::from_millis(20);
+    loop {
+        if job.is_completed() {
+            break;
+        }
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.try_attempt(true)));
+        if matches!(result, Ok(true)) {
+            break;
+        }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(200));
+    }
+}
+
+/// One bounded attempt executed on a Tokio blocking worker. The blocking task
+/// must never loop: it releases the driver token and schedules a later retry
+/// owned by the independent production recovery executor so caller runtime
+/// shutdown is never bound to an active blocking task.
+fn run_launch_rollback_blocking_once(job: Arc<LaunchRollbackJob>) {
+    if !job.begin_driver() {
+        return;
+    }
+    let _driver = RollbackDriverGuard {
+        job: Arc::clone(&job),
+    };
+    let deadline = Instant::now() + BLOCKING_FALLBACK_STOP_BUDGET;
+    let attempt = Arc::clone(&job);
+    run_reap_until(deadline, move || {
+        attempt.try_attempt(false);
+    });
+    if !job.is_completed() {
+        job.schedule_retry_after(Duration::from_millis(150));
+    }
+}
+
+fn schedule_launch_rollback(job: Arc<LaunchRollbackJob>) {
+    if job.is_completed() || job.is_driver_active() || !job.is_due() {
+        return;
+    }
+    let thread_job = Arc::clone(&job);
+    let spawned = std::thread::Builder::new()
+        .name("clowder-codex-launch-rollback".to_owned())
+        .spawn(move || drive_launch_rollback(thread_job));
+    if spawned.is_ok() {
+        return;
+    }
+    let mut scheduled = false;
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        // Tokio may panic while creating a blocking worker after the task
+        // was queued. The job stays registered as the durable owner; never
+        // let a scheduling panic escape a Drop or cancel caller. The worker
+        // holds only a weak reference so the durable pending list, not a
+        // queued closure, owns the job's lifetime.
+        let weak_job = Arc::downgrade(&job);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(handle.spawn_blocking(move || {
+                if let Some(blocking_job) = weak_job.upgrade() {
+                    run_launch_rollback_blocking_once(blocking_job);
+                }
+            }));
+        }));
+        scheduled = result.is_ok();
+    }
+    if !scheduled {
+        // No executor accepted the job. Keep its ownership registered and
+        // let the production recovery driver retry once scheduling succeeds.
+        job.schedule_retry_after(Duration::from_millis(150));
+    }
+}
+
+fn retry_pending_launch_rollbacks() {
+    prune_pending_launch_rollbacks();
+    let jobs = pending_launch_rollbacks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    for job in jobs {
+        schedule_launch_rollback(job);
+    }
+}
+
+fn submit_launch_rollback(env: CodexSessionEnvironment, process: Option<LaunchProcessOwner>) {
+    let recovery_ready = ensure_recovery_driver();
+    let job = Arc::new(LaunchRollbackJob::new(Some(env), process));
+    register_launch_rollback(Arc::clone(&job));
+    retry_pending_launch_rollbacks();
+    if !recovery_ready {
+        let scheduled = schedule_recovery_retry();
+        if !scheduled {
+            // The per-job dedicated rollback thread above still owns the job
+            // when it could be created; keep the durable registration for any
+            // future recovery attempt.
+            schedule_launch_rollback(job);
+        }
+    }
+}
+
+static RECOVERY_DRIVER_STARTED: AtomicBool = AtomicBool::new(false);
+static RECOVERY_RETRY_LEASE: AtomicU64 = AtomicU64::new(0);
+static RECOVERY_RETRY_NEXT: AtomicU64 = AtomicU64::new(1);
+
+fn recovery_driver_lock() -> &'static Mutex<()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+struct RecoveryRetryGuard {
+    id: u64,
+}
+
+impl Drop for RecoveryRetryGuard {
+    fn drop(&mut self) {
+        let _ =
+            RECOVERY_RETRY_LEASE.compare_exchange(self.id, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+type ReapTask = Box<dyn FnOnce() + Send>;
+static REAP_QUEUE: std::sync::OnceLock<std::sync::mpsc::SyncSender<ReapTask>> =
+    std::sync::OnceLock::new();
+
+/// The calling runtime only waits for a result. Never execute a foreign
+/// transport, acquire a child lock or call waitpid on its blocking pool.
+/// A rejected or expired task drops its attempt guard, leaving the durable
+/// job available for retry. An in-flight task owns the attempt until return.
+fn run_reap_until(deadline: Instant, task: impl FnOnce() + Send + 'static) {
+    let Some(queue) = REAP_QUEUE.get() else {
+        return;
+    };
+    let (done, result) = std::sync::mpsc::channel();
+    // A queued callback must not pin an attempt behind stalled workers.
+    let pending = Arc::new(Mutex::new(Some(task)));
+    let slot = Arc::downgrade(&pending);
+    if queue
+        .try_send(Box::new(move || {
+            let task = slot
+                .upgrade()
+                .and_then(|pending| pending.lock().unwrap_or_else(|e| e.into_inner()).take());
+            if let Some(task) = task
+                && Instant::now() < deadline
+            {
+                task();
+            }
+            let _ = done.send(());
+        }))
+        .is_ok()
+    {
+        let _ = result.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    }
+    drop(pending);
+}
+
+fn recovery_driver_loop() {
+    // Prestart a small reserve while thread creation is still possible. The
+    // scheduler never waits for a worker or a free queue slot.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<ReapTask>(2);
+    let rx = Arc::new(Mutex::new(rx));
+    let mut workers = 0;
+    loop {
+        while workers < 2 {
+            let receiver = Arc::clone(&rx);
+            if std::thread::Builder::new()
+                .name("clw-reap".into())
+                .spawn(move || {
+                    loop {
+                        let next = receiver.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok(task) = next else { return };
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+            workers += 1;
+            if workers == 1 {
+                let _ = REAP_QUEUE.set(tx.clone());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = std::panic::catch_unwind(retry_pending_launch_rollbacks);
+        let _ = std::panic::catch_unwind(retry_pending_cleanups);
+        let _ = std::panic::catch_unwind(self::client::retry_pending_stop_tasks);
+    }
+}
+
+fn try_start_recovery_thread() -> bool {
+    if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+        return true;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("clw-recovery".to_owned())
+        .spawn(recovery_driver_loop);
+    if spawned.is_ok() {
+        RECOVERY_DRIVER_STARTED.store(true, Ordering::SeqCst);
+        return true;
+    }
+    false
+}
+
+/// Install a nonblocking retry task on the current Tokio runtime when the
+/// dedicated recovery thread cannot be created right now. The guard is
+/// constructed before submission and moved into the future so cancellation
+/// before the first poll, runtime shutdown and submission failure all release
+/// the lease. The lease id prevents a late-dropping task from clearing a newer
+/// task's lease.
+pub(super) fn schedule_recovery_retry() -> bool {
+    if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+        return true;
+    }
+    let _guard = recovery_driver_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+        return true;
+    }
+    if RECOVERY_RETRY_LEASE.load(Ordering::SeqCst) != 0 {
+        return true;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return false;
+    };
+    let id = RECOVERY_RETRY_NEXT.fetch_add(1, Ordering::SeqCst);
+    if RECOVERY_RETRY_LEASE
+        .compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return true;
+    }
+    let lease = RecoveryRetryGuard { id };
+    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(handle.spawn(async move {
+            let _lease = lease;
+            loop {
+                if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = std::panic::catch_unwind(ensure_recovery_driver);
+            }
+        }));
+    }));
+    if submitted.is_err() {
+        let _ = RECOVERY_RETRY_LEASE.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+        false
+    } else {
+        true
+    }
+}
+
+/// Ensure a recovery executor exists. Returns false when the independent
+/// recovery thread is not established yet; callers that are about to take
+/// over durable cleanup ownership must wait for `RECOVERY_DRIVER_STARTED`
+/// (async launch does this before preparing the environment), while existing
+/// retained owners keep the retry task registered and rely on the per-job
+/// dedicated threads plus the recovery retry task.
+fn ensure_recovery_driver() -> bool {
+    if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+        return true;
+    }
+    {
+        let _guard = recovery_driver_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+            return true;
+        }
+        if try_start_recovery_thread() {
+            return true;
+        }
+    }
+    let _ = schedule_recovery_retry();
+    false
+}
+
+pub(super) fn is_recovery_driver_started() -> bool {
+    RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst)
+}
+
+/// Async launch entry: establish the independent recovery thread (or its
+/// runtime retry task) before accepting any session environment. Waiting is
+/// bounded from function entry; a runtime that disappears takes the retry task
+/// with it and the resource is never accepted.
+async fn ensure_recovery_driver_for_launch() -> bool {
+    let deadline = Instant::now() + Duration::from_millis(750);
+    if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+        return true;
+    }
+    {
+        let _guard = recovery_driver_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+            return true;
+        }
+        if try_start_recovery_thread() {
+            return true;
+        }
+    }
+    if !schedule_recovery_retry() {
+        return false;
+    }
+    loop {
+        if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+async fn reserve_cleanup_worker() -> Result<crate::adapter::CleanupWorker, AdapterError> {
+    if !ensure_recovery_driver_for_launch().await {
+        return Err(AdapterError::StartFailed(
+            "codex cleanup recovery could not start".into(),
+        ));
+    }
+    crate::adapter::CleanupWorker::reserve().await
+}
+
+impl SessionLaunchGuard {
+    fn new(env: &CodexSessionEnvironment, worker: crate::adapter::CleanupWorker) -> Self {
+        Self {
+            worker,
+            context: current_cleanup_context(),
+            env: Some(env.clone()),
+            owner: None,
+        }
+    }
+
+    fn set_version(&mut self, version: Arc<VersionCheckShared>) {
+        self.owner = Some(LaunchProcessOwner::Version(version));
+    }
+
+    fn clear_version(&mut self) {
+        self.owner = None;
+    }
+
     fn set_transport(&mut self, transport: Arc<dyn CodexTransport>) {
-        self.transport = Some(transport);
+        self.owner = Some(LaunchProcessOwner::Transport(transport));
+    }
+
+    fn set_raw_process(&mut self, process: Arc<BoundedStdioProcess>) {
+        self.owner = Some(LaunchProcessOwner::RawStdio(process));
     }
 
     fn disarm(&mut self) {
         self.env = None;
-        self.transport = None;
+        self.owner = None;
     }
 }
 
 impl Drop for SessionLaunchGuard {
     fn drop(&mut self) {
-        // Process first, directory second.
-        if let Some(transport) = self.transport.take() {
-            transport.stop_blocking();
+        let Some(env) = self.env.take() else {
+            return;
+        };
+
+        self.rollback(env);
+    }
+}
+
+impl SessionLaunchGuard {
+    fn rollback(&mut self, env: CodexSessionEnvironment) -> Arc<CleanupHandle> {
+        let owner = self.owner.take();
+        if let Some(LaunchProcessOwner::Version(v)) = &owner {
+            // Prevent late spawn even when all rollback executors are busy.
+            v.cancel();
         }
+        let handle = CleanupHandle::new();
+        if let Some(context) = &self.context {
+            context.register(handle.clone());
+        } else {
+            register_cleanup(handle.clone());
+        }
+        let done = handle.clone();
+        let version = matches!(owner, Some(LaunchProcessOwner::Version(_)));
+        let scoped = self.context.is_some();
+        let skip_thread =
+            matches!(&owner, Some(LaunchProcessOwner::Version(v)) if v.fail_cleanup_thread);
+        let job = Arc::new(LaunchRollbackJob::new(Some(env), owner));
+        register_launch_rollback(job.clone());
+        if !skip_thread {
+            schedule_launch_rollback(job.clone());
+        }
+        // The pre-reserved worker backs up failed scheduling and retains
+        // scope ownership throughout retries, including directory failures.
+        self.worker.submit(move |_| {
+            while !job.is_completed() {
+                if (scoped || skip_thread) && job.is_due() {
+                    drive_launch_rollback(job.clone());
+                }
+                if !job.is_completed() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            let lost = job
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .outcome
+                .is_identity_lost();
+            let label = if version {
+                "codex_version_cancel"
+            } else {
+                "codex_launch_cancel"
+            };
+            done.complete(if lost {
+                CleanupOutcome::failed(label)
+            } else {
+                CleanupOutcome::ok(label)
+            });
+        });
+        handle
+    }
+
+    async fn cleanup_reaped(&mut self) {
+        self.owner = None;
         if let Some(env) = self.env.take() {
-            env.cleanup_on_failure();
+            let handle = self.rollback(env);
+            let _ = tokio::time::timeout(client::BLOCKING_STOP_WAIT, handle.wait()).await;
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum CleanupMode {
+    Graceful,
+    Force,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupPhase {
+    Idle,
+    Running,
+    Completed,
+    IdentityLost,
+    Failed,
+}
+
+struct CleanupStatus {
+    phase: CleanupPhase,
+    generation: u64,
+    requested: bool,
+    reclaimed: bool,
+    directory_pending: bool,
+}
+
+/// RAII completion marker for a cleanup executor. Any panic, dropped task, or
+/// unconfirmed stop marks the current attempt failed (releasing it for retry)
+/// instead of leaving waiters blocked forever; only verified reclamation and
+/// directory cleanup completes the gate.
+struct CleanupFinishGuard {
+    gate: Arc<CleanupGate>,
+    generation: u64,
+    armed: bool,
+}
+
+impl CleanupFinishGuard {
+    fn new(gate: Arc<CleanupGate>, generation: u64) -> Self {
+        Self {
+            gate,
+            generation,
+            armed: true,
+        }
+    }
+
+    fn mark_reclaimed(&self) {
+        self.gate.confirm_reclaimed(self.generation);
+    }
+
+    /// Hand the directory-cleanup stage to the independent driver while
+    /// retaining the reclaimed publication and the Running generation.
+    fn handoff_directory(self) {
+        let mut this = self;
+        this.armed = false;
+        this.gate.open_directory_stage(this.generation);
+    }
+
+    fn finish(mut self, phase: CleanupPhase) {
+        self.armed = false;
+        self.gate.finish(self.generation, phase);
+    }
+
+    fn complete(self) {
+        self.finish(CleanupPhase::Completed);
+    }
+
+    fn preserve(self, env: &CodexSessionEnvironment) {
+        env.preserve_after_identity_loss();
+        self.finish(CleanupPhase::IdentityLost);
+    }
+
+    fn fail(self) {
+        self.finish(CleanupPhase::Failed);
+    }
+}
+
+impl Drop for CleanupFinishGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.gate.finish(self.generation, CleanupPhase::Failed);
         }
     }
 }
 
+/// Exclusive but retryable cleanup coordination shared by cancellation/Drop
+/// and async fail-closed callers. One driver loop owns every attempt and the
+/// retry lifecycle; concurrent waiters join the current attempt generation and
+/// a failed attempt wakes them without waiting on later retries.
+struct CleanupGate {
+    status: Mutex<CleanupStatus>,
+    condvar: Condvar,
+    notify: tokio::sync::Notify,
+    driver_active: AtomicBool,
+}
+
+struct CleanupDriverRegistration {
+    gate: Arc<CleanupGate>,
+}
+
+impl Drop for CleanupDriverRegistration {
+    fn drop(&mut self) {
+        self.gate.driver_active.store(false, Ordering::SeqCst);
+        self.gate.wake_all();
+        // A completed attempt must release its durable job even when the
+        // dedicated recovery thread has not started yet.
+        prune_pending_cleanup_jobs();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CleanupWaitTarget {
+    Completed,
+    IdentityLost,
+    Generation(u64),
+}
+
+impl CleanupGate {
+    fn new() -> Self {
+        Self {
+            status: Mutex::new(CleanupStatus {
+                phase: CleanupPhase::Idle,
+                generation: 0,
+                requested: false,
+                reclaimed: false,
+                directory_pending: false,
+            }),
+            condvar: Condvar::new(),
+            notify: tokio::sync::Notify::new(),
+            driver_active: AtomicBool::new(false),
+        }
+    }
+
+    fn is_terminal(&self) -> bool {
+        matches!(
+            self.status.lock().unwrap_or_else(|e| e.into_inner()).phase,
+            CleanupPhase::Completed | CleanupPhase::IdentityLost
+        )
+    }
+
+    fn is_driver_active(&self) -> bool {
+        self.driver_active.load(Ordering::SeqCst)
+    }
+
+    fn try_claim_driver(self: &Arc<Self>) -> Option<Arc<CleanupDriverRegistration>> {
+        if self.is_terminal() {
+            return None;
+        }
+        if self
+            .driver_active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return None;
+        }
+        Some(Arc::new(CleanupDriverRegistration {
+            gate: Arc::clone(self),
+        }))
+    }
+
+    fn wake_all(&self) {
+        self.condvar.notify_all();
+        self.notify.notify_waiters();
+    }
+
+    /// Atomically record a cleanup request and determine the exact generation
+    /// this caller observes. A request while idle/failed targets the definite
+    /// next generation even before its executor starts; concurrent callers
+    /// joining a running attempt all target that same generation.
+    fn request_driver(&self) -> CleanupWaitTarget {
+        let target = {
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match status.phase {
+                CleanupPhase::Completed => CleanupWaitTarget::Completed,
+                CleanupPhase::IdentityLost => CleanupWaitTarget::IdentityLost,
+                CleanupPhase::Running => CleanupWaitTarget::Generation(status.generation),
+                CleanupPhase::Idle | CleanupPhase::Failed => {
+                    status.requested = true;
+                    CleanupWaitTarget::Generation(status.generation.wrapping_add(1))
+                }
+            }
+        };
+        self.wake_all();
+        target
+    }
+
+    fn begin_attempt(&self) -> Option<u64> {
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match status.phase {
+            CleanupPhase::Completed | CleanupPhase::IdentityLost | CleanupPhase::Running => None,
+            CleanupPhase::Idle | CleanupPhase::Failed => {
+                status.phase = CleanupPhase::Running;
+                status.generation = status.generation.wrapping_add(1);
+                status.requested = false;
+                status.reclaimed = false;
+                status.directory_pending = false;
+                let generation = status.generation;
+                drop(status);
+                self.wake_all();
+                Some(generation)
+            }
+        }
+    }
+
+    fn open_directory_stage(&self, generation: u64) {
+        {
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if status.phase == CleanupPhase::Running && status.generation == generation {
+                status.directory_pending = true;
+            }
+        }
+        self.wake_all();
+    }
+
+    fn claim_directory_stage(&self) -> Option<u64> {
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if status.phase == CleanupPhase::Running && status.directory_pending {
+            status.directory_pending = false;
+            Some(status.generation)
+        } else {
+            None
+        }
+    }
+
+    fn confirm_reclaimed(&self, generation: u64) {
+        {
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if status.phase == CleanupPhase::Running && status.generation == generation {
+                status.reclaimed = true;
+            }
+        }
+        self.wake_all();
+    }
+
+    fn finish(&self, generation: u64, phase: CleanupPhase) {
+        {
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if status.phase == CleanupPhase::Running && status.generation == generation {
+                status.phase = phase;
+                status.requested = false;
+                status.directory_pending = false;
+            }
+        }
+        self.wake_all();
+    }
+
+    /// Outcome of waiting for a specific attempt generation. A waiter never
+    /// observes a later generation: before its generation starts it waits,
+    /// and once that generation ended in failure a later attempt reports false.
+    fn attempt_outcome(status: &CleanupStatus, generation: u64) -> Option<bool> {
+        if status.generation == generation {
+            match status.phase {
+                CleanupPhase::Completed => Some(true),
+                CleanupPhase::Failed | CleanupPhase::IdentityLost => Some(false),
+                CleanupPhase::Idle | CleanupPhase::Running => None,
+            }
+        } else if status.generation > generation {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn wait_outcome_deadline(&self, generation: u64, deadline: Instant) -> bool {
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(outcome) = Self::attempt_outcome(&status, generation) {
+                return outcome;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .condvar
+                .wait_timeout(status, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            status = next;
+        }
+    }
+
+    async fn wait_outcome_async_until(&self, generation: u64, deadline: Option<Instant>) -> bool {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let status = self
+                    .status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(outcome) = Self::attempt_outcome(&status, generation) {
+                    return outcome;
+                }
+            }
+            match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    if tokio::time::timeout(remaining, notified).await.is_err() {
+                        return false;
+                    }
+                }
+                None => notified.await,
+            }
+        }
+    }
+
+    /// Async shutdown waits until the target attempt's process reclamation is
+    /// confirmed (or the attempt reaches a terminal outcome), but not for a
+    /// directory deletion that another session's ownership lock can stall.
+    /// Allow a running graceful attempt to finish a long TERM grace, but
+    /// never let a stalled stop slot block subsequent adapter shutdowns.
+    async fn wait_reclaim_or_outcome_async(
+        &self,
+        generation: u64,
+        start_deadline: Instant,
+    ) -> bool {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (started, reclaimed, terminal) = {
+                let status = self
+                    .status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if status.generation == generation {
+                    match status.phase {
+                        CleanupPhase::Completed
+                        | CleanupPhase::IdentityLost
+                        | CleanupPhase::Failed => (false, false, true),
+                        CleanupPhase::Running => (true, status.reclaimed, false),
+                        CleanupPhase::Idle => (false, false, false),
+                    }
+                } else if status.generation > generation {
+                    (false, false, true)
+                } else {
+                    (false, false, false)
+                }
+            };
+            if reclaimed || terminal {
+                return reclaimed;
+            }
+            let deadline = if started {
+                start_deadline + Duration::from_secs(2)
+            } else {
+                start_deadline
+            };
+            if tokio::time::timeout_at(client::rpc_wait_deadline(deadline), notified)
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+    }
+
+    /// Retry delay used by the sole cleanup driver loop. A caller explicitly
+    /// requesting a new attempt wakes the delay early.
+    fn wait_delay(&self, delay: Duration) -> bool {
+        let deadline = Instant::now() + delay;
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if matches!(
+                status.phase,
+                CleanupPhase::Completed | CleanupPhase::IdentityLost
+            ) {
+                return false;
+            }
+            if status.requested {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .condvar
+                .wait_timeout(status, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            status = next;
+        }
+    }
+}
+
+/// Durable cleanup ownership: keeps the client, environment and gate alive
+/// after the last adapter drop until confirmed reclamation and directory
+/// cleanup complete.
+struct CleanupJob {
+    retired: Arc<CleanupHandle>,
+    gate: Arc<CleanupGate>,
+    client: Arc<CodexClient>,
+    env: CodexSessionEnvironment,
+    initial_mode: Mutex<Option<CleanupMode>>,
+    attempted: AtomicBool,
+    registered: AtomicBool,
+}
+
+impl CleanupJob {
+    fn new(gate: Arc<CleanupGate>, client: Arc<CodexClient>, env: CodexSessionEnvironment) -> Self {
+        Self {
+            gate,
+            client,
+            env,
+            retired: CleanupHandle::new(),
+            initial_mode: Mutex::new(None),
+            attempted: AtomicBool::new(false),
+            registered: AtomicBool::new(false),
+        }
+    }
+
+    fn record_requested_mode(&self, mode: CleanupMode) {
+        let mut initial = self
+            .initial_mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if initial.is_none() && !self.attempted.load(Ordering::SeqCst) {
+            *initial = Some(mode);
+        }
+    }
+
+    fn next_mode(&self) -> CleanupMode {
+        if self.attempted.swap(true, Ordering::SeqCst) {
+            CleanupMode::Force
+        } else {
+            self.initial_mode
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .unwrap_or(CleanupMode::Force)
+        }
+    }
+}
+
+static PENDING_CLEANUP_JOBS: std::sync::OnceLock<Mutex<Vec<Arc<CleanupJob>>>> =
+    std::sync::OnceLock::new();
+
+fn pending_cleanup_jobs() -> &'static Mutex<Vec<Arc<CleanupJob>>> {
+    PENDING_CLEANUP_JOBS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn prune_pending_cleanup_jobs() {
+    pending_cleanup_jobs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|job| !job.gate.is_terminal());
+}
+
+fn register_cleanup_job(job: Arc<CleanupJob>) {
+    if job.registered.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    pending_cleanup_jobs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(job);
+}
+
+fn retry_pending_cleanups() {
+    prune_pending_cleanup_jobs();
+    let jobs = pending_cleanup_jobs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    for job in jobs {
+        start_cleanup_driver(job);
+    }
+}
+
+// The async deadline also applies to dedicated cleanup attempts. The
+// independent stop slot keeps the process if the graceful waiter times out.
+fn stop_cleanup_process_bounded(
+    client: &Arc<CodexClient>,
+    mode: CleanupMode,
+    deadline: Instant,
+) -> bool {
+    match mode {
+        CleanupMode::Force => client.stop_and_finalize_blocking_until(deadline),
+        CleanupMode::Graceful => match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => {
+                let outcome = runtime.block_on(async {
+                    tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        client.shutdown_confirmed(),
+                    )
+                    .await
+                });
+                // Even a completed future may have left blocking work queued.
+                runtime.shutdown_background();
+                outcome.unwrap_or(false)
+            }
+            Err(_) => client.stop_and_finalize_blocking_until(deadline),
+        },
+    }
+}
+
+fn run_cleanup_attempt(
+    client: Arc<CodexClient>,
+    env: CodexSessionEnvironment,
+    mode: CleanupMode,
+    completion: CleanupFinishGuard,
+) {
+    let confirmed =
+        stop_cleanup_process_bounded(&client, mode, Instant::now() + Duration::from_secs(5));
+    if !confirmed && client.identity_lost() {
+        completion.preserve(&env);
+        return;
+    }
+    if !confirmed {
+        // Unconfirmed stop/reap: retain the directory for a later retry and
+        // notify waiters with a failure state instead of marking success.
+        completion.fail();
+        return;
+    }
+    // Process reclamation is confirmed before directory deletion. Async
+    // waiters stop waiting for the filesystem work at this boundary while the
+    // cleanup gate still only completes after the deletion succeeds.
+    completion.mark_reclaimed();
+    // Directory removal is strictly ordered after confirmed stop/reap. A
+    // filesystem failure releases this attempt for a later retry instead of
+    // falsely completing cleanup.
+    if env.cleanup_after_shutdown_status().is_done() {
+        completion.complete();
+    } else {
+        completion.fail();
+    }
+}
+
+/// Sole background driver for one cleanup gate. Handoff to a retry thread is
+/// serialized through the same driver registration token so at most one loop
+/// exists for the whole executor lifecycle; if the handoff cannot be spawned,
+/// the current thread becomes the retry loop and retains all ownership.
+fn run_cleanup_driver(
+    job: Arc<CleanupJob>,
+    token: Arc<CleanupDriverRegistration>,
+    allow_handoff: bool,
+) {
+    job.retired.wait_blocking();
+    let mut delay = Duration::from_millis(150);
+    let mut first_delay = if allow_handoff {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(150)
+    };
+    let mut handoff_allowed = allow_handoff;
+    loop {
+        if job.gate.is_terminal() {
+            break;
+        }
+        if !first_delay.is_zero() {
+            let _ = job.gate.wait_delay(first_delay);
+            first_delay = Duration::ZERO;
+        }
+        if let Some(generation) = job.gate.claim_directory_stage() {
+            // A blocking fallback already confirmed stop/reap and handed the
+            // filesystem-only continuation here; never repeat process work.
+            let completion = CleanupFinishGuard::new(Arc::clone(&job.gate), generation);
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if job.env.cleanup_after_shutdown_status().is_done() {
+                    completion.complete();
+                } else {
+                    completion.fail();
+                }
+            }));
+            let _ = attempt;
+        } else {
+            let Some(generation) = job.gate.begin_attempt() else {
+                if job.gate.is_terminal() {
+                    break;
+                }
+                let _ = job.gate.wait_delay(delay);
+                delay = (delay * 2).min(Duration::from_millis(200));
+                continue;
+            };
+            let mode = job.next_mode();
+            let completion = CleanupFinishGuard::new(Arc::clone(&job.gate), generation);
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_cleanup_attempt(Arc::clone(&job.client), job.env.clone(), mode, completion);
+            }));
+            let _ = attempt;
+        }
+        if job.gate.is_terminal() {
+            break;
+        }
+        if handoff_allowed {
+            handoff_allowed = false;
+            let retry_job = Arc::clone(&job);
+            let retry_token = Arc::clone(&token);
+            let spawned = std::thread::Builder::new()
+                .name("clowder-codex-cleanup-retry".to_owned())
+                .spawn(move || {
+                    run_cleanup_driver(retry_job, retry_token, false);
+                });
+            if spawned.is_ok() {
+                // The retry thread now owns the single driver registration;
+                // this thread must exit without releasing it.
+                return;
+            }
+        }
+        let _ = job.gate.wait_delay(delay);
+        delay = (delay * 2).min(Duration::from_millis(200));
+    }
+}
+
+/// One bounded blocking-worker fallback: only confirm process stop/reap and
+/// publish `reclaimed`, then release the driver token and hand the directory
+/// stage (which may wait on the cross-session ownership lock) to the
+/// independent recovery executor. It never touches the filesystem or ownership
+/// lock, so runtime shutdown cannot wait behind another session's deletion.
+fn run_cleanup_driver_once(job: Arc<CleanupJob>, token: Arc<CleanupDriverRegistration>) {
+    let deadline = Instant::now() + BLOCKING_FALLBACK_STOP_BUDGET;
+    while !job.retired.is_done() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _token = token;
+    if job.gate.is_terminal() {
+        return;
+    }
+    let Some(generation) = job.gate.begin_attempt() else {
+        return;
+    };
+    let mode = job.next_mode();
+    let completion = CleanupFinishGuard::new(Arc::clone(&job.gate), generation);
+    run_reap_until(deadline, move || {
+        if stop_cleanup_process_bounded(&job.client, mode, deadline) {
+            completion.mark_reclaimed();
+            completion.handoff_directory();
+        } else if job.client.identity_lost() {
+            completion.preserve(&job.env);
+        } else {
+            completion.fail();
+        }
+    });
+}
+
+/// Start the single cleanup driver if no driver is active. If the dedicated
+/// thread cannot be created, submit a best-effort finite Tokio blocking task
+/// (which may only queue) and rely on the durable pending job plus production
+/// recovery driver to start a dedicated thread once thread creation succeeds.
+fn start_cleanup_driver(job: Arc<CleanupJob>) {
+    if job.gate.is_terminal() || job.gate.is_driver_active() {
+        return;
+    }
+    let Some(token) = job.gate.try_claim_driver() else {
+        return;
+    };
+    let thread_job = Arc::clone(&job);
+    let thread_token = Arc::clone(&token);
+    let spawned = std::thread::Builder::new()
+        .name("clowder-codex-cleanup".to_owned())
+        .spawn(move || {
+            run_cleanup_driver(thread_job, thread_token, true);
+        });
+    if spawned.is_ok() {
+        drop(token);
+        return;
+    }
+    // Failed to create the dedicated thread: release the claim so a queued
+    // fallback or the recovery driver can take over without double loops.
+    drop(token);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let weak_job = Arc::downgrade(&job);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(handle.spawn_blocking(move || {
+                if let Some(blocking_job) = weak_job.upgrade()
+                    && let Some(token) = blocking_job.gate.try_claim_driver()
+                {
+                    run_cleanup_driver_once(blocking_job, token);
+                }
+            }));
+        }));
+    }
+}
+
+/// Test-only deterministic barrier for paused/real-time race regressions.
+/// Production never installs one; checks stay immediate no-ops.
+#[doc(hidden)]
+pub struct ProgressTestBarrier {
+    state: Mutex<ProgressTestBarrierState>,
+    arrived: tokio::sync::Notify,
+    released: tokio::sync::Notify,
+}
+
+struct ProgressTestBarrierState {
+    armed: bool,
+    arrived: bool,
+    released: bool,
+}
+
+impl ProgressTestBarrier {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(ProgressTestBarrierState {
+                armed: true,
+                arrived: false,
+                released: false,
+            }),
+            arrived: tokio::sync::Notify::new(),
+            released: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ProgressTestBarrierState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub async fn wait_arrived(&self) {
+        loop {
+            if self.lock_state().arrived {
+                return;
+            }
+            let notified = self.arrived.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lock_state().arrived {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub fn release(&self) {
+        self.lock_state().released = true;
+        self.released.notify_waiters();
+    }
+
+    async fn arrive_and_wait(&self) {
+        {
+            let mut state = self.lock_state();
+            if !state.armed {
+                return;
+            }
+            state.armed = false;
+            state.arrived = true;
+        }
+        self.arrived.notify_waiters();
+        loop {
+            let notified = self.released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lock_state().released {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Default for ProgressTestBarrier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 struct FailClosedScope {
+    worker: crate::adapter::CleanupWorker,
     client: Arc<CodexClient>,
     state: Arc<Mutex<AdapterState>>,
-    env: CodexSessionEnvironment,
+    cleanup_job: Arc<CleanupJob>,
+    probe: bool,
     interactions: Arc<InteractionRegistry>,
     interrupts: Arc<InterruptCoordinator>,
     lock: tokio::sync::Mutex<()>,
+    // Serializes cleanup start/retirement markers with queued progress
+    // commits. Cleanup transitions and progress delivery take this short
+    // non-blocking gate, so a progress event is either committed before
+    // cleanup starts or suppressed and replaced by the coordinator outcome.
+    progress_gate: Arc<Mutex<()>>,
+    progress_test_barrier: Mutex<Option<Arc<ProgressTestBarrier>>>,
+    approval_test_barrier: Mutex<Option<Arc<ProgressTestBarrier>>>,
+    cleanup_start_test_barrier: Mutex<Option<Arc<ProgressTestBarrier>>>,
+    retire_test_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    cleanup_context: Option<CleanupContext>,
+    shutdown_handle: Mutex<Option<Arc<CleanupHandle>>>,
 }
 
 impl FailClosedScope {
@@ -470,10 +2524,59 @@ impl FailClosedScope {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn mark_retired(&self) {
-        self.interrupts.mark_retired();
-        self.interactions.clear_all();
-        let mut state = self.state_lock();
+    fn lock_progress_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.progress_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    async fn await_progress_test_barrier(&self) {
+        let barrier = self
+            .progress_test_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(barrier) = barrier {
+            barrier.arrive_and_wait().await;
+        }
+    }
+
+    async fn await_approval_test_barrier(&self) {
+        let barrier = self
+            .approval_test_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(barrier) = barrier {
+            barrier.arrive_and_wait().await;
+        }
+    }
+
+    async fn await_cleanup_start_test_barrier(&self) {
+        let barrier = self
+            .cleanup_start_test_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(barrier) = barrier {
+            barrier.arrive_and_wait().await;
+        }
+    }
+
+    fn mark_retired_parts(
+        state: &Arc<Mutex<AdapterState>>,
+        interactions: &Arc<InteractionRegistry>,
+        interrupts: &Arc<InterruptCoordinator>,
+        retire_test_hook: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        interrupts.mark_retired();
+        interactions.clear_all();
+        if let Some(hook) = retire_test_hook {
+            hook();
+        }
+        let mut state = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.retired = true;
         state.models = None;
         state.confirmed = false;
@@ -492,17 +2595,156 @@ impl FailClosedScope {
         }
     }
 
-    pub(super) async fn shutdown_and_cleanup(&self) {
-        let _guard = self.lock.lock().await;
-        self.mark_retired();
-        self.client.shutdown().await;
-        self.env.cleanup_after_shutdown();
+    fn shutdown_started(&self) -> bool {
+        self.shutdown_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
     }
 
-    pub(super) fn shutdown_blocking(&self) {
-        self.mark_retired();
-        self.client.shutdown_blocking();
-        self.env.cleanup_after_shutdown();
+    /// Start (or reuse) the single background shutdown/reap owner. The
+    /// completion handle is registered in the owning request/connection scope
+    /// before any thread runs, so dropping an adapter on cancellation never
+    /// blocks the runtime and still keeps permits until the child is reaped
+    /// and the isolated session directory is removed.
+    fn ensure_shutdown(&self, mode: CleanupMode) -> CleanupWaitTarget {
+        // Publish shutdown under the delivery gate. The worker may not
+        // have started retirement yet when the next event is polled.
+        let progress = self.lock_progress_gate();
+        let mut slot = self
+            .shutdown_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.cleanup_job.record_requested_mode(mode);
+        let target = self.cleanup_job.gate.request_driver();
+        if slot.is_some() {
+            return target;
+        }
+        let handle = CleanupHandle::new();
+        *slot = Some(Arc::clone(&handle));
+        drop(slot);
+        self.client.publish_stop();
+        drop(progress);
+        if let Some(context) = &self.cleanup_context {
+            context.register(Arc::clone(&handle));
+        }
+        if let Some(context) = current_cleanup_context() {
+            context.register(Arc::clone(&handle));
+        }
+        if self.cleanup_context.is_none() && current_cleanup_context().is_none() {
+            register_cleanup(Arc::clone(&handle));
+        }
+        let state = Arc::clone(&self.state);
+        let interactions = Arc::clone(&self.interactions);
+        let interrupts = Arc::clone(&self.interrupts);
+        let progress_gate = Arc::clone(&self.progress_gate);
+        let retire_test_hook = self
+            .retire_test_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let thread_handle = Arc::clone(&handle);
+        struct FinishGuard(Arc<CleanupHandle>);
+        impl Drop for FinishGuard {
+            fn drop(&mut self) {
+                self.0
+                    .complete_if_pending(CleanupOutcome::failed("codex_shutdown"));
+            }
+        }
+        let job = self.cleanup_job.clone();
+        let probe = self.probe;
+        register_cleanup_job(job.clone());
+        self.worker.submit(move |_| {
+            let _finish = FinishGuard(Arc::clone(&thread_handle));
+            {
+                let _progress = progress_gate
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                FailClosedScope::mark_retired_parts(
+                    &state,
+                    &interactions,
+                    &interrupts,
+                    retire_test_hook,
+                );
+            }
+
+            job.retired.complete(CleanupOutcome::ok("codex_retired"));
+            if probe && let Some(token) = job.gate.try_claim_driver() {
+                run_cleanup_driver(job.clone(), token, true);
+            }
+            let mut status = job.gate.status.lock().unwrap_or_else(|e| e.into_inner());
+            while !matches!(
+                status.phase,
+                CleanupPhase::Completed | CleanupPhase::IdentityLost
+            ) {
+                status = job
+                    .gate
+                    .condvar
+                    .wait(status)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            thread_handle.complete(if status.phase == CleanupPhase::Completed {
+                CleanupOutcome::ok("codex_shutdown")
+            } else {
+                CleanupOutcome::failed("codex_shutdown")
+            });
+        });
+        if !self.probe {
+            start_cleanup_driver(self.cleanup_job.clone());
+        }
+        target
+    }
+
+    fn start_background_shutdown(&self) {
+        self.ensure_shutdown(CleanupMode::Force);
+    }
+
+    pub(super) async fn shutdown_and_cleanup(&self) {
+        const CLEANUP_ASYNC_WAIT_BOUND: Duration = client::BLOCKING_STOP_WAIT;
+        // After process reclamation is confirmed, give a healthy directory
+        // deletion a short grace to finish; a blocked cross-session ownership
+        // lock must not trap the async caller (the driver retains the job).
+        const CLEANUP_ASYNC_DIRECTORY_GRACE: Duration = Duration::from_millis(500);
+        let deadline = Instant::now() + CLEANUP_ASYNC_WAIT_BOUND;
+        let target = {
+            let _guard = self.lock.lock().await;
+            self.ensure_shutdown(CleanupMode::Graceful)
+        };
+        match target {
+            CleanupWaitTarget::Completed | CleanupWaitTarget::IdentityLost => {}
+            CleanupWaitTarget::Generation(generation) => {
+                if self
+                    .cleanup_job
+                    .gate
+                    .wait_reclaim_or_outcome_async(generation, deadline)
+                    .await
+                {
+                    let grace = Instant::now() + CLEANUP_ASYNC_DIRECTORY_GRACE;
+                    let _ = self
+                        .cleanup_job
+                        .gate
+                        .wait_outcome_async_until(generation, Some(grace))
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Synchronous finish path: bounded wait for the cleanup attempt. The
+    /// budget starts at entry before any driver launch/fallback work; on
+    /// expiry the durable driver keeps ownership and removes the directory
+    /// only after confirmed reclamation.
+    pub(super) fn shutdown_and_wait_bounded(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let target = self.ensure_shutdown(CleanupMode::Force);
+        match target {
+            CleanupWaitTarget::Completed => true,
+            CleanupWaitTarget::IdentityLost => false,
+            CleanupWaitTarget::Generation(generation) => self
+                .cleanup_job
+                .gate
+                .wait_outcome_deadline(generation, deadline),
+        }
     }
 }
 
@@ -521,7 +2763,7 @@ impl Drop for PendingTurnGuard {
     fn drop(&mut self) {
         if self.armed {
             self.armed = false;
-            self.cleanup.shutdown_blocking();
+            self.cleanup.start_background_shutdown();
         }
     }
 }
@@ -549,9 +2791,9 @@ pub struct CodexAdapter {
 
 impl Drop for CodexAdapter {
     fn drop(&mut self) {
-        // Direct drop without shutdown must stop the child before deleting
-        // the controlled session directory.
-        self.cleanup.shutdown_blocking();
+        // Direct/cancelled drop starts the same async-owned shutdown owner;
+        // it never blocks the single-threaded runtime on the child grace.
+        self.cleanup.start_background_shutdown();
     }
 }
 
@@ -566,33 +2808,151 @@ impl std::fmt::Debug for CodexAdapter {
     }
 }
 
+/// Roll back a failed launch after `initialize`/`initialized`. Only a
+/// confirmed transport stop/reap releases the guard and hands directory
+/// cleanup to the dedicated executor; unconfirmed failures keep the guard
+/// armed and retain retry responsibility through its rollback job.
+async fn rollback_failed_launch(
+    guard: &mut SessionLaunchGuard,
+    client: &Arc<CodexClient>,
+    error: AdapterError,
+) -> AdapterError {
+    if client.shutdown_confirmed().await {
+        guard.cleanup_reaped().await;
+    }
+    error
+}
+
 impl CodexAdapter {
     /// Launch the real app-server binary in an isolated environment and
     /// complete `initialize` / `initialized`.
     pub async fn launch(config: CodexInstanceConfig) -> Result<Arc<Self>, AdapterError> {
-        let env = prepare_environment(&config)?;
-        let mut guard = SessionLaunchGuard::new(&env);
+        let worker = reserve_cleanup_worker().await?;
+        let env = prepare_environment(&config).await?;
+        let mut guard = SessionLaunchGuard::new(&env, worker);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let timed_out = || AdapterError::StartFailed("codex version check timed out".into());
+        let seams = version_check_seams(&config.binary);
+        let version = Arc::new(VersionCheckShared::new(seams.fail_cleanup_thread));
+        guard.set_version(version.clone());
+        let slot = tokio::time::timeout_at(deadline.into(), VERSION_SLOTS.acquire())
+            .await
+            .map_err(|_| timed_out())?
+            .expect("static semaphore");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let thread_version = Arc::clone(&version);
         let version_config = config.clone();
         let version_env = env.clone();
-        match tokio::task::spawn_blocking(move || {
-            verify_codex_version(&version_config, &version_env)
-        })
-        .await
+
+        let check = move || {
+            let _slot = slot;
+            if thread_version
+                .phase
+                .compare_exchange(
+                    VERSION_PHASE_QUEUED,
+                    VERSION_PHASE_RUNNING,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                return;
+            }
+            let _done = VersionTaskGuard {
+                version: Arc::clone(&thread_version),
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some((delay, running)) = &seams.worker_delay {
+                    running.notify_one();
+                    std::thread::sleep(*delay);
+                }
+                verify_codex_version(
+                    &thread_version,
+                    &version_config,
+                    &version_env,
+                    deadline,
+                    &seams,
+                )
+            }))
+            .unwrap_or_else(|_| {
+                Err(AdapterError::StartFailed(
+                    "codex version check task failed".into(),
+                ))
+            });
+            let _ = tx.send(result);
+        };
+        // Probe queue time counts against the deadline. Interactive launch
+        // stays independent of the caller's blocking pool.
+        let submitted = if config.probe {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(tokio::task::spawn_blocking(check))
+            }))
+            .is_ok()
+        } else {
+            std::thread::Builder::new()
+                .name("clowder-vcheck".to_owned())
+                .spawn(check)
+                .is_ok()
+        };
+        if !submitted {
+            return Err(AdapterError::StartFailed(
+                "codex version check could not start".into(),
+            ));
+        }
+        match tokio::time::timeout_at(deadline.into(), rx)
+            .await
+            .map_err(|_| timed_out())?
         {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(error),
+            Ok(Ok(())) if Instant::now() < deadline => guard.clear_version(),
+            Ok(Ok(())) => return Err(timed_out()),
+            Ok(Err(error)) => {
+                // Return within the version budget even if rollback must
+                // retry a failed wait or blocked directory removal.
+                if let Some(env) = guard.env.take() {
+                    let handle = guard.rollback(env);
+                    let _ =
+                        tokio::time::timeout_at(client::rpc_wait_deadline(deadline), handle.wait())
+                            .await;
+                }
+                return Err(error);
+            }
             Err(_) => {
                 return Err(AdapterError::StartFailed(
                     "codex version check task failed".into(),
                 ));
             }
         }
+        let mut policy = StdioShutdownPolicy::default();
+        if !config.probe && !env.persistent {
+            policy.term_grace = Duration::from_millis(1500);
+        }
         let cmd = StdioTransport::command_for(&config.binary, &config.launch_args, &env);
-        let transport: Arc<dyn CodexTransport> =
-            match StdioTransport::spawn(cmd, StdioShutdownPolicy::default()) {
-                Ok(transport) => Arc::new(transport),
-                Err(error) => return Err(error),
-            };
+        let transport: Arc<dyn CodexTransport> = match StdioTransport::spawn_for_launch(cmd, policy)
+        {
+            Ok(mut transport) => {
+                transport.set_probe_mode(config.probe);
+                if !config.probe && !env.persistent {
+                    transport.own_temporary_environment(env.clone());
+                }
+                Arc::new(transport)
+            }
+            Err(failure) => {
+                if failure.identity_lost {
+                    guard.owner = Some(LaunchProcessOwner::IdentityLost);
+                    return Err(failure.error);
+                }
+                if let Some(process) = failure.retained {
+                    // Spawn succeeded but a post-spawn configuration/thread
+                    // step failed without confirmed reclamation. Keep the
+                    // process owner and environment guard armed so Drop hands
+                    // both to the retryable launch rollback owner.
+                    guard.set_raw_process(process);
+                    return Err(failure.error);
+                }
+                guard.cleanup_reaped().await;
+                return Err(failure.error);
+            }
+        };
         guard.set_transport(Arc::clone(&transport));
         Self::finish_launch(config, env, transport, guard).await
     }
@@ -603,8 +2963,9 @@ impl CodexAdapter {
         config: CodexInstanceConfig,
         transport: Arc<dyn CodexTransport>,
     ) -> Result<Arc<Self>, AdapterError> {
-        let env = prepare_environment(&config)?;
-        let mut guard = SessionLaunchGuard::new(&env);
+        let worker = reserve_cleanup_worker().await?;
+        let env = prepare_environment(&config).await?;
+        let mut guard = SessionLaunchGuard::new(&env, worker);
         guard.set_transport(Arc::clone(&transport));
         Self::finish_launch(config, env, transport, guard).await
     }
@@ -615,7 +2976,13 @@ impl CodexAdapter {
         transport: Arc<dyn CodexTransport>,
         mut guard: SessionLaunchGuard,
     ) -> Result<Arc<Self>, AdapterError> {
-        let interactions = Arc::new(InteractionRegistry::new(Arc::clone(&transport)));
+        let send_gate = new_send_gate();
+        let interactions = Arc::new(InteractionRegistry::new_with_probe_mode(
+            Arc::clone(&transport),
+            Arc::clone(&send_gate),
+            config.probe,
+            config.request_timeout,
+        ));
         let interaction_transport: Arc<dyn CodexTransport> = Arc::new(InteractionTransport::new(
             Arc::clone(&transport),
             Arc::clone(&interactions),
@@ -624,10 +2991,12 @@ impl CodexAdapter {
         // other server request (including question and the nine unverified
         // server-request classes) stays fail-closed with `-32601`, regardless
         // of the legacy #96 policy setting kept in the frozen config DTO.
-        let client = Arc::new(CodexClient::new(
+        let client = Arc::new(CodexClient::new_with_send_gate(
             interaction_transport,
             config.request_timeout,
             ApprovalFailClosedPolicy::MethodNotFound,
+            send_gate,
+            config.probe,
         ));
         let init_params = json!({
             "clientInfo": {
@@ -639,43 +3008,69 @@ impl CodexAdapter {
         let result = match client.request_result("initialize", Some(init_params)).await {
             Ok(result) => result,
             Err(error) => {
-                client.shutdown().await;
-                return Err(error.into_adapter_error());
+                return Err(rollback_failed_launch(
+                    &mut guard,
+                    &client,
+                    error.into_adapter_error(),
+                )
+                .await);
             }
         };
         let codex_home = result.get("codexHome").and_then(Value::as_str);
         if let Some(value) = codex_home {
             if !same_isolated_home(value, &env.codex_home) {
-                client.shutdown().await;
-                return Err(AdapterError::LoginUnavailable(
-                    "codex did not acknowledge the isolated CODEX_HOME".into(),
-                ));
+                return Err(rollback_failed_launch(
+                    &mut guard,
+                    &client,
+                    AdapterError::LoginUnavailable(
+                        "codex did not acknowledge the isolated CODEX_HOME".into(),
+                    ),
+                )
+                .await);
             }
         } else {
-            client.shutdown().await;
-            return Err(AdapterError::Protocol(
-                "codex initialize omitted codexHome".into(),
-            ));
+            return Err(rollback_failed_launch(
+                &mut guard,
+                &client,
+                AdapterError::Protocol("codex initialize omitted codexHome".into()),
+            )
+            .await);
         }
         if let Err(error) = client
             .send_notification("initialized", Some(json!({})))
             .await
         {
-            client.shutdown().await;
-            return Err(error.into_adapter_error());
+            return Err(
+                rollback_failed_launch(&mut guard, &client, error.into_adapter_error()).await,
+            );
         }
         let state = Arc::new(Mutex::new(AdapterState::default()));
         let interrupts = Arc::new(InterruptCoordinator::new(
             Arc::clone(&transport),
             env.session_root.clone(),
         ));
+        let cleanup_gate = Arc::new(CleanupGate::new());
+        let cleanup_job = Arc::new(CleanupJob::new(
+            Arc::clone(&cleanup_gate),
+            Arc::clone(&client),
+            env.clone(),
+        ));
         let cleanup = Arc::new(FailClosedScope {
+            worker: guard.worker.clone(),
+            probe: config.probe,
             client: Arc::clone(&client),
             state: Arc::clone(&state),
-            env: env.clone(),
             interactions: Arc::clone(&interactions),
             interrupts: Arc::clone(&interrupts),
             lock: tokio::sync::Mutex::new(()),
+            cleanup_job,
+            progress_gate: Arc::new(Mutex::new(())),
+            progress_test_barrier: Mutex::new(None),
+            approval_test_barrier: Mutex::new(None),
+            cleanup_start_test_barrier: Mutex::new(None),
+            retire_test_hook: Mutex::new(None),
+            cleanup_context: current_cleanup_context(),
+            shutdown_handle: Mutex::new(None),
         });
         guard.disarm();
         Ok(Arc::new(Self {
@@ -732,6 +3127,61 @@ impl CodexAdapter {
             rescan_ms,
             skipped_pids,
         );
+    }
+
+    /// Test-only seam for exercising the synchronous bounded cleanup waiter
+    /// path through the same gate as production finish paths.
+    #[doc(hidden)]
+    pub fn shutdown_and_wait_bounded_for_test(&self, timeout: Duration) -> bool {
+        self.cleanup.shutdown_and_wait_bounded(timeout)
+    }
+
+    /// Test-only seam: pause the next queued-progress commit checkpoint so a
+    /// regression can start shared cleanup in between the health read and the
+    /// commit. Production never calls this method.
+    #[doc(hidden)]
+    pub fn install_progress_test_barrier(&self, barrier: Arc<ProgressTestBarrier>) {
+        *self
+            .cleanup
+            .progress_test_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(barrier);
+    }
+
+    /// Test-only seam: pause approval admission after pending candidates were
+    /// fetched and shared-state checks completed, before the admission clock
+    /// sample. Production never calls this method.
+    #[doc(hidden)]
+    pub fn install_approval_test_barrier(&self, barrier: Arc<ProgressTestBarrier>) {
+        *self
+            .cleanup
+            .approval_test_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(barrier);
+    }
+
+    /// Test-only seam: pause a stop-request cleanup after Cleaning was claimed
+    /// and before its bounded cleanup runs or settles. Production never calls
+    /// this method.
+    #[doc(hidden)]
+    pub fn install_cleanup_start_test_barrier(&self, barrier: Arc<ProgressTestBarrier>) {
+        *self
+            .cleanup
+            .cleanup_start_test_barrier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(barrier);
+    }
+
+    /// Test-only seam: pause retirement between the coordinator retirement
+    /// marker and the shared AdapterState flag. Production never calls this
+    /// method.
+    #[doc(hidden)]
+    pub fn set_retire_test_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .cleanup
+            .retire_test_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Box::new(hook));
     }
 
     fn state_lock(&self) -> std::sync::MutexGuard<'_, AdapterState> {
@@ -798,7 +3248,7 @@ impl CodexAdapter {
     }
 
     fn ensure_live(&self) -> Result<(), AdapterError> {
-        if self.state_lock().retired {
+        if self.cleanup.shutdown_started() || self.state_lock().retired {
             return Err(AdapterError::Unknown(
                 "codex adapter was stopped after fail-closed cleanup".into(),
             ));
@@ -1040,12 +3490,19 @@ impl CodexAdapter {
                 diagnostic.code()
             ))),
         };
-        match self.interrupts.begin_ack_failure_cleanup(
-            generation,
-            native_session_id,
-            turn_handle,
-            trigger,
-        ) {
+        let decision = {
+            let _gate = self.cleanup.lock_progress_gate();
+            self.interrupts.begin_ack_failure_cleanup(
+                generation,
+                native_session_id,
+                turn_handle,
+                trigger,
+            )
+        };
+        if matches!(decision, AckFailureDecision::RunCleanup) {
+            self.cleanup.await_cleanup_start_test_barrier().await;
+        }
+        match decision {
             AckFailureDecision::NaturalSettled => Ok(true),
             AckFailureDecision::RunCleanup => {
                 let outcome = self
@@ -1234,7 +3691,17 @@ fn parse_turns_page(result: &Value, expected_thread_id: &str) -> Result<ThreadTu
 
 impl AgentAdapter for CodexAdapter {
     fn process_exited(&self) -> bool {
-        self.client.process_exited() || self.cleanup.is_retired()
+        self.client.process_exited()
+            || (self.cleanup.shutdown_started()
+                && self
+                    .cleanup
+                    .cleanup_job
+                    .gate
+                    .status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .phase
+                    != CleanupPhase::Failed)
     }
 
     fn probe_directory<'a>(
@@ -1470,6 +3937,15 @@ impl AgentAdapter for CodexAdapter {
     ) -> AdapterFuture<'a, Result<Box<dyn AdapterTurn>, AdapterError>> {
         Box::pin(async move {
             self.ensure_live()?;
+            // A zero idle window expires on the first poll of a confirmed
+            // turn. The start RPC and binding still need a finite budget.
+            let start_budget = if self.config.turn_timeout.is_zero() {
+                self.config.request_timeout
+            } else {
+                self.config.turn_timeout
+            };
+            let start_deadline = Instant::now() + start_budget;
+            let bind_deadline = client::rpc_wait_deadline(start_deadline);
             if !request.config_options.is_empty() {
                 return Err(AdapterError::Unsupported(
                     "codex config_options are not supported".into(),
@@ -1514,7 +3990,8 @@ impl AgentAdapter for CodexAdapter {
                 }
                 state.active_turn = Some("pending".to_owned());
             }
-            self.interactions.begin_turn(native_session_id);
+            self.interactions
+                .begin_turn_until(native_session_id, start_deadline);
             let mut pending_guard = PendingTurnGuard {
                 cleanup: Arc::clone(&self.cleanup),
                 armed: true,
@@ -1529,7 +4006,11 @@ impl AgentAdapter for CodexAdapter {
             if let Some(effort) = &effort {
                 wire["effort"] = json!(effort);
             }
-            let result = match self.client.request_result("turn/start", Some(wire)).await {
+            let result = match self
+                .client
+                .request_result_until("turn/start", Some(wire), start_deadline)
+                .await
+            {
                 Ok(result) => result,
                 Err(error) => return Err(self.fail_closed_turn_request(error).await),
             };
@@ -1557,7 +4038,17 @@ impl AgentAdapter for CodexAdapter {
                 let mut state = self.state_lock();
                 state.active_turn = Some(turn_id.clone());
             }
-            if let Err(error) = self.interactions.bind_turn(native_session_id, &turn_id) {
+            let bind_result = match tokio::time::timeout_at(
+                bind_deadline,
+                self.interactions
+                    .bind_turn_async(native_session_id, &turn_id),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(CodexClientError::Timeout),
+            };
+            if let Err(error) = bind_result {
                 return Err(self.client_failure(error, true).await);
             }
             let interrupt_generation = match self.interrupts.bind_turn(native_session_id, &turn_id)
@@ -1566,7 +4057,16 @@ impl AgentAdapter for CodexAdapter {
                 Err(error) => return Err(error),
             };
             let public_session_id = format!("codex-session-{}", short_hash(native_session_id));
-            let turn_deadline = Instant::now() + self.config.turn_timeout;
+            // #165 sliding idle window: the timeout is retained as an idle
+            // interval and starts when the active turn is confirmed. Only a
+            // non-terminal event actually delivered to the caller renews it.
+            let idle_timeout = self.config.turn_timeout;
+            let last_progress = tokio::time::Instant::now();
+            self.interactions.set_idle_deadline(
+                native_session_id,
+                &turn_id,
+                last_progress.into_std() + idle_timeout,
+            );
             let coordinator_signals = self.interrupts.subscribe();
             pending_guard.disarm();
             Ok(Box::new(CodexTurn {
@@ -1581,7 +4081,8 @@ impl AgentAdapter for CodexAdapter {
                 native_turn_id: turn_id.clone(),
                 turn_handle: NativeTurnHandle::new(turn_id),
                 public_session_id,
-                turn_deadline,
+                idle_timeout,
+                last_progress,
                 notifications,
                 pending_events: VecDeque::new(),
                 emitted_permissions: HashSet::new(),
@@ -1699,7 +4200,8 @@ impl AgentAdapter for CodexAdapter {
     ) -> AdapterFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
             self.interactions
-                .reply_permission(native_session_id, request_id, decision, message)
+                .reply_permission_async(native_session_id, request_id, decision, message)
+                .await
         })
     }
 
@@ -1850,7 +4352,8 @@ struct CodexTurn {
     native_turn_id: String,
     turn_handle: NativeTurnHandle,
     public_session_id: String,
-    turn_deadline: Instant,
+    idle_timeout: Duration,
+    last_progress: tokio::time::Instant,
     notifications: broadcast::Receiver<Value>,
     pending_events: VecDeque<AdapterEvent>,
     emitted_permissions: HashSet<String>,
@@ -1867,6 +4370,81 @@ struct CodexTurn {
     last_message_id: Option<String>,
     cleaned_up: bool,
     finished: bool,
+}
+
+fn idle_expired_at(
+    last_progress: tokio::time::Instant,
+    idle_timeout: Duration,
+    now: tokio::time::Instant,
+) -> bool {
+    now.saturating_duration_since(last_progress) >= idle_timeout
+}
+
+fn admit_pending_permissions_at(
+    pending: Vec<PermissionRequest>,
+    last_progress: tokio::time::Instant,
+    idle_timeout: Duration,
+    now: tokio::time::Instant,
+    emitted_permissions: &mut HashSet<String>,
+    pending_events: &mut VecDeque<AdapterEvent>,
+) -> bool {
+    if idle_expired_at(last_progress, idle_timeout, now) {
+        return false;
+    }
+    let mut emitted = false;
+    for request in pending {
+        if emitted_permissions.insert(request.id.clone()) {
+            pending_events.push_back(AdapterEvent::PermissionAsked(request));
+            emitted = true;
+        }
+    }
+    emitted
+}
+
+fn event_renews_idle(event: &AdapterEvent) -> bool {
+    matches!(
+        event,
+        AdapterEvent::ExecutionStarted { .. }
+            | AdapterEvent::TextDelta { .. }
+            | AdapterEvent::TextEnded { .. }
+            | AdapterEvent::ToolInputStarted { .. }
+            | AdapterEvent::ToolCalled { .. }
+            | AdapterEvent::ToolSuccess { .. }
+            | AdapterEvent::ToolFailed { .. }
+            | AdapterEvent::PermissionAsked(_)
+            | AdapterEvent::PermissionReplied { .. }
+    )
+}
+
+fn event_is_terminal(event: &AdapterEvent) -> bool {
+    matches!(
+        event,
+        AdapterEvent::ExecutionSucceeded { .. }
+            | AdapterEvent::ExecutionFailed { .. }
+            | AdapterEvent::ExecutionInterrupted { .. }
+    )
+}
+
+fn deliver_queued_event_with_clock(
+    pending_events: &mut VecDeque<AdapterEvent>,
+    last_progress: &mut tokio::time::Instant,
+    idle_timeout: Duration,
+    mut sample_now: impl FnMut() -> tokio::time::Instant,
+) -> Option<AdapterEvent> {
+    let event = pending_events.pop_front()?;
+    // Renew once per event actually delivered while the window is still
+    // valid. One monotonic sample decides both whether the event is inside the
+    // window and the renewal timestamp; sampling again after preemption could
+    // fall past the deadline and revive an already expired window. Queued
+    // events taken after expiry stay FIFO but do not restart an expired
+    // window; terminal events never renew.
+    if event_renews_idle(&event) {
+        let now = sample_now();
+        if !idle_expired_at(*last_progress, idle_timeout, now) {
+            *last_progress = now;
+        }
+    }
+    Some(event)
 }
 
 impl CodexTurn {
@@ -1914,6 +4492,83 @@ impl CodexTurn {
             }
         }
         true
+    }
+
+    fn is_idle_expired(&self) -> bool {
+        idle_expired_at(
+            self.last_progress,
+            self.idle_timeout,
+            tokio::time::Instant::now(),
+        )
+    }
+
+    fn idle_remaining(&self) -> Duration {
+        self.idle_timeout
+            .saturating_sub(self.last_progress.elapsed())
+    }
+
+    fn prune_pending_after_cleanup(&mut self) {
+        if self.terminal.is_some() {
+            // A confirmed terminal event is still delivered exactly once.
+            self.pending_events.retain(event_is_terminal);
+        } else {
+            self.pending_events.clear();
+        }
+    }
+
+    fn deliver_pending_event(&mut self) -> Option<AdapterEvent> {
+        // Caller holds the shared progress gate; this check is ordered with
+        // cleanup start/retirement markers.
+        if self.cleaned_up || self.cleanup.shutdown_started() {
+            // Once cleanup completed or retired the shared scope no stale
+            // progress may be delivered; only a confirmed terminal event stays.
+            self.prune_pending_after_cleanup();
+        }
+        let previous = self.last_progress;
+        let event = deliver_queued_event_with_clock(
+            &mut self.pending_events,
+            &mut self.last_progress,
+            self.idle_timeout,
+            tokio::time::Instant::now,
+        );
+        if self.last_progress != previous {
+            self.interactions.set_idle_deadline(
+                &self.native_session_id,
+                &self.native_turn_id,
+                self.last_progress.into_std() + self.idle_timeout,
+            );
+        }
+        event
+    }
+
+    async fn timeout_idle_turn(&mut self) -> Result<(), AdapterError> {
+        let decision = {
+            let _gate = self.cleanup.lock_progress_gate();
+            self.interrupt_coordinator.begin_turn_timeout_cleanup(
+                self.interrupt_generation,
+                &self.native_session_id,
+                &self.native_turn_id,
+            )
+        };
+        match decision {
+            TransportFailureDecision::RunCleanup => {
+                let outcome = self
+                    .interrupt_coordinator
+                    .run_claimed_cleanup(
+                        self.interrupt_generation,
+                        &self.native_session_id,
+                        &self.native_turn_id,
+                        self.cleanup.as_ref(),
+                    )
+                    .await;
+                self.apply_interrupt_outcome(outcome);
+                Ok(())
+            }
+            TransportFailureDecision::WaitCleanup => Ok(()),
+            TransportFailureDecision::NotInterruptRequested => {
+                Err(self.cleanup_fail_closed("codex turn timed out").await)
+            }
+        }
     }
 
     fn ensure_tool(&mut self, public_id: &str, assistant_message_id: &str) -> usize {
@@ -2225,19 +4880,79 @@ impl CodexTurn {
         }
     }
 
-    fn emit_pending_permissions(&mut self) -> bool {
+    async fn emit_pending_permissions(&mut self) -> bool {
         let pending = self
             .interactions
             .pending_for_turn(&self.native_session_id, &self.native_turn_id);
-        let mut emitted = false;
-        for request in pending {
-            if self.emitted_permissions.insert(request.id.clone()) {
-                self.pending_events
-                    .push_back(AdapterEvent::PermissionAsked(request));
-                emitted = true;
-            }
+        if pending.is_empty() {
+            return false;
         }
-        emitted
+        // Finish every potentially blocking shared-state check before sampling
+        // the monotonic clock at the enqueue decision point. One clock sample
+        // decides expiry and admission together; waiting for a shared lock that
+        // crosses the deadline may not admit a late approval with an older
+        // pre-lock timestamp.
+        if self.cleaned_up || self.cleanup.is_retired() {
+            return false;
+        }
+        self.cleanup.await_approval_test_barrier().await;
+        let _gate = self.cleanup.lock_progress_gate();
+        if self.cleanup.shutdown_started() {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        admit_pending_permissions_at(
+            pending,
+            self.last_progress,
+            self.idle_timeout,
+            now,
+            &mut self.emitted_permissions,
+            &mut self.pending_events,
+        )
+    }
+
+    async fn process_turn_directive(
+        &mut self,
+        directive: TurnDirective,
+    ) -> Result<DirectiveStep, AdapterError> {
+        match directive {
+            TurnDirective::RunCleanup => {
+                let outcome = self
+                    .interrupt_coordinator
+                    .run_claimed_cleanup(
+                        self.interrupt_generation,
+                        &self.native_session_id,
+                        &self.native_turn_id,
+                        self.cleanup.as_ref(),
+                    )
+                    .await;
+                self.apply_interrupt_outcome(outcome);
+                Ok(DirectiveStep::Restarted)
+            }
+            TurnDirective::Settled(outcome) => {
+                self.apply_interrupt_outcome(outcome);
+                Ok(DirectiveStep::Restarted)
+            }
+            TurnDirective::WaitCleanup => {
+                match self
+                    .interrupt_coordinator
+                    .wait_for_cleanup_outcome(
+                        self.interrupt_generation,
+                        &self.native_session_id,
+                        &self.native_turn_id,
+                    )
+                    .await
+                {
+                    Some(outcome) => {
+                        self.apply_interrupt_outcome(outcome);
+                        Ok(DirectiveStep::Restarted)
+                    }
+                    None => Err(self.cleanup_fail_closed("codex turn timed out").await),
+                }
+            }
+            TurnDirective::Wait(deadline) => Ok(DirectiveStep::Proceed(deadline)),
+            TurnDirective::Continue => Ok(DirectiveStep::Proceed(None)),
+        }
     }
 
     fn apply_interrupt_outcome(&mut self, outcome: InterruptOutcome) {
@@ -2301,9 +5016,14 @@ impl CodexTurn {
         let missing_terminal = self.terminal.is_none() || incomplete_reason.is_some();
         if missing_terminal {
             if !self.cleaned_up {
-                // Synchronous bounded cleanup covers ChatService outer
-                // timeouts that call finish(None) after publishing incomplete.
-                self.cleanup.shutdown_blocking();
+                // Never block the daemon runtime on a child grace period.
+                // Synchronous callers off-runtime can join the exact attempt.
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    self.cleanup.start_background_shutdown();
+                } else {
+                    self.cleanup
+                        .shutdown_and_wait_bounded(client::BLOCKING_STOP_WAIT);
+                }
                 self.cleaned_up = true;
             }
         } else {
@@ -2347,11 +5067,16 @@ impl Drop for CodexTurn {
             .clear_turn(&self.native_session_id, &self.native_turn_id);
         if self.terminal.is_none() && !self.cleaned_up {
             self.cleaned_up = true;
-            self.cleanup.shutdown_blocking();
+            self.cleanup.start_background_shutdown();
         } else if self.terminal.is_some() {
             self.cleanup.clear_active_turn(&self.native_turn_id);
         }
     }
+}
+
+enum DirectiveStep {
+    Restarted,
+    Proceed(Option<Instant>),
 }
 
 impl AdapterTurn for CodexTurn {
@@ -2366,112 +5091,130 @@ impl AdapterTurn for CodexTurn {
     fn next_event(&mut self) -> AdapterFuture<'_, Result<Option<AdapterEvent>, AdapterError>> {
         Box::pin(async move {
             loop {
-                if let Some(event) = self.pending_events.pop_front() {
-                    return Ok(Some(event));
-                }
-                self.emit_pending_permissions();
-                if let Some(event) = self.pending_events.pop_front() {
-                    return Ok(Some(event));
-                }
-                if self.terminal.is_some() || self.cleaned_up {
-                    return Ok(None);
-                }
-                let directive = self.interrupt_coordinator.turn_directive(
-                    self.interrupt_generation,
-                    &self.native_session_id,
-                    &self.native_turn_id,
-                );
-                let wait_at = match directive {
-                    TurnDirective::RunCleanup => {
-                        let outcome = self
-                            .interrupt_coordinator
-                            .run_claimed_cleanup(
-                                self.interrupt_generation,
-                                &self.native_session_id,
-                                &self.native_turn_id,
-                                self.cleanup.as_ref(),
-                            )
-                            .await;
-                        self.apply_interrupt_outcome(outcome);
-                        continue;
-                    }
-                    TurnDirective::Settled(outcome) => {
-                        self.apply_interrupt_outcome(outcome);
-                        continue;
-                    }
-                    TurnDirective::WaitCleanup => {
-                        match self
-                            .interrupt_coordinator
-                            .wait_for_cleanup_outcome(
-                                self.interrupt_generation,
-                                &self.native_session_id,
-                                &self.native_turn_id,
-                            )
-                            .await
-                        {
-                            Some(outcome) => {
-                                self.apply_interrupt_outcome(outcome);
-                                continue;
-                            }
-                            None => {
-                                return Err(self.cleanup_fail_closed("codex turn timed out").await);
-                            }
-                        }
-                    }
-                    TurnDirective::Wait(deadline) => deadline,
-                    TurnDirective::Continue => None,
-                };
-                let now = Instant::now();
-                let remaining_turn = self.turn_deadline.saturating_duration_since(now);
-                if remaining_turn.is_zero() {
-                    match self.interrupt_coordinator.begin_turn_timeout_cleanup(
+                // Shared cleanup state has priority over queued progress:
+                // another task may have started or settled cleanup without
+                // updating this turn's local cleanup flag yet. Confirmed
+                // terminal or cleanup states still win before progress.
+                let initial_directive = {
+                    let cleanup = Arc::clone(&self.cleanup);
+                    let _gate = cleanup.lock_progress_gate();
+                    self.interrupt_coordinator.turn_directive(
                         self.interrupt_generation,
                         &self.native_session_id,
                         &self.native_turn_id,
-                    ) {
-                        TransportFailureDecision::RunCleanup => {
-                            let outcome = self
-                                .interrupt_coordinator
-                                .run_claimed_cleanup(
-                                    self.interrupt_generation,
-                                    &self.native_session_id,
-                                    &self.native_turn_id,
-                                    self.cleanup.as_ref(),
-                                )
-                                .await;
-                            self.apply_interrupt_outcome(outcome);
-                            continue;
+                    )
+                };
+                if matches!(
+                    self.process_turn_directive(initial_directive).await?,
+                    DirectiveStep::Restarted
+                ) {
+                    continue;
+                }
+                // Test-only seam: allow another route to start shared cleanup
+                // after this poll observed a healthy/wait directive but before
+                // its queued-progress commit. Production returns immediately.
+                if !self.pending_events.is_empty() {
+                    let cleanup = Arc::clone(&self.cleanup);
+                    cleanup.await_progress_test_barrier().await;
+                }
+                // Re-read the coordinator directive and commit any queued event
+                // under the same shared gate that cleanup-start/retirement
+                // markers take. Progress is therefore either committed before
+                // cleanup starts or suppressed so the coordinator result wins.
+                // Already queued events keep FIFO for a healthy turn even if
+                // the caller polls after expiry; delivering them does not
+                // restart the window. After cleanup only a confirmed terminal
+                // event is still delivered exactly once; stale progress is
+                // pruned inside delivery using the shared retired state.
+                let mut gated_event = None;
+                let mut gated_directive = None;
+                let mut wait_at = None;
+                {
+                    let cleanup = Arc::clone(&self.cleanup);
+                    let _gate = cleanup.lock_progress_gate();
+                    let directive = self.interrupt_coordinator.turn_directive(
+                        self.interrupt_generation,
+                        &self.native_session_id,
+                        &self.native_turn_id,
+                    );
+                    match directive {
+                        TurnDirective::Wait(deadline) => {
+                            gated_event = self.deliver_pending_event();
+                            wait_at = deadline;
                         }
-                        TransportFailureDecision::WaitCleanup => continue,
-                        TransportFailureDecision::NotInterruptRequested => {
-                            return Err(self.cleanup_fail_closed("codex turn timed out").await);
+                        TurnDirective::Continue => {
+                            gated_event = self.deliver_pending_event();
                         }
+                        other => gated_directive = Some(other),
                     }
+                }
+                if let Some(event) = gated_event {
+                    return Ok(Some(event));
+                }
+                let wait_at = if let Some(directive) = gated_directive {
+                    match self.process_turn_directive(directive).await? {
+                        DirectiveStep::Restarted => continue,
+                        DirectiveStep::Proceed(deadline) => deadline,
+                    }
+                } else {
+                    wait_at
+                };
+                if self.terminal.is_some() || self.cleaned_up {
+                    return Ok(None);
+                }
+                // Expiry is checked before accepting new progress such as
+                // frames or approvals, and before renewing the idle window.
+                if self.is_idle_expired() {
+                    self.timeout_idle_turn().await?;
+                    continue;
+                }
+                if self.emit_pending_permissions().await {
+                    // Newly admitted approvals go through the same gated
+                    // progress commit on the next loop iteration.
+                    continue;
+                }
+                let remaining_idle = self.idle_remaining();
+                if remaining_idle.is_zero() {
+                    self.timeout_idle_turn().await?;
+                    continue;
                 }
                 let remaining = match wait_at {
                     Some(deadline) => {
-                        let until = deadline.saturating_duration_since(now);
+                        let until = deadline.saturating_duration_since(Instant::now());
                         if until.is_zero() {
                             // Post-ACK deadline reached; let the directive run cleaning.
                             continue;
                         }
-                        remaining_turn.min(until)
+                        remaining_idle.min(until)
                     }
-                    None => remaining_turn,
+                    None => remaining_idle,
                 };
                 let notifications_open = !self.notifications_closed;
                 tokio::select! {
-                    _ = tokio::time::sleep(remaining) => {
-                        // Re-evaluate post-ACK/turn deadlines on the next loop.
-                    }
+                    biased;
+                    // Ready frames win over an equally ready timer so a frame
+                    // arriving at the exact deadline deterministically runs
+                    // the post-receive expiry check instead of the timeout
+                    // branch masking a missing check.
                     frame = self.notifications.recv(), if notifications_open => match frame {
-                        Ok(frame) => self.process_notification(frame),
+                        Ok(frame) => {
+                            // A late ready frame must not revive an expired
+                            // window or be parsed after expiry.
+                            if self.is_idle_expired() {
+                                continue;
+                            }
+                            self.process_notification(frame);
+                        }
                         Err(broadcast::error::RecvError::Closed) => {
-                            match self.interrupt_coordinator.begin_transport_failure_cleanup(
-                                self.interrupt_generation,
-                                &self.native_session_id,
-                                &self.native_turn_id,
-                            ) {
+                            let decision = {
+                                let _gate = self.cleanup.lock_progress_gate();
+                                self.interrupt_coordinator.begin_transport_failure_cleanup(
+                                    self.interrupt_generation,
+                                    &self.native_session_id,
+                                    &self.native_turn_id,
+                                )
+                            };
+                            match decision {
                                 TransportFailureDecision::RunCleanup => {
                                     self.notifications_closed = true;
                                     let outcome = self
@@ -2508,11 +5251,15 @@ impl AdapterTurn for CodexTurn {
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            match self.interrupt_coordinator.begin_transport_failure_cleanup(
-                                self.interrupt_generation,
-                                &self.native_session_id,
-                                &self.native_turn_id,
-                            ) {
+                            let decision = {
+                                let _gate = self.cleanup.lock_progress_gate();
+                                self.interrupt_coordinator.begin_transport_failure_cleanup(
+                                    self.interrupt_generation,
+                                    &self.native_session_id,
+                                    &self.native_turn_id,
+                                )
+                            };
+                            match decision {
                                 TransportFailureDecision::RunCleanup => {
                                     self.notifications_closed = true;
                                     let outcome = self
@@ -2548,6 +5295,9 @@ impl AdapterTurn for CodexTurn {
                                 }
                             }
                         }
+                    },
+                    _ = tokio::time::sleep(remaining) => {
+                        // Re-evaluate idle/post-ACK deadlines on the next loop.
                     },
                     signal = self.coordinator_signals.recv() => {
                         let _ = signal;
@@ -2615,5 +5365,124 @@ mod launch_arg_tests {
                 "arg {arg} must stay allowed"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod idle_delivery_tests {
+    use super::*;
+
+    fn renewing_event() -> AdapterEvent {
+        AdapterEvent::ExecutionStarted {
+            session_id: "codex-session-test".into(),
+        }
+    }
+
+    #[test]
+    fn delivery_uses_one_clock_sample_at_expiry_boundary() {
+        let timeout = Duration::from_secs(180);
+        let zero = tokio::time::Instant::now();
+
+        // Just before expiry, a second clock read would already be past the
+        // deadline. The delivery decision and renewal timestamp must both use
+        // the first sample.
+        let mut last_progress = zero;
+        let mut pending = VecDeque::from([renewing_event()]);
+        let first_sample = zero + timeout - Duration::from_nanos(1);
+        let second_sample = zero + timeout;
+        let mut calls = 0;
+        let delivered =
+            deliver_queued_event_with_clock(&mut pending, &mut last_progress, timeout, || {
+                calls += 1;
+                if calls == 1 {
+                    first_sample
+                } else {
+                    second_sample
+                }
+            })
+            .expect("queued event");
+        assert!(event_renews_idle(&delivered));
+        assert_eq!(calls, 1, "delivery must sample the monotonic clock once");
+        assert_eq!(
+            last_progress, first_sample,
+            "renewal must use the same sample as the delivery decision"
+        );
+
+        // Exactly at expiry the same sample rejects renewal while preserving
+        // FIFO delivery of an already admitted event.
+        let mut last_progress = zero;
+        let mut pending = VecDeque::from([renewing_event()]);
+        let mut calls = 0;
+        let delivered =
+            deliver_queued_event_with_clock(&mut pending, &mut last_progress, timeout, || {
+                calls += 1;
+                zero + timeout
+            })
+            .expect("expired backlog stays FIFO");
+        assert!(event_renews_idle(&delivered));
+        assert!(pending.is_empty());
+        assert_eq!(calls, 1);
+        assert_eq!(
+            last_progress, zero,
+            "an expired window must not be restarted"
+        );
+
+        // Terminal events never renew and never sample the clock.
+        let mut last_progress = zero;
+        let mut pending = VecDeque::from([AdapterEvent::ExecutionSucceeded {
+            session_id: "codex-session-test".into(),
+        }]);
+        let delivered =
+            deliver_queued_event_with_clock(&mut pending, &mut last_progress, timeout, || {
+                panic!("terminal events must not sample the idle clock")
+            })
+            .expect("terminal event");
+        assert!(event_is_terminal(&delivered));
+        assert_eq!(last_progress, zero);
+    }
+
+    #[test]
+    fn approval_admission_rejects_exact_expiry_without_registering() {
+        let timeout = Duration::from_secs(180);
+        let zero = tokio::time::Instant::now();
+        let request = PermissionRequest {
+            id: "approval-1".into(),
+            session_id: "codex-session-test".into(),
+            action: "commandExecution".into(),
+            resources: Vec::new(),
+            save: Vec::new(),
+            metadata: None,
+            source: None,
+            message: None,
+        };
+
+        let mut emitted = HashSet::new();
+        let mut pending = VecDeque::new();
+        assert!(admit_pending_permissions_at(
+            vec![request.clone()],
+            zero,
+            timeout,
+            zero + timeout - Duration::from_nanos(1),
+            &mut emitted,
+            &mut pending,
+        ));
+        assert!(emitted.contains("approval-1"));
+        assert_eq!(pending.len(), 1);
+
+        let mut emitted = HashSet::new();
+        let mut pending = VecDeque::new();
+        assert!(!admit_pending_permissions_at(
+            vec![request],
+            zero,
+            timeout,
+            zero + timeout,
+            &mut emitted,
+            &mut pending,
+        ));
+        assert!(
+            emitted.is_empty(),
+            "expired approval must not be registered"
+        );
+        assert!(pending.is_empty(), "expired approval must not be queued");
     }
 }

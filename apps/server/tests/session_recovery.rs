@@ -2331,3 +2331,481 @@ async fn server_out_of_order_insert_ack_does_not_clear_a_later_lower_event() {
     let ack = next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
     assert_eq!(ack["through_daemon_seq"], json!(9));
 }
+
+#[tokio::test]
+async fn reconnect_confirms_pending_capabilities_without_manual_target_check() {
+    confirm_pending(false).await;
+}
+
+#[tokio::test]
+async fn reconnect_rechecks_empty_catalog_before_restoring_pending_capabilities() {
+    confirm_pending(true).await;
+}
+
+async fn pending_probe() -> (Setup, u64, Value) {
+    start_pending_probe(setup(&["permission"], false).await).await
+}
+
+async fn start_pending_probe(mut setup: Setup) -> (Setup, u64, Value) {
+    send_event(&mut setup, permission_event("per_live")).await;
+    wait_latest(&setup, 1).await;
+    setup.daemon = daemon_connect(&setup.server, &setup.fixture, &setup.credential).await;
+    let sync = next_daemon_type(&mut setup.daemon, "chat_sync_request").await;
+    let generation = sync["connection_generation"].as_u64().unwrap();
+    assert!(generation > setup.generation);
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type": "chat_sync_done", "environment_id": setup.env_id,
+            "connection_generation": generation, "expected_system_account": "alice",
+            "sessions": [{"session_id": setup.session_id, "state": "synced",
+                "active_interactions": ["permission:per_live"]}]
+        }),
+    )
+    .await;
+    let request = next_daemon_type(&mut setup.daemon, "target_request").await;
+    assert_eq!(request["action"], "check_directory");
+    assert_eq!(request["instance_id"], "opencode-work");
+    assert_eq!(request["directory"], "/tmp/chat-work");
+    assert_eq!(
+        detail(&setup).await["target_capabilities"]["interactions"],
+        json!([])
+    );
+    (setup, generation, request)
+}
+
+fn live_probe(setup: &Setup, generation: u64, request: &Value) -> Value {
+    let mut projection = clowder_protocol::TargetCapabilityProjection::blocked(
+        "opencode",
+        "opencode-work",
+        generation,
+    );
+    projection.interactions.permission = clowder_protocol::CapabilityEntry::confirmed(
+        true,
+        clowder_protocol::CapabilitySource::Probe,
+    );
+    json!({
+        "type":"target_response", "request_id":request["request_id"],
+        "environment_id":setup.env_id, "action":"check_directory", "ok":true,
+        "instance_id":"opencode-work","directory":"/tmp/chat-work",
+        "canonical_directory":"/tmp/chat-work","interactions":["permission"],
+        "models":[{"provider_id":"litellm","id":"glm--glm-5.4","name":"GLM","variants":[],"tools":true}],
+        "capabilities":projection
+    })
+}
+
+#[tokio::test]
+async fn reconnect_fails_closed_for_stale_unknown_narrowed_or_moved_targets() {
+    for case in [
+        "old_generation",
+        "unknown",
+        "narrowed",
+        "directory_changed",
+        "model_missing",
+    ] {
+        let (mut setup, generation, request) = pending_probe().await;
+        let mut response = live_probe(&setup, generation, &request);
+        match case {
+            "old_generation" => {
+                response["capabilities"]["connection_generation"] = json!(setup.generation)
+            }
+            "unknown" => {
+                response.as_object_mut().unwrap().remove("capabilities");
+            }
+            "narrowed" => {
+                response["capabilities"]["interactions"]["permission"]["state"] =
+                    json!("unsupported")
+            }
+            "directory_changed" => response["canonical_directory"] = json!("/tmp/other"),
+            "model_missing" => response["models"][0]["id"] = json!("other"),
+            _ => unreachable!(),
+        }
+        send_daemon(&mut setup.daemon, response).await;
+        assert!(
+            timeout(
+                Duration::from_millis(200),
+                ws_receive_json(&mut setup.daemon)
+            )
+            .await
+            .is_err()
+        );
+        let snapshot = detail(&setup).await;
+        assert_eq!(
+            snapshot["target_capabilities"]["interactions"],
+            json!([]),
+            "{case}"
+        );
+        assert_eq!(snapshot["interactions"][0]["state"], "pending");
+    }
+}
+
+async fn confirm_pending(delayed: bool) {
+    let (mut setup, generation, request) = pending_probe().await;
+    let request = if delayed {
+        cold_probe(&mut setup, &request).await;
+        let retry = next_daemon_type(&mut setup.daemon, "target_request").await;
+        assert_ne!(retry["request_id"], request["request_id"]);
+        assert_eq!(
+            detail(&setup).await["target_capabilities"]["interactions"],
+            json!([])
+        );
+        retry
+    } else {
+        request
+    };
+    let answer = live_probe(&setup, generation, &request);
+    send_daemon(&mut setup.daemon, answer).await;
+    wait_permission(&setup).await;
+
+    // A subsequent loss of capabilities in the same generation must supersede
+    // recovery and must not start another probe.
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type":"chat_sync_done", "environment_id":setup.env_id,
+            "connection_generation": generation, "expected_system_account":"alice",
+            "sessions":[{"session_id":setup.session_id, "state":"synced",
+                         "active_interactions":["permission:per_live"]}]
+        }),
+    )
+    .await;
+    timeout(Duration::from_secs(2), async {
+        while detail(&setup).await["target_capabilities"]["interactions"] != json!([]) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        timeout(
+            Duration::from_millis(150),
+            ws_receive_json(&mut setup.daemon)
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn reconnect_unknown_instance_check_supersedes_pending_probe() {
+    for late in [true, false] {
+        let (mut setup, generation, request) = pending_probe().await;
+        let answer = live_probe(&setup, generation, &request);
+        if !late {
+            send_daemon(&mut setup.daemon, answer.clone()).await;
+            wait_permission(&setup).await;
+        }
+        revoke_instance(&mut setup, generation, &request).await;
+        if late {
+            send_daemon(&mut setup.daemon, answer).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(
+            detail(&setup).await["target_capabilities"]["interactions"],
+            json!([]),
+            "late={late}"
+        );
+    }
+}
+
+async fn revoke_instance(setup: &mut Setup, generation: u64, request: &Value) {
+    let check = setup
+        .client
+        .post(
+            setup
+                .server
+                .url(&format!("/api/environments/{}/target/check", setup.env_id)),
+        )
+        .header("Cookie", &setup.cookie)
+        .header("X-CSRF-Token", &setup.csrf)
+        .header("Origin", setup.server.origin())
+        .json(
+            &json!({"instance_id":"opencode-work", "directory":"/tmp/chat-work",
+                         "connection_generation":generation}),
+        );
+    let check = tokio::spawn(check.send());
+    let newer = next_daemon_type(&mut setup.daemon, "target_request").await;
+    assert_ne!(newer["request_id"], request["request_id"]);
+    cold_probe(setup, &newer).await;
+    assert_eq!(check.await.unwrap().unwrap().status(), 200);
+}
+
+async fn second_pending(setup: &mut Setup) -> String {
+    let request_id = "req_recovery_seed_0002";
+    let create = setup
+        .client
+        .post(setup.server.url("/api/sessions"))
+        .header("Cookie", &setup.cookie)
+        .header("X-CSRF-Token", &setup.csrf)
+        .header("Origin", setup.server.origin())
+        .json(&json!({
+            "request_id":request_id, "environment_id":setup.env_id,
+            "instance_id":"opencode-work", "directory":"/tmp/chat-work",
+            "canonical_directory":"/tmp/chat-work","connection_generation":setup.generation,
+            "model":{"provider_id":"litellm","id":"glm--glm-5.4","variant":"default"},
+            "text":"第二条待办"
+        }));
+    let create = tokio::spawn(create.send());
+    let submit = next_daemon_type(&mut setup.daemon, "chat_submit").await;
+    let other = submit["session_id"].as_str().unwrap().to_owned();
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type":"chat_ack","request_id":request_id,"environment_id":setup.env_id,
+            "session_id":other,"ok":true,"interactions":["permission"]
+        }),
+    )
+    .await;
+    assert_eq!(create.await.unwrap().unwrap().status(), 202);
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type":"chat_event","request_id":request_id,"environment_id":setup.env_id,
+            "session_id":other,"event":permission_event("per_other")
+        }),
+    )
+    .await;
+    other
+}
+
+async fn sync_second(setup: &mut Setup, generation: u64, other: &str) {
+    send_daemon(&mut setup.daemon,json!({
+        "type":"chat_sync_done","environment_id":setup.env_id,"connection_generation":generation,
+        "expected_system_account":"alice","sessions":[{"session_id":other,"state":"synced",
+            "active_interactions":["permission:per_other"]}]
+    })).await;
+}
+
+async fn assert_second_capabilities(setup: &Setup, other: &str, generation: u64, wanted: Value) {
+    let snap: Value = get_detail_with(&setup.server, &setup.client, &setup.cookie, other)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap["interactions"][0]["connection_generation"], generation);
+    assert_eq!(snap["target_capabilities"]["interactions"], wanted);
+}
+
+#[tokio::test]
+async fn reconnect_split_sync_cannot_reuse_superseded_instance_probe() {
+    for late in [false, true] {
+        let mut setup = setup(&["permission"], false).await;
+        let other = second_pending(&mut setup).await;
+        let (mut setup, generation, request) = start_pending_probe(setup).await;
+        let answer = live_probe(&setup, generation, &request);
+        if !late {
+            send_daemon(&mut setup.daemon, answer.clone()).await;
+            wait_permission(&setup).await;
+        }
+        revoke_instance(&mut setup, generation, &request).await;
+        sync_second(&mut setup, generation, &other).await;
+        if late {
+            send_daemon(&mut setup.daemon, answer).await;
+        }
+        assert_no_frame(&mut setup, 400).await;
+        assert_second_capabilities(&setup, &other, generation, json!([])).await;
+    }
+}
+
+async fn cold_probe(setup: &mut Setup, request: &Value) {
+    send_daemon(
+        &mut setup.daemon,
+        json!({
+            "type":"target_response","request_id":request["request_id"],
+            "environment_id":setup.env_id,"action":"check_directory","ok":true,
+            "instance_id":"opencode-work","directory":"/tmp/chat-work",
+            "canonical_directory":"/tmp/chat-work","models":[]
+        }),
+    )
+    .await;
+}
+
+async fn expire_pending(setup: &mut Setup) {
+    send_event(
+        setup,
+        json!({"kind":"terminal","status":"succeeded","error":null}),
+    )
+    .await;
+    assert_eq!(
+        wait_latest(setup, 3).await["interactions"][0]["state"],
+        "expired"
+    );
+}
+
+#[tokio::test]
+async fn reconnect_backoff_stops_when_pending_expires() {
+    let (mut setup, _, request) = pending_probe().await;
+    cold_probe(&mut setup, &request).await;
+    expire_pending(&mut setup).await;
+    assert_no_frame(&mut setup, 1800).await;
+}
+
+#[tokio::test]
+async fn reconnect_backoff_stops_after_session_narrowing() {
+    let (mut setup, generation, request) = pending_probe().await;
+    cold_probe(&mut setup, &request).await;
+    let mut projection = live_probe(&setup, generation, &request)["capabilities"].clone();
+    projection["interactions"]["permission"]["state"] = json!("unsupported");
+    send_daemon(&mut setup.daemon,json!({
+        "type":"chat_sync_done","environment_id":setup.env_id,"connection_generation":generation,
+        "expected_system_account":"alice","sessions":[{"session_id":setup.session_id,
+            "state":"synced","active_interactions":["permission:per_live"],"capabilities":projection}]
+    })).await;
+    assert_no_frame(&mut setup, 1800).await;
+}
+
+#[tokio::test]
+async fn reconnect_backoff_keeps_other_active_chunk() {
+    let mut setup = setup(&["permission"], false).await;
+    let other = second_pending(&mut setup).await;
+    let (mut setup, generation, request) = start_pending_probe(setup).await;
+    cold_probe(&mut setup, &request).await;
+    sync_second(&mut setup, generation, &other).await;
+    expire_pending(&mut setup).await;
+    let retry = next_daemon_type(&mut setup.daemon, "target_request").await;
+    let answer = live_probe(&setup, generation, &retry);
+    send_daemon(&mut setup.daemon, answer).await;
+    assert_no_frame(&mut setup, 400).await;
+    assert_second_capabilities(&setup, &other, generation, json!(["permission"])).await;
+    assert_eq!(
+        detail(&setup).await["target_capabilities"]["interactions"],
+        json!([])
+    );
+}
+
+async fn wait_permission(setup: &Setup) {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let snap = detail(setup).await;
+            if snap["target_capabilities"]["interactions"] == json!(["permission"]) {
+                assert_eq!(snap["interactions"][0]["state"], "pending");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn assert_no_frame(setup: &mut Setup, millis: u64) {
+    assert!(
+        timeout(
+            Duration::from_millis(millis),
+            ws_receive_json(&mut setup.daemon)
+        )
+        .await
+        .is_err()
+    );
+}
+
+async fn projected_sync(
+    setup: &mut Setup,
+    generation: u64,
+    session_id: &str,
+    permission: &str,
+    allow: bool,
+) {
+    let mut projection = live_probe(setup, generation, &json!({}))["capabilities"].clone();
+    projection["interactions"]["permission"]["source"] = json!("adapter_projection");
+    if !allow {
+        projection["interactions"]["permission"]["state"] = json!("unsupported");
+    }
+    send_daemon(&mut setup.daemon, json!({
+        "type":"chat_sync_done","environment_id":setup.env_id,"connection_generation":generation,
+        "expected_system_account":"alice","sessions":[{
+            "session_id":session_id,"state":"synced","active_interactions":[permission],
+            "interactions":if allow {json!(["permission"])}else{json!([])},"capabilities":projection
+        }]
+    })).await;
+}
+
+#[tokio::test]
+async fn reconnect_projected_session_still_requires_a_matching_instance_probe() {
+    for case in ["allowed", "denied", "other_tool"] {
+        let mut setup = setup(&["permission"], false).await;
+        send_event(&mut setup, permission_event("per_live")).await;
+        wait_latest(&setup, 1).await;
+        setup.daemon = daemon_connect(&setup.server, &setup.fixture, &setup.credential).await;
+        let sync = next_daemon_type(&mut setup.daemon, "chat_sync_request").await;
+        let generation = sync["connection_generation"].as_u64().unwrap();
+        let id = setup.session_id.clone();
+        projected_sync(
+            &mut setup,
+            generation,
+            &id,
+            "permission:per_live",
+            case != "denied",
+        )
+        .await;
+        if case != "denied" {
+            let request = next_daemon_type(&mut setup.daemon, "target_request").await;
+            assert_eq!(request["action"], "check_directory");
+            assert_eq!(
+                detail(&setup).await["target_capabilities"]["interactions"],
+                json!([])
+            );
+            let mut answer = live_probe(&setup, generation, &request);
+            if case == "other_tool" {
+                answer["capabilities"]["tool"] = json!("codex");
+            }
+            send_daemon(&mut setup.daemon, answer).await;
+        }
+        if case == "allowed" {
+            wait_permission(&setup).await;
+        } else {
+            assert_no_frame(&mut setup, 400).await;
+            assert_eq!(
+                detail(&setup).await["target_capabilities"]["interactions"],
+                json!([])
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn reconnect_projected_chunk_only_shares_a_live_instance_probe() {
+    for revoke in [false, true] {
+        let mut setup = setup(&["permission"], false).await;
+        let other = second_pending(&mut setup).await;
+        let (mut setup, generation, request) = start_pending_probe(setup).await;
+        let answer = live_probe(&setup, generation, &request);
+        send_daemon(&mut setup.daemon, answer).await;
+        wait_permission(&setup).await;
+        if revoke {
+            revoke_instance(&mut setup, generation, &request).await;
+        }
+        projected_sync(&mut setup, generation, &other, "permission:per_other", true).await;
+        assert_no_frame(&mut setup, 400).await;
+        let wanted = if revoke {
+            json!([])
+        } else {
+            json!(["permission"])
+        };
+        assert_second_capabilities(&setup, &other, generation, wanted).await;
+    }
+}
+
+#[tokio::test]
+async fn reconnect_projected_denial_does_not_consume_another_sessions_check() {
+    let mut setup = setup(&["permission"], false).await;
+    let other = second_pending(&mut setup).await;
+    send_event(&mut setup, permission_event("per_live")).await;
+    wait_latest(&setup, 1).await;
+    setup.daemon = daemon_connect(&setup.server, &setup.fixture, &setup.credential).await;
+    let sync = next_daemon_type(&mut setup.daemon, "chat_sync_request").await;
+    let generation = sync["connection_generation"].as_u64().unwrap();
+    let id = setup.session_id.clone();
+    projected_sync(&mut setup, generation, &id, "permission:per_live", false).await;
+    assert_no_frame(&mut setup, 400).await;
+    projected_sync(&mut setup, generation, &other, "permission:per_other", true).await;
+    let request = next_daemon_type(&mut setup.daemon, "target_request").await;
+    let answer = live_probe(&setup, generation, &request);
+    send_daemon(&mut setup.daemon, answer).await;
+    assert_no_frame(&mut setup, 400).await;
+    assert_second_capabilities(&setup, &other, generation, json!(["permission"])).await;
+    assert_eq!(
+        detail(&setup).await["target_capabilities"]["interactions"],
+        json!([])
+    );
+}
