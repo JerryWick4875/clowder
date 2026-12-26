@@ -144,7 +144,7 @@ impl Drop for CodexClient {
         }
         let state = Arc::clone(&self.state);
         schedule_blocking_stop_task(move || {
-            let _ = stop_and_finalize_state(&state);
+            run_client_drop_stop(state);
         });
     }
 }
@@ -175,8 +175,13 @@ impl CodexClient {
     ) -> Self {
         // Establish the independent recovery/stop-dispatch executor before a
         // client can retain any stop responsibility. Failure only leaves the
-        // retry task scheduled; direct adapter launches establish the thread
-        // synchronously before accepting their environment.
+        // retry task scheduled; standalone real-process entries additionally
+        // guarantee the orphan recovery driver (which carries the fallback
+        // stop-slot hook when `clw-recovery` is absent), and adapter launches
+        // establish `clw-recovery` synchronously before accepting environments.
+        crate::adapter::register_orphan_fallback_hook(
+            retry_pending_stop_tasks_when_recovery_absent,
+        );
         let _ = super::ensure_recovery_driver();
         let (notifications, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
         let (raw_tx, raw_rx) =
@@ -455,6 +460,19 @@ impl CodexClient {
     /// blocking test thread).
     pub(super) fn stop_and_finalize_blocking(&self) -> bool {
         stop_and_finalize_state(&self.state)
+    }
+
+    /// Bounded blocking-worker fallback path: never wait indefinitely for an
+    /// in-progress or queued stop executor. Returns false on deadline expiry
+    /// without finalizing shutdown so ownership stays with the durable driver.
+    pub(super) fn stop_and_finalize_blocking_until(&self, deadline: Instant) -> bool {
+        let confirmed = self.state.transport.stop_blocking_confirmed_until(deadline);
+        if confirmed {
+            finalize_shutdown_state(&self.state);
+        } else {
+            close_all(&self.state, CodexClientError::Closed);
+        }
+        confirmed
     }
 }
 
@@ -790,14 +808,29 @@ impl SendControl {
 /// queueing. Stop implementations themselves also remain idempotent.
 struct StopSlot {
     task: Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>,
+    not_before: Option<Instant>,
 }
 
 impl StopSlot {
+    fn new<F>(task: F, not_before: Option<Instant>) -> Arc<Self>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        Arc::new(Self {
+            task: Mutex::new(Some(Box::new(task))),
+            not_before,
+        })
+    }
+
     fn is_done(&self) -> bool {
         self.task
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_none()
+    }
+
+    fn is_due(&self) -> bool {
+        self.not_before.is_none_or(|when| Instant::now() >= when)
     }
 }
 
@@ -845,6 +878,34 @@ fn submit_stop_task_blocking(slot: &Arc<StopSlot>) -> bool {
     submitted.is_ok()
 }
 
+/// Schedule an already-constructed `StopSlot`. Returns `true` when an executor
+/// (dedicated thread, Tokio blocking submission, or running `clw-recovery`
+/// driver) has accepted responsibility for the slot.
+fn schedule_existing_stop_slot_checked(slot: Arc<StopSlot>) -> bool {
+    if slot.is_done() {
+        return true;
+    }
+    pending_stop_slots()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push_back(Arc::clone(&slot));
+    if spawn_stop_task_thread(&slot, "clowder-codex-stop") {
+        return true;
+    }
+    if submit_stop_task_blocking(&slot) {
+        return true;
+    }
+    let recovery_ready = super::ensure_recovery_driver();
+    if !recovery_ready {
+        let _ = super::schedule_recovery_retry();
+    }
+    recovery_ready
+}
+
+fn schedule_existing_stop_slot(slot: Arc<StopSlot>) {
+    let _ = schedule_existing_stop_slot_checked(slot);
+}
+
 /// Schedule a potentially blocking stop operation without ever executing it
 /// synchronously on the caller (Tokio worker or destructor). A dedicated
 /// thread is preferred; a Tokio blocking submission is the next attempt; if
@@ -854,34 +915,43 @@ fn schedule_blocking_stop_task<F>(task: F)
 where
     F: FnOnce() + Send + 'static,
 {
-    let slot = Arc::new(StopSlot {
-        task: Mutex::new(Some(Box::new(task))),
-    });
+    schedule_existing_stop_slot(StopSlot::new(task, None));
+}
+
+fn schedule_delayed_stop_task<F>(delay: Duration, task: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let slot = StopSlot::new(task, Some(Instant::now() + delay));
     pending_stop_slots()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push_back(Arc::clone(&slot));
-    if spawn_stop_task_thread(&slot, "clowder-codex-stop") {
-        return;
-    }
-    if submit_stop_task_blocking(&slot) {
-        return;
-    }
-    let recovery_ready = super::ensure_recovery_driver();
-    if !recovery_ready {
+        .push_back(slot);
+    if !super::ensure_recovery_driver() {
         let _ = super::schedule_recovery_retry();
     }
 }
 
-/// Called by the production recovery driver; retries pending stop slots and
-/// prunes completed ones so queued closures do not retain state forever.
+fn run_client_drop_stop(state: Arc<ClientState>) {
+    if stop_and_finalize_state(&state) {
+        return;
+    }
+    if !state.transport.is_exited() {
+        schedule_delayed_stop_task(Duration::from_millis(50), move || {
+            run_client_drop_stop(state);
+        });
+    }
+}
+
+/// Called by the production recovery driver; retries due pending stop slots
+/// and prunes completed ones so queued closures do not retain state forever.
 pub(super) fn retry_pending_stop_tasks() {
     prune_pending_stop_slots();
     let slots: Vec<Arc<StopSlot>> = pending_stop_slots()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
-        .filter(|slot| !slot.is_done())
+        .filter(|slot| !slot.is_done() && slot.is_due())
         .cloned()
         .collect();
     for slot in slots {
@@ -889,6 +959,17 @@ pub(super) fn retry_pending_stop_tasks() {
             break;
         }
     }
+}
+
+/// Fallback invoked from `clowder-stdio-orphan` ONLY when `clw-recovery` has
+/// not been established, ensuring standalone `StdioTransport`/`CodexClient`
+/// stop slots still converge without interfering with `clw-recovery`-managed
+/// adapter sessions.
+fn retry_pending_stop_tasks_when_recovery_absent() {
+    if super::is_recovery_driver_started() {
+        return;
+    }
+    retry_pending_stop_tasks();
 }
 
 fn schedule_blocking_stop(transport: Arc<dyn CodexTransport>) {
@@ -1004,24 +1085,24 @@ async fn send_transport_blocking(
         control: Arc::clone(&control),
         armed: true,
     };
-    // Execution permit: the queued closure must not touch the transport until
-    // the submitter has observed that submission succeeded. Tokio queues the
-    // blocking task before possibly panicking while creating its first worker;
-    // another worker can then run this closure before `catch_unwind` returns.
-    // Delivering the permit only after submission returns (or dropping the
-    // sender on failure) closes that late-write window.
-    let (permit_tx, permit_rx) = std::sync::mpsc::channel::<()>();
+    // Execution permit + payload delivery: neither `frame` nor `SendControl`
+    // (which strongly holds `transport`) is captured by the blocking closure.
+    // Tokio queues the closure before possibly panicking while creating its
+    // first worker; delivering `(control, frame)` only after submission
+    // returns guarantees both zero late writes and immediate release of the
+    // frame and transport references on submission failure even if the runtime
+    // stays alive without ever creating a blocking worker.
+    let (delivery_tx, delivery_rx) = std::sync::mpsc::channel::<(Arc<SendControl>, Value)>();
     // Tokio can panic inside `spawn_blocking` when creating the first blocking
     // worker fails (after the task may already have been queued). Catch that
-    // submission panic, disconnect the permit so a late queued closure can
-    // never write, cancel the control, and map it to the same sanitized
-    // business error.
+    // submission panic, drop the sender/frame/control immediately so any
+    // queued closure retains only a disconnected receiver, and map it to the
+    // same sanitized business error.
     let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let closure_control = Arc::clone(&control);
         tokio::task::spawn_blocking(move || {
-            if permit_rx.recv().is_err() {
+            let Ok((closure_control, frame)) = delivery_rx.recv() else {
                 return Err(CodexClientError::Closed);
-            }
+            };
             // Confirm validity against connection close, cancellation and the
             // original deadline atomically before the actual transport write.
             closure_control.gate.begin(&closure_control)?;
@@ -1033,13 +1114,15 @@ async fn send_transport_blocking(
     }));
     let task = match submitted {
         Ok(task) => {
-            // Submission succeeded: delivering the permit is the linearization
-            // point after which the closure may obtain send permission.
-            let _ = permit_tx.send(());
+            // Submission succeeded: delivering `(control, frame)` is the
+            // linearization point after which the closure owns the payload and
+            // may obtain send permission.
+            let _ = delivery_tx.send((Arc::clone(&control), frame));
             task
         }
         Err(_) => {
-            drop(permit_tx);
+            drop(delivery_tx);
+            drop(frame);
             attempt.disarm();
             control.cancel();
             return Err(CodexClientError::Closed);
@@ -1068,22 +1151,29 @@ async fn send_transport_blocking(
 async fn close_connection(state: &Arc<ClientState>, error: CodexClientError) {
     close_all(state, error);
     let transport = Arc::clone(&state.transport);
-    let fallback = Arc::clone(&state.transport);
+    // Share a single idempotent `StopSlot` across the first Tokio blocking
+    // submission, fallback scheduling, and recovery retries so a late closure
+    // drained later from the original runtime's blocking queue cannot execute
+    // a duplicate stop after another executor already claimed the slot.
+    let slot = StopSlot::new(move || transport.stop_blocking(), None);
+    let worker = Arc::clone(&slot);
     let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        tokio::task::spawn_blocking(move || transport.stop_blocking())
+        tokio::task::spawn_blocking(move || run_stop_slot(worker))
     }));
     match submitted {
         Ok(task) => {
-            if task.await.is_err() {
-                // A panicked/aborted stop worker does not confirm reclamation;
-                // hand the idempotent stop operation to the durable scheduler.
-                schedule_blocking_stop(fallback);
+            if task.await.is_err() && !slot.is_done() {
+                // An aborted/cancelled blocking task before claiming the slot
+                // did not run the stop; hand the same slot to the durable
+                // scheduler.
+                schedule_existing_stop_slot(slot);
             }
         }
         Err(_) => {
-            // Worker creation failed after the queue accepted (or rejected)
-            // the task; use the shared scheduler that never blocks the caller.
-            schedule_blocking_stop(fallback);
+            // Worker creation failed after the queue may already have accepted
+            // the task; hand the same slot to the durable scheduler so the
+            // stop executes at most once across recovery and any late worker.
+            schedule_existing_stop_slot(slot);
         }
     }
 }
@@ -1167,6 +1257,7 @@ enum StopPhase {
     Stopping,
     Stopped,
     Failed,
+    IdentityLost,
 }
 
 struct StdioProcessState {
@@ -1181,6 +1272,25 @@ struct StdioShared {
     ready: Condvar,
 }
 
+impl Drop for StdioShared {
+    fn drop(&mut self) {
+        // When the very last `Arc<StdioShared>` is dropped with an unconfirmed
+        // child still present (for example after a standalone transport drop's
+        // stop attempt hit a persistent `wait` failure), hand the retained
+        // `BoundedStdioProcess` to the orphan recovery driver instead of
+        // losing ownership.
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !matches!(state.phase, StopPhase::Stopped | StopPhase::IdentityLost)
+            && let Some(process) = state.process.take()
+        {
+            crate::adapter::retain_orphaned_stdio_process(process);
+        }
+    }
+}
+
 fn finalize_stdio_stop_state(
     shared: &Arc<StdioShared>,
     status: ReclaimStatus,
@@ -1192,6 +1302,12 @@ fn finalize_stdio_stop_state(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if status.is_reclaimed() {
         guard.phase = StopPhase::Stopped;
+        guard.process = None;
+    } else if status.is_identity_lost() {
+        // Child identity confirmed gone/reaped externally: drop the stale
+        // handle so we never signal the old numeric PID again, without
+        // publishing confirmed `Stopped`.
+        guard.phase = StopPhase::IdentityLost;
         guard.process = None;
     } else {
         // Unconfirmed reclamation: retain ownership for a retry and never
@@ -1267,9 +1383,46 @@ impl Drop for StdioTransport {
             // here.
             return;
         }
-        schedule_blocking_stop_task(move || {
-            let _ = stop_stdio_blocking_checked(&shared);
-        });
+        let slot = StopSlot::new(
+            move || {
+                let _ = stop_stdio_blocking_checked(&shared);
+            },
+            None,
+        );
+        if schedule_existing_stop_slot_checked(Arc::clone(&slot)) {
+            return;
+        }
+        // Dedicated stop thread, Tokio blocking submission, and `clw-recovery`
+        // are all unavailable (e.g. standalone transport dropped on a thread
+        // with no runtime while thread creation is failing). Disarm the slot
+        // and hand the process directly to `clowder-stdio-orphan`, which
+        // `StdioTransport::spawn` guaranteed was already started before the
+        // child was created.
+        if slot
+            .task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .is_some()
+        {
+            prune_pending_stop_slots();
+            let process = {
+                let mut guard = self
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if matches!(guard.phase, StopPhase::Running | StopPhase::Failed) {
+                    guard.phase = StopPhase::Failed;
+                    guard.process.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(process) = process {
+                crate::adapter::retain_orphaned_stdio_process(process);
+            }
+        }
     }
 }
 
@@ -1281,6 +1434,18 @@ impl StdioTransport {
         cmd: Command,
         policy: StdioShutdownPolicy,
     ) -> Result<Self, crate::opencode::AdapterError> {
+        // Establish the independent process-level recovery thread BEFORE
+        // spawning any child so mid-spawn retention or no-runtime standalone
+        // drop can always converge even without a Tokio runtime or future
+        // spawns.
+        crate::adapter::register_orphan_fallback_hook(
+            retry_pending_stop_tasks_when_recovery_absent,
+        );
+        if !crate::adapter::ensure_orphan_recovery_driver() {
+            return Err(crate::opencode::AdapterError::StartFailed(
+                "shared stdio process recovery could not start".into(),
+            ));
+        }
         match Self::spawn_recoverable_with(cmd, policy) {
             Ok(transport) => Ok(transport),
             Err(failure) => {
@@ -1425,6 +1590,7 @@ impl StdioTransport {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 match guard.phase {
                     StopPhase::Stopped => return true,
+                    StopPhase::IdentityLost => return false,
                     StopPhase::Failed if waiting_for_attempt => return false,
                     StopPhase::Stopping => {
                         waiting_for_attempt = true;
@@ -1454,7 +1620,7 @@ impl StdioTransport {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 match guard.phase {
                     StopPhase::Stopped => return true,
-                    StopPhase::Failed => return false,
+                    StopPhase::Failed | StopPhase::IdentityLost => return false,
                     StopPhase::Running | StopPhase::Stopping => {}
                 }
             }
@@ -1523,7 +1689,7 @@ impl CodexTransport for StdioTransport {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match guard.phase {
-            StopPhase::Stopped => true,
+            StopPhase::Stopped | StopPhase::IdentityLost => true,
             StopPhase::Stopping => false,
             StopPhase::Failed | StopPhase::Running => guard
                 .process
@@ -1559,6 +1725,10 @@ impl CodexTransport for StdioTransport {
     fn stop_blocking_confirmed(&self) -> bool {
         stop_stdio_blocking_checked(&self.shared).is_reclaimed()
     }
+
+    fn stop_blocking_confirmed_until(&self, deadline: Instant) -> bool {
+        stop_stdio_blocking_checked_until(&self.shared, Some(deadline)).is_reclaimed()
+    }
 }
 
 /// Stop/reap the stdio child before returning. If a graceful or force stop
@@ -1566,6 +1736,13 @@ impl CodexTransport for StdioTransport {
 /// reclamation returns `Reclaimed`/`ReclaimedAfterFailure`. Unconfirmed states
 /// retain child ownership for a later retry and never mark stopped.
 fn stop_stdio_blocking_checked(shared: &Arc<StdioShared>) -> ReclaimStatus {
+    stop_stdio_blocking_checked_until(shared, None)
+}
+
+fn stop_stdio_blocking_checked_until(
+    shared: &Arc<StdioShared>,
+    deadline: Option<Instant>,
+) -> ReclaimStatus {
     let mut guard = shared
         .state
         .lock()
@@ -1573,6 +1750,7 @@ fn stop_stdio_blocking_checked(shared: &Arc<StdioShared>) -> ReclaimStatus {
     loop {
         match guard.phase {
             StopPhase::Stopped => return ReclaimStatus::Reclaimed,
+            StopPhase::IdentityLost => return ReclaimStatus::IdentityLost,
             StopPhase::Running | StopPhase::Failed => {
                 guard.phase = StopPhase::Stopping;
                 let process = guard.process.take();
@@ -1585,29 +1763,27 @@ fn stop_stdio_blocking_checked(shared: &Arc<StdioShared>) -> ReclaimStatus {
                     }
                     None => ReclaimStatus::Reclaimed,
                 };
-                let notify = {
-                    let mut guard = shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if status.is_reclaimed() {
-                        guard.phase = StopPhase::Stopped;
-                        guard.process = None;
-                    } else {
-                        guard.phase = StopPhase::Failed;
-                        guard.process = process;
-                    }
-                    Arc::clone(&guard.notify)
-                };
-                shared.ready.notify_all();
-                notify.notify_waiters();
+                let notify = finalize_stdio_stop_state(shared, status, process);
+                wake_stdio_stop_waiters(shared, &notify);
                 return status;
             }
             StopPhase::Stopping => {
-                guard = shared
-                    .ready
-                    .wait(guard)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(deadline) = deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return ReclaimStatus::Incomplete;
+                    }
+                    let (next, _) = shared
+                        .ready
+                        .wait_timeout(guard, deadline.saturating_duration_since(now))
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard = next;
+                } else {
+                    guard = shared
+                        .ready
+                        .wait(guard)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
             }
         }
     }

@@ -1651,6 +1651,7 @@ pub const DEFAULT_STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct BoundedStdioProcess {
     pid: u32,
     stdin_closed: AtomicBool,
+    orphaned: AtomicBool,
     #[cfg(unix)]
     wake_read: OwnedFd,
     #[cfg(unix)]
@@ -1664,16 +1665,20 @@ struct ManagedLifecycleInner {
     child: Child,
     stdout: Option<ChildStdout>,
     process_group: bool,
+    start_time_ticks: Option<u64>,
 }
 
 /// Exclusive ownership of the child lifecycle object. `Owned` is the only
 /// state that may perform reclamation; `Reclaiming` marks the lease currently
 /// running on another thread/task; `Reaped` is terminal only after a verified
-/// `wait` confirmed the child was reaped.
+/// `wait` confirmed the child was reaped; `IdentityLost` is terminal after an
+/// `ECHILD` where the process is confirmed gone or no longer our child so we
+/// never signal a reused PID/PGID.
 enum LifecycleSlot {
     Owned(ManagedLifecycleInner),
     Reclaiming,
     Reaped,
+    IdentityLost,
 }
 
 /// Classification of one reclamation attempt. Callers must only publish
@@ -1692,11 +1697,24 @@ pub(crate) enum ReclaimStatus {
     /// Another path currently owns reclamation or no attempt was possible;
     /// callers must treat reclamation as unconfirmed.
     Incomplete,
+    /// `wait` returned `ECHILD` and the OS process table confirmed our child
+    /// identity no longer exists (already reaped externally or PID reused).
+    /// Callers must never signal the old numeric PID/PGID again, nor treat
+    /// this as a confirmed self-reap.
+    IdentityLost,
 }
 
 impl ReclaimStatus {
     pub(crate) fn is_reclaimed(self) -> bool {
         matches!(self, Self::Reclaimed | Self::ReclaimedAfterFailure)
+    }
+
+    pub(crate) fn is_identity_lost(self) -> bool {
+        matches!(self, Self::IdentityLost)
+    }
+
+    pub(crate) fn is_terminal(self) -> bool {
+        self.is_reclaimed() || self.is_identity_lost()
     }
 }
 
@@ -1722,6 +1740,15 @@ impl ReclaimLease {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *slot = LifecycleSlot::Reaped;
+    }
+
+    fn mark_identity_lost(mut self) {
+        self.inner.take();
+        let mut slot = self
+            .slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = LifecycleSlot::IdentityLost;
     }
 }
 
@@ -1750,6 +1777,10 @@ fn take_owned_lifecycle(
         LifecycleSlot::Reaped => {
             *guard = LifecycleSlot::Reaped;
             Ok(None)
+        }
+        LifecycleSlot::IdentityLost => {
+            *guard = LifecycleSlot::IdentityLost;
+            Err(ReclaimStatus::IdentityLost)
         }
     }
 }
@@ -1876,19 +1907,81 @@ impl StdioSpawnFailure {
     }
 }
 
-static ORPHANED_STDIO_PROCESSES: std::sync::OnceLock<
-    std::sync::Mutex<Vec<Arc<BoundedStdioProcess>>>,
-> = std::sync::OnceLock::new();
-
-fn orphaned_stdio_processes() -> &'static std::sync::Mutex<Vec<Arc<BoundedStdioProcess>>> {
-    ORPHANED_STDIO_PROCESSES.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+struct OrphanedStdioEntry {
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    lifecycle: Arc<Mutex<LifecycleSlot>>,
+    _keep_alive: Option<Arc<BoundedStdioProcess>>,
 }
 
+static ORPHANED_STDIO_PROCESSES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::VecDeque<OrphanedStdioEntry>>,
+> = std::sync::OnceLock::new();
+
+fn orphaned_stdio_processes()
+-> &'static std::sync::Mutex<std::collections::VecDeque<OrphanedStdioEntry>> {
+    ORPHANED_STDIO_PROCESSES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+}
+
+static ORPHAN_FALLBACK_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+pub(crate) fn register_orphan_fallback_hook(hook: fn()) {
+    let _ = ORPHAN_FALLBACK_HOOK.set(hook);
+}
+
+struct OrphanBatchGuard {
+    remaining: std::collections::VecDeque<OrphanedStdioEntry>,
+    requeue: Vec<OrphanedStdioEntry>,
+}
+
+impl Drop for OrphanBatchGuard {
+    fn drop(&mut self) {
+        if self.remaining.is_empty() && self.requeue.is_empty() {
+            return;
+        }
+        let mut pending = orphaned_stdio_processes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.extend(self.requeue.drain(..));
+        pending.extend(self.remaining.drain(..));
+    }
+}
+
+/// Claim pending orphan entries under a brief lock, then perform kill/wait
+/// outside the global lock so a stalled reclamation never blocks new spawns,
+/// registrations, or Tokio workers.
 fn retry_orphaned_stdio_processes() {
-    let mut pending = orphaned_stdio_processes()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    pending.retain(|process| !process.force_kill_blocking_checked().is_reclaimed());
+    let remaining = {
+        let mut pending = orphaned_stdio_processes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *pending)
+    };
+    let mut batch = OrphanBatchGuard {
+        remaining,
+        requeue: Vec::new(),
+    };
+    while let Some(entry) = batch.remaining.pop_front() {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            force_kill_lifecycle(
+                &entry.lifecycle,
+                Some(&entry.stdin),
+                Instant::now(),
+                ReclaimStatus::Reclaimed,
+            )
+            .1
+        }));
+        match outcome {
+            Ok(status) if status.is_terminal() => {
+                // Reclaimed or confirmed identity-lost: release entry and its
+                // retained process reference.
+                drop(entry);
+            }
+            _ => {
+                batch.requeue.push(entry);
+            }
+        }
+    }
 }
 
 static ORPHAN_RECOVERY_STARTED: AtomicBool = AtomicBool::new(false);
@@ -1915,6 +2008,9 @@ fn orphan_recovery_loop() {
     loop {
         std::thread::sleep(Duration::from_millis(50));
         let _ = std::panic::catch_unwind(retry_orphaned_stdio_processes);
+        if let Some(hook) = ORPHAN_FALLBACK_HOOK.get() {
+            let _ = std::panic::catch_unwind(*hook);
+        }
     }
 }
 
@@ -1932,7 +2028,7 @@ fn try_start_orphan_recovery_thread() -> bool {
     false
 }
 
-fn ensure_orphan_recovery_driver() -> bool {
+pub(crate) fn ensure_orphan_recovery_driver() -> bool {
     if ORPHAN_RECOVERY_STARTED.load(Ordering::SeqCst) {
         return true;
     }
@@ -1983,7 +2079,6 @@ fn schedule_orphan_recovery_retry() -> bool {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                let _ = std::panic::catch_unwind(retry_orphaned_stdio_processes);
                 if ensure_orphan_recovery_driver() {
                     break;
                 }
@@ -1998,12 +2093,28 @@ fn schedule_orphan_recovery_retry() -> bool {
     }
 }
 
-pub(crate) fn retain_orphaned_stdio_process(process: Arc<BoundedStdioProcess>) {
+fn retain_orphaned_lifecycle(
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    lifecycle: Arc<Mutex<LifecycleSlot>>,
+    keep_alive: Option<Arc<BoundedStdioProcess>>,
+) {
     orphaned_stdio_processes()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(process);
+        .push_back(OrphanedStdioEntry {
+            stdin,
+            lifecycle,
+            _keep_alive: keep_alive,
+        });
     let _ = ensure_orphan_recovery_driver();
+}
+
+pub(crate) fn retain_orphaned_stdio_process(process: Arc<BoundedStdioProcess>) {
+    process.wake_stdin_waiters();
+    process.orphaned.store(true, Ordering::SeqCst);
+    let stdin = Arc::clone(&process.stdin);
+    let lifecycle = Arc::clone(&process.lifecycle);
+    retain_orphaned_lifecycle(stdin, lifecycle, Some(process));
 }
 
 impl BoundedStdioProcess {
@@ -2034,7 +2145,6 @@ impl BoundedStdioProcess {
         cmd: Command,
         policy: StdioShutdownPolicy,
     ) -> Result<Self, StdioSpawnFailure> {
-        retry_orphaned_stdio_processes();
         Self::spawn_inner(cmd, policy)
     }
 
@@ -2065,6 +2175,7 @@ impl BoundedStdioProcess {
             }
         };
         let pid = child.id();
+        let start_time_ticks = read_child_start_time_ticks(pid);
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         #[cfg(unix)]
@@ -2081,10 +2192,16 @@ impl BoundedStdioProcess {
             let retained_result = child.wait();
             return match retained_result {
                 Ok(_) => Err(StdioSpawnFailure::confirmed(error)),
+                Err(wait_err)
+                    if is_identity_lost_after_wait_error(&wait_err, pid, start_time_ticks) =>
+                {
+                    Err(StdioSpawnFailure::confirmed(error))
+                }
                 Err(_) => {
                     let retained = Arc::new(Self {
                         pid,
                         stdin_closed: AtomicBool::new(true),
+                        orphaned: AtomicBool::new(false),
                         #[cfg(unix)]
                         wake_read,
                         #[cfg(unix)]
@@ -2095,6 +2212,7 @@ impl BoundedStdioProcess {
                                 child,
                                 stdout: None,
                                 process_group,
+                                start_time_ticks,
                             },
                         ))),
                         policy,
@@ -2114,10 +2232,16 @@ impl BoundedStdioProcess {
             let retained_result = child.wait();
             return match retained_result {
                 Ok(_) => Err(StdioSpawnFailure::confirmed(error)),
+                Err(wait_err)
+                    if is_identity_lost_after_wait_error(&wait_err, pid, start_time_ticks) =>
+                {
+                    Err(StdioSpawnFailure::confirmed(error))
+                }
                 Err(_) => {
                     let retained = Arc::new(Self {
                         pid,
                         stdin_closed: AtomicBool::new(true),
+                        orphaned: AtomicBool::new(false),
                         #[cfg(unix)]
                         wake_read,
                         #[cfg(unix)]
@@ -2128,6 +2252,7 @@ impl BoundedStdioProcess {
                                 child,
                                 stdout: None,
                                 process_group,
+                                start_time_ticks,
                             },
                         ))),
                         policy,
@@ -2139,6 +2264,7 @@ impl BoundedStdioProcess {
         Ok(Self {
             pid,
             stdin_closed: AtomicBool::new(false),
+            orphaned: AtomicBool::new(false),
             #[cfg(unix)]
             wake_read,
             #[cfg(unix)]
@@ -2148,6 +2274,7 @@ impl BoundedStdioProcess {
                 child,
                 stdout,
                 process_group,
+                start_time_ticks,
             }))),
             policy,
         })
@@ -2518,11 +2645,12 @@ impl BoundedStdioProcess {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
         {
             LifecycleSlot::Owned(inner) => inner.stdout.take(),
-            LifecycleSlot::Reclaiming | LifecycleSlot::Reaped => None,
+            LifecycleSlot::Reclaiming | LifecycleSlot::Reaped | LifecycleSlot::IdentityLost => None,
         }
     }
 
-    /// True once the child has exited or been confirm-reaped.
+    /// True once the child has exited or been confirm-reaped (or its identity
+    /// is confirmed gone/reaped externally).
     pub fn has_exited(&self) -> bool {
         let mut guard = self
             .lifecycle
@@ -2531,7 +2659,7 @@ impl BoundedStdioProcess {
         match &mut *guard {
             LifecycleSlot::Owned(inner) => matches!(inner.child.try_wait(), Ok(Some(_))),
             LifecycleSlot::Reclaiming => false,
-            LifecycleSlot::Reaped => true,
+            LifecycleSlot::Reaped | LifecycleSlot::IdentityLost => true,
         }
     }
 
@@ -2558,6 +2686,9 @@ impl BoundedStdioProcess {
             match &*guard {
                 LifecycleSlot::Reaped => {
                     return (empty_shutdown_report(), ReclaimStatus::Reclaimed);
+                }
+                LifecycleSlot::IdentityLost => {
+                    return (empty_shutdown_report(), ReclaimStatus::IdentityLost);
                 }
                 LifecycleSlot::Reclaiming => {
                     return (empty_shutdown_report(), ReclaimStatus::Incomplete);
@@ -2633,10 +2764,18 @@ impl BoundedStdioProcess {
 
 impl Drop for BoundedStdioProcess {
     fn drop(&mut self) {
+        if self.orphaned.load(Ordering::SeqCst) {
+            return;
+        }
         // Cancellation/drop path must never block for long grace periods:
         // wake any blocked writer, close stdio pipes, force-kill the process
-        // group, and reap.
-        self.force_kill_blocking();
+        // group, and reap. If reclamation could not be confirmed, hand off
+        // the lifecycle ownership to the orphan recovery driver so the child
+        // is never dropped unreaped.
+        let status = self.force_kill_blocking_checked();
+        if !status.is_terminal() {
+            retain_orphaned_lifecycle(Arc::clone(&self.stdin), Arc::clone(&self.lifecycle), None);
+        }
     }
 }
 
@@ -2690,10 +2829,75 @@ fn spawn_bounded_stderr_drain_checked(
         .map(|_| ())
 }
 
+#[cfg(target_os = "linux")]
+fn read_proc_ppid_and_starttime(pid: u32) -> Option<(u32, u64)> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = text.rfind(')')?;
+    let fields: Vec<&str> = text[after_comm + 1..].split_ascii_whitespace().collect();
+    // After `(comm)`, index 0 is state (field 3), index 1 is ppid (field 4),
+    // and index 19 is starttime (field 22).
+    let ppid = fields.get(1)?.parse::<u32>().ok()?;
+    let starttime = fields.get(19)?.parse::<u64>().ok()?;
+    Some((ppid, starttime))
+}
+
+fn read_child_start_time_ticks(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        read_proc_ppid_and_starttime(pid).map(|(_, starttime)| starttime)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn is_identity_lost_after_wait_error(
+    err: &std::io::Error,
+    pid: u32,
+    expected_start_time: Option<u64>,
+) -> bool {
+    #[cfg(unix)]
+    {
+        if err.raw_os_error() != Some(libc::ECHILD) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some((ppid, starttime)) = read_proc_ppid_and_starttime(pid) else {
+                // Process no longer exists in /proc (already reaped).
+                return true;
+            };
+            if ppid != std::process::id() {
+                // PID was reused by a process with a different parent.
+                return true;
+            }
+            if let Some(expected) = expected_start_time
+                && starttime != expected
+            {
+                // PID was reused by a newer child with a different start time.
+                return true;
+            }
+            false
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pid, expected_start_time);
+            true
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (err, pid, expected_start_time);
+        false
+    }
+}
+
 enum ExitWait {
     Exited,
     Running,
-    Error,
+    Error(std::io::Error),
 }
 
 fn wait_until_exited(child: &mut Child, deadline: Instant, poll_interval: Duration) -> ExitWait {
@@ -2701,7 +2905,7 @@ fn wait_until_exited(child: &mut Child, deadline: Instant, poll_interval: Durati
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return ExitWait::Exited,
-            Err(_) => return ExitWait::Error,
+            Err(err) => return ExitWait::Error(err),
             Ok(None) => {}
         }
         let now = Instant::now();
@@ -2709,7 +2913,7 @@ fn wait_until_exited(child: &mut Child, deadline: Instant, poll_interval: Durati
             return match child.try_wait() {
                 Ok(Some(_)) => ExitWait::Exited,
                 Ok(None) => ExitWait::Running,
-                Err(_) => ExitWait::Error,
+                Err(err) => ExitWait::Error(err),
             };
         }
         std::thread::sleep(step.min(deadline.saturating_duration_since(now)));
@@ -2777,7 +2981,7 @@ fn force_kill_lease(
 ) -> (ProcessShutdownReport, ReclaimStatus) {
     let pid = lease.inner.as_ref().map(|inner| inner.child.id());
     let mut killed = false;
-    let reaped = {
+    let outcome = {
         let Some(inner) = lease.inner.as_mut() else {
             return (
                 shutdown_report(pid, started, false, false, false),
@@ -2786,18 +2990,47 @@ fn force_kill_lease(
         };
         drop(inner.stdout.take());
         match inner.child.try_wait() {
-            Ok(Some(_)) => true,
-            Ok(None) | Err(_) => {
+            Ok(Some(_)) => success_status,
+            Ok(None) => {
+                // Kernel confirmed this child is still alive and ours: safe to
+                // force-kill its isolated process group and wait.
                 kill_child_process_group(&mut inner.child, inner.process_group, true);
                 killed = true;
-                inner.child.wait().is_ok()
+                match inner.child.wait() {
+                    Ok(_) => success_status,
+                    Err(err)
+                        if is_identity_lost_after_wait_error(
+                            &err,
+                            inner.child.id(),
+                            inner.start_time_ticks,
+                        ) =>
+                    {
+                        ReclaimStatus::IdentityLost
+                    }
+                    Err(_) => ReclaimStatus::Failed,
+                }
+            }
+            Err(err) => {
+                // Never signal the old numeric PID/PGID after `try_wait`
+                // returned an error: we did not confirm the process is still
+                // ours and alive. Distinguish confirmed identity loss (reaped
+                // externally or PID reused) from a retryable wait failure.
+                if is_identity_lost_after_wait_error(&err, inner.child.id(), inner.start_time_ticks)
+                {
+                    ReclaimStatus::IdentityLost
+                } else {
+                    ReclaimStatus::Failed
+                }
             }
         }
     };
     let report = shutdown_report(pid, started, false, false, killed);
-    if reaped {
+    if outcome.is_reclaimed() {
         lease.mark_reaped();
-        (report, success_status)
+        (report, outcome)
+    } else if outcome.is_identity_lost() {
+        lease.mark_identity_lost();
+        (report, ReclaimStatus::IdentityLost)
     } else {
         // Dropping the lease restores `Owned` so a later attempt can retry.
         (report, ReclaimStatus::Failed)
@@ -2832,6 +3065,8 @@ fn shutdown_stdio_inner(
     let (report, status) = shutdown_stdio_borrowed(&mut lease, &stdin, policy, start);
     if status.is_reclaimed() {
         lease.mark_reaped();
+    } else if status.is_identity_lost() {
+        lease.mark_identity_lost();
     }
     (report, status)
 }
@@ -2848,7 +3083,9 @@ fn shutdown_stdio_borrowed(
             ReclaimStatus::Failed,
         );
     };
-    let pid = Some(first.child.id());
+    let pid_raw = first.child.id();
+    let pid = Some(pid_raw);
+    let start_time_ticks = first.start_time_ticks;
     let inner = lease.inner.as_mut().expect("lease owns lifecycle");
 
     // Step 1: Close stdin first to give stdio servers a clean EOF shutdown.
@@ -2861,11 +3098,13 @@ fn shutdown_stdio_borrowed(
                 ReclaimStatus::Reclaimed,
             );
         }
-        Err(_) => {
-            return (
-                shutdown_report(pid, start, false, false, false),
-                ReclaimStatus::Failed,
-            );
+        Err(err) => {
+            let status = if is_identity_lost_after_wait_error(&err, pid_raw, start_time_ticks) {
+                ReclaimStatus::IdentityLost
+            } else {
+                ReclaimStatus::Failed
+            };
+            return (shutdown_report(pid, start, false, false, false), status);
         }
         Ok(None) => {}
     }
@@ -2882,11 +3121,13 @@ fn shutdown_stdio_borrowed(
                     ReclaimStatus::Reclaimed,
                 );
             }
-            ExitWait::Error => {
-                return (
-                    shutdown_report(pid, start, false, false, false),
-                    ReclaimStatus::Failed,
-                );
+            ExitWait::Error(err) => {
+                let status = if is_identity_lost_after_wait_error(&err, pid_raw, start_time_ticks) {
+                    ReclaimStatus::IdentityLost
+                } else {
+                    ReclaimStatus::Failed
+                };
+                return (shutdown_report(pid, start, false, false, false), status);
             }
             ExitWait::Running => {}
         }
@@ -2906,27 +3147,34 @@ fn shutdown_stdio_borrowed(
                 ReclaimStatus::Reclaimed,
             );
         }
-        ExitWait::Error => {
-            return (
-                shutdown_report(pid, start, false, true, false),
-                ReclaimStatus::Failed,
-            );
+        ExitWait::Error(err) => {
+            let status = if is_identity_lost_after_wait_error(&err, pid_raw, start_time_ticks) {
+                ReclaimStatus::IdentityLost
+            } else {
+                ReclaimStatus::Failed
+            };
+            return (shutdown_report(pid, start, false, true, false), status);
         }
         ExitWait::Running => {}
     }
 
     // Step 3: Escalate to SIGKILL for the entire process group and reap. A
-    // `wait` error is an unconfirmed result and restores ownership on drop.
+    // `wait` error is an unconfirmed result and restores ownership on drop
+    // unless identity loss is confirmed.
     kill_child_process_group(&mut inner.child, inner.process_group, true);
     match inner.child.wait() {
         Ok(_) => (
             shutdown_report(pid, start, false, true, true),
             ReclaimStatus::Reclaimed,
         ),
-        Err(_) => (
-            shutdown_report(pid, start, false, true, true),
-            ReclaimStatus::Failed,
-        ),
+        Err(err) => {
+            let status = if is_identity_lost_after_wait_error(&err, pid_raw, start_time_ticks) {
+                ReclaimStatus::IdentityLost
+            } else {
+                ReclaimStatus::Failed
+            };
+            (shutdown_report(pid, start, false, true, true), status)
+        }
     }
 }
 

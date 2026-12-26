@@ -122,6 +122,14 @@ pub trait CodexTransport: Send + Sync {
         self.stop_blocking();
         true
     }
+    /// Bounded confirmation-returning variant used by Tokio blocking-worker
+    /// fallbacks so a blocking worker never waits indefinitely for another
+    /// stop executor that has not yet started. Returns `false` if the deadline
+    /// expires without confirmed reclamation, leaving ownership intact for an
+    /// independent recovery executor.
+    fn stop_blocking_confirmed_until(&self, _deadline: std::time::Instant) -> bool {
+        self.stop_blocking_confirmed()
+    }
 }
 
 /// Instance-level launch configuration for a single controlled Codex process.
@@ -421,10 +429,39 @@ impl CodexSessionEnvironment {
     /// copied by Clowder. Any partial failure rolls back only this session's
     /// controlled directory.
     pub fn prepare(config: &CodexInstanceConfig) -> Result<Self, AdapterError> {
+        Self::prepare_cancellable(config, || false)
+    }
+
+    /// Cancellable variant used by async launch preparation: checks
+    /// cancellation before and after acquiring the global ownership lock, and
+    /// again before publishing a new ownership generation so a late cancelled
+    /// prepare never mutates or claims ownership over a newer launch.
+    pub(crate) fn prepare_cancellable<F>(
+        config: &CodexInstanceConfig,
+        mut is_cancelled: F,
+    ) -> Result<Self, AdapterError>
+    where
+        F: FnMut() -> bool,
+    {
+        if is_cancelled() {
+            return Err(AdapterError::StartFailed(
+                "codex environment preparation was cancelled".into(),
+            ));
+        }
         let mut table = ownership_table()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if is_cancelled() {
+            return Err(AdapterError::StartFailed(
+                "codex environment preparation was cancelled".into(),
+            ));
+        }
         let mut env = Self::prepare_inner(config, None)?;
+        if is_cancelled() && remove_session_tree(&env.base_root, &env.session_root).is_done() {
+            return Err(AdapterError::StartFailed(
+                "codex environment preparation was cancelled".into(),
+            ));
+        }
         env.ownership_generation = claim_session_ownership_locked(&mut table, &env.session_root);
         Ok(env)
     }
@@ -527,6 +564,26 @@ impl CodexSessionEnvironment {
     /// metadata file; reopen accepts only this instance's 0700 non-symlink
     /// directories and the declared read-only auth symlink.
     pub fn prepare_or_reopen(config: &CodexInstanceConfig) -> Result<Self, AdapterError> {
+        Self::prepare_or_reopen_cancellable(config, || false)
+    }
+
+    /// Cancellable persistent-session variant: after acquiring the global
+    /// ownership lock (and before mutating the directory or claiming a new
+    /// generation), re-checks cancellation so an aborted launch arriving late
+    /// cannot reopen a directory created by a newer launch and overwrite its
+    /// ownership generation.
+    pub(crate) fn prepare_or_reopen_cancellable<F>(
+        config: &CodexInstanceConfig,
+        mut is_cancelled: F,
+    ) -> Result<Self, AdapterError>
+    where
+        F: FnMut() -> bool,
+    {
+        if is_cancelled() {
+            return Err(AdapterError::StartFailed(
+                "codex environment preparation was cancelled".into(),
+            ));
+        }
         // Ownership handoff and rollback removal share this lock: a new
         // successful reopen claims the deterministic directory before the old
         // launch's asynchronous rollback can inspect/remove it, so the old
@@ -534,6 +591,11 @@ impl CodexSessionEnvironment {
         let mut table = ownership_table()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if is_cancelled() {
+            return Err(AdapterError::StartFailed(
+                "codex environment preparation was cancelled".into(),
+            ));
+        }
         let mut env = {
             let (base_root, canonical_auth) = validate_isolated_locations(config)?;
             match std::fs::symlink_metadata(&config.session_root) {
@@ -548,6 +610,23 @@ impl CodexSessionEnvironment {
                 }
             }
         };
+        if is_cancelled() {
+            if !env.created {
+                // Reopened an existing directory after cancellation: do not
+                // touch the directory and do not overwrite the active owner's
+                // generation.
+                return Err(AdapterError::StartFailed(
+                    "codex environment preparation was cancelled".into(),
+                ));
+            }
+            if remove_session_tree(&env.base_root, &env.session_root).is_done() {
+                return Err(AdapterError::StartFailed(
+                    "codex environment preparation was cancelled".into(),
+                ));
+            }
+            // Newly created directory could not be removed inline: claim a
+            // generation so the caller hands it to durable launch rollback.
+        }
         env.ownership_generation = claim_session_ownership_locked(&mut table, &env.session_root);
         Ok(env)
     }

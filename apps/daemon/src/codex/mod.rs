@@ -235,8 +235,20 @@ fn deterministic_session_root(base_root: &Path, instance_id: &str, session_id: &
         .join(format!("session-{}", &digest[..32]))
 }
 
+/// Upper bound on concurrent `clw-prepare` OS threads so repeated launch +
+/// abort cycles while another session holds the directory ownership lock
+/// cannot accumulate unbounded prepare threads. Excess launches await the
+/// async semaphore and cancel cleanly without spawning an OS thread.
+const MAX_CONCURRENT_PREPARE_THREADS: usize = 4;
+
+fn prepare_concurrency_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEMAPHORE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    SEMAPHORE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PREPARE_THREADS)))
+}
+
 struct PreparedEnvironmentWait {
     slot: Arc<Mutex<Option<CodexSessionEnvironment>>>,
+    cancelled: Arc<AtomicBool>,
     rx: Option<tokio::sync::oneshot::Receiver<Result<(), AdapterError>>>,
     armed: bool,
 }
@@ -276,12 +288,19 @@ impl Drop for PreparedEnvironmentWait {
         if !self.armed {
             return;
         }
-        self.rx.take();
-        let env = self
-            .slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        let env = {
+            let mut guard = self
+                .slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Mark cancelled under the slot lock so the prepare thread either
+            // observes `cancelled == true` before claiming ownership / placing
+            // the environment in the slot, or we take the already-produced
+            // environment here and hand it to rollback.
+            self.cancelled.store(true, Ordering::SeqCst);
+            self.rx.take();
+            guard.take()
+        };
         if let Some(env) = env {
             // Cancellation after the prepare thread produced a directory owns
             // rollback responsibility; hand it to the independent executor
@@ -292,10 +311,12 @@ impl Drop for PreparedEnvironmentWait {
 }
 
 /// Establish the independent recovery executor and prepare the controlled
-/// session directory on a dedicated thread so the global ownership lock and
-/// filesystem work can never block a Tokio worker. Cancellation while
-/// waiting leaves rollback responsibility with the prepare thread or the
-/// durable launch-rollback owner.
+/// session directory on a bounded pool of dedicated prepare threads so the
+/// global ownership lock and filesystem work can never block a Tokio worker or
+/// accumulate unbounded threads under repeated launch/cancel cycles.
+/// Cancellation before ownership claim aborts preparation without mutating or
+/// claiming a newer launch's directory; cancellation after ownership claim
+/// hands rollback responsibility to the independent executor.
 async fn prepare_environment(
     config: &CodexInstanceConfig,
 ) -> Result<CodexSessionEnvironment, AdapterError> {
@@ -304,26 +325,50 @@ async fn prepare_environment(
             "codex cleanup recovery could not start".into(),
         ));
     }
+    let permit = Arc::clone(prepare_concurrency_semaphore())
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            AdapterError::StartFailed("codex environment preparation is unavailable".into())
+        })?;
     let config = config.clone();
     let slot = Arc::new(Mutex::new(None::<CodexSessionEnvironment>));
     let thread_slot = Arc::clone(&slot);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let thread_cancelled = Arc::clone(&cancelled);
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), AdapterError>>();
     let spawned = std::thread::Builder::new()
         .name("clw-prepare".to_owned())
         .spawn(move || {
+            let _permit = permit;
+            let cancel_check = Arc::clone(&thread_cancelled);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if config.persistent_session {
-                    CodexSessionEnvironment::prepare_or_reopen(&config)
+                    CodexSessionEnvironment::prepare_or_reopen_cancellable(&config, || {
+                        cancel_check.load(Ordering::SeqCst)
+                    })
                 } else {
-                    CodexSessionEnvironment::prepare(&config)
+                    CodexSessionEnvironment::prepare_cancellable(&config, || {
+                        cancel_check.load(Ordering::SeqCst)
+                    })
                 }
             }));
             match result {
                 Ok(Ok(env)) => {
-                    *thread_slot
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(env);
-                    if tx.send(Ok(())).is_err() {
+                    let rollback_env = {
+                        let mut guard = thread_slot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if thread_cancelled.load(Ordering::SeqCst) {
+                            Some(env)
+                        } else {
+                            *guard = Some(env);
+                            None
+                        }
+                    };
+                    if let Some(env) = rollback_env {
+                        submit_launch_rollback(env, None);
+                    } else if tx.send(Ok(())).is_err() {
                         let env = thread_slot
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -350,6 +395,7 @@ async fn prepare_environment(
     }
     PreparedEnvironmentWait {
         slot,
+        cancelled,
         rx: Some(rx),
         armed: true,
     }
@@ -508,12 +554,20 @@ impl VersionCheckShared {
     }
 
     fn cancel_and_stop_confirmed(&self) -> bool {
+        self.cancel_and_stop_confirmed_until(None)
+    }
+
+    fn cancel_and_stop_confirmed_until(&self, deadline: Option<Instant>) -> bool {
         self.cancelled.store(true, Ordering::SeqCst);
         self.ready.notify_all();
-        self.stop_confirmed()
+        self.stop_confirmed_until(deadline)
     }
 
     fn stop_confirmed(&self) -> bool {
+        self.stop_confirmed_until(None)
+    }
+
+    fn stop_confirmed_until(&self, deadline: Option<Instant>) -> bool {
         loop {
             let mut reclaim = None;
             let mut guard = self
@@ -552,6 +606,20 @@ impl VersionCheckShared {
                     return true;
                 }
                 VersionPhase::Reclaiming => {
+                    if let Some(deadline) = deadline {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return false;
+                        }
+                        let wait =
+                            Duration::from_millis(50).min(deadline.saturating_duration_since(now));
+                        let (next, _) = self
+                            .ready
+                            .wait_timeout(guard, wait)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        drop(next);
+                        continue;
+                    }
                     let (next, _) = self
                         .ready
                         .wait_timeout(guard, Duration::from_millis(50))
@@ -600,17 +668,31 @@ impl VersionCheckShared {
     }
 
     fn wait_task_done(&self) {
+        let _ = self.wait_task_done_until(None);
+    }
+
+    fn wait_task_done_until(&self, deadline: Option<Instant>) -> bool {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         while !self.task_done.load(Ordering::SeqCst) {
+            let wait = if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                Duration::from_millis(50).min(deadline.saturating_duration_since(now))
+            } else {
+                Duration::from_millis(50)
+            };
             let (next, _) = self
                 .ready
-                .wait_timeout(guard, Duration::from_millis(50))
+                .wait_timeout(guard, wait)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard = next;
         }
+        true
     }
 }
 
@@ -950,6 +1032,12 @@ enum RollbackProcess {
     RawStdio(Arc<BoundedStdioProcess>),
 }
 
+/// Bounded stop budget for a single Tokio blocking-worker fallback attempt.
+/// Covers both graceful shutdown waits (including when background shutdown /
+/// stop scheduling failed) and force Condvar waits when another stop task is
+/// pending, so a blocking worker never stalls runtime shutdown indefinitely.
+const BLOCKING_FALLBACK_STOP_BUDGET: Duration = Duration::from_millis(650);
+
 impl RollbackProcess {
     fn stop_confirmed(&self) -> bool {
         match self {
@@ -961,6 +1049,21 @@ impl RollbackProcess {
                 stopped
             }
             Self::Transport(transport) => transport.stop_blocking_confirmed(),
+            Self::RawStdio(process) => process.force_kill_blocking_checked().is_reclaimed(),
+        }
+    }
+
+    fn stop_confirmed_until(&self, deadline: Instant) -> bool {
+        match self {
+            Self::Version(version) => {
+                let stopped = version.cancel_and_stop_confirmed_until(Some(deadline));
+                if stopped {
+                    version.wait_task_done_until(Some(deadline))
+                } else {
+                    false
+                }
+            }
+            Self::Transport(transport) => transport.stop_blocking_confirmed_until(deadline),
             Self::RawStdio(process) => process.force_kill_blocking_checked().is_reclaimed(),
         }
     }
@@ -1063,17 +1166,22 @@ impl LaunchRollbackJob {
     }
 
     fn try_once(&self) -> bool {
-        self.try_attempt(true)
+        self.try_attempt(true, None)
     }
 
-    /// Bounded blocking-worker fallback: only confirm process stop/reap. The
-    /// session directory cleanup (which can wait on another session's global
-    /// ownership lock) is always handed to the independent rollback executor.
-    fn try_process_once(&self) -> bool {
-        self.try_attempt(false)
+    /// Bounded blocking-worker fallback: only confirm process stop/reap within
+    /// `deadline`. The session directory cleanup (which can wait on another
+    /// session's global ownership lock) is always handed to the independent
+    /// rollback executor.
+    fn try_process_once_bounded(&self, deadline: Instant) -> bool {
+        self.try_attempt(false, Some(deadline))
     }
 
-    fn try_attempt(&self, allow_directory_cleanup: bool) -> bool {
+    fn try_attempt(
+        &self,
+        allow_directory_cleanup: bool,
+        process_deadline: Option<Instant>,
+    ) -> bool {
         let process_already_confirmed = {
             let mut state = self
                 .state
@@ -1097,7 +1205,10 @@ impl LaunchRollbackJob {
             let confirmed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.process
                     .as_ref()
-                    .is_none_or(RollbackProcess::stop_confirmed)
+                    .is_none_or(|process| match process_deadline {
+                        Some(deadline) => process.stop_confirmed_until(deadline),
+                        None => process.stop_confirmed(),
+                    })
             }))
             .unwrap_or(false);
             if confirmed {
@@ -1197,7 +1308,10 @@ fn run_launch_rollback_blocking_once(job: Arc<LaunchRollbackJob>) {
     let _driver = RollbackDriverGuard {
         job: Arc::clone(&job),
     };
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.try_process_once()));
+    let deadline = Instant::now() + BLOCKING_FALLBACK_STOP_BUDGET;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        job.try_process_once_bounded(deadline)
+    }));
     if !matches!(result, Ok(true)) && !job.is_completed() {
         job.schedule_retry_after(Duration::from_millis(150));
     }
@@ -1390,11 +1504,16 @@ fn ensure_recovery_driver() -> bool {
     false
 }
 
+pub(super) fn is_recovery_driver_started() -> bool {
+    RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst)
+}
+
 /// Async launch entry: establish the independent recovery thread (or its
 /// runtime retry task) before accepting any session environment. Waiting is
-/// bounded; a runtime that disappears takes the retry task with it and the
-/// resource is never accepted.
+/// bounded from function entry; a runtime that disappears takes the retry task
+/// with it and the resource is never accepted.
 async fn ensure_recovery_driver_for_launch() -> bool {
+    let deadline = Instant::now() + Duration::from_millis(750);
     if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
         return true;
     }
@@ -1412,7 +1531,6 @@ async fn ensure_recovery_driver_for_launch() -> bool {
     if !schedule_recovery_retry() {
         return false;
     }
-    let deadline = Instant::now() + Duration::from_millis(750);
     loop {
         if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
             return true;
@@ -2001,6 +2119,48 @@ fn stop_cleanup_process(client: &Arc<CodexClient>, mode: CleanupMode) -> bool {
     }
 }
 
+/// Bounded process-stop stage used by the single-shot Tokio blocking fallback
+/// (`run_cleanup_driver_once`). Covers both graceful async shutdown waits (for
+/// example when background shutdown/stop scheduling all failed) and force
+/// Condvar waits on an already-`Stopping` transport. If the budget expires
+/// without confirmed reclamation, the fallback cancels its wait, returns
+/// `false`, releases the driver token, and leaves ownership with the durable
+/// cleanup job / pending stop slot for the independent recovery executor.
+fn stop_cleanup_process_bounded(
+    client: &Arc<CodexClient>,
+    mode: CleanupMode,
+    deadline: Instant,
+) -> bool {
+    match mode {
+        CleanupMode::Force => client.stop_and_finalize_blocking_until(deadline),
+        CleanupMode::Graceful => match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => {
+                let outcome = runtime.block_on(async {
+                    tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        client.shutdown_confirmed(),
+                    )
+                    .await
+                });
+                match outcome {
+                    Ok(confirmed) => confirmed,
+                    Err(_) => {
+                        // Budget expired while waiting for a stop executor
+                        // that has not completed/started: do not stall drop of
+                        // this ephemeral runtime on any queued blocking task.
+                        runtime.shutdown_background();
+                        false
+                    }
+                }
+            }
+            Err(_) => client.stop_and_finalize_blocking_until(deadline),
+        },
+    }
+}
+
 fn run_cleanup_attempt(
     client: Arc<CodexClient>,
     env: CodexSessionEnvironment,
@@ -2117,9 +2277,10 @@ fn run_cleanup_driver_once(job: Arc<CleanupJob>, token: Arc<CleanupDriverRegistr
         return;
     };
     let mode = job.next_mode();
+    let deadline = Instant::now() + BLOCKING_FALLBACK_STOP_BUDGET;
     let completion = CleanupFinishGuard::new(Arc::clone(&job.gate), generation);
     let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let confirmed = stop_cleanup_process(&job.client, mode);
+        let confirmed = stop_cleanup_process_bounded(&job.client, mode, deadline);
         if !confirmed {
             completion.fail();
             return;

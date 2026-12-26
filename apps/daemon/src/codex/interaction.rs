@@ -710,6 +710,10 @@ impl CodexTransport for InteractionTransport {
     fn stop_blocking_confirmed(&self) -> bool {
         self.inner.stop_blocking_confirmed()
     }
+
+    fn stop_blocking_confirmed_until(&self, deadline: std::time::Instant) -> bool {
+        self.inner.stop_blocking_confirmed_until(deadline)
+    }
 }
 
 /// Question interaction remains blocked without wire evidence (#105).
