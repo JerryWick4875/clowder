@@ -26403,13 +26403,17 @@ async fn resolve_delegation_e2e_races_capability_revoke_session_delete_and_pipel
     //    NOT leak sensitive data.
     let revoke_client = client.clone();
     let revoke_url = server.url(&format!("/api/environments/{parent_env}/revoke"));
+    // Resolve the origin before spawning: moving `server` into the task would drop
+    // (and kill) the TestServer as soon as the HTTP response arrives, possibly before
+    // the main test has read the real WSS Close(4403) frame.
+    let revoke_origin = server.origin();
     let revoke_cookie = cookie.clone();
     let revoke_csrf = csrf.clone();
     let revoke_task = tokio::spawn(async move {
         revoke_client
             .post(revoke_url)
             .header("Cookie", revoke_cookie)
-            .header("Origin", server.origin())
+            .header("Origin", revoke_origin)
             .header("X-CSRF-Token", revoke_csrf)
             .send()
             .await
@@ -26435,7 +26439,10 @@ async fn resolve_delegation_e2e_races_capability_revoke_session_delete_and_pipel
     let close_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut saw_4403 = false;
     while tokio::time::Instant::now() < close_deadline {
-        match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
+        // Each slice is bounded by the remaining budget: an empty slice only means
+        // "no frame yet" and must keep waiting until the deadline rather than fail.
+        let remaining = close_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining.min(Duration::from_millis(500)), ws.next()).await {
             Ok(Some(Ok(WsMessage::Close(Some(cf))))) => {
                 assert_eq!(u16::from(cf.code), 4403);
                 saw_4403 = true;
@@ -26449,6 +26456,9 @@ async fn resolve_delegation_e2e_races_capability_revoke_session_delete_and_pipel
                 }
             }
             Ok(Some(Ok(WsMessage::Ping(_)))) | Ok(Some(Ok(WsMessage::Pong(_)))) => continue,
+            // Slice elapsed without any frame: keep waiting until the deadline.
+            Err(_) => continue,
+            // Stream ended, errored, or closed without a 4403 status: fail-closed below.
             _ => break,
         }
     }
