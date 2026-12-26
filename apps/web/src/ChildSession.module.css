@@ -15,7 +15,7 @@
   background: rgb(0 0 0 / 45%);
 }
 
-.dialog header {
+.dialog > header {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -33,7 +33,7 @@
   font-size: var(--size-title);
 }
 
-.dialog section,
+.dialog > section,
 .dialog article {
   display: grid;
   justify-items: start;
@@ -55,4 +55,33 @@
 .dialog small {
   color: var(--muted);
   font-size: var(--size-caption);
+}
+
+.dialog > section {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.dialog details {
+  justify-self: stretch;
+  min-width: 0;
+}
+
+.dialog summary {
+  cursor: pointer;
+  padding: var(--space-2);
+  color: var(--accent);
+  background: var(--canvas);
+  border-radius: var(--radius);
+  font-weight: 600;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-block: var(--space-2);
+}
+
+.dialog aside {
+  height: max(36rem, 62dvh);
 }
