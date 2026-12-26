@@ -23,10 +23,13 @@ use self::interrupt::{
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(not(unix))]
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -35,9 +38,10 @@ use tokio::sync::broadcast;
 
 use crate::adapter::{
     AdapterCapabilities, AdapterDirectoryProbe, AdapterFactory, AdapterFuture,
-    AdapterLaunchRequest, AdapterPurpose, AdapterTurn, AgentAdapter, NativeTurnHandle,
-    ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest,
-    StdioShutdownPolicy, TurnRequest, executable_present, validate_allowed_directory,
+    AdapterLaunchRequest, AdapterPurpose, AdapterTurn, AgentAdapter, CleanupContext, CleanupHandle,
+    CleanupOutcome, NativeTurnHandle, ProcessLifecyclePolicy, SessionAdoptRequest,
+    SessionCreateOutcome, SessionCreateRequest, StdioShutdownPolicy, TurnRequest,
+    current_cleanup_context, executable_present, register_cleanup, validate_allowed_directory,
 };
 use crate::opencode::{
     AdapterError, AdapterEvent, FormDetail, ModelOption, ModelRef, ModelSelection,
@@ -166,6 +170,7 @@ fn config_from_launch(
     );
     config.launch_args = def.args.clone();
     config.persistent_session = chat_session_id.is_some();
+    config.probe = request.purpose == AdapterPurpose::Probe;
     Ok(config)
 }
 
@@ -280,102 +285,520 @@ fn parse_version_output(bytes: &[u8]) -> Option<String> {
     Some(version.to_owned())
 }
 
-fn kill_version_group(pid: i32) {
-    #[cfg(unix)]
-    {
-        if pid > 0 {
-            unsafe {
-                let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-            }
+#[derive(Debug, Clone, Default)]
+struct VersionCheckTestSeams {
+    observer: Option<Arc<()>>,
+    publish_delay_ms: u64,
+    worker_delay: Option<(Duration, Arc<tokio::sync::Notify>)>,
+    fail_cleanup_thread: bool,
+}
+
+/// Per-executable test seams: keyed by launch binary path so parallel tests
+/// never change another test's launch conditions.
+static VERSION_CHECK_TEST_SEAMS: Mutex<Vec<(PathBuf, VersionCheckTestSeams)>> =
+    Mutex::new(Vec::new());
+
+fn version_seam_key(binary: &Path) -> PathBuf {
+    std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf())
+}
+
+fn update_version_check_seam(binary: &Path, update: impl FnOnce(&mut VersionCheckTestSeams)) {
+    let key = version_seam_key(binary);
+    let mut entries = VERSION_CHECK_TEST_SEAMS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = match entries.iter().position(|(path, _)| path == &key) {
+        Some(index) => index,
+        None => {
+            entries.push((key, VersionCheckTestSeams::default()));
+            entries.len() - 1
         }
-    }
-    #[cfg(not(unix))]
+    };
+    update(&mut entries[index].1);
+    if entries[index].1.publish_delay_ms == 0
+        && entries[index].1.worker_delay.is_none()
+        && entries[index].1.observer.is_none()
+        && !entries[index].1.fail_cleanup_thread
     {
-        let _ = pid;
+        entries.remove(index);
     }
 }
 
-fn terminate_version_child(child: &mut std::process::Child) {
-    let pid = child.id() as i32;
-    kill_version_group(pid);
-    let _ = child.kill();
-    let _ = child.wait();
+fn version_check_seams(binary: &Path) -> VersionCheckTestSeams {
+    let key = version_seam_key(binary);
+    VERSION_CHECK_TEST_SEAMS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(path, _)| path == &key)
+        .map(|(_, seams)| seams.clone())
+        .unwrap_or_default()
 }
+
+/// One token travels with each submitted closure. Count after cancelled
+/// launch futures have dropped, while the blocking pool is still gated.
+#[doc(hidden)]
+pub fn observe_version_jobs_for_test(binary: &Path, observer: Option<Arc<()>>) {
+    update_version_check_seam(binary, |seams| seams.observer = observer);
+}
+
+/// Test-only seam: delay PID publication after `spawn()` for one binary path.
+#[doc(hidden)]
+pub fn configure_version_check_publish_delay_for_test(binary: &Path, delay_ms: u64) {
+    update_version_check_seam(binary, |seams| seams.publish_delay_ms = delay_ms);
+}
+
+/// Signal that the worker owns the job before delaying child creation.
+/// A queued cancellation has different permit semantics.
+#[doc(hidden)]
+pub fn configure_version_check_worker_delay_for_test(
+    binary: &Path,
+    delay_ms: u64,
+) -> Arc<tokio::sync::Notify> {
+    let running = Arc::new(tokio::sync::Notify::new());
+    update_version_check_seam(binary, |seams| {
+        seams.worker_delay =
+            (delay_ms > 0).then(|| (Duration::from_millis(delay_ms), running.clone()));
+    });
+    running
+}
+
+/// Test-only seam: fail creation of the dedicated version cleanup thread for
+/// one binary path so the worker-owned completion fallback can be verified.
+#[doc(hidden)]
+pub fn configure_version_check_cleanup_thread_failure_for_test(binary: &Path, fail: bool) {
+    update_version_check_seam(binary, |seams| seams.fail_cleanup_thread = fail);
+}
+
+const VERSION_PHASE_QUEUED: u8 = 0;
+const VERSION_PHASE_RUNNING: u8 = 1;
+const VERSION_PHASE_CANCELLED_QUEUED: u8 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionCompletionOwner {
+    Unset,
+    CleanupThread,
+    Worker,
+}
+
+struct VersionCompletionState {
+    finished: bool,
+    cancelled: bool,
+    owner: VersionCompletionOwner,
+}
+
+/// Cooperative cancellation and completion state shared by the submitted
+/// blocking version worker, the launch future guard and the async cleanup
+/// thread. Ownership and the completion handle are established before the
+/// blocking task is submitted, not inside the worker closure.
+struct VersionCheckControl {
+    cancelled: AtomicBool,
+    phase: AtomicU8,
+    deadline: Instant,
+    completion: Mutex<VersionCompletionState>,
+    finished_cv: Condvar,
+    handle: Arc<CleanupHandle>,
+    cleanup_claimed: AtomicBool,
+    fail_cleanup_thread: bool,
+}
+
+impl VersionCheckControl {
+    fn new(deadline: Instant, fail_cleanup_thread: bool) -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: AtomicBool::new(false),
+            phase: AtomicU8::new(VERSION_PHASE_QUEUED),
+            deadline,
+            completion: Mutex::new(VersionCompletionState {
+                finished: false,
+                cancelled: false,
+                owner: VersionCompletionOwner::Unset,
+            }),
+            finished_cv: Condvar::new(),
+            handle: CleanupHandle::new(),
+            cleanup_claimed: AtomicBool::new(false),
+            fail_cleanup_thread,
+        })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn try_start(&self) -> bool {
+        self.phase
+            .compare_exchange(
+                VERSION_PHASE_QUEUED,
+                VERSION_PHASE_RUNNING,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+
+    fn cancel(&self) -> bool {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let queued_cancelled = self
+            .phase
+            .compare_exchange(
+                VERSION_PHASE_QUEUED,
+                VERSION_PHASE_CANCELLED_QUEUED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok();
+        {
+            let mut state = self
+                .completion
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.cancelled = true;
+            if queued_cancelled && !state.finished {
+                state.finished = true;
+                self.finished_cv.notify_all();
+            }
+        }
+        queued_cancelled
+    }
+
+    /// Blocking wait used only by the dedicated background cleanup thread or
+    /// fallback paths, never by a Tokio worker thread while running.
+    fn wait_finished_blocking(&self) {
+        let mut state = self
+            .completion
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !state.finished {
+            state = self
+                .finished_cv
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn run_cleanup_and_complete(&self, env: &CodexSessionEnvironment) {
+        if !self.cleanup_claimed.swap(true, Ordering::SeqCst) {
+            env.cleanup_on_failure();
+        }
+        self.handle
+            .complete(CleanupOutcome::ok("codex_version_cancel"));
+    }
+
+    fn complete_normal(&self, outcome: CleanupOutcome) {
+        if self.cleanup_claimed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.handle.complete(outcome);
+    }
+}
+
+struct VersionCheckCancelGuard {
+    control: Arc<VersionCheckControl>,
+    env: Option<CodexSessionEnvironment>,
+    armed: bool,
+}
+
+impl VersionCheckCancelGuard {
+    fn new(control: Arc<VersionCheckControl>, env: &CodexSessionEnvironment) -> Self {
+        Self {
+            control,
+            env: Some(env.clone()),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.env = None;
+    }
+
+    fn complete_normal(&self, outcome: CleanupOutcome) {
+        self.control.complete_normal(outcome);
+    }
+}
+
+impl Drop for VersionCheckCancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // Cancellation itself is non-blocking. Queue cancellation marks the
+        // task finished immediately because the worker will never spawn a
+        // child once it fails to transition QUEUED -> RUNNING. A running
+        // worker keeps ownership until it actually stops/reaps its child.
+        self.control.cancel();
+        let Some(env) = self.env.take() else {
+            return;
+        };
+        let control = Arc::clone(&self.control);
+        let handle = Arc::clone(&self.control.handle);
+        struct ThreadGuard {
+            control: Arc<VersionCheckControl>,
+            handle: Arc<CleanupHandle>,
+            armed: bool,
+        }
+        impl Drop for ThreadGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                self.handle
+                    .complete_if_pending(CleanupOutcome::failed("codex_version_cancel"));
+                let _ = &self.control;
+            }
+        }
+        let spawned = if self.control.fail_cleanup_thread {
+            false
+        } else {
+            let thread_control = Arc::clone(&control);
+            let thread_env = env.clone();
+            let thread_handle = Arc::clone(&handle);
+            std::thread::Builder::new()
+                .name("clowder-codex-version-cleanup".to_owned())
+                .spawn(move || {
+                    let mut guard = ThreadGuard {
+                        control: Arc::clone(&thread_control),
+                        handle: Arc::clone(&thread_handle),
+                        armed: true,
+                    };
+                    thread_control.wait_finished_blocking();
+                    if !thread_control.cleanup_claimed.swap(true, Ordering::SeqCst) {
+                        thread_env.cleanup_on_failure();
+                    }
+                    thread_handle.complete(CleanupOutcome::ok("codex_version_cancel"));
+                    guard.armed = false;
+                })
+                .is_ok()
+        };
+        if spawned {
+            let mut state = self
+                .control
+                .completion
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.owner = VersionCompletionOwner::CleanupThread;
+            return;
+        }
+        // Cleanup-thread creation failed (or was injected): never release
+        // completion while the worker may still own a live child. If the
+        // worker already finished / was cancelled while queued, no child can
+        // exist and cleanup can run here; otherwise the worker performs the
+        // bounded cleanup itself after reaping its child.
+        let inline = {
+            let mut state = self
+                .control
+                .completion
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.finished {
+                true
+            } else {
+                state.owner = VersionCompletionOwner::Worker;
+                false
+            }
+        };
+        if inline {
+            control.run_cleanup_and_complete(&env);
+        }
+    }
+}
+
+struct VersionTaskFinishGuard {
+    control: Arc<VersionCheckControl>,
+    env: CodexSessionEnvironment,
+}
+
+impl Drop for VersionTaskFinishGuard {
+    fn drop(&mut self) {
+        let do_cleanup = {
+            let mut state = self
+                .control
+                .completion
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.finished {
+                state.finished = true;
+                self.control.finished_cv.notify_all();
+            }
+            state.cancelled && state.owner == VersionCompletionOwner::Worker
+        };
+        if do_cleanup {
+            self.control.run_cleanup_and_complete(&self.env);
+        }
+    }
+}
+
+struct VersionChild {
+    child: Option<std::process::Child>,
+    process_group: bool,
+}
+
+enum VersionChildWait {
+    Exited(std::process::ExitStatus),
+    Alive,
+    Failed,
+}
+
+impl VersionChild {
+    fn new(child: std::process::Child, process_group: bool) -> Self {
+        Self {
+            child: Some(child),
+            process_group,
+        }
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.as_mut()?.stdout.take()
+    }
+
+    fn try_reap(&mut self) -> VersionChildWait {
+        let Some(child) = self.child.as_mut() else {
+            return VersionChildWait::Failed;
+        };
+        match crate::adapter::try_reap_group(child, self.process_group, &mut None) {
+            Ok(Some(status)) => {
+                self.child = None;
+                VersionChildWait::Exited(status)
+            }
+            Ok(None) => VersionChildWait::Alive,
+            Err(_) => VersionChildWait::Failed,
+        }
+    }
+
+    /// Serialized terminate/reap: numeric PID/process-group signals are only
+    /// sent while this owner still holds the un-reaped direct child. Once the
+    /// direct child is reaped this method is a no-op, so descendant-held pipes
+    /// can never cause a stale PGID signal.
+    fn terminate_and_reap(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        crate::adapter::terminate_group(&mut child, self.process_group, &mut None);
+    }
+}
+
+impl Drop for VersionChild {
+    fn drop(&mut self) {
+        self.terminate_and_reap();
+    }
+}
+
+// Hold the slot inside the submitted closure, even when its waiter is
+// cancelled. Saturation cannot accumulate more jobs in Tokio's blocking pool.
+static VERSION_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
 
 fn verify_codex_version(
     config: &CodexInstanceConfig,
     env: &CodexSessionEnvironment,
+    control: &VersionCheckControl,
+    seams: VersionCheckTestSeams,
 ) -> Result<(), AdapterError> {
+    let deadline = control.deadline;
+    if control.is_cancelled() {
+        return Err(AdapterError::StartFailed(
+            "codex version check cancelled".into(),
+        ));
+    }
+    if Instant::now() >= deadline {
+        return Err(AdapterError::StartFailed(
+            "codex version check timed out".into(),
+        ));
+    }
     let mut cmd = std::process::Command::new(&config.binary);
     cmd.arg("--version");
     configure_controlled_env(&mut cmd, &config.binary, env);
     cmd.current_dir(&env.tmp);
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::null());
-    let _ = crate::adapter::configure_isolated_process_group(&mut cmd);
-    let mut child = cmd.spawn().map_err(|error| {
+    let process_group = crate::adapter::configure_isolated_process_group(&mut cmd);
+    let child = cmd.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             AdapterError::NotInstalled
         } else {
             AdapterError::StartFailed("codex version check could not start".into())
         }
     })?;
-    let child_pid = child.id() as i32;
-    let stdout = child.stdout.take();
-    let (output_tx, output_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(stdout) = stdout {
-            let mut limited = stdout.take((MAX_VERSION_OUTPUT_BYTES + 1) as u64);
-            let _ = limited.read_to_end(&mut bytes);
-        }
-        let _ = output_tx.send(bytes);
-    });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Ok(None) => {
-                terminate_version_child(&mut child);
-                // Never join the reader on the abnormal branch: a descendant
-                // may inherit stdout and keep the pipe open forever.
-                return Err(AdapterError::StartFailed(
-                    "codex version check timed out".into(),
-                ));
-            }
-            Err(_) => {
-                terminate_version_child(&mut child);
-                return Err(AdapterError::StartFailed(
-                    "codex version check failed".into(),
-                ));
-            }
-        }
-    };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let output = match output_rx.recv_timeout(remaining) {
-        Ok(output) => output,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            kill_version_group(child_pid);
-            return Err(AdapterError::StartFailed(
-                "codex version output timed out".into(),
-            ));
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            kill_version_group(child_pid);
-            return Err(AdapterError::StartFailed(
-                "codex version output was unavailable".into(),
-            ));
-        }
-    };
-    let _ = reader.join();
-    if output.len() > MAX_VERSION_OUTPUT_BYTES {
+    let mut child = VersionChild::new(child, process_group);
+    if seams.publish_delay_ms > 0 {
+        std::thread::sleep(Duration::from_millis(seams.publish_delay_ms));
+    }
+    if control.is_cancelled() {
+        child.terminate_and_reap();
         return Err(AdapterError::StartFailed(
-            "codex version output exceeded the bound".into(),
+            "codex version check cancelled".into(),
         ));
     }
+    if Instant::now() >= deadline {
+        child.terminate_and_reap();
+        return Err(AdapterError::StartFailed(
+            "codex version check timed out".into(),
+        ));
+    }
+    // Drain in the version worker itself. Keep the leader waitable until
+    // EOF, even when a descendant inherited the pipe and the leader exited.
+    let mut stdout = child
+        .take_stdout()
+        .ok_or_else(|| AdapterError::StartFailed("missing version output".into()))?;
+    let mut output = Vec::new();
+    let mut eof = false;
+    let status = loop {
+        if control.is_cancelled() {
+            return Err(AdapterError::StartFailed(
+                "codex version check cancelled".into(),
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(AdapterError::StartFailed(
+                "codex version check timed out".into(),
+            ));
+        }
+        if eof {
+            match child.try_reap() {
+                VersionChildWait::Exited(status) => break status,
+                VersionChildWait::Alive => std::thread::sleep(Duration::from_millis(5)),
+                VersionChildWait::Failed => {
+                    return Err(AdapterError::StartFailed(
+                        "codex version check failed".into(),
+                    ));
+                }
+            }
+            continue;
+        }
+        let mut fd = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut fd, 1, 10) };
+        if ready == 0
+            || (ready < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted)
+        {
+            continue;
+        }
+        if ready < 0 {
+            return Err(AdapterError::StartFailed(
+                "codex version poll failed".into(),
+            ));
+        }
+        let mut chunk = [0u8; 4096];
+        match std::io::Read::read(&mut stdout, &mut chunk) {
+            Ok(0) => eof = true,
+            Ok(n) if output.len() + n <= MAX_VERSION_OUTPUT_BYTES => {
+                output.extend_from_slice(&chunk[..n])
+            }
+            Ok(_) => {
+                return Err(AdapterError::StartFailed(
+                    "codex version output exceeded the bound".into(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return Err(AdapterError::StartFailed(
+                    "codex version read failed".into(),
+                ));
+            }
+        }
+    };
     if !status.success() {
         return Err(AdapterError::VersionUnsupported {
             found: "unknown".into(),
@@ -420,15 +843,23 @@ struct AdapterState {
 }
 
 struct SessionLaunchGuard {
+    worker: crate::adapter::CleanupWorker,
+    client: Option<Arc<CodexClient>>,
     env: Option<CodexSessionEnvironment>,
     transport: Option<Arc<dyn CodexTransport>>,
+    cleanup: Option<CleanupContext>,
+    armed: bool,
 }
 
 impl SessionLaunchGuard {
-    fn new(env: &CodexSessionEnvironment) -> Self {
+    fn new(env: &CodexSessionEnvironment, worker: crate::adapter::CleanupWorker) -> Self {
         Self {
+            worker,
+            client: None,
             env: Some(env.clone()),
             transport: None,
+            cleanup: current_cleanup_context(),
+            armed: true,
         }
     }
 
@@ -437,19 +868,60 @@ impl SessionLaunchGuard {
     }
 
     fn disarm(&mut self) {
+        self.armed = false;
         self.env = None;
         self.transport = None;
+    }
+
+    /// Normal launch-error path: the async client shutdown has already
+    /// converged the child, so only the fast directory cleanup remains and can
+    /// run synchronously before returning the error.
+    fn cleanup_after_shutdown(&mut self) {
+        self.armed = false;
+        self.transport = None;
+        if let Some(env) = self.env.take() {
+            env.cleanup_on_failure();
+        }
     }
 }
 
 impl Drop for SessionLaunchGuard {
     fn drop(&mut self) {
-        // Process first, directory second.
-        if let Some(transport) = self.transport.take() {
-            transport.stop_blocking();
+        if !self.armed {
+            return;
         }
-        if let Some(env) = self.env.take() {
-            env.cleanup_on_failure();
+        let transport = self.transport.take();
+        let env = self.env.take();
+        // Cancelled launch: never block the Tokio runtime thread on the
+        // bounded child shutdown grace. A dedicated thread stops/reaps the
+        // transport first, then cleans the isolated session directory; the
+        // request/connection cleanup scope awaits this handle asynchronously.
+        let handle = CleanupHandle::new();
+        let thread_handle = Arc::clone(&handle);
+        struct FinishGuard(Arc<CleanupHandle>);
+        impl Drop for FinishGuard {
+            fn drop(&mut self) {
+                self.0
+                    .complete_if_pending(CleanupOutcome::failed("codex_launch_cancel"));
+            }
+        }
+        let client = self.client.take();
+        self.worker.submit(move |runtime| {
+            let _finish = FinishGuard(Arc::clone(&thread_handle));
+            if let Some(client) = client {
+                runtime.block_on(client.shutdown());
+            } else if let Some(transport) = transport {
+                transport.stop_blocking();
+            }
+            if let Some(env) = env {
+                env.cleanup_on_failure();
+            }
+            thread_handle.complete(CleanupOutcome::ok("codex_launch_cancel"));
+        });
+        if let Some(context) = &self.cleanup {
+            context.register(handle);
+        } else {
+            register_cleanup(handle);
         }
     }
 }
@@ -537,9 +1009,10 @@ impl Default for ProgressTestBarrier {
 }
 
 struct FailClosedScope {
+    worker: crate::adapter::CleanupWorker,
     client: Arc<CodexClient>,
     state: Arc<Mutex<AdapterState>>,
-    env: CodexSessionEnvironment,
+    env: Option<CodexSessionEnvironment>,
     interactions: Arc<InteractionRegistry>,
     interrupts: Arc<InterruptCoordinator>,
     lock: tokio::sync::Mutex<()>,
@@ -547,11 +1020,13 @@ struct FailClosedScope {
     // commits. Cleanup transitions and progress delivery take this short
     // non-blocking gate, so a progress event is either committed before
     // cleanup starts or suppressed and replaced by the coordinator outcome.
-    progress_gate: Mutex<()>,
+    progress_gate: Arc<Mutex<()>>,
     progress_test_barrier: Mutex<Option<Arc<ProgressTestBarrier>>>,
     approval_test_barrier: Mutex<Option<Arc<ProgressTestBarrier>>>,
     cleanup_start_test_barrier: Mutex<Option<Arc<ProgressTestBarrier>>>,
     retire_test_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    cleanup_context: Option<CleanupContext>,
+    shutdown_handle: Mutex<Option<Arc<CleanupHandle>>>,
 }
 
 impl FailClosedScope {
@@ -600,23 +1075,20 @@ impl FailClosedScope {
         }
     }
 
-    fn run_retire_test_hook(&self) {
-        let hook = self
-            .retire_test_hook
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(hook) = hook {
+    fn mark_retired_parts(
+        state: &Arc<Mutex<AdapterState>>,
+        interactions: &Arc<InteractionRegistry>,
+        interrupts: &Arc<InterruptCoordinator>,
+        retire_test_hook: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        interrupts.mark_retired();
+        interactions.clear_all();
+        if let Some(hook) = retire_test_hook {
             hook();
         }
-    }
-
-    fn mark_retired(&self) {
-        let _progress = self.lock_progress_gate();
-        self.interrupts.mark_retired();
-        self.interactions.clear_all();
-        self.run_retire_test_hook();
-        let mut state = self.state_lock();
+        let mut state = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.retired = true;
         state.models = None;
         state.confirmed = false;
@@ -635,17 +1107,92 @@ impl FailClosedScope {
         }
     }
 
-    pub(super) async fn shutdown_and_cleanup(&self) {
-        let _guard = self.lock.lock().await;
-        self.mark_retired();
-        self.client.shutdown().await;
-        self.env.cleanup_after_shutdown();
+    fn shutdown_started(&self) -> bool {
+        self.shutdown_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
     }
 
-    pub(super) fn shutdown_blocking(&self) {
-        self.mark_retired();
-        self.client.shutdown_blocking();
-        self.env.cleanup_after_shutdown();
+    /// Start (or reuse) the single background shutdown/reap owner. The
+    /// completion handle is registered in the owning request/connection scope
+    /// before any thread runs, so dropping an adapter on cancellation never
+    /// blocks the runtime and still keeps permits until the child is reaped
+    /// and the isolated session directory is removed.
+    fn ensure_shutdown(&self) -> Arc<CleanupHandle> {
+        // Publish shutdown under the delivery gate. The worker may not
+        // have started retirement yet when the next event is polled.
+        let progress = self.lock_progress_gate();
+        let mut slot = self
+            .shutdown_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(handle) = slot.as_ref() {
+            return Arc::clone(handle);
+        }
+        let handle = CleanupHandle::new();
+        *slot = Some(Arc::clone(&handle));
+        drop(slot);
+        self.client.mark_shutdown_requested();
+        drop(progress);
+        if let Some(context) = &self.cleanup_context {
+            context.register(Arc::clone(&handle));
+        }
+        if let Some(context) = current_cleanup_context() {
+            context.register(Arc::clone(&handle));
+        }
+        if self.cleanup_context.is_none() && current_cleanup_context().is_none() {
+            register_cleanup(Arc::clone(&handle));
+        }
+        let client = Arc::clone(&self.client);
+        let state = Arc::clone(&self.state);
+        let env = self.env.clone();
+        let interactions = Arc::clone(&self.interactions);
+        let interrupts = Arc::clone(&self.interrupts);
+        let progress_gate = Arc::clone(&self.progress_gate);
+        let retire_test_hook = self
+            .retire_test_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let thread_handle = Arc::clone(&handle);
+        struct FinishGuard(Arc<CleanupHandle>);
+        impl Drop for FinishGuard {
+            fn drop(&mut self) {
+                self.0
+                    .complete_if_pending(CleanupOutcome::failed("codex_shutdown"));
+            }
+        }
+        self.worker.submit(move |runtime| {
+            let _finish = FinishGuard(Arc::clone(&thread_handle));
+            {
+                let _progress = progress_gate
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                FailClosedScope::mark_retired_parts(
+                    &state,
+                    &interactions,
+                    &interrupts,
+                    retire_test_hook,
+                );
+            }
+            runtime.block_on(client.shutdown());
+            if let Some(env) = env {
+                env.cleanup_after_shutdown();
+            }
+            thread_handle.complete(CleanupOutcome::ok("codex_shutdown"));
+        });
+        handle
+    }
+
+    fn start_background_shutdown(&self) {
+        let _ = self.ensure_shutdown();
+    }
+
+    pub(super) async fn shutdown_and_cleanup(&self) {
+        let _guard = self.lock.lock().await;
+        let handle = self.ensure_shutdown();
+        let _outcome = handle.wait().await;
     }
 }
 
@@ -664,7 +1211,7 @@ impl Drop for PendingTurnGuard {
     fn drop(&mut self) {
         if self.armed {
             self.armed = false;
-            self.cleanup.shutdown_blocking();
+            self.cleanup.start_background_shutdown();
         }
     }
 }
@@ -692,9 +1239,9 @@ pub struct CodexAdapter {
 
 impl Drop for CodexAdapter {
     fn drop(&mut self) {
-        // Direct drop without shutdown must stop the child before deleting
-        // the controlled session directory.
-        self.cleanup.shutdown_blocking();
+        // Direct/cancelled drop starts the same async-owned shutdown owner;
+        // it never blocks the single-threaded runtime on the child grace.
+        self.cleanup.start_background_shutdown();
     }
 }
 
@@ -713,29 +1260,99 @@ impl CodexAdapter {
     /// Launch the real app-server binary in an isolated environment and
     /// complete `initialize` / `initialized`.
     pub async fn launch(config: CodexInstanceConfig) -> Result<Arc<Self>, AdapterError> {
+        let worker = crate::adapter::CleanupWorker::reserve().await?;
         let env = prepare_environment(&config)?;
-        let mut guard = SessionLaunchGuard::new(&env);
         let version_config = config.clone();
         let version_env = env.clone();
-        match tokio::task::spawn_blocking(move || {
-            verify_codex_version(&version_config, &version_env)
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(error),
+        let seams = version_check_seams(&config.binary);
+        let version_deadline = Instant::now() + Duration::from_secs(5);
+        let version_control = VersionCheckControl::new(version_deadline, seams.fail_cleanup_thread);
+        // Completion responsibility and its cleanup-scope handle exist before
+        // the blocking task is submitted, so queue cancellation and
+        // never-executed drops still converge without waiting for a saturated
+        // blocking pool.
+        if let Some(context) = current_cleanup_context() {
+            context.register(Arc::clone(&version_control.handle));
+        } else {
+            register_cleanup(Arc::clone(&version_control.handle));
+        }
+        let mut version_guard = VersionCheckCancelGuard::new(Arc::clone(&version_control), &env);
+        let version_task_control = Arc::clone(&version_control);
+        let finish_guard = VersionTaskFinishGuard {
+            control: Arc::clone(&version_control),
+            env: env.clone(),
+        };
+        let deadline = tokio::time::Instant::from_std(version_deadline);
+        let timed_out = || AdapterError::StartFailed("codex version check timed out".into());
+        let slot = tokio::time::timeout_at(deadline, VERSION_SLOTS.acquire())
+            .await
+            .map_err(|_| timed_out())?
+            .expect("static semaphore remains open");
+        let version_task = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let _finish = finish_guard;
+            if !version_task_control.try_start() {
+                return Err(AdapterError::StartFailed(
+                    "codex version check cancelled".into(),
+                ));
+            }
+            if let Some((delay, running)) = &seams.worker_delay {
+                running.notify_one();
+                std::thread::sleep(*delay);
+            }
+            verify_codex_version(&version_config, &version_env, &version_task_control, seams)
+        });
+        let version_result = tokio::time::timeout_at(deadline, version_task)
+            .await
+            .map_err(|_| timed_out())?;
+        if Instant::now() >= version_deadline {
+            return Err(timed_out());
+        }
+        // The awaited result means the worker already finished; cancellation
+        // before this point dropped the future and armed the cleanup guard.
+        version_guard.disarm();
+        match version_result {
+            Ok(Ok(())) => {
+                version_guard.complete_normal(CleanupOutcome::ok("codex_version"));
+            }
+            Ok(Err(error)) => {
+                env.cleanup_on_failure();
+                version_guard.complete_normal(CleanupOutcome::ok("codex_version"));
+                return Err(error);
+            }
             Err(_) => {
+                env.cleanup_on_failure();
+                version_guard.complete_normal(CleanupOutcome::ok("codex_version"));
                 return Err(AdapterError::StartFailed(
                     "codex version check task failed".into(),
                 ));
             }
         }
+        let mut guard = SessionLaunchGuard::new(&env, worker);
         let cmd = StdioTransport::command_for(&config.binary, &config.launch_args, &env);
-        let transport: Arc<dyn CodexTransport> =
-            match StdioTransport::spawn(cmd, StdioShutdownPolicy::default()) {
-                Ok(transport) => Arc::new(transport),
-                Err(error) => return Err(error),
-            };
+        let mut policy = StdioShutdownPolicy::default();
+        let temporary_turn = !config.probe && !env.persistent;
+        if temporary_turn {
+            // Keep temporary turns within the two-second cancellation
+            // bound including EOF grace, escalation and directory cleanup.
+            policy.term_grace = Duration::from_millis(1500);
+        }
+        let mut stdio_transport = match StdioTransport::spawn(cmd, policy) {
+            Ok(transport) => transport,
+            Err(error) => {
+                guard.cleanup_after_shutdown();
+                return Err(error);
+            }
+        };
+        if temporary_turn {
+            // Direct callers observe termination via the PID. Probe cleanup
+            // stays on its reserved worker and persistent launch rollback
+            // stays with the guard.
+            stdio_transport
+                .own_temporary_environment(guard.env.take().expect("launch environment"));
+        }
+        stdio_transport.set_probe_mode(config.probe);
+        let transport: Arc<dyn CodexTransport> = Arc::new(stdio_transport);
         guard.set_transport(Arc::clone(&transport));
         Self::finish_launch(config, env, transport, guard).await
     }
@@ -746,8 +1363,9 @@ impl CodexAdapter {
         config: CodexInstanceConfig,
         transport: Arc<dyn CodexTransport>,
     ) -> Result<Arc<Self>, AdapterError> {
+        let worker = crate::adapter::CleanupWorker::reserve().await?;
         let env = prepare_environment(&config)?;
-        let mut guard = SessionLaunchGuard::new(&env);
+        let mut guard = SessionLaunchGuard::new(&env, worker);
         guard.set_transport(Arc::clone(&transport));
         Self::finish_launch(config, env, transport, guard).await
     }
@@ -758,7 +1376,11 @@ impl CodexAdapter {
         transport: Arc<dyn CodexTransport>,
         mut guard: SessionLaunchGuard,
     ) -> Result<Arc<Self>, AdapterError> {
-        let interactions = Arc::new(InteractionRegistry::new(Arc::clone(&transport)));
+        let interactions = Arc::new(InteractionRegistry::new_with_probe_mode(
+            Arc::clone(&transport),
+            config.probe,
+            config.request_timeout,
+        ));
         let interaction_transport: Arc<dyn CodexTransport> = Arc::new(InteractionTransport::new(
             Arc::clone(&transport),
             Arc::clone(&interactions),
@@ -767,11 +1389,13 @@ impl CodexAdapter {
         // other server request (including question and the nine unverified
         // server-request classes) stays fail-closed with `-32601`, regardless
         // of the legacy #96 policy setting kept in the frozen config DTO.
-        let client = Arc::new(CodexClient::new(
+        let client = Arc::new(CodexClient::new_with_probe_mode(
             interaction_transport,
             config.request_timeout,
             ApprovalFailClosedPolicy::MethodNotFound,
+            config.probe,
         ));
+        guard.client = Some(client.clone());
         let init_params = json!({
             "clientInfo": {
                 "name": CODEX_CLIENT_NAME,
@@ -783,6 +1407,7 @@ impl CodexAdapter {
             Ok(result) => result,
             Err(error) => {
                 client.shutdown().await;
+                guard.cleanup_after_shutdown();
                 return Err(error.into_adapter_error());
             }
         };
@@ -790,12 +1415,14 @@ impl CodexAdapter {
         if let Some(value) = codex_home {
             if !same_isolated_home(value, &env.codex_home) {
                 client.shutdown().await;
+                guard.cleanup_after_shutdown();
                 return Err(AdapterError::LoginUnavailable(
                     "codex did not acknowledge the isolated CODEX_HOME".into(),
                 ));
             }
         } else {
             client.shutdown().await;
+            guard.cleanup_after_shutdown();
             return Err(AdapterError::Protocol(
                 "codex initialize omitted codexHome".into(),
             ));
@@ -805,6 +1432,7 @@ impl CodexAdapter {
             .await
         {
             client.shutdown().await;
+            guard.cleanup_after_shutdown();
             return Err(error.into_adapter_error());
         }
         let state = Arc::new(Mutex::new(AdapterState::default()));
@@ -813,17 +1441,20 @@ impl CodexAdapter {
             env.session_root.clone(),
         ));
         let cleanup = Arc::new(FailClosedScope {
+            worker: guard.worker.clone(),
             client: Arc::clone(&client),
             state: Arc::clone(&state),
-            env: env.clone(),
+            env: guard.env.take(),
             interactions: Arc::clone(&interactions),
             interrupts: Arc::clone(&interrupts),
             lock: tokio::sync::Mutex::new(()),
-            progress_gate: Mutex::new(()),
+            progress_gate: Arc::new(Mutex::new(())),
             progress_test_barrier: Mutex::new(None),
             approval_test_barrier: Mutex::new(None),
             cleanup_start_test_barrier: Mutex::new(None),
             retire_test_hook: Mutex::new(None),
+            cleanup_context: current_cleanup_context(),
+            shutdown_handle: Mutex::new(None),
         });
         guard.disarm();
         Ok(Arc::new(Self {
@@ -1673,6 +2304,15 @@ impl AgentAdapter for CodexAdapter {
     ) -> AdapterFuture<'a, Result<Box<dyn AdapterTurn>, AdapterError>> {
         Box::pin(async move {
             self.ensure_live()?;
+            // A zero idle window expires on the first poll of a confirmed
+            // turn. The start RPC and binding still need a finite budget.
+            let start_budget = if self.config.turn_timeout.is_zero() {
+                self.config.request_timeout
+            } else {
+                self.config.turn_timeout
+            };
+            let start_deadline = Instant::now() + start_budget;
+            let bind_deadline = client::rpc_wait_deadline(start_deadline);
             if !request.config_options.is_empty() {
                 return Err(AdapterError::Unsupported(
                     "codex config_options are not supported".into(),
@@ -1717,7 +2357,8 @@ impl AgentAdapter for CodexAdapter {
                 }
                 state.active_turn = Some("pending".to_owned());
             }
-            self.interactions.begin_turn(native_session_id);
+            self.interactions
+                .begin_turn_until(native_session_id, start_deadline);
             let mut pending_guard = PendingTurnGuard {
                 cleanup: Arc::clone(&self.cleanup),
                 armed: true,
@@ -1732,7 +2373,11 @@ impl AgentAdapter for CodexAdapter {
             if let Some(effort) = &effort {
                 wire["effort"] = json!(effort);
             }
-            let result = match self.client.request_result("turn/start", Some(wire)).await {
+            let result = match self
+                .client
+                .request_result_until("turn/start", Some(wire), start_deadline)
+                .await
+            {
                 Ok(result) => result,
                 Err(error) => return Err(self.fail_closed_turn_request(error).await),
             };
@@ -1760,7 +2405,17 @@ impl AgentAdapter for CodexAdapter {
                 let mut state = self.state_lock();
                 state.active_turn = Some(turn_id.clone());
             }
-            if let Err(error) = self.interactions.bind_turn(native_session_id, &turn_id) {
+            let bind_result = match tokio::time::timeout_at(
+                bind_deadline,
+                self.interactions
+                    .bind_turn_async(native_session_id, &turn_id),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(CodexClientError::Timeout),
+            };
+            if let Err(error) = bind_result {
                 return Err(self.client_failure(error, true).await);
             }
             let interrupt_generation = match self.interrupts.bind_turn(native_session_id, &turn_id)
@@ -1774,6 +2429,11 @@ impl AgentAdapter for CodexAdapter {
             // non-terminal event actually delivered to the caller renews it.
             let idle_timeout = self.config.turn_timeout;
             let last_progress = tokio::time::Instant::now();
+            self.interactions.set_idle_deadline(
+                native_session_id,
+                &turn_id,
+                last_progress.into_std() + idle_timeout,
+            );
             let coordinator_signals = self.interrupts.subscribe();
             pending_guard.disarm();
             Ok(Box::new(CodexTurn {
@@ -1907,7 +2567,8 @@ impl AgentAdapter for CodexAdapter {
     ) -> AdapterFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
             self.interactions
-                .reply_permission(native_session_id, request_id, decision, message)
+                .reply_permission_async(native_session_id, request_id, decision, message)
+                .await
         })
     }
 
@@ -2225,17 +2886,26 @@ impl CodexTurn {
     fn deliver_pending_event(&mut self) -> Option<AdapterEvent> {
         // Caller holds the shared progress gate; this check is ordered with
         // cleanup start/retirement markers.
-        if self.cleaned_up || self.cleanup.is_retired() {
+        if self.cleaned_up || self.cleanup.shutdown_started() {
             // Once cleanup completed or retired the shared scope no stale
             // progress may be delivered; only a confirmed terminal event stays.
             self.prune_pending_after_cleanup();
         }
-        deliver_queued_event_with_clock(
+        let previous = self.last_progress;
+        let event = deliver_queued_event_with_clock(
             &mut self.pending_events,
             &mut self.last_progress,
             self.idle_timeout,
             tokio::time::Instant::now,
-        )
+        );
+        if self.last_progress != previous {
+            self.interactions.set_idle_deadline(
+                &self.native_session_id,
+                &self.native_turn_id,
+                self.last_progress.into_std() + self.idle_timeout,
+            );
+        }
+        event
     }
 
     async fn timeout_idle_turn(&mut self) -> Result<(), AdapterError> {
@@ -2593,6 +3263,10 @@ impl CodexTurn {
             return false;
         }
         self.cleanup.await_approval_test_barrier().await;
+        let _gate = self.cleanup.lock_progress_gate();
+        if self.cleanup.shutdown_started() {
+            return false;
+        }
         let now = tokio::time::Instant::now();
         admit_pending_permissions_at(
             pending,
@@ -2709,9 +3383,9 @@ impl CodexTurn {
         let missing_terminal = self.terminal.is_none() || incomplete_reason.is_some();
         if missing_terminal {
             if !self.cleaned_up {
-                // Synchronous bounded cleanup covers ChatService outer
-                // timeouts that call finish(None) after publishing incomplete.
-                self.cleanup.shutdown_blocking();
+                // finish() runs on the daemon runtime. The registered owner
+                // retains the process and session until shutdown converges.
+                self.cleanup.start_background_shutdown();
                 self.cleaned_up = true;
             }
         } else {
@@ -2755,7 +3429,7 @@ impl Drop for CodexTurn {
             .clear_turn(&self.native_session_id, &self.native_turn_id);
         if self.terminal.is_none() && !self.cleaned_up {
             self.cleaned_up = true;
-            self.cleanup.shutdown_blocking();
+            self.cleanup.start_background_shutdown();
         } else if self.terminal.is_some() {
             self.cleanup.clear_active_turn(&self.native_turn_id);
         }

@@ -3270,6 +3270,110 @@ async fn codex_noise_does_not_extend_idle() {
     guard.finish().await;
 }
 
+// A synthetic transport normally ignores write budgets. Capture the deadline
+// passed to the actual approval writer so paused time can expose a stale cap.
+struct ApprovalWriter {
+    inner: Arc<FakeTransport>,
+    deadline: Mutex<Option<Instant>>,
+}
+
+impl CodexTransport for ApprovalWriter {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn send_with_policy_deadline<'a>(
+        &'a self,
+        frame: Value,
+        policy: clowder_daemon::adapter::StdioWritePolicy,
+        deadline: Option<Instant>,
+    ) -> AdapterFuture<'a, Result<(), CodexClientError>> {
+        if frame.get("method").is_none() {
+            *self.deadline.lock().unwrap() = deadline;
+        }
+        self.inner
+            .send_with_policy_deadline(frame, policy, deadline)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn shutdown(&self) -> AdapterFuture<'_, ()> {
+        self.inner.shutdown()
+    }
+
+    fn stop_blocking(&self) {
+        self.inner.stop_blocking();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_approval_write_uses_renewed_idle_deadline() {
+    let guard = inhibit_paused_auto_advance().await;
+    let work = TempDir::new().unwrap();
+    let (_, auth) = make_auth_file(&work);
+    let mut config = base_config(&work, script_binary(), auth, Vec::new());
+    config.turn_timeout = Duration::from_secs(10);
+    config.request_timeout = Duration::from_secs(30);
+    let (transport, handle, state) = fake_pair(&config, FakeTurnMode::Manual);
+    let writer = Arc::new(ApprovalWriter {
+        inner: Arc::clone(&transport),
+        deadline: Mutex::new(None),
+    });
+    let session_root = config.session_root.clone();
+    let adapter = CodexAdapter::with_transport(config, writer.clone())
+        .await
+        .unwrap();
+    let h = ManualFixture {
+        bypass: adapter.client().subscribe_notifications(),
+        adapter,
+        transport,
+        handle,
+        state,
+        project: make_project(&work),
+        session_root,
+    };
+    let session = create_manual_session(&h).await;
+    let mut turn = open_manual_turn(&h, &session).await;
+    let (thread, id) = current_turn_binding(&h);
+    let zero = tokio::time::Instant::now();
+    advance_to(zero, Duration::from_secs(8)).await;
+    h.handle
+        .push_inbound(frame_approval(704, &thread, &id, "item-704", "echo ok"));
+    let Some(AdapterEvent::PermissionAsked(request)) =
+        await_turn_event(&mut turn, "renew approval write deadline")
+            .await
+            .unwrap()
+    else {
+        panic!("expected approval request");
+    };
+    advance_to(zero, Duration::from_secs(16)).await;
+    h.adapter
+        .reply_permission(&session, &request.id, PermissionDecision::Once, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        *writer.deadline.lock().unwrap(),
+        Some((zero + Duration::from_secs(18)).into_std())
+    );
+    advance_to(zero, Duration::from_secs(18)).await;
+    let error = await_turn_event(&mut turn, "local reply does not renew idle")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AdapterError::Protocol(detail) if detail == "codex turn timed out"));
+    assert!(matches!(
+        turn.finish(None).status,
+        TurnStatus::Incomplete { .. }
+    ));
+    shutdown_twice(&h.adapter).await;
+    guard.finish().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn codex_approval_resets_idle_once_then_expires() {
     let guard = inhibit_paused_auto_advance().await;
@@ -3994,6 +4098,10 @@ async fn codex_explicit_shutdown_barrier_blocks_stale_progress() {
 
 #[tokio::test(start_paused = true)]
 async fn codex_chat_inner_and_outer_idle_cleanup() {
+    use clowder_daemon::adapter::{
+        CleanupContext, CleanupOutcome, CleanupScope, with_cleanup_context,
+    };
+
     let guard = inhibit_paused_auto_advance().await;
     let cases = [
         (
@@ -4010,7 +4118,12 @@ async fn codex_chat_inner_and_outer_idle_cleanup() {
     ];
     for (index, (inner, outer, expected_error)) in cases.into_iter().enumerate() {
         let work = TempDir::new().unwrap();
-        let mut h = manual_fixture(&work, Some(inner), false).await;
+        let cleanup = CleanupContext {
+            request: CleanupScope::new(),
+            connection: CleanupScope::new(),
+        };
+        let mut h =
+            with_cleanup_context(cleanup.clone(), manual_fixture(&work, Some(inner), false)).await;
         let adapter = Arc::clone(&h.adapter);
         let chat = build_prebuilt_chat(&work, Arc::clone(&adapter), &h.project, Some(outer));
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -4084,6 +4197,14 @@ async fn codex_chat_inner_and_outer_idle_cleanup() {
                 .any(|frame| frame.get("method").and_then(Value::as_str) == Some("turn/interrupt")),
             "idle timeout must not auto-send turn/interrupt"
         );
+        // finish() starts background cleanup on outer timeout. Observe that
+        // owner without initiating a shutdown that could mask missing cleanup.
+        assert!(adapter.process_exited());
+        for scope in [&cleanup.request, &cleanup.connection] {
+            let outcomes = with_real_watchdog("c1 background cleanup", scope.wait_all()).await;
+            assert_eq!(outcomes, [CleanupOutcome::ok("codex_shutdown")]);
+            assert_eq!(scope.record_count(), 0);
+        }
         assert_timeout_cleanup(
             &adapter,
             &h.transport,

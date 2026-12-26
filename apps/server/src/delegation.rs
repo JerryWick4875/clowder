@@ -4237,6 +4237,13 @@ async fn resolve_authoritative_target(
             invalidation_guard.disarm();
             return Err(DelegationProbeError::EnvironmentOffline);
         }
+        Err(TargetError::ConcurrencyLimit) => {
+            state.targets.publish_directory_catalog_invalid(&key);
+            invalidation_guard.disarm();
+            return Err(DelegationProbeError::LimitExceeded {
+                retry_after_secs: 1,
+            });
+        }
         Err(_) => {
             state
                 .targets
@@ -4306,6 +4313,13 @@ async fn resolve_authoritative_target(
 
     if !response.ok {
         let code = classify_target_error(response.error.as_deref());
+        if code == "concurrency_limit_exceeded" {
+            state.targets.publish_directory_catalog_invalid(&key);
+            invalidation_guard.disarm();
+            return Err(DelegationProbeError::LimitExceeded {
+                retry_after_secs: 1,
+            });
+        }
         if code != "invalid_directory" {
             state
                 .targets
@@ -4877,8 +4891,30 @@ async fn dispatch_and_maybe_wait(
 
     let mut updates = state.delegation_updates.subscribe();
     let now = auth::now_unix_secs();
-    let mut current = match state.targets.send_delegation_submit(submit).await {
-        Ok(ack) if ack.ok => {
+    let result = state
+        .targets
+        .send_delegation_submit_and_settle(submit, |ack| {
+            if ack.ok {
+                state.store.confirm_delegation_child_session(
+                    &delegation.id,
+                    &delegation.child_request_id,
+                    &delegation.reserved_child_session_id,
+                    delegation.target_connection_generation,
+                    now,
+                )
+            } else {
+                state.store.fail_delegation_submit(
+                    &delegation.id,
+                    &delegation.child_request_id,
+                    delegation.target_connection_generation,
+                    ack.error.as_deref().unwrap_or("target_unavailable"),
+                    now,
+                )
+            }
+        })
+        .await;
+    let mut current = match result {
+        Ok((ack, settled)) if ack.ok => {
             state.targets.set_capabilities(
                 &delegation.target_environment_id,
                 delegation.target_connection_generation,
@@ -4892,13 +4928,7 @@ async fn dispatch_and_maybe_wait(
                 &delegation.target_instance_id,
                 ack.supports_delegation,
             );
-            match state.store.confirm_delegation_child_session(
-                &delegation.id,
-                &delegation.child_request_id,
-                &delegation.reserved_child_session_id,
-                delegation.target_connection_generation,
-                now,
-            ) {
+            match settled {
                 Ok(updated) => updated,
                 Err(_) => state
                     .store
@@ -4912,18 +4942,8 @@ async fn dispatch_and_maybe_wait(
                     .unwrap_or(delegation),
             }
         }
-        Ok(ack) => {
-            let err_code = ack.error.as_deref().unwrap_or("target_unavailable");
-            let updated = state
-                .store
-                .fail_delegation_submit(
-                    &delegation.id,
-                    &delegation.child_request_id,
-                    delegation.target_connection_generation,
-                    err_code,
-                    now,
-                )
-                .unwrap_or(delegation);
+        Ok((_, settled)) => {
+            let updated = settled.unwrap_or(delegation);
             if let Ok(Some((delivered, chat_event))) = state
                 .store
                 .project_delegation_result_to_parent(&updated.id, now)
@@ -12332,5 +12352,37 @@ mod target_handle_unit_tests {
             );
             assert!(ctrl_rx.try_recv().is_err());
         }
+    }
+    #[tokio::test]
+    async fn concurrency_limit_returns_429_and_preserves_confirmed_instance_capabilities() {
+        let h = ProductionHarness::new(1_900_000_000);
+        h.state.targets.set_instance_capabilities(
+            &h.env_id,
+            h.generation,
+            "opencode-work",
+            vec!["permission".to_owned()],
+            true,
+            None,
+        );
+        {
+            let mut cfg = h.target_cfg.lock().unwrap();
+            cfg.reply_mode = ProdCheckReplyMode::Failed("concurrency_limit_exceeded");
+        }
+        let (status, headers, body) = h.http_resolve(&h.parent_ses, "/work/link", None).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            headers
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok()),
+            Some("1")
+        );
+        assert_eq!(body["error"], "limit_exceeded");
+        let view =
+            h.state
+                .targets
+                .target_capabilities_view(&h.env_id, h.generation, "opencode-work");
+        assert_eq!(view.interactions, vec!["permission".to_owned()]);
+        assert!(view.supports_interrupt);
+        assert_eq!(view.interrupt_capability, "supported");
     }
 }

@@ -1,6 +1,6 @@
 # Daemon 守护进程
 
-每个运行环境在对应系统账号下运行自己的 Daemon，职责见[整体架构](../../docs/architecture.md)。当前实现配对和主动 WSS 接入：`pair` 用短期一次性邀请登记候选设备与系统账号，等待已登录用户在 Web 核对并批准后保存独立可撤销的运行环境身份；`connect` 用该身份主动连接中心服务，断线自动重连，身份被撤销后停止。工具接入通过统一 Adapter seam（`src/adapter.rs`）解耦，内置 OpenCode v2.5.1 原生适配器工厂（`src/opencode.rs`）；CLI `--instances` 配置当前仍只接受 `opencode`（后续工具白名单与受控启动由 S6-1b 接管）。
+每个运行环境在对应系统账号下运行自己的 Daemon，职责见[整体架构](../../docs/architecture.md)。当前实现配对和主动 WSS 接入：`pair` 用短期一次性邀请登记候选设备与系统账号，等待已登录用户在 Web 核对并批准后保存独立可撤销的运行环境身份；`connect` 用该身份主动连接中心服务，断线自动重连，身份被撤销后停止。工具接入通过统一 Adapter seam（`src/adapter.rs`）解耦，内置 OpenCode v2.5.1 原生适配器工厂（`src/opencode.rs`）以及 Codex app-server / Hermes ACP 适配器工厂（`CodexStubFactory` / `HermesStubFactory` 是历史注册名，实际均为生产工厂）；CLI `--instances` 配置接受内置工具 `opencode`、`codex`、`hermes`。
 
 Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](../../docs/self-hosting.md#systemd-用户服务)。模板只运行 `connect`，启用前先完成配对并准备实例配置。
 
@@ -48,8 +48,8 @@ cargo run --locked -p clowder-daemon -- connect \
 | `--state-dir <目录>` | `CLOWDER_DAEMON_STATE_DIR` | 可选；独立受限身份存储目录 |
 | `--device <设备名>` | 无 | `pair` 必填；供用户核对的设备名称 |
 | `--account <系统账号>` | 无 | `pair` 必填；供用户核对的系统账号 |
-| 无 | `CLOWDER_DAEMON_PROBE_TIMEOUT_SECS` | 可选；目标探测任务从入队起的总期限秒数，默认 35（略小于 Server 40 秒，经 `checked_add` 计算截止时间，极端值回退默认）。排队等待注册表锁超时直接返回 `query_failed`（不清理其他请求正在使用的 adapter）；取得锁后执行超时停止并清理该实例缓存 adapter 后返回 `query_failed` |
-| `--instances <路径>` | `CLOWDER_DAEMON_INSTANCES` | `connect` 可选；JSON 实例配置（`instances[].id/tool/binary/root/allowed_directories/allowed_git_metadata_roots/system_account`），当前只接受 `opencode`；`id` 为单个普通路径组件（不能是 `.`/`..`），`binary`、`root`、允许目录与可选 `allowed_git_metadata_roots` 必须为绝对路径 |
+| 无 | `CLOWDER_DAEMON_PROBE_TIMEOUT_SECS` | 可选；目标探测任务从入队起的总期限秒数，默认 35（略小于 Server 40 秒，经 `checked_add` 计算截止时间，极端值回退默认）。单连接 `check_directory` 使用有界准入：最多 4 个同时执行 + 12 个排队（合计 16），每实例最多 1 个执行 + 3 个排队（4），`list_instances` 独立快车道上限 4；排队等待实例槽位或执行许可超时直接返回 `query_failed`（不清理其他请求正在使用的 adapter）；取得实例槽位与执行许可后运行超时才停止并清理该实例缓存 adapter 后返回 `query_failed`。读循环非阻塞拒绝超限请求并返回 `concurrency_limit_exceeded`，不清空健康能力缓存 |
+| `--instances <路径>` | `CLOWDER_DAEMON_INSTANCES` | `connect` 可选；JSON 实例配置（`instances[].id/tool/binary/root/allowed_directories/allowed_git_metadata_roots/system_account`），接受内置工具 `opencode`、`codex`、`hermes`（Codex/Hermes 工厂为历史注册名，实际为生产适配器）；`id` 为单个普通路径组件（不能是 `.`/`..`），`binary`、`root`、允许目录与可选 `allowed_git_metadata_roots` 必须为绝对路径 |
 
 ## 发送前目标选择
 
@@ -57,10 +57,11 @@ cargo run --locked -p clowder-daemon -- connect \
 
 - Daemon 在建立目标注册表前通过 `geteuid` + `getpwuid_r` 解析实际有效 UID 的系统账号，并与配对身份 `system_account` 核对；每个目标请求还携带 Server 从配对记录提供的 `expected_system_account`；Daemon 在任何实例探测、目录校验或工具启动前核对 Server 预期账号、本地配对账号、实际有效系统账号三者一致，缺失或不一致拒绝探测并返回脱敏的 `execution_account_mismatch` / `execution_account_unavailable`，不启动工具、不查询模型。执行账号核对失败时连接后输出不含账号值的脱敏本地提示；目录 schedulable 是否纳入执行身份状态留给 #14。
 - `list_instances` 只返回属于实际有效系统账号的显式配置实例（实例配置 `system_account` 仅用于过滤，不得覆盖实际执行身份）；`system_account` 不匹配的实例不展示，`binary` 不存在或不可执行时标记 `not_installed`；可执行性按当前有效身份检查执行权限（`faccessat` `AT_EACCESS`），而非只看任一执行位，实际启动失败仍按 `tool_unavailable` 兜底。规范工作目录必须能无损表示为 UTF-8，否则在模型查询前返回 `invalid_directory`；已启动工具进程确认退出或连接失效后清除缓存 adapter，下次显式校验重新启动。
-- `check_directory` 核对请求里的环境标识、实例与账号，再用 OpenCode 适配器的 `validate_directory` 校验规范路径与允许目录（拒绝相对路径、目录越界与符号链接逃逸，保留目录原始字节/尾随空格），之后才启动/复用隔离实例并调用真实 `probe_directory`（核验 `/api/info` 版本/能力与 `/api/model` 实时模型目录）。返回实际启用的模型、实际声明的 `variants` 与由适配器探测推导出的交互/中断能力（无启用且支持 `tools` 的模型时 `interactions=[]`；`/api/info` 显式声明不支持中断时 `supports_interrupt=false`；探测失败或能力不可确认时清空缓存并按 `[]` / `false` fail-closed）；缺能力不生成默认或模拟选项。
-- 上游错误只投影为安全类别（`invalid_directory`、`instance_not_found`、`account_mismatch`、`not_installed`、`tool_unavailable`、`login_unavailable`、`rate_limited`、`query_failed`），不包含原始响应或凭据；`not_installed` 与 `tool_unavailable` 分开报告。该能力只做目录与模型核对，不创建会话、不发送消息、不列文件。
+- `check_directory` 核对请求里的环境标识、实例与账号，再用对应工具适配器（OpenCode / Codex / Hermes）的 `validate_directory` 校验规范路径与允许目录（拒绝相对路径、目录越界与符号链接逃逸，保留目录原始字节/尾随空格），之后才启动/复用隔离实例并调用真实 `probe_directory`（OpenCode 核验 `/api/info` 版本/能力与 `/api/model`；Codex 核验 `model/list`；Hermes 核验 ACP `session/new` 模型目录）。返回实际启用的模型、实际声明的 `variants` 与由适配器探测推导出的交互/中断能力（无启用且支持 `tools` 的模型时 `interactions=[]`；工具显式声明不支持中断时 `supports_interrupt=false`；探测失败或能力不可确认时清空缓存并按 `[]` / `false` fail-closed）；缺能力不生成默认或模拟选项。
+- 上游错误只投影为安全类别（`invalid_directory`、`instance_not_found`、`account_mismatch`、`not_installed`、`tool_unavailable`、`login_unavailable`、`rate_limited`、`concurrency_limit_exceeded`、`query_failed`），不包含原始响应或凭据；`not_installed` 与 `tool_unavailable` 分开报告。该能力只做目录与模型核对，不创建会话、不发送消息、不列文件。
+- 并发与锁分片：移除了连接级目标注册表大锁，每个实例持有独立适配器槽位；`check_directory` 在同步准入阶段建立每实例有界 FIFO 队列（可取消/超时移除，前序请求完成后才轮到后续请求取得实例槽位与执行许可，防止后准入先执行），不同实例并行，最多 4 个同时执行；`list_instances` 不获取任何实例锁、FIFO 队列或执行许可。每连接 `probe_tasks: JoinSet` 在准入前主动回收已完成任务并保持 `len <= 20` 硬上界（超限绝不继续 spawn），`active_requests <= 20` 且全部准入/执行许可可经快照直接断言恢复。目标探测响应经独立的专用有界出站队列（容量 32）发送，与无界 `out_tx` 解耦；完成探测后先释放实例槽位与执行许可再施加有界背压，取消或断线可立即唤醒阻塞发送并回收全部许可。Server 仅在已开始写出的探测上发送新增的可兼容 `target_cancel` 控制帧（`PROTOCOL_VERSION = 1`）；Daemon 校验环境与可选连接代次，取消未开始或已开始的探测，未知或不匹配的取消静默忽略且不关闭连接。旧 Daemon 忽略未知帧。
 - 出站 `sink.send` 有有界超时；写入持续阻塞时结束当前连接并清理探测任务与注册表后重连，避免背压长期阻塞心跳。
-- `connect` 在断开重连等待期间持续监听 SIGTERM/SIGINT；收到一次退出信号即优雅退出并停止它启动的隔离实例进程。目标探测任务与探测注册表均属于单次 WSS 连接：断线/重连时通过连接级取消信号与任务集合取消尚未开始或进行中的探测，任务全部退出后释放该连接的注册表并停止其已成功启动的隔离工具实例；重连使用新注册表重新探测。活动连接收到 SIGTERM/SIGINT 时优雅退出（退出码 0）并清理已启动的隔离实例。
+- `connect` 在断开重连等待期间持续监听 SIGTERM/SIGINT；收到一次退出信号即优雅退出并停止它启动的隔离实例进程。目标探测任务与探测注册表均属于单次 WSS 连接：主循环一旦退出，在任何可能阻塞的清理 `.await`（delegation disconnect / 本地 MCP bridge shutdown）之前立即关闭目标准入、广播取消并中止探测任务，随后才排空任务并并行停止该连接的探测注册表已启动的隔离工具实例；重连使用新注册表并恢复满额配额。活动连接收到 SIGTERM/SIGINT 时优雅退出（退出码 0）并清理已启动的隔离实例。
 
 ## Web 直聊与本地 SQLite
 
@@ -150,9 +151,10 @@ cargo test --locked -p clowder-daemon
 
 `src/adapter.rs`（由 `src/lib.rs` 导出，详见 [ADR-0024](../../docs/adr/0024-daemon-adapter-seam-and-process-lifecycle.md)）为 `TargetRegistry` 与 `ChatService` 提供可替换的统一适配器接缝：
 
-- **工厂与适配器契约**：`AdapterRegistry` 按稳定工具 ID 维护 `AdapterFactory`（生产默认注册 `OpenCodeAdapterFactory`）。`TargetRegistry` 与 `ChatService` 只消费 `AdapterRegistry`、`AgentAdapter` 与 `AdapterTurn`，不再直接构造或持有 `OpenCodeAdapter`。
+- **工厂与适配器契约**：`AdapterRegistry` 按稳定工具 ID 维护 `AdapterFactory`（内置注册 `OpenCodeAdapterFactory`、`CodexStubFactory`、`HermesStubFactory`；后两者为历史命名但实际启动真实 Codex/Hermes 生产适配器）。`TargetRegistry` 与 `ChatService` 只消费 `AdapterRegistry`、`AgentAdapter` 与 `AdapterTurn`，不再直接构造或持有 `OpenCodeAdapter`。
 - **进程策略下沉与生命周期隔离**：`AdapterFactory::process_policy()` 声明 `LongLivedShared`、`PerSession` 或 `PerTurn` 复用策略；`TargetRegistry` 归属单次 WSS 连接并在断线时仅清理探测子进程，`ChatService` 跨重连常驻且绝不因重连误杀活跃轮次，仅在致命退出/信号时通过 `ChatService::shutdown()` 对所有适配器执行有界异步停机。
-- **有界 Stdio 子进程管理（`BoundedStdioProcess`）**：面向非 OpenCode stdio 适配器，Unix 启动时以 `setpgid(0, 0)` 隔离进程组，固定 4 KiB 后台线程排空并丢弃 `stderr`（绝不进入日志、错误或事件），进程对象独占 `stdin`，调用方通过受控的 `write_stdin` 与 `close_stdin` 使用它，`shutdown()` 按“关闭 `stdin`（EOF）→ 进程组 `SIGTERM` → 进程组 `SIGKILL` + `wait` 回收”在有界窗口内收敛；取消或 `Drop` 立即强杀进程组并回收。
+- **有界 Stdio 子进程管理（`BoundedStdioProcess`）**：面向非 OpenCode stdio 适配器，Unix 启动时以 `setpgid(0, 0)` 隔离进程组与 `O_NONBLOCK` stdin（`fcntl` 设置失败明确终止启动并回收子进程），固定 4 KiB 后台线程排空并丢弃 `stderr`（绝不进入日志、错误或事件）。异步请求、通知、拒绝应答与同步兼容写入共用同一有界单写者边界与写队列；状态查询、`close_stdin` 与 `Drop` 不等待写管道锁，取消/失败/超时与进程退出、回收在同一生命周期临界区串行化（已回收 PID 不再收到信号）。探测写入使用 250 ms 总预算（含排队与阻塞写）：未写入即取消安全收敛、可复用进程；部分写入或阻塞写入失败关闭并淘汰连接。正常 Chat 执行写入使用同一队列但不套用探测短超时/强杀策略，保留慢读者执行契约。`shutdown()` 仍按“关闭 `stdin`（EOF）→ 进程组 `SIGTERM` → 进程组 `SIGKILL` + `wait` 回收”有界收敛。
+- **探测和聊天停机**：Codex 和 Hermes 启动前先预留后台清理线程，预留失败直接拒绝启动。取消后由预留线程完成适配器停机与隔离目录清理，探测清理期间仍占用实例和全局执行许可。Codex `--version` 的 5 秒期限包含排队时间，全进程最多保留 32 个已提交的版本任务，按时读到 EOF 且退出成功才接受输出。回收组长前清理受管进程组，独立会话持有 stdout 不会阻塞读取线程退出。Codex 非探测的临时轮次在进程退出后、回收 PID 前清理目录，SIGTERM 宽限期为 1.5 秒。持久会话保留原有历史。Chat 加载会话和打开轮次共享期限，反向应答和取消通知也受写入期限约束。Codex 请求取请求期限与剩余轮次期限中较早的一个。Hermes 打开轮次时取消会清理独立 gateway 和隔离 home，原会话可以重新加载。Linux 下，即使同时启动的子进程短暂继承了回环代理的监听描述符，代理停机后也不再接受连接。
 - **不透明 `NativeTurnHandle` 与逐轮选项**：`AdapterTurn::turn_handle()` 返回脱敏 `NativeTurnHandle`，复用于本地 `chat.sqlite` v3 `chat_requests.inbox_id` 列（无迁移、不入公共协议），并在能力明确支持时于 `chat_stop` 与历史恢复时原样传给 `AgentAdapter::interrupt` / `recover_turn`；恢复前若当前代次没有实例能力缓存，会先用活体 `probe_directory` 确认能力，只在探测成功时写入该代次，随后仍要求实例与会话能力确认且 `adopt_session` 返回能力，失败时进入 `NeedsVerification`。`ChatTurnOptions` / `TurnRequest` / `AdapterLaunchOptions` 透传逐轮 `model`、`effort`、`config_options` 与不透明 `McpInjection` 槽（`Debug` 脱敏），OpenCode 对不支持的逐轮 model、effort、config_options 明确拒绝。
 - **显式能力矩阵与按代次清空缓存**：`AdapterCapabilities` 明确声明 `interactions`、`supports_interrupt`、`supports_permission_reject_message`、`supports_history_replay`、`supports_steer`（默认 `false`，本阶段不实现外部 steer 协议）、`supports_tool_injection`、`supports_config_options` 与 `config_options`。`CapabilitiesCache` 按 `(connection_generation, instance_id)` 与 `(connection_generation, instance_id, session_id)` 缓存，会话级能力只在实例能力已确认后保守收窄实例能力，已确认空 `config_options` 不继承实例列表；切换连接代次、断连、未知/未探测或探测失败立即清空并 fail-closed。
 
