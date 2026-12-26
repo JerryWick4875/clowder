@@ -922,15 +922,29 @@ async fn send_transport_blocking(
         armed: true,
     };
     let closure_control = Arc::clone(&control);
-    let task = tokio::task::spawn_blocking(move || {
-        // Confirm validity against connection close, cancellation and the
-        // original deadline atomically before the actual transport write.
-        closure_control.gate.begin(&closure_control)?;
-        let _context = SendContextGuard::enter(Arc::clone(&closure_control));
-        let result = closure_control.transport.send(frame);
-        closure_control.gate.finish(&closure_control);
-        result
-    });
+    // Tokio can panic inside `spawn_blocking` when creating the first blocking
+    // worker fails (after the task may already have been queued). Catch that
+    // submission panic, cancel the control so a late queued closure can never
+    // write, and map it to the same sanitized business error.
+    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio::task::spawn_blocking(move || {
+            // Confirm validity against connection close, cancellation and the
+            // original deadline atomically before the actual transport write.
+            closure_control.gate.begin(&closure_control)?;
+            let _context = SendContextGuard::enter(Arc::clone(&closure_control));
+            let result = closure_control.transport.send(frame);
+            closure_control.gate.finish(&closure_control);
+            result
+        })
+    }));
+    let task = match submitted {
+        Ok(task) => task,
+        Err(_) => {
+            attempt.disarm();
+            control.cancel();
+            return Err(CodexClientError::Closed);
+        }
+    };
     match tokio::time::timeout(remaining, task).await {
         Ok(Ok(result)) => {
             attempt.disarm();
@@ -954,7 +968,22 @@ async fn send_transport_blocking(
 async fn close_connection(state: &Arc<ClientState>, error: CodexClientError) {
     close_all(state, error);
     let transport = Arc::clone(&state.transport);
-    let _ = tokio::task::spawn_blocking(move || transport.stop_blocking()).await;
+    let fallback = Arc::clone(&state.transport);
+    let submitted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio::task::spawn_blocking(move || transport.stop_blocking())
+    }));
+    match submitted {
+        Ok(task) => {
+            let _ = task.await;
+        }
+        Err(_) => {
+            // Worker creation failed after the queue accepted (or rejected)
+            // the task; use the shared bounded stop scheduler that prefers a
+            // dedicated thread before falling back to the runtime or direct
+            // best-effort stop.
+            schedule_blocking_stop(fallback);
+        }
+    }
 }
 
 async fn dispatcher_loop(

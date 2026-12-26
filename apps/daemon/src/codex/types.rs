@@ -732,8 +732,11 @@ impl CodexSessionEnvironment {
         let mut table = ownership_table()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if table.current.get(&self.session_root).copied() != Some(self.ownership_generation) {
+            return;
+        }
         let outcome = remove_session_tree(&self.base_root, &self.session_root);
-        if outcome == CleanupOutcome::Removed {
+        if outcome.is_done() {
             self.release_ownership_if_current_locked(&mut table);
         }
     }

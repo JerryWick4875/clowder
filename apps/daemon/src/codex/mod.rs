@@ -238,7 +238,11 @@ fn deterministic_session_root(base_root: &Path, instance_id: &str, session_id: &
 fn prepare_environment(
     config: &CodexInstanceConfig,
 ) -> Result<CodexSessionEnvironment, AdapterError> {
-    ensure_recovery_driver();
+    if !ensure_recovery_driver() {
+        return Err(AdapterError::StartFailed(
+            "codex cleanup recovery could not start".into(),
+        ));
+    }
     if config.persistent_session {
         CodexSessionEnvironment::prepare_or_reopen(config)
     } else {
@@ -579,7 +583,7 @@ fn read_version_stdout(
     #[cfg(not(unix))]
     {
         let _ = cancel;
-        let mut limited = stdout.take((MAX_VERSION_OUTPUT_BYTES + 1) as u64);
+        let mut limited = (&mut stdout).take((MAX_VERSION_OUTPUT_BYTES + 1) as u64);
         let _ = limited.read_to_end(&mut bytes);
     }
     let _ = &mut stdout;
@@ -1048,6 +1052,23 @@ fn drive_launch_rollback(job: Arc<LaunchRollbackJob>) {
     }
 }
 
+/// One bounded attempt executed on a Tokio blocking worker. The blocking task
+/// must never loop: it releases the driver token and schedules a later retry
+/// owned by the independent production recovery executor so caller runtime
+/// shutdown is never bound to an active blocking task.
+fn run_launch_rollback_blocking_once(job: Arc<LaunchRollbackJob>) {
+    if !job.begin_driver() {
+        return;
+    }
+    let _driver = RollbackDriverGuard {
+        job: Arc::clone(&job),
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.try_once()));
+    if !matches!(result, Ok(true)) && !job.is_completed() {
+        job.schedule_retry_after(Duration::from_millis(150));
+    }
+}
+
 fn schedule_launch_rollback(job: Arc<LaunchRollbackJob>) {
     if job.is_completed() || job.is_driver_active() || !job.is_due() {
         return;
@@ -1066,7 +1087,7 @@ fn schedule_launch_rollback(job: Arc<LaunchRollbackJob>) {
         // let a scheduling panic escape a Drop or cancel caller.
         let blocking_job = Arc::clone(&job);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(handle.spawn_blocking(move || drive_launch_rollback(blocking_job)));
+            drop(handle.spawn_blocking(move || run_launch_rollback_blocking_once(blocking_job)));
         }));
         scheduled = result.is_ok();
     }
@@ -1113,26 +1134,89 @@ pub(crate) fn submit_retained_process(process: Arc<BoundedStdioProcess>) {
 }
 
 static RECOVERY_DRIVER_STARTED: AtomicBool = AtomicBool::new(false);
+static RECOVERY_RETRY_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
-fn ensure_recovery_driver() {
-    if RECOVERY_DRIVER_STARTED
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
+fn recovery_driver_lock() -> &'static Mutex<()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+struct RecoveryRetryGuard;
+
+impl Drop for RecoveryRetryGuard {
+    fn drop(&mut self) {
+        RECOVERY_RETRY_SCHEDULED.store(false, Ordering::SeqCst);
+    }
+}
+
+fn recovery_driver_loop() {
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = std::panic::catch_unwind(retry_pending_launch_rollbacks);
+        let _ = std::panic::catch_unwind(retry_pending_cleanups);
+    }
+}
+
+fn try_start_recovery_thread() -> bool {
+    if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+        return true;
     }
     let spawned = std::thread::Builder::new()
-        .name("clowder-codex-recovery".to_owned())
-        .spawn(|| {
+        .name("clw-recovery".to_owned())
+        .spawn(recovery_driver_loop);
+    if spawned.is_ok() {
+        RECOVERY_DRIVER_STARTED.store(true, Ordering::SeqCst);
+        return true;
+    }
+    false
+}
+
+/// If the dedicated recovery thread cannot be created, install a retry task on
+/// an already-running Tokio runtime so the retry does not require creating a
+/// new OS thread. A task that never got a runtime cannot promise recovery.
+fn schedule_recovery_retry() -> bool {
+    if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+        return true;
+    }
+    if RECOVERY_RETRY_SCHEDULED.swap(true, Ordering::SeqCst) {
+        return true;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _guard = RecoveryRetryGuard;
             loop {
-                std::thread::sleep(Duration::from_millis(50));
-                let _ = std::panic::catch_unwind(retry_pending_launch_rollbacks);
-                let _ = std::panic::catch_unwind(retry_pending_cleanups);
+                if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = std::panic::catch_unwind(ensure_recovery_driver);
             }
         });
-    if spawned.is_err() {
-        RECOVERY_DRIVER_STARTED.store(false, Ordering::SeqCst);
+        true
+    } else {
+        RECOVERY_RETRY_SCHEDULED.store(false, Ordering::SeqCst);
+        false
     }
+}
+
+/// Ensure a recovery executor exists (the dedicated thread, or a retry task on
+/// an already-running runtime that will start it). Returns false only when no
+/// recovery guarantee could be established.
+fn ensure_recovery_driver() -> bool {
+    if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+        return true;
+    }
+    let guard = recovery_driver_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if RECOVERY_DRIVER_STARTED.load(Ordering::SeqCst) {
+        return true;
+    }
+    if try_start_recovery_thread() {
+        return true;
+    }
+    drop(guard);
+    schedule_recovery_retry()
 }
 
 /// Run one cleanup attempt off the Tokio worker and retain retry
@@ -1226,6 +1310,7 @@ struct CleanupStatus {
     phase: CleanupPhase,
     generation: u64,
     requested: bool,
+    reclaimed: bool,
 }
 
 /// RAII completion marker for a cleanup executor. Any panic, dropped task, or
@@ -1245,6 +1330,10 @@ impl CleanupFinishGuard {
             generation,
             armed: true,
         }
+    }
+
+    fn mark_reclaimed(&self) {
+        self.gate.confirm_reclaimed(self.generation);
     }
 
     fn complete(mut self) {
@@ -1286,13 +1375,16 @@ impl Drop for CleanupDriverRegistration {
     fn drop(&mut self) {
         self.gate.driver_active.store(false, Ordering::SeqCst);
         self.gate.wake_all();
+        // A completed attempt must release its durable job even when the
+        // dedicated recovery thread has not started yet.
+        prune_pending_cleanup_jobs();
     }
 }
 
+#[derive(Clone, Copy)]
 enum CleanupWaitTarget {
     Completed,
     Generation(u64),
-    NextAfter(u64),
 }
 
 impl CleanupGate {
@@ -1302,6 +1394,7 @@ impl CleanupGate {
                 phase: CleanupPhase::Idle,
                 generation: 0,
                 requested: false,
+                reclaimed: false,
             }),
             condvar: Condvar::new(),
             notify: tokio::sync::Notify::new(),
@@ -1342,17 +1435,27 @@ impl CleanupGate {
         self.notify.notify_waiters();
     }
 
-    fn signal_driver(&self) {
-        {
+    /// Atomically record a cleanup request and determine the exact generation
+    /// this caller observes. A request while idle/failed targets the definite
+    /// next generation even before its executor starts; concurrent callers
+    /// joining a running attempt all target that same generation.
+    fn request_driver(&self) -> CleanupWaitTarget {
+        let target = {
             let mut status = self
                 .status
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if matches!(status.phase, CleanupPhase::Idle | CleanupPhase::Failed) {
-                status.requested = true;
+            match status.phase {
+                CleanupPhase::Completed => CleanupWaitTarget::Completed,
+                CleanupPhase::Running => CleanupWaitTarget::Generation(status.generation),
+                CleanupPhase::Idle | CleanupPhase::Failed => {
+                    status.requested = true;
+                    CleanupWaitTarget::Generation(status.generation.wrapping_add(1))
+                }
             }
-        }
+        };
         self.wake_all();
+        target
     }
 
     fn begin_attempt(&self) -> Option<u64> {
@@ -1366,12 +1469,26 @@ impl CleanupGate {
                 status.phase = CleanupPhase::Running;
                 status.generation = status.generation.wrapping_add(1);
                 status.requested = false;
+                status.reclaimed = false;
                 let generation = status.generation;
                 drop(status);
                 self.wake_all();
                 Some(generation)
             }
         }
+    }
+
+    fn confirm_reclaimed(&self, generation: u64) {
+        {
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if status.phase == CleanupPhase::Running && status.generation == generation {
+                status.reclaimed = true;
+            }
+        }
+        self.wake_all();
     }
 
     fn complete(&self, generation: u64) {
@@ -1401,23 +1518,9 @@ impl CleanupGate {
         self.wake_all();
     }
 
-    fn wait_target(&self) -> CleanupWaitTarget {
-        let status = self
-            .status
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match status.phase {
-            CleanupPhase::Completed => CleanupWaitTarget::Completed,
-            CleanupPhase::Running => CleanupWaitTarget::Generation(status.generation),
-            CleanupPhase::Idle | CleanupPhase::Failed => {
-                CleanupWaitTarget::NextAfter(status.generation)
-            }
-        }
-    }
-
     /// Outcome of waiting for a specific attempt generation. A waiter never
-    /// observes a later generation: once its generation ended in failure, it
-    /// returns false even if a retry has already claimed a newer attempt.
+    /// observes a later generation: before its generation starts it waits,
+    /// and once that generation ended in failure a later attempt reports false.
     fn attempt_outcome(status: &CleanupStatus, generation: u64) -> Option<bool> {
         if status.generation == generation {
             match status.phase {
@@ -1425,8 +1528,10 @@ impl CleanupGate {
                 CleanupPhase::Failed => Some(false),
                 CleanupPhase::Idle | CleanupPhase::Running => None,
             }
-        } else {
+        } else if status.generation > generation {
             Some(false)
+        } else {
+            None
         }
     }
 
@@ -1438,39 +1543,6 @@ impl CleanupGate {
         loop {
             if let Some(outcome) = Self::attempt_outcome(&status, generation) {
                 return outcome;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let (next, _) = self
-                .condvar
-                .wait_timeout(status, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            status = next;
-        }
-    }
-
-    fn wait_after_deadline(&self, previous: u64, deadline: Instant) -> bool {
-        let mut status = self
-            .status
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        loop {
-            if status.phase == CleanupPhase::Completed {
-                return true;
-            }
-            if status.generation > previous {
-                match status.phase {
-                    CleanupPhase::Running => {
-                        let generation = status.generation;
-                        drop(status);
-                        return self.wait_outcome_deadline(generation, deadline);
-                    }
-                    CleanupPhase::Failed => return false,
-                    CleanupPhase::Completed => return true,
-                    CleanupPhase::Idle => {}
-                }
             }
             let now = Instant::now();
             if now >= deadline {
@@ -1514,40 +1586,50 @@ impl CleanupGate {
         }
     }
 
-    async fn wait_after_async(&self, previous: u64, deadline: Instant) -> bool {
+    /// Async shutdown waits until the target attempt's process reclamation is
+    /// confirmed (or the attempt reaches a terminal outcome), but not for a
+    /// directory deletion that another session's ownership lock can stall.
+    /// Only waiting for an executor that has not yet started is bounded.
+    async fn wait_reclaim_or_outcome_async(
+        &self,
+        generation: u64,
+        start_deadline: Instant,
+    ) -> bool {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let next_generation = {
+            let (started, reclaimed, terminal) = {
                 let status = self
                     .status
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if status.phase == CleanupPhase::Completed {
-                    return true;
-                }
-                if status.generation > previous {
+                if status.generation == generation {
                     match status.phase {
-                        CleanupPhase::Running => Some(status.generation),
-                        CleanupPhase::Failed => return false,
-                        CleanupPhase::Completed => return true,
-                        CleanupPhase::Idle => None,
+                        CleanupPhase::Completed | CleanupPhase::Failed => (false, false, true),
+                        CleanupPhase::Running => (true, status.reclaimed, false),
+                        CleanupPhase::Idle => (false, false, false),
                     }
+                } else if status.generation > generation {
+                    (false, false, true)
                 } else {
-                    None
+                    (false, false, false)
                 }
             };
-            if let Some(generation) = next_generation {
-                return self.wait_outcome_async_until(generation, None).await;
+            if reclaimed || terminal {
+                return reclaimed;
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            if tokio::time::timeout(remaining, notified).await.is_err() {
-                return false;
+            if started {
+                notified.await;
+            } else {
+                let now = Instant::now();
+                if now >= start_deadline {
+                    return false;
+                }
+                let remaining = start_deadline.saturating_duration_since(now);
+                if tokio::time::timeout(remaining, notified).await.is_err() {
+                    return false;
+                }
             }
         }
     }
@@ -1684,6 +1766,10 @@ fn run_cleanup_attempt(
         completion.fail();
         return;
     }
+    // Process reclamation is confirmed before directory deletion. Async
+    // waiters stop waiting for the filesystem work at this boundary while the
+    // cleanup gate still only completes after the deletion succeeds.
+    completion.mark_reclaimed();
     // Directory removal is strictly ordered after confirmed stop/reap. A
     // filesystem failure releases this attempt for a later retry instead of
     // falsely completing cleanup.
@@ -1755,9 +1841,29 @@ fn run_cleanup_driver(
     }
 }
 
+/// One bounded attempt on a Tokio blocking worker. It releases the driver
+/// token on return and leaves the durable pending job for the independent
+/// production recovery executor, so runtime shutdown never waits for a
+/// blocking worker stuck in a retry loop.
+fn run_cleanup_driver_once(job: Arc<CleanupJob>, token: Arc<CleanupDriverRegistration>) {
+    let _token = token;
+    if job.gate.is_completed() {
+        return;
+    }
+    let Some(generation) = job.gate.begin_attempt() else {
+        return;
+    };
+    let mode = job.next_mode();
+    let completion = CleanupFinishGuard::new(Arc::clone(&job.gate), generation);
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_cleanup_attempt(Arc::clone(&job.client), job.env.clone(), mode, completion);
+    }));
+    let _ = attempt;
+}
+
 /// Start the single cleanup driver if no driver is active. If the dedicated
-/// thread cannot be created, submit a best-effort Tokio blocking task (which
-/// may only queue) and rely on the durable pending job plus production
+/// thread cannot be created, submit a best-effort finite Tokio blocking task
+/// (which may only queue) and rely on the durable pending job plus production
 /// recovery driver to start a dedicated thread once thread creation succeeds.
 fn start_cleanup_driver(job: Arc<CleanupJob>) {
     if job.gate.is_completed() || job.gate.is_driver_active() {
@@ -1785,7 +1891,7 @@ fn start_cleanup_driver(job: Arc<CleanupJob>) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(handle.spawn_blocking(move || {
                 if let Some(token) = blocking_job.gate.try_claim_driver() {
-                    run_cleanup_driver(blocking_job, token, true);
+                    run_cleanup_driver_once(blocking_job, token);
                 }
             }));
         }));
@@ -1832,14 +1938,23 @@ impl FailClosedScope {
 
     fn request_cleanup_driver(&self, mode: CleanupMode) -> CleanupWaitTarget {
         self.cleanup_job.record_requested_mode(mode);
+        // Determine the exact target generation before any executor can start.
+        let target = self.cleanup_job.gate.request_driver();
+        if matches!(target, CleanupWaitTarget::Completed) {
+            return target;
+        }
         register_cleanup_job(Arc::clone(&self.cleanup_job));
-        self.cleanup_job.gate.signal_driver();
+        let _ = ensure_recovery_driver();
         start_cleanup_driver(Arc::clone(&self.cleanup_job));
-        self.cleanup_job.gate.wait_target()
+        target
     }
 
     pub(super) async fn shutdown_and_cleanup(&self) {
         const CLEANUP_ASYNC_WAIT_BOUND: Duration = Duration::from_secs(3);
+        // After process reclamation is confirmed, give a healthy directory
+        // deletion a short grace to finish; a blocked cross-session ownership
+        // lock must not trap the async caller (the driver retains the job).
+        const CLEANUP_ASYNC_DIRECTORY_GRACE: Duration = Duration::from_millis(500);
         let deadline = Instant::now() + CLEANUP_ASYNC_WAIT_BOUND;
         let target = {
             let _guard = self.lock.lock().await;
@@ -1853,22 +1968,19 @@ impl FailClosedScope {
         match target {
             CleanupWaitTarget::Completed => {}
             CleanupWaitTarget::Generation(generation) => {
-                let _ = self
+                if self
                     .cleanup_job
                     .gate
-                    .wait_outcome_async_until(generation, None)
-                    .await;
-            }
-            CleanupWaitTarget::NextAfter(previous) => {
-                // Bound only the wait for an executor to actually start (a
-                // queued blocking fallback may never run); once the driver has
-                // claimed a real attempt, wait for its confirmed outcome as
-                // before.
-                let _ = self
-                    .cleanup_job
-                    .gate
-                    .wait_after_async(previous, deadline)
-                    .await;
+                    .wait_reclaim_or_outcome_async(generation, deadline)
+                    .await
+                {
+                    let grace = Instant::now() + CLEANUP_ASYNC_DIRECTORY_GRACE;
+                    let _ = self
+                        .cleanup_job
+                        .gate
+                        .wait_outcome_async_until(generation, Some(grace))
+                        .await;
+                }
             }
         }
     }
@@ -1897,10 +2009,6 @@ impl FailClosedScope {
                 .cleanup_job
                 .gate
                 .wait_outcome_deadline(generation, deadline),
-            CleanupWaitTarget::NextAfter(previous) => self
-                .cleanup_job
-                .gate
-                .wait_after_deadline(previous, deadline),
         }
     }
 }
