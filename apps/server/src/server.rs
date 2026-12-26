@@ -9359,6 +9359,14 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
     .await
     .map_err(|err| CliError::runtime(format!("无法初始化密码校验：{err}")))?;
 
+    let persisted_generation_floor = store
+        .max_target_connection_generation()
+        .map_err(|err| CliError::runtime(format!("启动读取连接代次下界失败：{err}")))?;
+    let presence = Arc::new(
+        Presence::with_initial_floor(persisted_generation_floor)
+            .map_err(|err| CliError::runtime(format!("启动初始化连接代次失败：{err}")))?,
+    );
+
     let addr = SocketAddr::new(config.bind, config.port);
     let listener = std::net::TcpListener::bind(addr).map_err(|err| {
         CliError::runtime(format!(
@@ -9372,7 +9380,6 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
     let (revocations, _) = broadcast::channel(64);
     let (chat_events, _) = broadcast::channel(256);
     let (delegation_updates, _) = broadcast::channel(256);
-    let presence = Arc::new(Presence::new());
     let state = AppState {
         web: WebState {
             web_dir: Arc::new(config.web_dir.clone()),
@@ -15664,6 +15671,293 @@ mod daemon_connection_tests {
             &fixture_b.state.store,
             shared_dlg_id
         ));
+    }
+
+    /// #202 (Server regression): after restart the floor-initialized Presence
+    /// issues generation 3 above the persisted target 2. A duplicate terminal
+    /// sync defers pending materialization, and `chat_sync_done(Synced)` at
+    /// generation 3 reconciles the target and dispatches q2 strictly once.
+    #[tokio::test]
+    async fn restart_generation_floor_unblocks_supplement_dispatch_once_on_synced() {
+        let mut fixture = connection_fixture();
+        let dlg_id = "dlg_q202_srv_0123456789abcdef";
+        let parent_id = "ses_q202_srv_par_0123456789ab";
+        let child_id = "ses_q202_srv_chd_0123456789ab";
+        let child_req = "creq_q202_srv_0123456789abcdef";
+        seed_delegation_child_on_fixture(
+            &fixture,
+            dlg_id,
+            parent_id,
+            child_id,
+            child_req,
+            "rk-q202-server",
+        );
+        fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM chat_requests WHERE session_id = ?1",
+                rusqlite::params![child_id],
+            )
+            .unwrap();
+        let (status, _) =
+            call_takeover_http(fixture.state.clone(), browser_context(), dlg_id, 1).await;
+        assert_eq!(status, StatusCode::OK);
+        for (idx, text) in [(1, "q1"), (2, "q2")] {
+            let (status, _) = call_enqueue_supplement_http(
+                fixture.state.clone(),
+                browser_context(),
+                dlg_id,
+                &format!("idem-q202-{idx}"),
+                text,
+                2,
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+        }
+        let frame = clowder_protocol::DelegationEventFrame {
+            message_type: clowder_protocol::DELEGATION_EVENT_TYPE.into(),
+            delegation_id: dlg_id.into(),
+            child_request_id: child_req.into(),
+            child_session_id: child_id.into(),
+            environment_id: fixture.environment_id.clone(),
+            connection_generation: fixture.generation,
+            daemon_seq: 1,
+            event_id: format!("{child_req}:1"),
+            event: clowder_protocol::DelegationEventData::Terminal {
+                state: clowder_protocol::DelegationTerminalState::Succeeded,
+                error_code: None,
+                summary: None,
+            },
+        };
+        let _ = fixture
+            .state
+            .store
+            .append_daemon_delegation_event_with_chat_events(&frame, 20)
+            .unwrap();
+        let _ = fixture
+            .state
+            .store
+            .project_delegation_result_to_parent(dlg_id, 21)
+            .unwrap();
+
+        // Before the restart, q1 materialized under target generation 2.
+        let reconciled = fixture
+            .state
+            .store
+            .reconcile_succeeded_delegation_generation_on_chat_sync(
+                &fixture.environment_id,
+                "alice",
+                2,
+                child_id,
+                22,
+            )
+            .unwrap();
+        assert_eq!(reconciled.as_deref(), Some(dlg_id));
+        let q1 = fixture
+            .state
+            .store
+            .claim_next_queued_supplement(dlg_id, 2, "att_q202_srv_1_0123456789ab", 23)
+            .unwrap()
+            .unwrap();
+        assert!(
+            fixture
+                .state
+                .store
+                .settle_dispatching_supplement_materialized(
+                    &q1.queue_id,
+                    &q1.materialized_request_id,
+                    dlg_id,
+                    1,
+                    &q1.attempt_id,
+                    24,
+                )
+                .unwrap()
+        );
+        fixture
+            .state
+            .store
+            .append_chat_event(crate::db::NewChatEvent {
+                session_id: child_id.into(),
+                request_id: q1.materialized_request_id.clone(),
+                daemon_seq: Some(1),
+                event_id: Some(format!("{}:1", q1.materialized_request_id)),
+                kind: "terminal".into(),
+                payload: serde_json::to_string(&ChatEventData::Terminal {
+                    status: "succeeded".into(),
+                    error: None,
+                })
+                .unwrap(),
+                interaction: None,
+                expire_interactions: true,
+                now: 25,
+            })
+            .unwrap();
+
+        // Restart: Presence starts above the persisted floor (2 -> first generation 3).
+        let floor = fixture
+            .state
+            .store
+            .max_target_connection_generation()
+            .unwrap();
+        assert_eq!(floor, 2);
+        let restarted_presence = Arc::new(Presence::with_initial_floor(floor).unwrap());
+        let restarted_targets = Arc::new(TargetBroker::new(Arc::clone(&restarted_presence)));
+        let restarted_connection = restarted_targets.connect(&fixture.environment_id).unwrap();
+        assert_eq!(restarted_connection.generation, 3);
+        fixture.presence = Arc::clone(&restarted_presence);
+        fixture.targets = Arc::clone(&restarted_targets);
+        fixture.state.presence = restarted_presence;
+        fixture.state.targets = restarted_targets;
+        fixture.connection = restarted_connection;
+        fixture.generation = 3;
+
+        // Daemon duplicate terminal at generation 3 cannot dispatch yet because
+        // the persisted target is still 2; it records a pending follow-up.
+        let batch = ChatSyncBatch {
+            message_type: CHAT_SYNC_BATCH_TYPE.into(),
+            environment_id: fixture.environment_id.clone(),
+            connection_generation: 3,
+            expected_system_account: "alice".into(),
+            verified_request_id: None,
+            events: vec![clowder_protocol::ChatSyncEvent {
+                session_id: child_id.into(),
+                request_id: q1.materialized_request_id.clone(),
+                event_id: format!("{}:1", q1.materialized_request_id),
+                daemon_seq: 1,
+                event: ChatEventData::Terminal {
+                    status: "succeeded".into(),
+                    error: None,
+                },
+            }],
+        };
+        let acks =
+            handle_chat_sync_batch(&fixture.state, &fixture.environment_id, "alice", 3, batch);
+        assert_eq!(acks.len(), 1);
+        assert!(
+            fixture.connection.chat_outbound.try_recv().is_err(),
+            "generation 3 must not dispatch before target reconciliation"
+        );
+
+        // `chat_sync_done(Synced)` reconciles 2 -> 3 and releases q2 once.
+        handle_chat_sync_done(
+            &fixture.state,
+            &fixture.environment_id,
+            "alice",
+            3,
+            ChatSyncDone {
+                message_type: CHAT_SYNC_DONE_TYPE.into(),
+                environment_id: fixture.environment_id.clone(),
+                connection_generation: 3,
+                expected_system_account: "alice".into(),
+                sessions: vec![clowder_protocol::ChatSyncSessionStatus {
+                    session_id: child_id.into(),
+                    state: ChatSyncSessionState::Synced,
+                    reason: None,
+                    unverified_request_id: None,
+                    active_interactions: vec![],
+                    interactions: vec![],
+                    supports_interrupt: true,
+                    capabilities: None,
+                }],
+            },
+        );
+        let outbound = tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.connection.chat_outbound.recv(),
+        )
+        .await
+        .expect("q2 chat_submit must dispatch after Synced reconciliation")
+        .unwrap();
+        let submit: ChatSubmit = serde_json::from_str(&outbound.payload).unwrap();
+        assert_eq!(submit.text, "q2");
+        assert_ne!(submit.request_id, q1.materialized_request_id);
+        assert!(fixture.targets.complete_chat(
+            &fixture.connection.chat_pending,
+            ChatAck {
+                message_type: CHAT_ACK_TYPE.into(),
+                request_id: submit.request_id.clone(),
+                session_id: child_id.into(),
+                environment_id: fixture.environment_id.clone(),
+                ok: true,
+                error: None,
+                interactions: vec![],
+                supports_interrupt: true,
+                capabilities: None,
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            fixture.connection.chat_outbound.try_recv().is_err(),
+            "q2 must dispatch strictly once"
+        );
+
+        // Repeated Synced at the same generation is a zero-frame no-op.
+        handle_chat_sync_done(
+            &fixture.state,
+            &fixture.environment_id,
+            "alice",
+            3,
+            ChatSyncDone {
+                message_type: CHAT_SYNC_DONE_TYPE.into(),
+                environment_id: fixture.environment_id.clone(),
+                connection_generation: 3,
+                expected_system_account: "alice".into(),
+                sessions: vec![clowder_protocol::ChatSyncSessionStatus {
+                    session_id: child_id.into(),
+                    state: ChatSyncSessionState::Synced,
+                    reason: None,
+                    unverified_request_id: None,
+                    active_interactions: vec![],
+                    interactions: vec![],
+                    supports_interrupt: true,
+                    capabilities: None,
+                }],
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            fixture.connection.chat_outbound.try_recv().is_err(),
+            "repeated Synced must not emit a duplicate chat_submit"
+        );
+
+        let target_generation = fixture
+            .state
+            .store
+            .find_delegation_by_id_internal(dlg_id)
+            .unwrap()
+            .unwrap()
+            .target_connection_generation;
+        assert_eq!(target_generation, 3);
+        let mat_events: i64 = fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND kind = 'supplement_materialized'",
+                rusqlite::params![dlg_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mat_events, 2, "q1 and q2 each materialize once");
+        let requests: i64 = fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM chat_requests WHERE session_id = ?1",
+                rusqlite::params![child_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(requests, 2, "no duplicate materialized request rows");
     }
 
     /// BLOCKER 1 deterministic regression: proves zero lost-wakeup window in
