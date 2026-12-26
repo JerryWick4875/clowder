@@ -36,11 +36,11 @@ use clowder_protocol::{
     GitDiffScope, GitEnvelope, GitRequest, GitResponse, InteractionAnswerValue,
     InteractionDecision, InteractionKind, InteractionOutcome, MAX_CHAT_EVENT_TEXT_BYTES,
     MAX_CHAT_SYNC_SESSIONS, MAX_DELEGATION_HTTP_BODY_BYTES, PROTOCOL_VERSION, StopOutcome,
-    TARGET_RESPONSE_TYPE, TargetResponse, canonical_chat_references, is_delegation_frame_type,
-    is_valid_daemon_event_identity, is_valid_instance_id, parse_chat_references_json,
-    parse_target_response, validate_chat_sync_batch, validate_chat_sync_done,
-    validate_interaction_event, validate_interaction_reply, validate_relative_file_path,
-    validate_target_capability_projection,
+    StrictJson, StrictValue, TARGET_RESPONSE_TYPE, TargetResponse, canonical_chat_references,
+    is_delegation_frame_type, is_valid_daemon_event_identity, is_valid_instance_id,
+    parse_chat_references_json, parse_target_response_value, validate_chat_sync_batch,
+    validate_chat_sync_done, validate_interaction_event, validate_interaction_reply,
+    validate_relative_file_path, validate_target_capability_projection,
 };
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use rand::{RngCore, rngs::OsRng};
@@ -543,7 +543,7 @@ async fn login(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     uri: Uri,
-    Json(payload): Json<LoginRequest>,
+    Json(StrictJson(payload)): Json<StrictJson<LoginRequest>>,
 ) -> Response {
     if !same_origin(&headers, &uri) {
         return error_response(StatusCode::FORBIDDEN, "cross_origin");
@@ -2529,12 +2529,12 @@ async fn check_target_directory(
     AxumPath(id): AxumPath<String>,
     headers: HeaderMap,
     uri: Uri,
-    payload: Result<Json<TargetCheckRequest>, JsonRejection>,
+    payload: Result<Json<StrictJson<TargetCheckRequest>>, JsonRejection>,
 ) -> Response {
     if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
         return response;
     }
-    let Ok(Json(request)) = payload else {
+    let Ok(Json(StrictJson(request))) = payload else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_target");
     };
     let instance_id = request.instance_id;
@@ -4023,7 +4023,7 @@ async fn stop_chat(
 struct InteractionReplyPayload {
     decision: String,
     #[serde(default)]
-    answer: Option<serde_json::Value>,
+    answer: Option<StrictValue>,
     #[serde(default)]
     message: Option<String>,
 }
@@ -4157,7 +4157,7 @@ async fn reply_chat_interaction(
         return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_decision");
     };
     let answer =
-        match payload.answer.clone().map(
+        match payload.answer.map(StrictValue::into_inner).map(
             serde_json::from_value::<std::collections::BTreeMap<String, InteractionAnswerValue>>,
         ) {
             Some(Ok(answer)) => Some(answer),
@@ -6639,9 +6639,9 @@ async fn dispatch_chat_request_inner(
 
 async fn daemon_claim(
     State(state): State<AppState>,
-    payload: Result<Json<clowder_protocol::DaemonClaimRequest>, JsonRejection>,
+    payload: Result<Json<StrictJson<clowder_protocol::DaemonClaimRequest>>, JsonRejection>,
 ) -> Response {
-    let Ok(Json(request)) = payload else {
+    let Ok(Json(StrictJson(request))) = payload else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
     if !pairing::is_valid_device_name(&request.device_name)
@@ -6686,9 +6686,9 @@ async fn daemon_claim(
 
 async fn daemon_status(
     State(state): State<AppState>,
-    payload: Result<Json<clowder_protocol::DaemonClaimAuthRequest>, JsonRejection>,
+    payload: Result<Json<StrictJson<clowder_protocol::DaemonClaimAuthRequest>>, JsonRejection>,
 ) -> Response {
-    let Ok(Json(request)) = payload else {
+    let Ok(Json(StrictJson(request))) = payload else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
     if !(32..=256).contains(&request.claim_credential.len()) {
@@ -6710,9 +6710,9 @@ async fn daemon_status(
 
 async fn daemon_complete(
     State(state): State<AppState>,
-    payload: Result<Json<clowder_protocol::DaemonClaimAuthRequest>, JsonRejection>,
+    payload: Result<Json<StrictJson<clowder_protocol::DaemonClaimAuthRequest>>, JsonRejection>,
 ) -> Response {
-    let Ok(Json(request)) = payload else {
+    let Ok(Json(StrictJson(request))) = payload else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
     if !(32..=256).contains(&request.claim_credential.len()) {
@@ -8057,10 +8057,19 @@ async fn run_daemon_reader<St>(
                             if control.send(DaemonSocketControl::Send(pong)).is_err() {
                                 break;
                             }
-                        } else if let Ok(wire) = parse_target_response(text.as_str())
-                            && wire.response.message_type == TARGET_RESPONSE_TYPE
-                        {
-                            state.targets.complete_wire(&target_pending, wire);
+                            continue;
+                        }
+                        // Reject ambiguous frames before any typed dispatch or fallback.
+                        let Ok(raw) = serde_json::from_str::<StrictValue>(text.as_str()) else {
+                            tracing::warn!("invalid daemon JSON frame ignored");
+                            continue;
+                        };
+                        let raw = raw.into_inner();
+                        let frame_type = raw.get("type").and_then(|v| v.as_str());
+                        if frame_type == Some(TARGET_RESPONSE_TYPE) {
+                            if let Ok(wire) = parse_target_response_value(raw) {
+                                state.targets.complete_wire(&target_pending, wire);
+                            }
                         } else if let Ok(ack) = serde_json::from_str::<ChatAck>(text.as_str())
                             && ack.message_type == CHAT_ACK_TYPE
                         {
@@ -8136,8 +8145,7 @@ async fn run_daemon_reader<St>(
                                 done,
                             );
                             recovery.confirm(&state, &environment_id, &system_account, generation, rebound);
-                        } else if let Ok(raw) = serde_json::from_str::<serde_json::Value>(text.as_str())
-                            && let Some(frame_type) = raw.get("type").and_then(|v| v.as_str())
+                        } else if let Some(frame_type) = frame_type
                             && is_delegation_frame_type(frame_type)
                         {
                             match frame_type {
@@ -12836,6 +12844,41 @@ mod daemon_connection_tests {
             .unwrap();
         let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, value)
+    }
+
+    #[tokio::test]
+    async fn interaction_http_rejects_duplicate_keys_before_session_lookup() {
+        let fixture = connection_fixture();
+        let mut headers = HeaderMap::new();
+        headers.insert("origin", HeaderValue::from_static("https://test.local"));
+        headers.insert("x-csrf-token", HeaderValue::from_static("csrf"));
+        for (body, expected) in [
+            (
+                r#"{"decision":"answer","answer":{"a":"a","b":"a"}}"#,
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                r#"{"decision":"answer","answer":{"a":"a","\u0061":"b"}}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let response = reply_chat_interaction(
+                State(fixture.state.clone()),
+                Extension(chat_reference_dispatch_context()),
+                AxumPath(("missing".to_owned(), "missing".to_owned())),
+                headers.clone(),
+                "https://test.local/api/sessions/missing/interactions/missing/reply"
+                    .parse()
+                    .unwrap(),
+                Json::from_bytes(body.as_bytes()),
+            )
+            .await;
+            let (status, json) = response_status_and_json(response).await;
+            assert_eq!(status, expected, "{json}");
+            if status == StatusCode::BAD_REQUEST {
+                assert_eq!(json["error"], "invalid_request");
+            }
+        }
     }
 
     #[tokio::test]

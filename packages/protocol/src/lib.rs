@@ -6,6 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod strict_json;
+pub use strict_json::{StrictJson, StrictValue};
+
 pub mod delegation;
 pub use delegation::*;
 
@@ -674,8 +677,7 @@ pub fn parse_target_response_value(
 
 /// Parse a `TargetResponse` JSON string while preserving tri-state `capabilities`.
 pub fn parse_target_response(text: &str) -> Result<TargetResponseWire, serde_json::Error> {
-    let value: serde_json::Value = serde_json::from_str(text)?;
-    parse_target_response_value(value)
+    parse_target_response_value(serde_json::from_str::<StrictValue>(text)?.into_inner())
 }
 
 /// Deserialize the optional projection field tolerantly on standalone
@@ -972,7 +974,10 @@ pub fn canonical_chat_references(
 pub fn parse_chat_references_json(
     references_json: &str,
 ) -> Result<Vec<ChatReference>, &'static str> {
-    let parsed: Vec<ChatReference> =
+    if references_json.len() > MAX_CHAT_REFERENCES_JSON_BYTES {
+        return Err("invalid_request");
+    }
+    let StrictJson(parsed): StrictJson<Vec<ChatReference>> =
         serde_json::from_str(references_json).map_err(|_| "invalid_request")?;
     let (canonical, json) = canonical_chat_references(&parsed)?;
     if json != references_json {
@@ -4558,6 +4563,22 @@ mod chat_reference_tests {
             canonical_chat_references(&total).unwrap_err(),
             "invalid_request"
         );
+    }
+
+    #[test]
+    fn target_response_rejects_duplicate_keys_before_capability_fallback() {
+        let base = r#"{"type":"target_response","request_id":"req","environment_id":"env","action":"check_directory","ok":true}"#;
+        assert!(parse_target_response(base).is_ok());
+        for fields in [
+            r#""type":"target_response""#,
+            r#""\u0074ype":"target_response""#,
+            r#""capabilities":null,"capabilities":{}"#,
+            r#""capabilities":{"connection_generation":1,"connection_generation":2}"#,
+            r#""extra":[{"outer":{"🚀":0,"\ud83d\ude80":1}}]"#,
+        ] {
+            let text = format!("{},{fields}}}", &base[..base.len() - 1]);
+            assert!(parse_target_response(&text).is_err(), "{fields}");
+        }
     }
 
     #[test]

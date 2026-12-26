@@ -8952,6 +8952,60 @@ mod target_handle_unit_tests {
         }
     }
 
+    #[tokio::test]
+    async fn delegation_http_rejects_duplicate_keys_including_reference_bindings() {
+        let h = ProductionHarness::new(1_800_000_000);
+        let body = json!({
+            "parent_session_id": "ses_missing_0123456789abcdef",
+            "target_handle": format!("th_{}", "a".repeat(43)),
+            "task_text": "hello",
+            "references": [{
+                "kind": "file", "path": "a.txt", "digest": "a".repeat(64),
+                "binding": {
+                    "account": "alice", "session_id": "ses_missing_0123456789abcdef",
+                    "environment_id": h.env_id, "instance_id": "opencode-work",
+                    "system_account": "alice", "connection_generation": 1, "root": "/work"
+                }
+            }]
+        })
+        .to_string();
+        let send = |body: String| {
+            create_delegation_http(
+                State(h.state.clone()),
+                Extension(h.browser_ctx()),
+                h.headers(Some("idem-duplicate-keys"), None),
+                "https://test.local/api/delegations".parse().unwrap(),
+                Body::from(body),
+            )
+        };
+        // A unique body at the byte limit reaches the missing-parent lookup.
+        let padded = body.clone() + &" ".repeat(MAX_DELEGATION_HTTP_BODY_BYTES - body.len());
+        assert_eq!(send(padded.clone()).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            send(padded + " ").await.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        for (key, first) in [
+            ("parent_session_id", r#""ses_other_0123456789abcdef""#),
+            ("target_handle", "null"),
+            ("path", r#""b.txt""#),
+            ("connection_generation", "2"),
+        ] {
+            let member = format!(r#""{key}":"#);
+            let duplicate = body.replacen(&member, &format!("{member}{first},{member}"), 1);
+            let response = send(duplicate).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["error"],
+                "invalid_request"
+            );
+        }
+        assert_eq!(h.delegation_row_count(), 0);
+    }
+
     /// B1 + B5 #9: Real production HTTP & WSS handlers verify:
     /// 1. API-level `target_handle_expired` (120s) and tombstone purge -> `not_found` (420s)
     ///    with injected clock on BOTH HTTP and WSS handlers.
