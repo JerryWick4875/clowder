@@ -5,16 +5,19 @@
 //! 0.179.0` verification lives in ignored tests at the bottom and requires a
 //! local ChatGPT login and read-only host `auth.json`.
 
+use std::collections::{HashSet, VecDeque};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use clowder_daemon::adapter::{
     AdapterCapabilities, AdapterFactory, AdapterFuture, AdapterLaunchOptions, AdapterLaunchRequest,
-    AdapterRegistry, AdapterTurn, AgentAdapter, McpInjection, NativeTurnHandle,
-    ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateRequest, TurnRequest,
+    AdapterRegistry, AdapterTurn, AgentAdapter, BoundedStdioProcess, McpInjection,
+    NativeTurnHandle, ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateRequest,
+    StdioShutdownPolicy, TurnRequest,
 };
 use clowder_daemon::chat::ChatService;
 use clowder_daemon::codex::fake_transport::{FakeHandle, FakeTransport};
@@ -22,12 +25,12 @@ use clowder_daemon::codex::recovery::{FileRecoveryExpectationStore, RecoveryExpe
 use clowder_daemon::codex::{
     ApprovalFailClosedPolicy, CODEX_APPROVAL_POLICY_DEFAULT, CODEX_DEFAULT_VARIANT,
     CODEX_SANDBOX_READ_ONLY, CodexAdapter, CodexClient, CodexClientError, CodexInstanceConfig,
-    CodexTransport, EXPECTED_CODEX_VERSION, ProgressTestBarrier, ThreadTurnsListParams,
-    ThreadTurnsSort, codex_capabilities,
+    CodexSessionEnvironment, CodexTransport, EXPECTED_CODEX_VERSION, ProgressTestBarrier,
+    StdioTransport, ThreadTurnsListParams, ThreadTurnsSort, codex_capabilities,
 };
 use clowder_daemon::opencode::{
-    AdapterError, AdapterEvent, ModelSelection, PermissionDecision, SafeErrorCategory, ToolState,
-    TurnStatus,
+    AdapterError, AdapterEvent, InstanceConfig, ModelSelection, OpenCodeAdapter,
+    PermissionDecision, SafeErrorCategory, ToolState, TurnStatus,
 };
 use clowder_daemon::targets::{
     ConfigSource, ConfigSourceKind, InstanceDef, current_system_account,
@@ -101,6 +104,8 @@ fn script_binary() -> PathBuf {
 fn write_fake_codex_script(dir: &Path, version_line: &str) -> PathBuf {
     let path = dir.join(format!("fake-codex-{}.py", unique_suffix()));
     let body = r#"#!/usr/bin/python3
+import array
+import fcntl
 import json
 import os
 import sys
@@ -113,13 +118,22 @@ if "--version" in sys.argv:
     sys.exit(0)
 
 behavior = "text"
+signal_path = None
 for arg in sys.argv:
     if arg.startswith("--fake-behavior="):
         behavior = arg.split("=", 1)[1]
+    elif arg.startswith("--fake-signal="):
+        signal_path = arg.split("=", 1)[1]
 
-if behavior == "ignore-sigterm-silent-turn":
+if behavior in ("ignore-sigterm-silent-turn", "ignore-sigterm-hang-turn-start", "missing-codex-home-slow-stop"):
     import signal
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if (behavior.startswith("ignore-sigterm") or behavior == "missing-codex-home-slow-stop") and signal_path:
+    try:
+        with open(signal_path + ".ready", "w") as handle:
+            handle.write("ready")
+    except Exception:
+        pass
 
 codex_home = os.environ.get("CODEX_HOME", "")
 if behavior == "hang-initialize":
@@ -152,6 +166,9 @@ for line in sys.stdin:
     params = frame.get("params") or {}
     if method == "initialize":
         if behavior == "hang-initialize":
+            continue
+        if behavior == "missing-codex-home-slow-stop":
+            emit({"jsonrpc": "2.0", "id": rid, "result": {"userAgent": "clowder/" + VERSION_LINE}})
             continue
         emit({"jsonrpc": "2.0", "id": rid, "result": {"codexHome": codex_home, "userAgent": "clowder/" + VERSION_LINE}})
     elif method == "initialized":
@@ -200,9 +217,48 @@ for line in sys.stdin:
             "approvalPolicy": params.get("approvalPolicy"),
             "sandbox": {"type": "readOnly", "networkAccess": False}
         }})
+        if behavior == "stall-before-large-turn":
+            try:
+                pipe_size = fcntl.fcntl(0, 1032)
+            except Exception:
+                pipe_size = 65536
+            if pipe_size <= 0:
+                pipe_size = 65536
+            last = -1
+            stable = 0
+            while True:
+                pending = 0
+                try:
+                    probe = array.array("i", [0])
+                    fcntl.ioctl(0, 0x541B, probe)
+                    pending = probe[0]
+                except Exception:
+                    pending = 0
+                if pending >= pipe_size and pending == last:
+                    stable += 1
+                    if stable >= 2:
+                        if signal_path:
+                            with open(signal_path + ".blocked", "w") as handle:
+                                handle.write(str(pending))
+                        break
+                else:
+                    stable = 0
+                last = pending
+                time.sleep(0.01)
+            while True:
+                time.sleep(1)
     elif method == "turn/start":
         if behavior == "hang-turn-start":
             continue
+        if behavior == "ignore-sigterm-hang-turn-start":
+            if signal_path:
+                try:
+                    with open(signal_path + ".turn-entered", "w") as handle:
+                        handle.write("entered")
+                except Exception:
+                    pass
+            while True:
+                time.sleep(1)
         turn_seq += 1
         turn_id = "turn_native_secret_" + str(turn_seq)
         turns.append({"id": turn_id, "status": "completed"})
@@ -247,11 +303,23 @@ for line in sys.stdin:
         }})
     else:
         emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32600, "message": "unknown method"}})
+if behavior == "missing-codex-home-slow-stop":
+    if signal_path:
+        with open(signal_path + ".eof", "w") as handle:
+            handle.write("eof")
+    while True:
+        time.sleep(1)
 "#;
     let body = body.replace("__VERSION_LINE__", &format!("{version_line:?}"));
     std::fs::write(&path, body).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
+}
+
+fn pid_file_value(path: &Path) -> Option<u32> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -1783,6 +1851,712 @@ fn wait_pid_gone(pid: u32) {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!pid_alive(pid), "pid {pid} must be reaped within bound");
+}
+
+#[cfg(unix)]
+fn child_waitpid_reaped(pid: u32) -> bool {
+    let mut status = 0;
+    let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+    rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+}
+
+struct KillPidOnDrop {
+    pid: u32,
+}
+
+impl Drop for KillPidOnDrop {
+    fn drop(&mut self) {
+        if pid_alive(self.pid) {
+            unsafe {
+                let _ = libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+fn write_approval_gate_script(dir: &Path) -> PathBuf {
+    let path = dir.join(format!("approval-gate-{}.py", unique_suffix()));
+    let body = r#"#!/usr/bin/python3
+import json
+import os
+import select
+import sys
+import time
+
+stdin_log = sys.argv[1]
+trigger = sys.argv[2]
+emitted = sys.argv[3]
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+log = open(stdin_log, "ab", buffering=0)
+buffer = b""
+trigger_sent = False
+while True:
+    if not trigger_sent and os.path.exists(trigger):
+        trigger_sent = True
+        emit({"jsonrpc": "2.0", "id": 99, "method": "item/commandExecution/requestApproval", "params": {}})
+        with open(emitted, "w") as handle:
+            handle.write("sent")
+    ready, _, _ = select.select([0], [], [], 0.02)
+    if not ready:
+        continue
+    chunk = os.read(0, 65536)
+    if not chunk:
+        time.sleep(0.05)
+        continue
+    log.write(chunk)
+    buffer += chunk
+    while b"\n" in buffer:
+        line, buffer = buffer.split(b"\n", 1)
+        if not line.strip():
+            continue
+        try:
+            frame = json.loads(line)
+        except Exception:
+            continue
+        method = frame.get("method")
+        rid = frame.get("id")
+        if method == "initialize":
+            emit({"jsonrpc": "2.0", "id": rid, "result": {"codexHome": os.environ.get("CODEX_HOME", "")}})
+"#;
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn write_hanging_stdio_script(dir: &Path) -> PathBuf {
+    let path = dir.join(format!("hanging-stdio-{}.py", unique_suffix()));
+    let body = r#"#!/usr/bin/python3
+import json
+import os
+import signal
+import sys
+import time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        frame = json.loads(line)
+    except Exception:
+        continue
+    if frame.get("method") == "initialize":
+        emit({"jsonrpc": "2.0", "id": frame.get("id"), "result": {"codexHome": os.environ.get("CODEX_HOME", "")}})
+while True:
+    time.sleep(1)
+"#;
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+struct ApprovalGateTransport {
+    inner: Arc<StdioTransport>,
+    block_method: &'static str,
+    send_entered: Arc<(Mutex<bool>, Condvar)>,
+    send_release: Arc<(Mutex<bool>, Condvar)>,
+    stop_gate: Arc<StopGate>,
+}
+
+impl CodexTransport for ApprovalGateTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        if method == self.block_method {
+            {
+                let (lock, ready) = &*self.send_entered;
+                *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+                ready.notify_all();
+            }
+            {
+                let (lock, ready) = &*self.send_release;
+                let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*guard {
+                    guard = ready
+                        .wait(guard)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
+        }
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn stop_blocking(&self) {
+        {
+            let mut state = self
+                .stop_gate
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.entered = true;
+            self.stop_gate.ready.notify_all();
+            while !state.released {
+                state = self
+                    .stop_gate
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        self.inner.stop_blocking();
+        {
+            let mut state = self
+                .stop_gate
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.completed = true;
+            self.stop_gate.ready.notify_all();
+        }
+    }
+}
+
+struct PersistentStopGateTransport {
+    inner: Arc<StdioTransport>,
+    stop_gate: Arc<StopGate>,
+}
+
+impl CodexTransport for PersistentStopGateTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn stop_blocking(&self) {
+        {
+            let mut state = self
+                .stop_gate
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.entered = true;
+            self.stop_gate.ready.notify_all();
+            while !state.released {
+                state = self
+                    .stop_gate
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        self.inner.stop_blocking();
+        {
+            let mut state = self
+                .stop_gate
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.completed = true;
+            self.stop_gate.ready.notify_all();
+        }
+    }
+}
+
+struct GatedTransport {
+    inner: Arc<GatedTransportInner>,
+}
+
+struct GatedTransportInner {
+    state: Mutex<GatedTransportState>,
+    ready: Condvar,
+}
+
+struct GatedTransportState {
+    block_method: String,
+    panic_method: Option<String>,
+    block_entered: bool,
+    released: bool,
+    closed: bool,
+    attempts: Vec<String>,
+    sent: Vec<String>,
+    inbound: VecDeque<Value>,
+}
+
+#[derive(Clone)]
+struct GatedHandle {
+    inner: Arc<GatedTransportInner>,
+}
+
+impl GatedTransport {
+    fn new(block_method: &str) -> (Arc<Self>, GatedHandle) {
+        Self::new_configured(block_method, None)
+    }
+
+    fn new_panicking(panic_method: &str) -> (Arc<Self>, GatedHandle) {
+        Self::new_configured("never", Some(panic_method))
+    }
+
+    fn new_configured(block_method: &str, panic_method: Option<&str>) -> (Arc<Self>, GatedHandle) {
+        let inner = Arc::new(GatedTransportInner {
+            state: Mutex::new(GatedTransportState {
+                block_method: block_method.to_owned(),
+                panic_method: panic_method.map(str::to_owned),
+                block_entered: false,
+                released: false,
+                closed: false,
+                attempts: Vec::new(),
+                sent: Vec::new(),
+                inbound: VecDeque::new(),
+            }),
+            ready: Condvar::new(),
+        });
+        let handle = GatedHandle {
+            inner: Arc::clone(&inner),
+        };
+        (Arc::new(Self { inner }), handle)
+    }
+}
+
+impl GatedHandle {
+    fn block_entered(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .block_entered
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed
+    }
+
+    fn release(&self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.released = true;
+        self.inner.ready.notify_all();
+    }
+
+    fn attempts(&self) -> Vec<String> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .attempts
+            .clone()
+    }
+
+    fn sent(&self) -> Vec<String> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sent
+            .clone()
+    }
+
+    fn push_inbound(&self, frame: Value) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.inbound.push_back(frame);
+        self.inner.ready.notify_all();
+    }
+}
+
+impl CodexTransport for GatedTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("<response>")
+            .to_owned();
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.attempts.push(method.clone());
+        if state.panic_method.as_deref() == Some(method.as_str()) {
+            panic!("controlled transport send panic");
+        }
+        let should_block = method == state.block_method && !state.released;
+        if should_block {
+            state.block_entered = true;
+            self.inner.ready.notify_all();
+            while !state.released && !state.closed {
+                state = self
+                    .inner
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        if state.closed {
+            return Err(CodexClientError::Closed);
+        }
+        state.sent.push(method);
+        self.inner.ready.notify_all();
+        Ok(())
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(frame) = state.inbound.pop_front() {
+                return Ok(Some(frame));
+            }
+            if state.closed {
+                return Ok(None);
+            }
+            state = self
+                .inner
+                .ready
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        Box::pin(async move {
+            self.stop_blocking();
+        })
+    }
+
+    fn stop_blocking(&self) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.closed = true;
+        self.inner.ready.notify_all();
+    }
+}
+
+struct StdioProbeTransport {
+    inner: Arc<StdioTransport>,
+    send_entered: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl CodexTransport for StdioProbeTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        {
+            let (lock, ready) = &*self.send_entered;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            ready.notify_all();
+        }
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn stop_blocking(&self) {
+        self.inner.stop_blocking();
+    }
+}
+
+struct ProductionStopGatedTransport {
+    inner: Arc<StdioTransport>,
+    send_entered: Arc<(Mutex<bool>, Condvar)>,
+    send_release: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl CodexTransport for ProductionStopGatedTransport {
+    fn send(&self, _frame: Value) -> Result<(), CodexClientError> {
+        {
+            let (lock, ready) = &*self.send_entered;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            ready.notify_all();
+        }
+        let (lock, ready) = &*self.send_release;
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*guard {
+            guard = ready
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        Err(CodexClientError::Closed)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn stop_blocking(&self) {
+        self.inner.stop_blocking();
+    }
+}
+
+struct GateOpenOnDrop {
+    gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for GateOpenOnDrop {
+    fn drop(&mut self) {
+        let (lock, ready) = &*self.gate;
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        ready.notify_all();
+    }
+}
+
+struct StopGateState {
+    entered: bool,
+    released: bool,
+    completed: bool,
+}
+
+struct StopGate {
+    state: Mutex<StopGateState>,
+    ready: Condvar,
+}
+
+impl StopGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(StopGateState {
+                entered: false,
+                released: false,
+                completed: false,
+            }),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn entered(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entered
+    }
+
+    fn completed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .completed
+    }
+
+    fn release(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .released = true;
+        self.ready.notify_all();
+    }
+}
+
+struct StopGateReleaseOnDrop {
+    gate: Arc<StopGate>,
+}
+
+impl Drop for StopGateReleaseOnDrop {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
+/// Controlled stop gate around a GatedTransport: `stop_blocking` publishes
+/// entry and waits for explicit release before closing the inner transport.
+struct StopGatedTransport {
+    inner: Arc<GatedTransport>,
+    stop_gate: Arc<StopGate>,
+}
+
+impl CodexTransport for StopGatedTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        Box::pin(async move {
+            self.stop_blocking();
+        })
+    }
+
+    fn stop_blocking(&self) {
+        {
+            let mut state = self
+                .stop_gate
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.entered = true;
+            self.stop_gate.ready.notify_all();
+            while !state.released {
+                state = self
+                    .stop_gate
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        self.inner.stop_blocking();
+        {
+            let mut state = self
+                .stop_gate
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.completed = true;
+            self.stop_gate.ready.notify_all();
+        }
+    }
+}
+
+/// Tracks when the production shutdown future is first polled, so tests can
+/// interleave cancellation strictly after graceful reclamation has begun.
+struct ShutdownTrackingTransport {
+    inner: Arc<dyn CodexTransport>,
+    shutdown_started: Arc<AtomicBool>,
+}
+
+impl CodexTransport for ShutdownTrackingTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        let inner = Arc::clone(&self.inner);
+        let shutdown_started = Arc::clone(&self.shutdown_started);
+        Box::pin(async move {
+            shutdown_started.store(true, Ordering::SeqCst);
+            inner.shutdown().await;
+        })
+    }
+
+    fn stop_blocking(&self) {
+        self.inner.stop_blocking();
+    }
+}
+
+async fn wait_for_condition(timeout: Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !condition() {
+        assert!(Instant::now() < deadline, "condition timed out");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+async fn condition_within(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !condition() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    true
+}
+
+fn single_blocking_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 async fn assert_old_adapter_rejects_new_turn(adapter: &CodexAdapter, project: &Path) {
@@ -4373,6 +5147,225 @@ async fn codex_process_shutdown_timeout_and_abnormal_exit_cleanup() {
     assert!(!crash_env.session_root.exists());
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn codex_stdio_transport_stop_blocking_and_shutdown_preempt_blocked_large_send() {
+    let work = TempDir::new().unwrap();
+    let script = work.path().join("non-reading-codex-stdio.py");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/python3
+import array
+import fcntl
+import sys
+import time
+
+marker = sys.argv[1]
+try:
+    pipe_size = fcntl.fcntl(0, 1032)
+except Exception:
+    pipe_size = 65536
+if pipe_size <= 0:
+    pipe_size = 65536
+last = -1
+stable = 0
+while True:
+    pending = 0
+    try:
+        probe = array.array("i", [0])
+        fcntl.ioctl(0, 0x541B, probe)
+        pending = probe[0]
+    except Exception:
+        pending = 0
+    if pending >= pipe_size:
+        if pending == last:
+            stable += 1
+        else:
+            stable = 0
+        last = pending
+        if stable >= 2:
+            with open(marker, "w") as handle:
+                handle.write(str(pending))
+                handle.flush()
+            break
+    else:
+        last = -1
+        stable = 0
+    time.sleep(0.005)
+while True:
+    time.sleep(1)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let large_frame = || {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "turn/start",
+            "params": {"input": [{"type": "text", "text": "a".repeat(512 * 1024)}]}
+        })
+    };
+
+    // Scenario A: stop_blocking preempts a large send blocked on the full pipe.
+    let marker_a = work.path().join("full-a.marker");
+    let mut command = Command::new(&script);
+    command.arg(&marker_a);
+    let transport = Arc::new(StdioTransport::spawn(command, policy).unwrap());
+    let child_pid = transport.pid().expect("spawned pid");
+    let sender = Arc::clone(&transport);
+    let frame = large_frame();
+    let send_thread = std::thread::spawn(move || sender.send(frame));
+    wait_for_condition(Duration::from_secs(2), || marker_a.exists()).await;
+    let probe_started = Instant::now();
+    assert_eq!(transport.pid(), Some(child_pid));
+    assert!(!transport.is_exited());
+    assert!(
+        probe_started.elapsed() < Duration::from_millis(200),
+        "pid()/is_exited() must not block behind a blocked send"
+    );
+    let stop_started = Instant::now();
+    transport.stop_blocking();
+    let send_result = send_thread.join().expect("sender thread must finish");
+    assert!(
+        matches!(send_result, Err(CodexClientError::WriteFailed)),
+        "preempted send must map to WriteFailed: {send_result:?}"
+    );
+    assert!(
+        stop_started.elapsed() < Duration::from_secs(1),
+        "stop_blocking must preempt the blocked send within 1s; elapsed={:?}",
+        stop_started.elapsed()
+    );
+    assert!(
+        !pid_alive(child_pid),
+        "stop_blocking must SIGKILL and reap child"
+    );
+    assert!(transport.is_exited());
+    assert_eq!(transport.pid(), None);
+
+    // Scenario B: async shutdown preempts a large send blocked on the full pipe.
+    let marker_b = work.path().join("full-b.marker");
+    let mut command = Command::new(&script);
+    command.arg(&marker_b);
+    let transport = Arc::new(StdioTransport::spawn(command, policy).unwrap());
+    let child_pid = transport.pid().expect("spawned pid");
+    let sender = Arc::clone(&transport);
+    let frame = large_frame();
+    let send_thread = std::thread::spawn(move || sender.send(frame));
+    wait_for_condition(Duration::from_secs(2), || marker_b.exists()).await;
+    let probe_started = Instant::now();
+    assert_eq!(transport.pid(), Some(child_pid));
+    assert!(!transport.is_exited());
+    assert!(
+        probe_started.elapsed() < Duration::from_millis(200),
+        "pid()/is_exited() must not block behind a blocked send"
+    );
+    let shutdown_started = Instant::now();
+    transport.shutdown().await;
+    let send_result = send_thread.join().expect("sender thread must finish");
+    assert!(
+        matches!(send_result, Err(CodexClientError::WriteFailed)),
+        "preempted send must map to WriteFailed: {send_result:?}"
+    );
+    assert!(
+        shutdown_started.elapsed() < Duration::from_secs(1),
+        "shutdown must preempt the blocked send within 1s; elapsed={:?}",
+        shutdown_started.elapsed()
+    );
+    assert!(
+        !pid_alive(child_pid),
+        "shutdown must SIGKILL and reap child"
+    );
+    assert!(transport.is_exited());
+    assert_eq!(transport.pid(), None);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn codex_adapter_stalled_large_turn_cleans_production_session_root() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let signal = work.path().join("stall-signal");
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let mut config = base_config(
+        &work,
+        script,
+        auth,
+        vec![
+            "--fake-behavior=stall-before-large-turn".into(),
+            format!("--fake-signal={}", signal.display()),
+        ],
+    );
+    config.request_timeout = Duration::from_millis(1200);
+    let adapter = CodexAdapter::launch(config).await.unwrap();
+    let pid = adapter.child_pid().expect("child pid");
+    let env = adapter.session_environment().clone();
+    assert!(env.session_root.exists());
+    adapter.probe_directory(&project).await.unwrap();
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+
+    let open_adapter = Arc::clone(&adapter);
+    let native_session_id = session.info.id.clone();
+    let open = tokio::spawn(async move {
+        open_adapter
+            .open_turn(
+                &native_session_id,
+                TurnRequest {
+                    text: "a".repeat(512 * 1024),
+                    model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                    effort: Some("low".into()),
+                    config_options: Vec::new(),
+                },
+            )
+            .await
+    });
+    wait_for_condition(Duration::from_secs(5), || {
+        signal.with_extension("blocked").exists()
+    })
+    .await;
+    assert!(
+        signal.with_extension("blocked").exists(),
+        "controlled child must signal when the large turn/start write is blocked"
+    );
+    assert!(
+        env.session_root.exists(),
+        "production-managed session_root must be live before cleanup"
+    );
+
+    let error = match open.await.unwrap() {
+        Err(error) => error,
+        Ok(_) => panic!("blocked large turn/start must time out fail-closed"),
+    };
+    match &error {
+        AdapterError::Protocol(detail) => assert!(
+            detail.contains("timed out"),
+            "stalled large turn/start must close specifically as timeout, got {detail}"
+        ),
+        other => panic!("unexpected timeout error: {other:?}"),
+    }
+    assert!(
+        !env.session_root.exists(),
+        "production lifecycle must automatically remove its session_root"
+    );
+    assert!(adapter.process_exited());
+    wait_pid_gone(pid);
+    adapter.shutdown().await;
+}
+
 #[tokio::test]
 async fn codex_active_turn_timeout_cleanup_and_next_round_isolation() {
     let work = TempDir::new().unwrap();
@@ -5028,6 +6021,611 @@ async fn codex_client_closed_request_and_bounded_queue_overflow_fail_closed() {
     );
 }
 
+#[test]
+fn codex_client_send_timeout_skips_queued_turn_start_after_worker_frees() {
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let (transport, handle) = GatedTransport::new("never");
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_millis(150),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let gate_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let blocker_entered = Arc::clone(&gate_entered);
+        let blocker_release = Arc::clone(&gate_release);
+        let blocker = tokio::task::spawn_blocking(move || {
+            {
+                let (lock, ready) = &*blocker_entered;
+                *lock.lock().unwrap() = true;
+                ready.notify_all();
+            }
+            let (lock, ready) = &*blocker_release;
+            let mut guard = lock.lock().unwrap();
+            while !*guard {
+                guard = ready.wait(guard).unwrap();
+            }
+        });
+        wait_for_condition(Duration::from_secs(2), || *gate_entered.0.lock().unwrap()).await;
+        let _release_guard = GateOpenOnDrop {
+            gate: Arc::clone(&gate_release),
+        };
+
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "late"})))
+                .await
+        });
+        wait_for_condition(Duration::from_secs(2), || {
+            client.pending_request_count() == 1
+        })
+        .await;
+        let request_error = request.await.unwrap().unwrap_err();
+        let pending_after_timeout = client.pending_request_count();
+
+        {
+            let (lock, ready) = &*gate_release;
+            *lock.lock().unwrap() = true;
+            ready.notify_all();
+        }
+        blocker.await.unwrap();
+        // The marker runs after any queued blocking send closure has run.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+        assert_eq!(request_error, CodexClientError::Timeout);
+        assert_eq!(
+            pending_after_timeout, 0,
+            "timed-out request must unregister its pending entry"
+        );
+        assert!(
+            handle.attempts().is_empty(),
+            "queued turn/start must never reach transport.send after caller Timeout: {:?}",
+            handle.attempts()
+        );
+        assert!(handle.sent().is_empty());
+        assert_eq!(client.pending_request_count(), 0);
+        // A send that timed out before acquiring the write permit must not
+        // close the healthy transport: a later notification still sends.
+        client
+            .send_notification("after-timeout", None)
+            .await
+            .expect("queued timeout must keep the transport healthy");
+        assert_eq!(handle.sent(), vec!["after-timeout".to_owned()]);
+    });
+}
+
+#[test]
+fn codex_client_inflight_send_timeout_closes_stream_and_clears_pending() {
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let (transport, handle) = GatedTransport::new("turn/start");
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_millis(150),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "timed-out"})))
+                .await
+        });
+        wait_for_condition(Duration::from_secs(2), || handle.block_entered()).await;
+        wait_for_condition(Duration::from_secs(2), || {
+            client.pending_request_count() == 1
+        })
+        .await;
+
+        let request_error = request.await.unwrap().unwrap_err();
+        let closed_after_timeout =
+            condition_within(Duration::from_secs(1), || handle.is_closed()).await;
+        let pending_after_timeout = client.pending_request_count();
+        // Release the gate before assertions so the pre-fix implementation's
+        // detached blocking task cannot keep the runtime alive.
+        handle.release();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+        assert_eq!(request_error, CodexClientError::Timeout);
+        assert_eq!(pending_after_timeout, 0);
+        assert!(
+            closed_after_timeout,
+            "in-flight timed-out write must wake the writer and close the stream"
+        );
+        assert_eq!(handle.attempts(), vec!["turn/start".to_owned()]);
+        assert!(
+            handle.sent().is_empty(),
+            "timed-out in-flight frame must not complete as a sent frame"
+        );
+        assert_eq!(client.pending_request_count(), 0);
+    });
+}
+
+#[test]
+fn codex_client_cancelled_queued_request_clears_pending_without_late_send() {
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let (transport, handle) = GatedTransport::new("blocker");
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_secs(5),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let blocker_client = Arc::clone(&client);
+        let blocker =
+            tokio::spawn(async move { blocker_client.send_notification("blocker", None).await });
+        wait_for_condition(Duration::from_secs(2), || handle.block_entered()).await;
+
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "cancelled"})))
+                .await
+        });
+        let _release_guard = GatedHandleReleaseOnDrop {
+            handle: handle.clone(),
+        };
+        // Single worker + single blocking thread: once the pending entry is
+        // visible the request task has polled through to the queued send await.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while client.pending_request_count() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        request.abort();
+        let cancelled = request.await;
+        let pending_after_cancel = client.pending_request_count();
+
+        handle.release();
+        let blocker_result = blocker.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+        assert!(cancelled.is_err(), "request task must be cancelled");
+        assert_eq!(
+            pending_after_cancel, 0,
+            "cancelling the request future must remove its pending registration"
+        );
+        assert!(
+            blocker_result.is_ok(),
+            "unrelated in-flight send must finish"
+        );
+        assert_eq!(
+            handle.attempts(),
+            vec!["blocker".to_owned()],
+            "cancelled queued request must not execute after the gate opens"
+        );
+        assert_eq!(handle.sent(), vec!["blocker".to_owned()]);
+        assert_eq!(client.pending_request_count(), 0);
+    });
+}
+
+struct GatedHandleReleaseOnDrop {
+    handle: GatedHandle,
+}
+
+impl Drop for GatedHandleReleaseOnDrop {
+    fn drop(&mut self) {
+        self.handle.release();
+    }
+}
+
+#[test]
+fn codex_client_cancelled_inflight_write_clears_pending_and_closes_stream() {
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let (transport, handle) = GatedTransport::new("turn/start");
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_secs(5),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "cancelled"})))
+                .await
+        });
+        let _release_guard = GatedHandleReleaseOnDrop {
+            handle: handle.clone(),
+        };
+        wait_for_condition(Duration::from_secs(2), || handle.block_entered()).await;
+        wait_for_condition(Duration::from_secs(2), || {
+            client.pending_request_count() == 1
+        })
+        .await;
+
+        request.abort();
+        assert!(request.await.is_err(), "request task must be cancelled");
+        let closed = condition_within(Duration::from_secs(1), || handle.is_closed()).await;
+        let pending_after_cancel = client.pending_request_count();
+        handle.release();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+        assert!(
+            closed,
+            "cancelling an in-flight write must wake the writer and close the stream"
+        );
+        assert_eq!(
+            pending_after_cancel, 0,
+            "in-flight cancellation must remove the pending registration"
+        );
+        assert_eq!(handle.attempts(), vec!["turn/start".to_owned()]);
+        assert!(
+            handle.sent().is_empty(),
+            "cancelled in-flight frame must not complete as a sent frame"
+        );
+        assert_eq!(client.pending_request_count(), 0);
+    });
+}
+
+#[test]
+fn codex_client_panicked_send_closes_stream_and_clears_pending() {
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let (transport, handle) = GatedTransport::new_panicking("turn/start");
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_secs(5),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let error = client
+            .request("turn/start", Some(json!({"input": "panic"})))
+            .await
+            .expect_err("panicked send closure must fail closed");
+        let closed = condition_within(Duration::from_secs(1), || handle.is_closed()).await;
+        let pending_after = client.pending_request_count();
+
+        assert_eq!(error, CodexClientError::Closed);
+        assert_eq!(pending_after, 0);
+        assert_eq!(handle.attempts(), vec!["turn/start".to_owned()]);
+        assert!(handle.sent().is_empty());
+        assert!(
+            closed,
+            "panicked in-flight send must trigger cancellation cleanup and close the stream"
+        );
+        assert_eq!(client.pending_request_count(), 0);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn codex_client_expired_request_waiting_stdin_lock_writes_zero_bytes() {
+    let work = TempDir::new().unwrap();
+    let full = work.path().join("stdin-full.marker");
+    let release = work.path().join("child-release.marker");
+    let recorded = work.path().join("recorded-stdin.bin");
+    let script = work.path().join("locked-stdin-codex.py");
+    std::fs::write(
+        &script,
+        r#"#!/usr/bin/python3
+import array
+import fcntl
+import os
+import sys
+import time
+
+full_path, release_path, output_path = sys.argv[1:4]
+try:
+    pipe_size = fcntl.fcntl(0, 1032)
+except Exception:
+    pipe_size = 65536
+if pipe_size <= 0:
+    pipe_size = 65536
+last = -1
+stable = 0
+while not os.path.exists(release_path):
+    pending = 0
+    try:
+        probe = array.array("i", [0])
+        fcntl.ioctl(0, 0x541B, probe)
+        pending = probe[0]
+    except Exception:
+        pending = 0
+    if pending >= pipe_size:
+        if pending == last:
+            stable += 1
+        else:
+            stable = 0
+        last = pending
+        if stable >= 2:
+            with open(full_path, "w") as handle:
+                handle.write(str(pending))
+                handle.flush()
+            break
+    else:
+        last = -1
+        stable = 0
+    time.sleep(0.005)
+while not os.path.exists(release_path):
+    time.sleep(0.005)
+with open(output_path, "wb") as handle:
+    while True:
+        chunk = os.read(0, 4096)
+        if not chunk:
+            break
+        handle.write(chunk)
+        handle.flush()
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut cmd = Command::new(&script);
+        cmd.arg(&full).arg(&release).arg(&recorded);
+        let inner = Arc::new(
+            StdioTransport::spawn(
+                cmd,
+                StdioShutdownPolicy {
+                    eof_grace: Duration::from_millis(40),
+                    term_grace: Duration::from_millis(200),
+                    poll_interval: Duration::from_millis(10),
+                },
+            )
+            .unwrap(),
+        );
+        let first_inner = Arc::clone(&inner);
+        let prime = json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "prime",
+            "params": {"blob": "a".repeat(512 * 1024)}
+        });
+        let mut prime_bytes = serde_json::to_vec(&prime).unwrap();
+        prime_bytes.push(b'\n');
+        let first_writer = std::thread::spawn(move || first_inner.send(prime));
+        wait_for_condition(Duration::from_secs(2), || full.exists()).await;
+
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let transport: Arc<dyn CodexTransport> = Arc::new(StdioProbeTransport {
+            inner: Arc::clone(&inner),
+            send_entered: Arc::clone(&entered),
+        });
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_millis(200),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "expired"})))
+                .await
+        });
+        wait_for_condition(Duration::from_secs(2), || *entered.0.lock().unwrap()).await;
+        // Let the client's blocking sender enter transport.send and queue on
+        // the stdin lock well before its 200ms request deadline.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let release_path = release.clone();
+        let release_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            std::fs::write(release_path, "go").unwrap();
+        });
+        // Simulate scheduler delay on the only Tokio worker so the timeout
+        // branch cannot wake up before the stdin lock is released, the request
+        // deadline has passed, and the child has consumed the expired frame.
+        tokio::spawn(async {
+            std::thread::sleep(Duration::from_millis(900));
+        })
+        .await
+        .unwrap();
+        let error = request
+            .await
+            .unwrap()
+            .expect_err("expired request must time out");
+        release_thread.join().unwrap();
+        assert_eq!(error, CodexClientError::Timeout);
+        // A queued timeout fail-closes the shared stdin stream: the active
+        // prime writer may be preempted with BrokenPipe in the fixed path,
+        // while the expired request must still have written zero bytes.
+        let _prime_result = first_writer
+            .join()
+            .expect("prime writer thread must finish");
+        client.shutdown().await;
+        let bytes = std::fs::read(&recorded).expect("recorded stdin must be readable");
+        assert!(
+            !bytes.is_empty(),
+            "prime writer must have written part of the full-pipe frame"
+        );
+        assert!(
+            prime_bytes.starts_with(&bytes),
+            "recorded stdin must be only a prefix of the prime frame; expired request wrote extra bytes: {} recorded vs {} prime bytes",
+            bytes.len(),
+            prime_bytes.len()
+        );
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            !text.contains("\"method\":\"turn/start\""),
+            "expired request must write zero bytes after waiting on stdin lock"
+        );
+    });
+}
+
+#[test]
+fn codex_client_close_invalidates_queued_send_before_stop_runs() {
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let (transport, handle) = GatedTransport::new("never");
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_secs(5),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let gate_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let blocker_entered = Arc::clone(&gate_entered);
+        let blocker_release = Arc::clone(&gate_release);
+        let blocker = tokio::task::spawn_blocking(move || {
+            {
+                let (lock, ready) = &*blocker_entered;
+                *lock.lock().unwrap() = true;
+                ready.notify_all();
+            }
+            let (lock, ready) = &*blocker_release;
+            let mut guard = lock.lock().unwrap();
+            while !*guard {
+                guard = ready.wait(guard).unwrap();
+            }
+        });
+        wait_for_condition(Duration::from_secs(2), || *gate_entered.0.lock().unwrap()).await;
+        let _release_guard = GateOpenOnDrop {
+            gate: Arc::clone(&gate_release),
+        };
+
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "queued-before-close"})))
+                .await
+        });
+        wait_for_condition(Duration::from_secs(2), || {
+            client.pending_request_count() == 1
+        })
+        .await;
+        handle.push_inbound(json!(["malformed"]));
+        wait_for_condition(Duration::from_secs(2), || {
+            client.pending_request_count() == 0
+        })
+        .await;
+
+        {
+            let (lock, ready) = &*gate_release;
+            *lock.lock().unwrap() = true;
+            ready.notify_all();
+        }
+        blocker.await.unwrap();
+        let request_error = request
+            .await
+            .unwrap()
+            .expect_err("closed connection must fail queued request");
+        // Runs after the queued old send closure and the follow-up stop task.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+        assert_eq!(request_error, CodexClientError::Malformed);
+        assert_eq!(client.pending_request_count(), 0);
+        assert!(
+            handle.attempts().is_empty(),
+            "queued send must be invalidated before transport.send: {:?}",
+            handle.attempts()
+        );
+        assert!(
+            handle.sent().is_empty(),
+            "closed connection must not write any late frames"
+        );
+        assert!(
+            handle.is_closed(),
+            "stop_blocking must still run after the invalidated send"
+        );
+    });
+}
+
+#[test]
+fn codex_client_inflight_cancel_keeps_timer_progress_during_production_stop() {
+    let work = TempDir::new().unwrap();
+    let script = work.path().join("ignore-term-stop-codex.py");
+    let ready = work.path().join("ignore-term-stop.ready");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/python3\nimport sys\nimport signal\nimport time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nwith open(sys.argv[1], \"w\") as handle:\n    handle.write(\"ready\")\n    handle.flush()\nwhile True:\n    time.sleep(0.05)\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let mut cmd = Command::new(&script);
+        cmd.arg(&ready);
+        let inner = Arc::new(
+            StdioTransport::spawn(
+                cmd,
+                StdioShutdownPolicy {
+                    eof_grace: Duration::from_millis(40),
+                    term_grace: Duration::from_millis(700),
+                    poll_interval: Duration::from_millis(10),
+                },
+            )
+            .unwrap(),
+        );
+        wait_for_condition(Duration::from_secs(2), || ready.exists()).await;
+        let pid = inner.pid().expect("spawned pid");
+        let send_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let send_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let transport: Arc<dyn CodexTransport> = Arc::new(ProductionStopGatedTransport {
+            inner: Arc::clone(&inner),
+            send_entered: Arc::clone(&send_entered),
+            send_release: Arc::clone(&send_release),
+        });
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_millis(100),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let timer_state = Arc::new(Mutex::new((Instant::now(), Duration::ZERO)));
+        let timer_tick = Arc::clone(&timer_state);
+        let timer = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let now = Instant::now();
+                let mut state = timer_tick.lock().unwrap();
+                let gap = now.saturating_duration_since(state.0);
+                state.0 = now;
+                if gap > state.1 {
+                    state.1 = gap;
+                }
+            }
+        });
+
+        let shutdown_inner = Arc::clone(&inner);
+        let shutdown_task = tokio::spawn(async move {
+            shutdown_inner.shutdown().await;
+        });
+        wait_for_condition(Duration::from_secs(1), || inner.pid().is_none()).await;
+        assert!(
+            !inner.is_exited(),
+            "shutdown must still be in its graceful production stop window"
+        );
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "cancelled-in-flight"})))
+                .await
+        });
+        wait_for_condition(Duration::from_secs(1), || *send_entered.0.lock().unwrap()).await;
+        let error = request
+            .await
+            .unwrap()
+            .expect_err("in-flight request cancellation must time out");
+        {
+            let (lock, ready) = &*send_release;
+            *lock.lock().unwrap() = true;
+            ready.notify_all();
+        }
+        shutdown_task.await.unwrap();
+        // Let the timer observe the gap between its last pre-block tick and
+        // the first tick after the runtime worker becomes responsive again.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        timer.abort();
+        let max_gap = timer_state.lock().unwrap().1;
+
+        assert_eq!(error, CodexClientError::Timeout);
+        assert!(inner.is_exited());
+        assert!(!pid_alive(pid), "shutdown must reap the child process");
+        assert!(
+            max_gap < Duration::from_millis(250),
+            "in-flight cancel must not block the only Tokio worker during production stop; max timer gap={max_gap:?}"
+        );
+        client.shutdown().await;
+    });
+}
+
 #[tokio::test]
 async fn codex_adopt_and_recovery_wired_with_109_interrupt_fail_closed() {
     let work = TempDir::new().unwrap();
@@ -5330,7 +6928,8346 @@ async fn codex_registry_factory_registers_real_codex_with_per_session_policy() {
     }));
 }
 
-// ---------- Real Codex 0.179.0 verification (ignored: requires local login) ----------
+#[test]
+fn codex_client_inflight_cancel_join_error_closes_send_gate_before_stop_runs() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (inner, handle) = GatedTransport::new_panicking("turn/start");
+        let stop_gate = StopGate::new();
+        let transport: Arc<dyn CodexTransport> = Arc::new(StopGatedTransport {
+            inner: Arc::clone(&inner),
+            stop_gate: Arc::clone(&stop_gate),
+        });
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_secs(5),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let _release_guard = StopGateReleaseOnDrop {
+            gate: Arc::clone(&stop_gate),
+        };
+        let error = client
+            .request("turn/start", Some(json!({"input": "panicked"})))
+            .await
+            .expect_err("panicked in-flight send must fail closed");
+        assert_eq!(error, CodexClientError::Closed);
+        wait_for_condition(Duration::from_secs(2), || stop_gate.entered()).await;
+        assert!(
+            !stop_gate.completed(),
+            "controlled stop gate must still be pending after cancellation returned"
+        );
+
+        let second = client.send_notification("probe", None).await;
+        assert!(
+            matches!(second, Err(CodexClientError::Closed)),
+            "a second send submitted after cancel returned must be rejected before transport: {second:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(handle.attempts(), vec!["turn/start".to_owned()]);
+        assert!(
+            handle.sent().is_empty(),
+            "second sender must not write any frame after cancel returned"
+        );
+        assert_eq!(client.pending_request_count(), 0);
+
+        stop_gate.release();
+        wait_for_condition(Duration::from_secs(2), || stop_gate.completed()).await;
+        assert!(
+            handle.is_closed(),
+            "releasing the stop gate must confirm transport closure"
+        );
+        assert!(handle.sent().is_empty());
+    });
+}
+
+#[test]
+fn codex_client_inflight_cancel_drop_closes_send_gate_before_stop_runs() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (inner, handle) = GatedTransport::new("turn/start");
+        let stop_gate = StopGate::new();
+        let transport: Arc<dyn CodexTransport> = Arc::new(StopGatedTransport {
+            inner: Arc::clone(&inner),
+            stop_gate: Arc::clone(&stop_gate),
+        });
+        let client = Arc::new(CodexClient::new(
+            transport,
+            Duration::from_secs(5),
+            ApprovalFailClosedPolicy::Decline,
+        ));
+        let _release_guard = StopGateReleaseOnDrop {
+            gate: Arc::clone(&stop_gate),
+        };
+        let request_client = Arc::clone(&client);
+        let request = tokio::spawn(async move {
+            request_client
+                .request("turn/start", Some(json!({"input": "dropped"})))
+                .await
+        });
+        wait_for_condition(Duration::from_secs(2), || handle.block_entered()).await;
+        wait_for_condition(Duration::from_secs(2), || {
+            client.pending_request_count() == 1
+        })
+        .await;
+
+        request.abort();
+        let cancelled = request.await;
+        let error = cancelled.expect_err("in-flight request future must be dropped");
+        assert!(error.is_cancelled(), "in-flight request must be cancelled");
+        wait_for_condition(Duration::from_secs(2), || stop_gate.entered()).await;
+        assert!(
+            !stop_gate.completed(),
+            "controlled stop gate must still be pending after future drop"
+        );
+
+        let second = client.send_notification("probe", None).await;
+        assert!(
+            matches!(second, Err(CodexClientError::Closed)),
+            "a second send submitted after future-drop cancel must be rejected before transport: {second:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(handle.attempts(), vec!["turn/start".to_owned()]);
+        assert!(
+            handle.sent().is_empty(),
+            "second sender must not write any frame after future-drop cancel"
+        );
+        assert_eq!(client.pending_request_count(), 0);
+
+        stop_gate.release();
+        wait_for_condition(Duration::from_secs(2), || stop_gate.completed()).await;
+        assert!(
+            handle.is_closed(),
+            "releasing the stop gate must confirm transport closure and reap"
+        );
+        assert!(handle.sent().is_empty());
+    });
+}
+
+#[test]
+fn codex_adapter_open_turn_cancel_interleaved_with_shutdown_keeps_worker_timer_progress() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let signal = work.path().join("cancel-signal");
+    let mut config = base_config(&work, script.clone(), auth, Vec::new());
+    config.request_timeout = Duration::from_secs(5);
+    config.turn_timeout = Duration::from_secs(60);
+    let mut cmd = Command::new(&script);
+    cmd.arg("--fake-behavior=ignore-sigterm-hang-turn-start")
+        .arg(format!("--fake-signal={}", signal.display()))
+        .env("CODEX_HOME", config.session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(700),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let shutdown_started = Arc::new(AtomicBool::new(false));
+    let inner_transport: Arc<dyn CodexTransport> = inner.clone();
+    let transport: Arc<dyn CodexTransport> = Arc::new(ShutdownTrackingTransport {
+        inner: inner_transport,
+        shutdown_started: Arc::clone(&shutdown_started),
+    });
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let adapter = CodexAdapter::with_transport(config, transport)
+            .await
+            .unwrap();
+        let env = adapter.session_environment().clone();
+        wait_for_condition(Duration::from_secs(2), || {
+            signal.with_extension("ready").exists()
+        })
+        .await;
+        adapter.probe_directory(&project).await.unwrap();
+        let session = adapter
+            .create_session(SessionCreateRequest {
+                directory: project.clone(),
+                model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                config_options: Vec::new(),
+                mcp_injection: None,
+            })
+            .await
+            .unwrap();
+        let open_adapter = Arc::clone(&adapter);
+        let native_session_id = session.info.id.clone();
+        let open_task = tokio::spawn(async move {
+            open_adapter
+                .open_turn(
+                    &native_session_id,
+                    TurnRequest {
+                        text: "cancel with interleaved shutdown".into(),
+                        model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                        effort: Some("low".into()),
+                        config_options: Vec::new(),
+                    },
+                )
+                .await
+        });
+        wait_for_condition(Duration::from_secs(2), || {
+            signal.with_extension("turn-entered").exists()
+        })
+        .await;
+
+        let timer_state = Arc::new(Mutex::new((Instant::now(), Duration::ZERO, 0u64)));
+        let timer_tick = Arc::clone(&timer_state);
+        let timer = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let now = Instant::now();
+                let mut state = timer_tick.lock().unwrap();
+                let gap = now.saturating_duration_since(state.0);
+                state.0 = now;
+                if gap > state.1 {
+                    state.1 = gap;
+                }
+                state.2 += 1;
+            }
+        });
+
+        let shutdown_adapter = Arc::clone(&adapter);
+        let shutdown_task = tokio::spawn(async move {
+            shutdown_adapter.shutdown().await;
+        });
+        wait_for_condition(Duration::from_secs(2), || {
+            shutdown_started.load(Ordering::SeqCst)
+        })
+        .await;
+        assert!(
+            pid_alive(pid) && !inner.is_exited(),
+            "graceful shutdown must still be in its controlled window before cancel"
+        );
+
+        let ticks_before_cancel = timer_state.lock().unwrap().2;
+        let cancel_started = Instant::now();
+        open_task.abort();
+        let cancelled = open_task.await;
+        let cancel_elapsed = cancel_started.elapsed();
+        let cancel_error = cancelled.err().expect("open_turn task must be cancelled");
+        assert!(
+            cancel_error.is_cancelled(),
+            "aborted open_turn must report a cancelled JoinError"
+        );
+        assert!(
+            cancel_elapsed < Duration::from_millis(250),
+            "production open_turn cancellation must not wait for worker/stop/reap; elapsed={cancel_elapsed:?}"
+        );
+        assert!(
+            pid_alive(pid) && !inner.is_exited(),
+            "cancellation must return while the background graceful stop/reap is still in progress"
+        );
+        assert!(
+            env.session_root.exists(),
+            "session_root must remain until the process is actually reclaimed"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        timer.abort();
+        let (_, max_gap, ticks_after_cancel) = {
+            let state = timer_state.lock().unwrap();
+            (state.0, state.1, state.2)
+        };
+        assert!(
+            max_gap < Duration::from_millis(250),
+            "production open_turn cancellation must keep the only Tokio worker free; max timer gap={max_gap:?}"
+        );
+        assert!(
+            ticks_after_cancel >= ticks_before_cancel + 2,
+            "timer task must keep ticking on the single Tokio worker across cancellation; ticks before={ticks_before_cancel} after={ticks_after_cancel}"
+        );
+
+        shutdown_task.await.unwrap();
+        wait_for_condition(Duration::from_secs(2), || !pid_alive(pid)).await;
+        wait_for_condition(Duration::from_secs(2), || !env.session_root.exists()).await;
+        assert!(
+            !env.session_root.exists(),
+            "confirmed reclamation must delete session_root automatically"
+        );
+        assert!(inner.is_exited() && adapter.process_exited());
+    });
+}
+
+#[tokio::test]
+async fn codex_adapter_delayed_reap_past_wait_budget_keeps_session_root_until_reclaimed() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let signal = work.path().join("delayed-reap-signal");
+    let mut config = base_config(&work, script.clone(), auth, Vec::new());
+    config.request_timeout = Duration::from_secs(5);
+    config.turn_timeout = Duration::from_secs(60);
+    let mut cmd = Command::new(&script);
+    cmd.arg("--fake-behavior=ignore-sigterm-silent-turn")
+        .arg(format!("--fake-signal={}", signal.display()))
+        .env("CODEX_HOME", config.session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(100),
+                term_grace: Duration::from_secs(4),
+                poll_interval: Duration::from_millis(20),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let shutdown_started = Arc::new(AtomicBool::new(false));
+    let inner_transport: Arc<dyn CodexTransport> = inner.clone();
+    let transport: Arc<dyn CodexTransport> = Arc::new(ShutdownTrackingTransport {
+        inner: inner_transport,
+        shutdown_started: Arc::clone(&shutdown_started),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    let env = adapter.session_environment().clone();
+    wait_for_condition(Duration::from_secs(2), || {
+        signal.with_extension("ready").exists()
+    })
+    .await;
+    adapter.probe_directory(&project).await.unwrap();
+    let session = adapter
+        .create_session(SessionCreateRequest {
+            directory: project.clone(),
+            model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+            config_options: Vec::new(),
+            mcp_injection: None,
+        })
+        .await
+        .unwrap();
+    let turn = adapter
+        .open_turn(
+            &session.info.id,
+            TurnRequest {
+                text: "delayed reap".into(),
+                model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
+                effort: Some("low".into()),
+                config_options: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let shutdown_adapter = Arc::clone(&adapter);
+    let shutdown_task = tokio::spawn(async move {
+        shutdown_adapter.shutdown().await;
+    });
+    wait_for_condition(Duration::from_secs(2), || {
+        shutdown_started.load(Ordering::SeqCst)
+    })
+    .await;
+    assert!(pid_alive(pid));
+
+    let finish_started = Instant::now();
+    // Exercise the synchronous finish contract outside the daemon runtime.
+    let result = std::thread::spawn(move || turn.finish(None))
+        .join()
+        .unwrap();
+    let finish_elapsed = finish_started.elapsed();
+    assert!(matches!(result.status, TurnStatus::Incomplete { .. }));
+    assert!(
+        finish_elapsed < Duration::from_secs(5),
+        "bounded finish wait must return without waiting indefinitely; elapsed={finish_elapsed:?}"
+    );
+    assert!(
+        finish_elapsed >= Duration::from_millis(2700),
+        "finish must exhaust the bounded 3s cleanup wait budget while graceful reclamation is still running; elapsed={finish_elapsed:?}"
+    );
+    assert!(
+        pid_alive(pid),
+        "controlled graceful reclamation must still be running past the wait budget"
+    );
+    assert!(
+        pid_alive(pid) && !inner.is_exited(),
+        "process must still be alive after the cleanup wait budget is exhausted"
+    );
+    assert!(
+        env.session_root.exists(),
+        "session_root must stay live while the process has not been reclaimed"
+    );
+    assert!(
+        !shutdown_task.is_finished(),
+        "unconfirmed reclamation must not finalize shutdown_done/cleanup"
+    );
+
+    shutdown_task.await.unwrap();
+    wait_pid_gone(pid);
+    assert!(
+        !env.session_root.exists(),
+        "the cleanup executor must delete session_root automatically after confirmed reclamation"
+    );
+    assert!(inner.is_exited() && adapter.process_exited());
+    adapter.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_adapter_cancel_blocks_approval_response_stdin_before_stop_runs() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_approval_gate_script(work.path());
+    let stdin_log = work.path().join("child-stdin.log");
+    let trigger = work.path().join("trigger-approval");
+    let emitted = work.path().join("approval-emitted");
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let mut cmd = Command::new(&script);
+    cmd.arg(&stdin_log)
+        .arg(&trigger)
+        .arg(&emitted)
+        .env("CODEX_HOME", config.session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(700),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let send_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let send_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let stop_gate = StopGate::new();
+    let _stop_release_guard = StopGateReleaseOnDrop {
+        gate: Arc::clone(&stop_gate),
+    };
+    let _send_release_guard = GateOpenOnDrop {
+        gate: Arc::clone(&send_release),
+    };
+    let transport: Arc<dyn CodexTransport> = Arc::new(ApprovalGateTransport {
+        inner: Arc::clone(&inner),
+        block_method: "model/list",
+        send_entered: Arc::clone(&send_entered),
+        send_release: Arc::clone(&send_release),
+        stop_gate: Arc::clone(&stop_gate),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    wait_for_condition(Duration::from_secs(2), || {
+        std::fs::read(&stdin_log)
+            .map(|bytes| String::from_utf8_lossy(&bytes).contains("\"initialized\""))
+            .unwrap_or(false)
+    })
+    .await;
+
+    let probe_adapter = Arc::clone(&adapter);
+    let probe_project = project.clone();
+    let probe = tokio::spawn(async move { probe_adapter.probe_directory(&probe_project).await });
+    wait_for_condition(Duration::from_secs(2), || {
+        *send_entered
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    })
+    .await;
+    probe.abort();
+    let error = probe
+        .await
+        .expect_err("probe request future must be dropped on cancel");
+    assert!(error.is_cancelled(), "probe request must be cancelled");
+    wait_for_condition(Duration::from_secs(2), || stop_gate.entered()).await;
+    assert!(
+        !stop_gate.completed(),
+        "controlled stop gate must still hold the stop worker after cancellation returned"
+    );
+
+    let before = std::fs::read(&stdin_log).expect("child stdin log must exist");
+    std::fs::write(&trigger, b"go").unwrap();
+    wait_for_condition(Duration::from_secs(2), || emitted.exists()).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let after = std::fs::read(&stdin_log).expect("child stdin log must remain readable");
+    let text = String::from_utf8_lossy(&after);
+    assert_eq!(
+        before,
+        after,
+        "no approval/fail-closed response frame may reach child stdin after cancellation returned while stop is gated; before={} after={}",
+        String::from_utf8_lossy(&before),
+        text
+    );
+    assert!(
+        !text.contains("-32601") && !text.contains("\"id\":99"),
+        "approval response must never be written after cancellation"
+    );
+
+    drop(_send_release_guard);
+    stop_gate.release();
+    wait_for_condition(Duration::from_secs(2), || stop_gate.completed()).await;
+    adapter.shutdown().await;
+    wait_pid_gone(pid);
+    assert!(
+        !adapter.session_environment().session_root.exists(),
+        "confirmed stop must clean the temporary session root"
+    );
+}
+
+#[test]
+fn codex_adapter_abnormal_reap_fallback_confirms_reap_before_directory_cleanup() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let runtime = single_blocking_runtime();
+    runtime.block_on(async {
+        let config = base_config(&work, script.clone(), auth, Vec::new());
+        let mut cmd = Command::new(&script);
+        cmd.env("CODEX_HOME", config.session_root.join("codex-home"));
+        let inner: Arc<StdioTransport> = Arc::new(
+            StdioTransport::spawn(
+                cmd,
+                StdioShutdownPolicy {
+                    eof_grace: Duration::MAX,
+                    term_grace: Duration::from_millis(100),
+                    poll_interval: Duration::from_millis(10),
+                },
+            )
+            .unwrap(),
+        );
+        let pid = inner.pid().expect("spawned pid");
+        let _kill_guard = KillPidOnDrop { pid };
+        let transport: Arc<dyn CodexTransport> = inner.clone();
+        let adapter = CodexAdapter::with_transport(config, transport)
+            .await
+            .unwrap();
+        let env = adapter.session_environment().clone();
+        assert!(env.session_root.exists());
+        assert!(pid_alive(pid) && !inner.is_exited());
+
+        adapter.shutdown().await;
+
+        assert!(
+            !pid_alive(pid),
+            "abnormal graceful-shutdown task must fall back to verified reap before returning"
+        );
+        assert!(
+            child_waitpid_reaped(pid),
+            "child pid must be reaped, not left live/unreaped after abnormal reclamation"
+        );
+        assert!(
+            !env.session_root.exists(),
+            "temporary session_root cleanup is valid only after confirmed fallback reap"
+        );
+        assert!(inner.is_exited() && adapter.process_exited());
+    });
+}
+
+#[tokio::test]
+async fn codex_adapter_cancelled_persistent_launch_rollback_preserves_reopened_directory() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let first_signal = work.path().join("persistent-first-cancel");
+    let mut config = base_config(&work, script.clone(), auth, Vec::new());
+    config.persistent_session = true;
+    config.request_timeout = Duration::from_secs(5);
+    config.turn_timeout = Duration::from_secs(60);
+    let session_root = config.session_root.clone();
+
+    let mut first_cmd = Command::new(&script);
+    first_cmd
+        .arg("--fake-behavior=missing-codex-home-slow-stop")
+        .arg(format!("--fake-signal={}", first_signal.display()))
+        .env("CODEX_HOME", session_root.join("codex-home"));
+    let inner1: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            first_cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(1200),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid1 = inner1.pid().expect("first pid");
+    let _kill_first_guard = KillPidOnDrop { pid: pid1 };
+    let stop_gate = StopGate::new();
+    let _stop_release_guard = StopGateReleaseOnDrop {
+        gate: Arc::clone(&stop_gate),
+    };
+    let transport1: Arc<dyn CodexTransport> = Arc::new(PersistentStopGateTransport {
+        inner: Arc::clone(&inner1),
+        stop_gate: Arc::clone(&stop_gate),
+    });
+    let first_config = config.clone();
+    let launch_task =
+        tokio::spawn(async move { CodexAdapter::with_transport(first_config, transport1).await });
+    wait_for_condition(Duration::from_secs(2), || {
+        first_signal.with_extension("ready").exists()
+    })
+    .await;
+    wait_for_condition(Duration::from_secs(2), || {
+        first_signal.with_extension("eof").exists()
+    })
+    .await;
+    assert!(
+        pid_alive(pid1),
+        "first process must still be alive when cancelled"
+    );
+
+    let cancel_started = Instant::now();
+    launch_task.abort();
+    let cancelled = launch_task.await;
+    let cancel_elapsed = cancel_started.elapsed();
+    let cancel_error = cancelled.expect_err("aborted first persistent launch must be cancelled");
+    assert!(cancel_error.is_cancelled());
+    assert!(
+        cancel_elapsed < Duration::from_millis(250),
+        "cancelling a persistent launch must stay non-blocking; elapsed={cancel_elapsed:?}"
+    );
+    wait_for_condition(Duration::from_secs(2), || stop_gate.entered()).await;
+    assert!(
+        !stop_gate.completed(),
+        "first launch rollback must be held at the stop gate while the second launch reopens"
+    );
+    assert!(
+        session_root.exists(),
+        "first launch created persistent root"
+    );
+
+    let recovery_dir = session_root.join("recovery");
+    std::fs::create_dir(&recovery_dir).unwrap();
+    std::fs::set_permissions(&recovery_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = recovery_dir.join("recovery-metadata.json");
+    std::fs::write(&marker, b"{\"keep\":\"recovery\"}\n").unwrap();
+
+    let mut second_cmd = Command::new(&script);
+    second_cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner2: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            second_cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(700),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid2 = inner2.pid().expect("second pid");
+    let _kill_second_guard = KillPidOnDrop { pid: pid2 };
+    let transport2: Arc<dyn CodexTransport> = inner2.clone();
+    let adapter2 = CodexAdapter::with_transport(config.clone(), transport2)
+        .await
+        .unwrap();
+    let env2 = adapter2.session_environment();
+    assert!(env2.persistent && !env2.created);
+    assert_eq!(env2.session_root, session_root);
+    assert!(pid_alive(pid2) && !inner2.is_exited());
+    assert!(
+        marker.exists(),
+        "reopened session must retain recovery metadata"
+    );
+    assert!(session_root.join(".clowder-session.json").exists());
+
+    stop_gate.release();
+    wait_for_condition(Duration::from_secs(4), || stop_gate.completed()).await;
+    wait_for_condition(Duration::from_secs(4), || !pid_alive(pid1)).await;
+    assert!(child_waitpid_reaped(pid1));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    assert!(
+        session_root.exists(),
+        "old launch rollback must not delete persistent root taken over by the new launch"
+    );
+    assert_eq!(
+        std::fs::read(&marker).unwrap(),
+        b"{\"keep\":\"recovery\"}\n",
+        "recovery metadata must be preserved after old rollback"
+    );
+    assert!(
+        session_root.join(".clowder-session.json").exists(),
+        "persistent session metadata must remain intact"
+    );
+    assert!(
+        pid_alive(pid2) && !inner2.is_exited(),
+        "second process must remain running after old rollback cleanup"
+    );
+    adapter2.probe_directory(&project).await.unwrap();
+    adapter2.shutdown().await;
+    assert!(
+        session_root.exists(),
+        "persistent session directory must survive confirmed shutdown"
+    );
+}
+
+fn build_test_inject_library(dir: &Path) -> PathBuf {
+    let source = dir.join("clowder-test-inject.c");
+    let library = dir.join("libclowder_test_inject.so");
+    let body = r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static pthread_once_t resolve_once = PTHREAD_ONCE_INIT;
+static int (*real_clock_gettime)(clockid_t, struct timespec *);
+static int (*real_pthread_create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+static int (*real_unlink)(const char *);
+static int (*real_unlinkat)(int, const char *, int);
+static int (*real_fcntl)(int, int, ...);
+static int (*real_fcntl64)(int, int, ...);
+static pid_t (*real_waitpid)(pid_t, int *, int);
+static int (*real_waitid)(idtype_t, id_t, siginfo_t *, int);
+static pid_t (*real_wait4)(pid_t, int *, int, struct rusage *);
+static int (*real_kill)(pid_t, int);
+static long (*real_syscall)(long, ...);
+
+__attribute__((constructor)) static void init_real_syscall(void) {
+    real_syscall = dlsym(RTLD_NEXT, "syscall");
+}
+static _Thread_local int reader_clock_count;
+static _Thread_local int reader_jump_active;
+static _Thread_local long long reader_jump_ns;
+static atomic_int unlink_delay_consumed;
+static atomic_int waitpid_hold_consumed;
+static _Thread_local int pthread_create_call_count;
+_Thread_local unsigned int clowder_test_pthread_fail_remaining;
+
+static void resolve_real(void) {
+    real_clock_gettime = dlsym(RTLD_NEXT, "clock_gettime");
+    real_pthread_create = dlsym(RTLD_NEXT, "pthread_create");
+    real_unlink = dlsym(RTLD_NEXT, "unlink");
+    real_unlinkat = dlsym(RTLD_NEXT, "unlinkat");
+    real_fcntl = dlsym(RTLD_NEXT, "fcntl");
+    real_fcntl64 = dlsym(RTLD_NEXT, "fcntl64");
+    real_waitpid = dlsym(RTLD_NEXT, "waitpid");
+    real_waitid = dlsym(RTLD_NEXT, "waitid");
+    real_wait4 = dlsym(RTLD_NEXT, "wait4");
+    real_kill = dlsym(RTLD_NEXT, "kill");
+}
+
+static int path_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+static void make_marker(const char *dir, const char *name) {
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+}
+
+static int current_thread_name(char *name, size_t size) {
+    memset(name, 0, size);
+    return pthread_getname_np(pthread_self(), name, size) == 0;
+}
+
+static int thread_matches_prefix(const char *env_name, const char *default_prefix) {
+    char name[64];
+    if (!current_thread_name(name, sizeof(name))) return 0;
+    const char *prefix = getenv(env_name);
+    if (prefix == NULL) prefix = default_prefix;
+    if (prefix == NULL) return 0;
+    size_t len = strlen(prefix);
+    return len > 0 && strncmp(name, prefix, len) == 0;
+}
+
+static void consume_fail_file(const char *path);
+
+static int thread_matches_prefix_key(const char *key, const char *default_prefix) {
+    char name[64];
+    if (!current_thread_name(name, sizeof(name))) return 0;
+    const char *prefix = getenv(key);
+    if (prefix == NULL) prefix = default_prefix;
+    if (prefix == NULL) return 0;
+    size_t len = strlen(prefix);
+    return len > 0 && strncmp(name, prefix, len) == 0;
+}
+
+static int maybe_fail_pthread_rule(const char *suffix) {
+    char file_key[128];
+    char prefix_key[128];
+    char trigger_key[128];
+    snprintf(file_key, sizeof(file_key), "CLOWDER_TEST_PTHREAD_FAIL_FILE%s", suffix);
+    const char *fail_file = getenv(file_key);
+    if (fail_file == NULL) return 0;
+    snprintf(prefix_key, sizeof(prefix_key), "CLOWDER_TEST_PTHREAD_FAIL_PREFIX%s", suffix);
+    if (!thread_matches_prefix_key(prefix_key, "clowder-codex-s") || !path_exists(fail_file)) {
+        return 0;
+    }
+    snprintf(trigger_key, sizeof(trigger_key), "CLOWDER_TEST_PTHREAD_FAIL_TRIGGER_FILE%s", suffix);
+    const char *trigger = getenv(trigger_key);
+    if (trigger != NULL) {
+        while (path_exists(fail_file) && !path_exists(trigger)) usleep(1000);
+    }
+    if (path_exists(fail_file)) {
+        consume_fail_file(fail_file);
+        return 1;
+    }
+    return 0;
+}
+
+struct start_gate_args {
+    void *(*start)(void *);
+    void *arg;
+};
+
+static void *start_gate_trampoline(void *raw) {
+    struct start_gate_args *gate = (struct start_gate_args *)raw;
+    const char *dir = getenv("CLOWDER_TEST_PTHREAD_START_GATE_DIR");
+    if (dir != NULL) {
+        make_marker(dir, "gate-entered");
+        const char *arm = getenv("CLOWDER_TEST_PTHREAD_START_GATE_ARM");
+        if (arm != NULL) {
+            int fd = open(arm, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) close(fd);
+        }
+        char release[4096];
+        snprintf(release, sizeof(release), "%s/gate-release", dir);
+        while (!path_exists(release)) usleep(1000);
+    }
+    void *(*start)(void *) = gate->start;
+    void *arg = gate->arg;
+    free(gate);
+    return start(arg);
+}
+
+static void maybe_hold_futex_after_wait(long result, long futex_op) {
+    if (real_syscall == NULL || result != 0) return;
+    const char *dir = getenv("CLOWDER_TEST_FUTEX_HOLD_DIR");
+    if (dir == NULL) return;
+    if (!thread_matches_prefix("CLOWDER_TEST_FUTEX_HOLD_PREFIX", NULL)) return;
+    int opcode = (int)(futex_op & 0x7f);
+    if (opcode != FUTEX_WAIT && opcode != FUTEX_WAIT_BITSET) return;
+    char marker[4096];
+    snprintf(marker, sizeof(marker), "%s/futex-paused", dir);
+    if (path_exists(marker)) return;
+    make_marker(dir, "futex-paused");
+    char release[4096];
+    snprintf(release, sizeof(release), "%s/futex-release", dir);
+    while (!path_exists(release)) usleep(1000);
+    make_marker(dir, "futex-released");
+}
+
+static void maybe_hold_pthread_create(void) {
+    if (!thread_matches_prefix("CLOWDER_TEST_PTHREAD_HOLD_PREFIX", NULL)) return;
+    pthread_create_call_count += 1;
+    const char *index_env = getenv("CLOWDER_TEST_PTHREAD_HOLD_INDEX");
+    if (index_env == NULL) return;
+    int hold_index = atoi(index_env);
+    if (hold_index <= 0 || pthread_create_call_count != hold_index) return;
+    const char *dir = getenv("CLOWDER_TEST_PTHREAD_HOLD_DIR");
+    if (dir == NULL) return;
+    make_marker(dir, "hold-entered");
+    char release[4096];
+    snprintf(release, sizeof(release), "%s/hold-release", dir);
+    while (!path_exists(release)) usleep(1000);
+    make_marker(dir, "hold-released");
+}
+
+static void consume_fail_file(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        real_unlink(path);
+        return;
+    }
+    char buf[64];
+    memset(buf, 0, sizeof(buf));
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    long count = 1;
+    if (n > 0) {
+        char *end = NULL;
+        long parsed = strtol(buf, &end, 10);
+        if (end != buf && parsed > 0) count = parsed;
+    }
+    if (count <= 1) {
+        real_unlink(path);
+        return;
+    }
+    int out = open(path, O_WRONLY | O_TRUNC);
+    if (out >= 0) {
+        char text[32];
+        int len = snprintf(text, sizeof(text), "%ld\n", count - 1);
+        if (len > 0) {
+            ssize_t ignored = write(out, text, (size_t)len);
+            (void)ignored;
+        }
+        close(out);
+    } else {
+        real_unlink(path);
+    }
+}
+
+int clock_gettime(clockid_t clk, struct timespec *ts) {
+    pthread_once(&resolve_once, resolve_real);
+    const char *pause_dir = getenv("CLOWDER_TEST_CLOCK_PAUSE_DIR");
+    if (pause_dir != NULL) {
+        char name[64];
+        const char *thread_prefix = getenv("CLOWDER_TEST_CLOCK_THREAD_PREFIX");
+        if (thread_prefix == NULL) thread_prefix = "clv-r-";
+        size_t thread_prefix_len = strlen(thread_prefix);
+        if (thread_prefix_len > 0 && current_thread_name(name, sizeof(name)) &&
+            strncmp(name, thread_prefix, thread_prefix_len) == 0) {
+            char arm[4096];
+            snprintf(arm, sizeof(arm), "%s/arm", pause_dir);
+            if (path_exists(arm)) {
+                reader_clock_count += 1;
+                const char *count_env = getenv("CLOWDER_TEST_CLOCK_PAUSE_COUNT");
+                int pause_count = count_env != NULL ? atoi(count_env) : 7;
+                if (pause_count <= 0) pause_count = 7;
+                if (reader_clock_count == pause_count) {
+                    make_marker(pause_dir, "paused");
+                    char release[4096];
+                    snprintf(release, sizeof(release), "%s/release", pause_dir);
+                    while (!path_exists(release)) usleep(1000);
+                    const char *jump_env = getenv("CLOWDER_TEST_CLOCK_JUMP_NS");
+                    if (jump_env != NULL) {
+                        reader_jump_ns = atoll(jump_env);
+                        reader_jump_active = 1;
+                    }
+                }
+            }
+        }
+    }
+    int rc = real_clock_gettime(clk, ts);
+    if (rc == 0 && reader_jump_active && reader_jump_ns > 0) {
+        long long total = (long long)ts->tv_nsec + reader_jump_ns;
+        ts->tv_sec += (time_t)(total / 1000000000LL);
+        ts->tv_nsec = (long)(total % 1000000000LL);
+    }
+    return rc;
+}
+
+long syscall(long number, ...) {
+    pthread_once(&resolve_once, resolve_real);
+    if (real_syscall == NULL) real_syscall = dlsym(RTLD_NEXT, "syscall");
+    va_list ap;
+    va_start(ap, number);
+    long a1 = va_arg(ap, long);
+    long a2 = va_arg(ap, long);
+    long a3 = va_arg(ap, long);
+    long a4 = va_arg(ap, long);
+    long a5 = va_arg(ap, long);
+    long a6 = va_arg(ap, long);
+    va_end(ap);
+    long result = real_syscall(number, a1, a2, a3, a4, a5, a6);
+    if (number == SYS_futex) {
+        maybe_hold_futex_after_wait(result, a2);
+    }
+    return result;
+}
+
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                   void *(*start_routine)(void *), void *arg) {
+    pthread_once(&resolve_once, resolve_real);
+    if (clowder_test_pthread_fail_remaining > 0) {
+        --clowder_test_pthread_fail_remaining;
+        errno = EAGAIN;
+        return EAGAIN;
+    }
+    const char *always_fail = "CLOWDER_TEST_PTHREAD_ALWAYS_FAIL_PREFIX";
+    if ((getenv(always_fail) && thread_matches_prefix(always_fail, NULL)) ||
+        maybe_fail_pthread_rule("") || maybe_fail_pthread_rule("_2") ||
+        maybe_fail_pthread_rule("_3") || maybe_fail_pthread_rule("_4")) {
+        errno = EAGAIN;
+        return EAGAIN;
+    }
+    int rc;
+    const char *enable = getenv("CLOWDER_TEST_PTHREAD_START_GATE_ENABLE_FILE");
+    if (thread_matches_prefix("CLOWDER_TEST_PTHREAD_START_GATE_PREFIX", NULL) &&
+        (enable == NULL || path_exists(enable))) {
+        struct start_gate_args *gate = (struct start_gate_args *)malloc(sizeof(*gate));
+        if (gate == NULL) {
+            rc = real_pthread_create(thread, attr, start_routine, arg);
+        } else {
+            gate->start = start_routine;
+            gate->arg = arg;
+            rc = real_pthread_create(thread, attr, start_gate_trampoline, gate);
+            if (rc != 0) {
+                free(gate);
+            } else {
+                const char *dir = getenv("CLOWDER_TEST_PTHREAD_START_GATE_DIR");
+                if (dir != NULL) {
+                    char entered[4096];
+                    snprintf(entered, sizeof(entered), "%s/gate-entered", dir);
+                    while (!path_exists(entered)) usleep(1000);
+                }
+            }
+        }
+    } else {
+        rc = real_pthread_create(thread, attr, start_routine, arg);
+    }
+    if (rc == 0) maybe_hold_pthread_create();
+    return rc;
+}
+
+static int maybe_fail_fcntl(int fd, int cmd, long arg, int is_64) {
+    const char *fail_file = getenv("CLOWDER_TEST_FCNTL_FAIL_FILE");
+    if (fail_file != NULL && cmd == F_SETFL && (arg & O_NONBLOCK) != 0) {
+        if (thread_matches_prefix("CLOWDER_TEST_FCNTL_FAIL_PREFIX", NULL) &&
+            path_exists(fail_file)) {
+            const char *trigger = getenv("CLOWDER_TEST_FCNTL_FAIL_TRIGGER_FILE");
+            if (trigger != NULL) {
+                while (path_exists(fail_file) && !path_exists(trigger)) usleep(1000);
+            }
+            if (path_exists(fail_file)) {
+                consume_fail_file(fail_file);
+                errno = EINVAL;
+                return -1;
+            }
+        }
+    }
+    if (is_64 && real_fcntl64 != NULL) {
+        return real_fcntl64(fd, cmd, arg);
+    }
+    return real_fcntl(fd, cmd, arg);
+}
+
+int fcntl(int fd, int cmd, ...) {
+    pthread_once(&resolve_once, resolve_real);
+    if (cmd == F_GETFL || cmd == F_GETFD || cmd == F_GETOWN || cmd == F_GETSIG) {
+        return real_fcntl(fd, cmd);
+    }
+    va_list ap;
+    va_start(ap, cmd);
+    long arg = va_arg(ap, long);
+    va_end(ap);
+    return maybe_fail_fcntl(fd, cmd, arg, 0);
+}
+
+int fcntl64(int fd, int cmd, ...) {
+    pthread_once(&resolve_once, resolve_real);
+    if (cmd == F_GETFL || cmd == F_GETFD || cmd == F_GETOWN || cmd == F_GETSIG) {
+        return real_fcntl64 != NULL ? real_fcntl64(fd, cmd) : real_fcntl(fd, cmd);
+    }
+    va_list ap;
+    va_start(ap, cmd);
+    long arg = va_arg(ap, long);
+    va_end(ap);
+    return maybe_fail_fcntl(fd, cmd, arg, 1);
+}
+
+static int waitpid_should_fail(pid_t pid) {
+    const char *fail_file = getenv("CLOWDER_TEST_WAITPID_FAIL_FILE");
+    if (fail_file == NULL || !path_exists(fail_file)) return 0;
+    const char *target_file = getenv("CLOWDER_TEST_WAITPID_TARGET_FILE");
+    if (target_file != NULL) {
+        if (!path_exists(target_file)) {
+            if (!thread_matches_prefix("CLOWDER_TEST_WAITPID_WAIT_PREFIX", NULL)) return 0;
+            int spins = 0;
+            while (!path_exists(target_file) && spins < 2000) {
+                usleep(1000);
+                spins++;
+            }
+            if (!path_exists(target_file)) return 0;
+        }
+        int fd = open(target_file, O_RDONLY);
+        if (fd >= 0) {
+            char buf[64];
+            memset(buf, 0, sizeof(buf));
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n > 0) {
+                long target = strtol(buf, NULL, 10);
+                if (target > 0 && (pid_t)target != pid) return 0;
+            }
+        }
+    }
+    if (!path_exists(fail_file)) return 0;
+    consume_fail_file(fail_file);
+    return 1;
+}
+
+static void maybe_hold_waitpid(pid_t pid, int options) {
+    if ((options & WNOHANG) && getenv("CLOWDER_TEST_WAITPID_BLOCKING_ONLY")) return;
+    const char *dir = getenv("CLOWDER_TEST_WAITPID_HOLD_DIR");
+    if (dir == NULL) return;
+    if (!thread_matches_prefix("CLOWDER_TEST_WAITPID_HOLD_PREFIX", NULL) &&
+        !thread_matches_prefix("CLOWDER_TEST_WAITPID_HOLD_PREFIX_2", NULL)) return;
+    const char *target_file = getenv("CLOWDER_TEST_WAITPID_HOLD_TARGET_FILE");
+    if (target_file != NULL) {
+        int fd = open(target_file, O_RDONLY);
+        if (fd < 0) return;
+        char buf[64];
+        memset(buf, 0, sizeof(buf));
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) return;
+        long target = strtol(buf, NULL, 10);
+        if (target <= 0 || (pid_t)target != pid) return;
+    }
+    if (atomic_exchange(&waitpid_hold_consumed, 1) != 0) return;
+    make_marker(dir, "waitpid-hold-entered");
+    char release[4096];
+    snprintf(release, sizeof(release), "%s/waitpid-hold-release", dir);
+    while (!path_exists(release)) usleep(1000);
+    make_marker(dir, "waitpid-hold-done");
+}
+
+// Hold the non-reaping ownership check independently of the final wait.
+int waitid(idtype_t type, id_t id, siginfo_t *info, int options) {
+    pthread_once(&resolve_once, resolve_real);
+    if (getenv("CLOWDER_TEST_WAITID_ONLY") && type == P_PID &&
+        (options & WNOHANG) && (options & WNOWAIT)) {
+        maybe_hold_waitpid((pid_t)id, options);
+    }
+    return real_waitid(type, id, info, options);
+}
+
+pid_t waitpid(pid_t pid, int *status, int options) {
+    pthread_once(&resolve_once, resolve_real);
+    if (!getenv("CLOWDER_TEST_WAITID_ONLY")) maybe_hold_waitpid(pid, options);
+    if (waitpid_should_fail(pid)) {
+        errno = ECHILD;
+        return -1;
+    }
+    return real_waitpid(pid, status, options);
+}
+
+pid_t wait4(pid_t pid, int *status, int options, struct rusage *rusage) {
+    pthread_once(&resolve_once, resolve_real);
+    if (!getenv("CLOWDER_TEST_WAITID_ONLY")) maybe_hold_waitpid(pid, options);
+    if (waitpid_should_fail(pid)) {
+        errno = ECHILD;
+        return -1;
+    }
+    return real_wait4(pid, status, options, rusage);
+}
+
+int kill(pid_t pid, int sig) {
+    pthread_once(&resolve_once, resolve_real);
+    const char *log_file = getenv("CLOWDER_TEST_KILL_LOG_FILE");
+    const char *target_file = getenv("CLOWDER_TEST_KILL_TARGET_PID_FILE");
+    if (sig != 0 && log_file != NULL && target_file != NULL && path_exists(target_file)) {
+        int fd = open(target_file, O_RDONLY);
+        if (fd >= 0) {
+            char buf[64];
+            memset(buf, 0, sizeof(buf));
+            ssize_t n = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (n > 0) {
+                long target = strtol(buf, NULL, 10);
+                if (target > 0 && (pid == (pid_t)target || pid == -(pid_t)target)) {
+                    int out = open(log_file, O_WRONLY | O_CREAT | O_APPEND, 0644);
+                    if (out >= 0) {
+                        char line[64];
+                        int len = snprintf(line, sizeof(line), "%ld:%d\n", (long)pid, sig);
+                        if (len > 0) {
+                            ssize_t ignored = write(out, line, (size_t)len);
+                            (void)ignored;
+                        }
+                        close(out);
+                    }
+                }
+            }
+        }
+    }
+    return real_kill(pid, sig);
+}
+
+static void maybe_delay_unlink(const char *path) {
+    const char *delay_name = getenv("CLOWDER_TEST_UNLINK_DELAY_NAME");
+    if (delay_name == NULL || path == NULL) return;
+    const char *base = strrchr(path, '/');
+    base = base == NULL ? path : base + 1;
+    if (strcmp(base, delay_name) != 0) return;
+    if (atomic_exchange(&unlink_delay_consumed, 1) != 0) return;
+    const char *dir = getenv("CLOWDER_TEST_EVIDENCE_DIR");
+    if (dir != NULL) make_marker(dir, "delay-entered");
+    const char *release = getenv("CLOWDER_TEST_UNLINK_DELAY_RELEASE_FILE");
+    if (release != NULL) {
+        while (!path_exists(release)) usleep(1000);
+    } else {
+        usleep(700000);
+    }
+    if (dir != NULL) make_marker(dir, "delay-done");
+}
+
+int unlink(const char *path) {
+    pthread_once(&resolve_once, resolve_real);
+    maybe_delay_unlink(path);
+    return real_unlink(path);
+}
+
+int unlinkat(int dirfd, const char *path, int flags) {
+    pthread_once(&resolve_once, resolve_real);
+    maybe_delay_unlink(path);
+    return real_unlinkat(dirfd, path, flags);
+}
+"#;
+    std::fs::write(&source, body).unwrap();
+    let status = Command::new("cc")
+        .arg("-shared")
+        .arg("-fPIC")
+        .arg("-O2")
+        .arg("-o")
+        .arg(&library)
+        .arg(&source)
+        .arg("-ldl")
+        .arg("-lpthread")
+        .status()
+        .expect("cc must be available for the injected regression harness");
+    assert!(status.success(), "test injection library must compile");
+    library
+}
+
+fn run_injected_child_test(test_name: &str, evidence_dir: &Path, extra_env: &[(&str, String)]) {
+    let library = build_test_inject_library(evidence_dir);
+    let stdout_path = evidence_dir.join("child.stdout");
+    let stderr_path = evidence_dir.join("child.stderr");
+    let stdout_file = std::fs::File::create(&stdout_path).unwrap();
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut command = Command::new(exe);
+    command
+        .arg("--exact")
+        .arg(test_name)
+        .arg("--nocapture")
+        .env("LD_PRELOAD", &library)
+        .env("CLOWDER_TEST_CHILD_ACTIVE", "1")
+        .env("CLOWDER_TEST_EVIDENCE_DIR", evidence_dir)
+        .stdout(std::process::Stdio::from(stdout_file))
+        .stderr(std::process::Stdio::from(stderr_file));
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().expect("injected child test must start");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        match child.try_wait().expect("wait injected child") {
+            Some(status) => break Some(status),
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let Some(status) = status else {
+        panic!(
+            "injected child test `{test_name}` exceeded bounded wait\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        );
+    };
+    assert!(
+        status.success() && stdout.contains("1 passed; 0 failed"),
+        "injected child test `{test_name}` failed; status={status:?}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+    );
+}
+
+fn write_hang_initialize_script(dir: &Path, pid_path: &Path) -> PathBuf {
+    let path = dir.join(format!("hang-init-{}.py", unique_suffix()));
+    let pid_literal = format!("{:?}", pid_path.to_string_lossy().to_string());
+    let body = format!(
+        r#"#!/usr/bin/python3
+import os
+import time
+
+PID_PATH = {pid_literal}
+with open(PID_PATH, "w") as handle:
+    handle.write(str(os.getpid()))
+time.sleep(60)
+"#
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn write_hanging_version_script(dir: &Path, pid_path: &Path) -> PathBuf {
+    let path = dir.join(format!("hanging-version-{}.py", unique_suffix()));
+    let pid_literal = format!("{:?}", pid_path.to_string_lossy().to_string());
+    let body = format!(
+        r#"#!/usr/bin/python3
+import os
+import sys
+import time
+
+PID_PATH = {pid_literal}
+
+if "--version" in sys.argv:
+    with open(PID_PATH, "w") as handle:
+        handle.write(str(os.getpid()))
+    time.sleep(30)
+    sys.exit(0)
+time.sleep(30)
+"#
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn write_version_descendant_script(
+    dir: &Path,
+    main_pid_path: &Path,
+    descendant_pid_path: &Path,
+) -> PathBuf {
+    let path = dir.join(format!("version-descendant-{}.py", unique_suffix()));
+    let main_literal = format!("{:?}", main_pid_path.to_string_lossy().to_string());
+    let descendant_literal = format!("{:?}", descendant_pid_path.to_string_lossy().to_string());
+    let body = format!(
+        r#"#!/usr/bin/python3
+import os
+import subprocess
+import sys
+
+MAIN_PID = {main_literal}
+DESCENDANT_PID = {descendant_literal}
+
+if "--version" in sys.argv:
+    with open(MAIN_PID, "w") as handle:
+        handle.write(str(os.getpid()))
+    session_root = os.path.dirname(os.environ.get("CODEX_HOME", ""))
+    with open(os.path.join(session_root, "session-marker"), "wb") as handle:
+        handle.write(b"marker")
+    child = subprocess.Popen(["/bin/sleep", "30"])
+    with open(DESCENDANT_PID, "w") as handle:
+        handle.write(str(child.pid))
+    print("codex-cli 0.179.0", flush=True)
+    sys.exit(0)
+"#
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn write_version_detached_descendant_script(
+    dir: &Path,
+    main_pid_path: &Path,
+    descendant_pid_path: &Path,
+    marker_path: &Path,
+) -> PathBuf {
+    let path = dir.join(format!("version-detached-{}.py", unique_suffix()));
+    let main_literal = format!("{:?}", main_pid_path.to_string_lossy().to_string());
+    let descendant_literal = format!("{:?}", descendant_pid_path.to_string_lossy().to_string());
+    let marker_literal = format!("{:?}", marker_path.to_string_lossy().to_string());
+    let body = format!(
+        r#"#!/usr/bin/python3
+import os
+import subprocess
+import sys
+
+MAIN_PID = {main_literal}
+DESCENDANT_PID = {descendant_literal}
+MARKER = {marker_literal}
+
+if "--version" in sys.argv:
+    with open(MAIN_PID, "w") as handle:
+        handle.write(str(os.getpid()))
+    session_root = os.path.dirname(os.environ.get("CODEX_HOME", ""))
+    with open(os.path.join(session_root, "version-timeout-marker"), "wb") as handle:
+        handle.write(b"marker")
+    child = subprocess.Popen(
+        ["/bin/sleep", "30"], start_new_session=True, cwd="/"
+    )
+    with open(DESCENDANT_PID, "w") as handle:
+        handle.write(str(child.pid))
+    print("codex-cli 0.179.0", flush=True)
+    sys.exit(0)
+"#
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn write_opencode_idle_script(dir: &Path, pid_path: &Path) -> PathBuf {
+    let path = dir.join(format!("opencode-idle-{}.py", unique_suffix()));
+    let pid_literal = format!("{:?}", pid_path.to_string_lossy().to_string());
+    let body = format!(
+        r#"#!/usr/bin/python3
+import os
+import time
+
+PID_PATH = {pid_literal}
+with open(PID_PATH, "w") as handle:
+    handle.write(str(os.getpid()))
+time.sleep(60)
+"#
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn write_r3_spawn_script(
+    dir: &Path,
+    pid_path: &Path,
+    target_pid_path: Option<&Path>,
+    version_marker: Option<(&Path, &Path)>,
+) -> PathBuf {
+    let path = dir.join(format!("r3-spawn-{}.py", unique_suffix()));
+    let pid_literal = format!("{:?}", pid_path.to_string_lossy().to_string());
+    let gate = match version_marker {
+        Some((marker, release)) => format!(
+            r#"
+if "--version" in sys.argv:
+    with open({marker:?}, "w") as handle:
+        handle.write("ready")
+    while not os.path.exists({release:?}):
+        time.sleep(0.005)
+    print("codex-cli 0.179.0", flush=True)
+    sys.exit(0)
+"#,
+            marker = marker.to_string_lossy().to_string(),
+            release = release.to_string_lossy().to_string(),
+        ),
+        None => r#"
+if "--version" in sys.argv:
+    print("codex-cli 0.179.0", flush=True)
+    sys.exit(0)
+"#
+        .to_owned(),
+    };
+    let target_write = match target_pid_path {
+        Some(path) => format!(
+            r#"
+with open({path:?}, "w") as handle:
+    handle.write(str(os.getpid()))
+"#,
+            path = path.to_string_lossy().to_string(),
+        ),
+        None => String::new(),
+    };
+    let body = format!(
+        r#"#!/usr/bin/python3
+import os
+import sys
+import time
+
+PID_PATH = {pid_literal}
+
+{gate}
+with open(PID_PATH, "w") as handle:
+    handle.write(str(os.getpid()))
+{target_write}time.sleep(60)
+"#
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn write_init_wait_script(dir: &Path, pid_path: &Path, init_marker: &Path) -> PathBuf {
+    let path = dir.join(format!("init-wait-{}.py", unique_suffix()));
+    let pid_literal = format!("{:?}", pid_path.to_string_lossy().to_string());
+    let marker_literal = format!("{:?}", init_marker.to_string_lossy().to_string());
+    let body = format!(
+        r#"#!/usr/bin/python3
+import os
+import sys
+import time
+
+PID_PATH = {pid_literal}
+INIT_MARKER = {marker_literal}
+
+if "--version" in sys.argv:
+    print("codex-cli 0.179.0", flush=True)
+    sys.exit(0)
+with open(PID_PATH, "w") as handle:
+    handle.write(str(os.getpid()))
+line = sys.stdin.readline()
+if line:
+    with open(INIT_MARKER, "w") as handle:
+        handle.write("initialize-received")
+while True:
+    time.sleep(1)
+"#
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+// The exited leader pins the PGID while descendants still own stdout.
+// Verify waitable exit here and ECHILD after the owned group sweep.
+fn version_leader_waitable(pid: u32) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    assert_eq!(result, 0, "version leader must remain our child");
+    unsafe { info.assume_init().si_pid() == pid as i32 }
+}
+
+fn pid_running(pid: u32) -> bool {
+    if !pid_alive(pid) {
+        return false;
+    }
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(text) => {
+            let state = text
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .unwrap_or("");
+            !matches!(state, "Z" | "X")
+        }
+        Err(_) => false,
+    }
+}
+
+fn named_thread_present(name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let comm = entry.path().join("comm");
+        if let Ok(text) = std::fs::read_to_string(comm)
+            && text.trim() == name
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct ApprovalPauseStopState {
+    calls: usize,
+    completed: usize,
+    released: bool,
+}
+
+struct ApprovalPauseTransport {
+    inner: Arc<StdioTransport>,
+    block_method: &'static str,
+    send_entered: Arc<(Mutex<bool>, Condvar)>,
+    send_release: Arc<(Mutex<bool>, Condvar)>,
+    stop_state: Arc<(Mutex<ApprovalPauseStopState>, Condvar)>,
+}
+
+impl ApprovalPauseTransport {
+    fn stop_gate(&self) {
+        let (lock, ready) = &*self.stop_state;
+        {
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.calls += 1;
+            ready.notify_all();
+            while !state.released {
+                state = ready
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+    }
+}
+
+impl CodexTransport for ApprovalPauseTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        if method == self.block_method {
+            {
+                let (lock, ready) = &*self.send_entered;
+                *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+                ready.notify_all();
+            }
+            {
+                let (lock, ready) = &*self.send_release;
+                let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*guard {
+                    guard = ready
+                        .wait(guard)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
+        }
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn shutdown_confirmed<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        self.inner.shutdown_confirmed()
+    }
+
+    fn stop_blocking(&self) {
+        self.stop_gate();
+        let status = self.inner.stop_blocking_confirmed();
+        let (lock, ready) = &*self.stop_state;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if status {
+            state.completed += 1;
+        }
+        ready.notify_all();
+    }
+
+    fn stop_blocking_confirmed(&self) -> bool {
+        self.stop_gate();
+        let status = self.inner.stop_blocking_confirmed();
+        let (lock, ready) = &*self.stop_state;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if status {
+            state.completed += 1;
+        }
+        ready.notify_all();
+        status
+    }
+}
+
+#[tokio::test]
+async fn codex_adapter_cancel_after_approval_permit_blocks_final_stdin_write() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_adapter_cancel_after_approval_permit_blocks_final_stdin_write",
+            evidence.path(),
+            &[(
+                "CLOWDER_TEST_CLOCK_PAUSE_DIR",
+                evidence.path().to_string_lossy().to_string(),
+            )],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let arm = evidence.join("arm");
+    let paused = evidence.join("paused");
+    let release = evidence.join("release");
+
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_approval_gate_script(work.path());
+    let stdin_log = work.path().join("child-stdin.log");
+    let trigger = work.path().join("trigger-approval");
+    let emitted = work.path().join("approval-emitted");
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let mut cmd = Command::new(&script);
+    cmd.arg(&stdin_log)
+        .arg(&trigger)
+        .arg(&emitted)
+        .env("CODEX_HOME", config.session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(700),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let send_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let send_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let stop_state = Arc::new((
+        Mutex::new(ApprovalPauseStopState {
+            calls: 0,
+            completed: 0,
+            released: false,
+        }),
+        Condvar::new(),
+    ));
+    struct ReleaseStopAndSend {
+        stop_state: Arc<(Mutex<ApprovalPauseStopState>, Condvar)>,
+        send_release: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl Drop for ReleaseStopAndSend {
+        fn drop(&mut self) {
+            let (lock, ready) = &*self.stop_state;
+            lock.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .released = true;
+            ready.notify_all();
+            let (lock, ready) = &*self.send_release;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            ready.notify_all();
+        }
+    }
+    let _release_guard = ReleaseStopAndSend {
+        stop_state: Arc::clone(&stop_state),
+        send_release: Arc::clone(&send_release),
+    };
+    let transport: Arc<dyn CodexTransport> = Arc::new(ApprovalPauseTransport {
+        inner: Arc::clone(&inner),
+        block_method: "model/list",
+        send_entered: Arc::clone(&send_entered),
+        send_release: Arc::clone(&send_release),
+        stop_state: Arc::clone(&stop_state),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    wait_for_condition(Duration::from_secs(2), || {
+        std::fs::read(&stdin_log)
+            .map(|bytes| String::from_utf8_lossy(&bytes).contains("\"initialized\""))
+            .unwrap_or(false)
+    })
+    .await;
+
+    let probe_adapter = Arc::clone(&adapter);
+    let probe_project = project.clone();
+    let probe = tokio::spawn(async move { probe_adapter.probe_directory(&probe_project).await });
+    wait_for_condition(Duration::from_secs(2), || {
+        *send_entered
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    })
+    .await;
+    let before = std::fs::read(&stdin_log).expect("stdin log readable");
+    std::fs::write(&arm, b"arm").unwrap();
+    std::fs::write(&trigger, b"go").unwrap();
+    wait_for_condition(Duration::from_secs(2), || paused.exists()).await;
+
+    let cancel_started = Instant::now();
+    probe.abort();
+    let error = probe
+        .await
+        .expect_err("probe request future must be dropped on cancel");
+    assert!(error.is_cancelled(), "probe request must be cancelled");
+    let cancel_elapsed = cancel_started.elapsed();
+    assert!(
+        cancel_elapsed < Duration::from_millis(250),
+        "explicit abort cancel must not wait for a paused pre-write reader; elapsed={cancel_elapsed:?}"
+    );
+    assert!(
+        paused.exists(),
+        "approval response writer must still be paused before its final write"
+    );
+    wait_for_condition(Duration::from_secs(2), || {
+        let stop_state = stop_state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stop_state.calls >= 1
+    })
+    .await;
+
+    std::fs::write(&release, b"release").unwrap();
+    wait_for_condition(Duration::from_secs(2), || {
+        let stop_state = stop_state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stop_state.calls >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let after = std::fs::read(&stdin_log).expect("stdin log readable");
+    let text = String::from_utf8_lossy(&after);
+    assert_eq!(
+        before,
+        after,
+        "approval response that had permission but was cancelled before the final write must not reach stdin; before={} after={}",
+        String::from_utf8_lossy(&before),
+        text
+    );
+    assert!(
+        !text.contains("-32601") && !text.contains("\"id\":99"),
+        "approval fail-closed response must never be written after cancellation"
+    );
+
+    let (lock, ready) = &*stop_state;
+    lock.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .released = true;
+    ready.notify_all();
+    let (lock, ready) = &*send_release;
+    *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+    ready.notify_all();
+    wait_pid_gone(pid);
+    adapter.shutdown().await;
+    assert!(!adapter.session_environment().session_root.exists());
+}
+
+struct UnconfirmedStopTransport {
+    inner: Arc<StdioTransport>,
+    confirm: Arc<AtomicBool>,
+    stop_calls: Arc<AtomicU64>,
+}
+
+impl CodexTransport for UnconfirmedStopTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn shutdown_confirmed<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        let inner = Arc::clone(&self.inner);
+        let confirm = Arc::clone(&self.confirm);
+        Box::pin(async move {
+            if confirm.load(Ordering::SeqCst) {
+                inner.shutdown_confirmed().await
+            } else {
+                false
+            }
+        })
+    }
+
+    fn stop_blocking(&self) {
+        self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        if self.confirm.load(Ordering::SeqCst) {
+            self.inner.stop_blocking();
+        }
+    }
+
+    fn stop_blocking_confirmed(&self) -> bool {
+        self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        if self.confirm.load(Ordering::SeqCst) {
+            self.inner.stop_blocking_confirmed()
+        } else {
+            false
+        }
+    }
+}
+
+#[tokio::test]
+async fn codex_adapter_launch_failure_unconfirmed_stop_retains_directory_until_retry() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.arg("--fake-behavior=missing-codex-home-slow-stop")
+        .env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(700),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let confirm = Arc::new(AtomicBool::new(false));
+    let stop_calls = Arc::new(AtomicU64::new(0));
+    let transport: Arc<dyn CodexTransport> = Arc::new(UnconfirmedStopTransport {
+        inner: Arc::clone(&inner),
+        confirm: Arc::clone(&confirm),
+        stop_calls: Arc::clone(&stop_calls),
+    });
+    let error = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AdapterError::Protocol(_)), "{error:?}");
+    assert!(
+        pid_alive(pid),
+        "unconfirmed initialize failure must not report the process stopped"
+    );
+    assert!(
+        session_root.exists(),
+        "unconfirmed stop/reap must retain the session directory for retry"
+    );
+    assert!(!adapter_reaped(pid));
+
+    confirm.store(true, Ordering::SeqCst);
+    wait_for_condition(Duration::from_secs(3), || {
+        !pid_alive(pid) && !session_root.exists()
+    })
+    .await;
+    assert!(child_waitpid_reaped(pid));
+    assert!(
+        stop_calls.load(Ordering::SeqCst) >= 2,
+        "retry must call the confirmation-returning stop path again"
+    );
+}
+
+fn adapter_reaped(pid: u32) -> bool {
+    child_waitpid_reaped(pid)
+}
+
+#[tokio::test]
+async fn codex_adapter_cancelled_launch_unconfirmed_stop_retains_directory_until_retry() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let pid_path = work.path().join("hang-init.pid");
+    let script = write_hang_initialize_script(work.path(), &pid_path);
+    let mut config = base_config(&work, script.clone(), auth, Vec::new());
+    config.request_timeout = Duration::from_secs(30);
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(700),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let confirm = Arc::new(AtomicBool::new(false));
+    let stop_calls = Arc::new(AtomicU64::new(0));
+    let transport: Arc<dyn CodexTransport> = Arc::new(UnconfirmedStopTransport {
+        inner: Arc::clone(&inner),
+        confirm: Arc::clone(&confirm),
+        stop_calls: Arc::clone(&stop_calls),
+    });
+    let launch_task = tokio::spawn(CodexAdapter::with_transport(config, transport));
+    wait_for_condition(Duration::from_secs(3), || {
+        pid_file_value(&pid_path).is_some()
+    })
+    .await;
+    let cancel_started = Instant::now();
+    launch_task.abort();
+    let cancelled = launch_task.await;
+    assert!(cancelled.is_err(), "launch task must be cancelled");
+    assert!(
+        cancel_started.elapsed() < Duration::from_millis(250),
+        "cancellation must hand off unconfirmed rollback without blocking"
+    );
+    wait_for_condition(Duration::from_secs(2), || {
+        stop_calls.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(pid_alive(pid), "unconfirmed child must remain owned/alive");
+    assert!(
+        session_root.exists(),
+        "unconfirmed cancellation rollback must preserve the session directory"
+    );
+
+    confirm.store(true, Ordering::SeqCst);
+    wait_for_condition(Duration::from_secs(3), || {
+        !pid_alive(pid) && !session_root.exists()
+    })
+    .await;
+    assert!(child_waitpid_reaped(pid));
+}
+
+struct FailOnceCleanupTransport {
+    inner: Arc<StdioTransport>,
+    fail_next_stop: Arc<AtomicBool>,
+}
+
+impl FailOnceCleanupTransport {
+    fn consume_failure(&self) -> bool {
+        self.fail_next_stop.swap(false, Ordering::SeqCst)
+    }
+}
+
+impl CodexTransport for FailOnceCleanupTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        let inner = Arc::clone(&self.inner);
+        let fail = self.consume_failure();
+        Box::pin(async move {
+            if !fail {
+                inner.shutdown().await;
+            }
+        })
+    }
+
+    fn shutdown_confirmed<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        let inner = Arc::clone(&self.inner);
+        let fail = self.consume_failure();
+        Box::pin(async move {
+            if fail {
+                false
+            } else {
+                inner.shutdown_confirmed().await
+            }
+        })
+    }
+
+    fn stop_blocking(&self) {
+        if !self.consume_failure() {
+            self.inner.stop_blocking();
+        }
+    }
+
+    fn stop_blocking_confirmed(&self) -> bool {
+        if self.consume_failure() {
+            false
+        } else {
+            self.inner.stop_blocking_confirmed()
+        }
+    }
+}
+
+#[tokio::test]
+async fn codex_adapter_cleanup_retry_after_unconfirmed_stop_reaps_and_removes_directory() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let transport: Arc<dyn CodexTransport> = Arc::new(FailOnceCleanupTransport {
+        inner: Arc::clone(&inner),
+        fail_next_stop: Arc::new(AtomicBool::new(true)),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+
+    adapter.shutdown().await;
+    assert!(
+        pid_alive(pid),
+        "first failed stop must leave the real child alive"
+    );
+    assert!(
+        session_root.exists(),
+        "first failed stop must retain the session directory"
+    );
+    assert!(
+        !adapter.process_exited(),
+        "retired adapter must not report the still-live process as exited"
+    );
+
+    adapter.shutdown().await;
+    assert!(
+        !pid_alive(pid),
+        "later shutdown call after failure must retry and reap the child"
+    );
+    assert!(child_waitpid_reaped(pid));
+    assert!(
+        !session_root.exists(),
+        "successful retry must complete directory cleanup"
+    );
+    assert!(adapter.process_exited());
+}
+
+#[tokio::test]
+async fn codex_adapter_shutdown_worker_creation_panic_recovers_waiters() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-pthread-once");
+        std::fs::write(&fail_file, b"fail").unwrap();
+        run_injected_child_test(
+            "codex_adapter_shutdown_worker_creation_panic_recovers_waiters",
+            evidence.path(),
+            &[(
+                "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                fail_file.to_string_lossy().to_string(),
+            )],
+        );
+        return;
+    }
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let transport: Arc<dyn CodexTransport> = Arc::new(GatedShutdownTransport {
+        inner,
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    let async_waiter = tokio::spawn({
+        let adapter = Arc::clone(&adapter);
+        async move { adapter.shutdown().await }
+    });
+    wait_for_condition(Duration::from_secs(2), || entered.load(Ordering::SeqCst)).await;
+    let sync_adapter = Arc::clone(&adapter);
+    let sync_waiter = std::thread::spawn(move || {
+        sync_adapter.shutdown_and_wait_bounded_for_test(Duration::from_secs(2))
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = Instant::now();
+    release.store(true, Ordering::SeqCst);
+    let async_result = tokio::time::timeout(Duration::from_secs(2), async_waiter).await;
+    let sync_result = tokio::task::spawn_blocking(move || sync_waiter.join())
+        .await
+        .expect("sync waiter join task must not panic")
+        .expect("sync waiter thread must not panic");
+    assert!(
+        sync_result,
+        "synchronous waiter must observe recovered confirmed cleanup"
+    );
+    let async_result = async_result.expect("shutdown waiter must not time out");
+    assert!(
+        async_result.is_ok(),
+        "shutdown waiter task must complete cleanly after scheduling panic: {async_result:?}; elapsed={:?}",
+        started.elapsed()
+    );
+    assert!(
+        !fail_file.exists(),
+        "pthread failure injection must have been consumed by the shared cleanup attempt"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "recovered shutdown waiters must stay bounded"
+    );
+    assert!(!pid_alive(pid));
+    assert!(child_waitpid_reaped(pid));
+    assert!(!session_root.exists());
+    assert!(adapter.process_exited());
+}
+
+struct GatedShutdownTransport {
+    inner: Arc<StdioTransport>,
+    entered: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+}
+
+impl CodexTransport for GatedShutdownTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn shutdown_confirmed<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        let inner = Arc::clone(&self.inner);
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        Box::pin(async move {
+            entered.store(true, Ordering::SeqCst);
+            while !release.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            inner.shutdown_confirmed().await
+        })
+    }
+
+    fn stop_blocking(&self) {
+        self.inner.stop_blocking();
+    }
+
+    fn stop_blocking_confirmed(&self) -> bool {
+        self.inner.stop_blocking_confirmed()
+    }
+}
+struct RetryFailureTransport {
+    inner: Arc<StdioTransport>,
+    confirm: Arc<AtomicBool>,
+    entered: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+    attempts: Arc<AtomicU64>,
+}
+
+impl CodexTransport for RetryFailureTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn shutdown_confirmed<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        let inner = Arc::clone(&self.inner);
+        let confirm = Arc::clone(&self.confirm);
+        let entered = Arc::clone(&self.entered);
+        let release = Arc::clone(&self.release);
+        let attempts = Arc::clone(&self.attempts);
+        Box::pin(async move {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            if confirm.load(Ordering::SeqCst) {
+                inner.shutdown_confirmed().await
+            } else {
+                entered.store(true, Ordering::SeqCst);
+                while !release.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                false
+            }
+        })
+    }
+
+    fn stop_blocking(&self) {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.confirm.load(Ordering::SeqCst) {
+            self.inner.stop_blocking();
+        }
+    }
+
+    fn stop_blocking_confirmed(&self) -> bool {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.confirm.load(Ordering::SeqCst) {
+            self.inner.stop_blocking_confirmed()
+        } else {
+            false
+        }
+    }
+}
+
+#[tokio::test]
+async fn codex_adapter_cleanup_retry_thread_creation_failure_preserves_retry_eligibility() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-cleanup-retry");
+        std::fs::write(&fail_file, b"fail").unwrap();
+        run_injected_child_test(
+            "codex_adapter_cleanup_retry_thread_creation_failure_preserves_retry_eligibility",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-codex-c".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let confirm = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicU64::new(0));
+    let transport: Arc<dyn CodexTransport> = Arc::new(RetryFailureTransport {
+        inner,
+        confirm: Arc::clone(&confirm),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+        attempts: Arc::clone(&attempts),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+
+    let waiter1 = tokio::spawn({
+        let adapter = Arc::clone(&adapter);
+        async move { adapter.shutdown().await }
+    });
+    wait_for_condition(Duration::from_secs(2), || entered.load(Ordering::SeqCst)).await;
+    let waiter2 = tokio::spawn({
+        let adapter = Arc::clone(&adapter);
+        async move { adapter.shutdown().await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = Instant::now();
+    release.store(true, Ordering::SeqCst);
+    let (first, second) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(2), waiter1),
+        tokio::time::timeout(Duration::from_secs(2), waiter2),
+    );
+    assert!(first.is_ok(), "first waiter must return within bound");
+    assert!(second.is_ok(), "second waiter must return within bound");
+    assert!(first.unwrap().is_ok(), "first task must complete cleanly");
+    assert!(second.unwrap().is_ok(), "second task must complete cleanly");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "both concurrent waiters must be woken after retry scheduling failure; elapsed={:?}",
+        started.elapsed()
+    );
+    wait_for_condition(Duration::from_secs(2), || !fail_file.exists()).await;
+    assert!(
+        !fail_file.exists(),
+        "cleanup retry thread-creation injection must have been consumed"
+    );
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "concurrent shutdown calls must join the same attempt generation"
+    );
+    assert!(pid_alive(pid), "failed stop must retain the live child");
+    assert!(
+        session_root.exists(),
+        "failed stop must retain the session directory"
+    );
+
+    confirm.store(true, Ordering::SeqCst);
+    let retry = tokio::time::timeout(Duration::from_secs(3), adapter.shutdown()).await;
+    assert!(
+        retry.is_ok(),
+        "later shutdown call must re-claim and finish"
+    );
+    assert!(
+        !pid_alive(pid),
+        "re-claimed attempt after fault clearing must reap the child"
+    );
+    assert!(child_waitpid_reaped(pid));
+    assert!(
+        !session_root.exists(),
+        "re-claimed attempt must remove the session directory"
+    );
+    assert!(attempts.load(Ordering::SeqCst) >= 2);
+    assert!(adapter.process_exited());
+}
+
+#[tokio::test]
+async fn codex_adapter_launch_version_cancel_scheduling_failure_recovers() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-launch-version");
+        run_injected_child_test(
+            "codex_adapter_launch_version_cancel_scheduling_failure_recovers",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-test-la".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let pid_path = work.path().join("version-child.pid");
+    let script = write_hanging_version_script(work.path(), &pid_path);
+    let mut config = base_config(&work, script, auth, Vec::new());
+    config.request_timeout = Duration::from_secs(30);
+    let session_root = config.session_root.clone();
+    let fail_file_thread = fail_file.clone();
+    let pid_path_thread = pid_path.clone();
+    let session_root_thread = session_root.clone();
+    std::thread::Builder::new()
+        .name("clowder-test-la".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let launch_task = tokio::spawn(CodexAdapter::launch(config));
+                wait_for_condition(Duration::from_secs(3), || {
+                    pid_file_value(&pid_path_thread).is_some()
+                })
+                .await;
+                let pid: u32 = std::fs::read_to_string(&pid_path_thread)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let _kill_guard = KillPidOnDrop { pid };
+                // Zero blocking workers exist, so Tokio turns the second
+                // EAGAIN into a NoThreads worker-creation panic absorbed by
+                // the scheduling guard (distinct from the saturated-pool
+                // queue fallback exercised by the initialize scenario).
+                std::fs::write(&fail_file_thread, b"2\n").unwrap();
+                let started = Instant::now();
+                launch_task.abort();
+                let cancelled = launch_task.await;
+                let elapsed = started.elapsed();
+                let error = cancelled.expect_err("launch task must be cancelled");
+                assert!(
+                    error.is_cancelled(),
+                    "launch task must be cancelled rather than panicking: {error:?}"
+                );
+                assert!(
+                    !error.is_panic(),
+                    "scheduling failures must not panic the launch task: {error:?}"
+                );
+                assert!(
+                    elapsed < Duration::from_millis(250),
+                    "cancellation with rollback scheduling failure must stay bounded; elapsed={elapsed:?}"
+                );
+                assert!(
+                    !fail_file_thread.exists(),
+                    "dedicated-thread and zero-worker blocking creation failures must be consumed"
+                );
+                assert!(
+                    session_root_thread.exists(),
+                    "scheduling failure must retain the unconfirmed session directory"
+                );
+                assert!(pid_alive(pid), "unstarted rollback must retain the version child");
+
+                // Production recovery retries the retained job without any
+                // new submission or test-only trigger once scheduling works.
+                wait_for_condition(Duration::from_secs(4), || {
+                    !pid_alive(pid) && !session_root_thread.exists()
+                })
+                .await;
+                assert!(!pid_alive(pid));
+                assert!(child_waitpid_reaped(pid));
+                assert!(!session_root_thread.exists());
+            });
+        })
+        .unwrap()
+        .join()
+        .expect("version scheduling-failure scenario must not panic");
+}
+
+#[tokio::test]
+async fn codex_adapter_launch_initialize_cancel_scheduling_failure_recovers() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-launch-init");
+        run_injected_child_test(
+            "codex_adapter_launch_initialize_cancel_scheduling_failure_recovers",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-test-la".to_owned(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_START_GATE_PREFIX",
+                    "clw-recovery".into(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_START_GATE_DIR",
+                    evidence.path().display().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_START_GATE_ENABLE_FILE",
+                    evidence.path().join("enable").display().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let evidence = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").unwrap());
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let pid_path = work.path().join("init-child.pid");
+    let init_marker = work.path().join("init-received");
+    let script = write_init_wait_script(work.path(), &pid_path, &init_marker);
+    let mut config = base_config(&work, script, auth, Vec::new());
+    config.request_timeout = Duration::from_secs(30);
+    let session_root = config.session_root.clone();
+    let fail_file_thread = fail_file.clone();
+    let pid_path_thread = pid_path.clone();
+    let init_marker_thread = init_marker.clone();
+    let session_root_thread = session_root.clone();
+    std::thread::Builder::new()
+        .name("clowder-test-la".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let launch_task = tokio::spawn(CodexAdapter::launch(config));
+                wait_for_condition(Duration::from_secs(3), || {
+                    pid_file_value(&pid_path_thread).is_some() && init_marker_thread.exists()
+                })
+                .await;
+                let pid: u32 = std::fs::read_to_string(&pid_path_thread)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let _kill_guard = KillPidOnDrop { pid };
+                // Occupy every existing blocking worker before arming the
+                // failure so the rollback fallback must attempt worker
+                // creation and hit the injected EAGAIN instead of reusing an
+                // idle worker.
+                let hold_entered = Arc::new(AtomicUsize::new(0));
+                // Also wake the workers on assertion failure so runtime shutdown
+                // cannot obscure the original panic with the child timeout.
+                let hold_release = GateOpenOnDrop {
+                    gate: Arc::new((Mutex::new(false), Condvar::new())),
+                };
+                let mut holds = Vec::new();
+                for _ in 0..8 {
+                    let entered = Arc::clone(&hold_entered);
+                    let release = Arc::clone(&hold_release.gate);
+                    holds.push(tokio::task::spawn_blocking(move || {
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        let (lock, ready) = &*release;
+                        drop(ready.wait_while(lock.lock().unwrap(), |open| !*open).unwrap());
+                    }));
+                }
+                wait_for_condition(Duration::from_secs(3), || {
+                    hold_entered.load(Ordering::SeqCst) >= 8
+                })
+                .await;
+                // Let recovery prestart its reserve, then gate every new retry
+                // worker before cancellation publishes the stop and rollback jobs.
+                std::fs::write(evidence.join("enable"), b"").unwrap();
+                std::fs::write(&fail_file_thread, b"4\n").unwrap();
+                let started = Instant::now();
+                launch_task.abort();
+                let cancelled = launch_task.await;
+                let elapsed = started.elapsed();
+                let error = cancelled.expect_err("launch task must be cancelled");
+                assert!(
+                    error.is_cancelled(),
+                    "launch task must be cancelled rather than panicking: {error:?}"
+                );
+                assert!(
+                    elapsed < Duration::from_millis(250),
+                    "initialize cancellation with scheduling failure must stay bounded; elapsed={elapsed:?}"
+                );
+                assert!(
+                    !fail_file_thread.exists(),
+                    "dedicated-thread and saturated blocking-pool queue fallback must be consumed"
+                );
+                // Include the rendezvous in the original recovery budget.
+                let deadline = Instant::now() + Duration::from_secs(4);
+                let remaining = || deadline.saturating_duration_since(Instant::now());
+                let gate_entered = evidence.join("gate-entered");
+                wait_for_condition(remaining(), || gate_entered.exists()).await;
+                assert!(
+                    session_root_thread.exists(),
+                    "scheduling failure must retain the session directory until retry cleanup"
+                );
+
+                // With existing blocking workers down to zero idle, Tokio turns
+                // the EAGAIN worker-create into a queued fallback rather than a
+                // NoThreads panic; keep every worker occupied while asserting
+                // production recovery completes without that queue.
+                std::fs::write(evidence.join("gate-release"), b"go").unwrap();
+                wait_for_condition(remaining(), || {
+                    !pid_alive(pid) && !session_root_thread.exists()
+                })
+                .await;
+                assert!(!pid_alive(pid));
+                assert!(child_waitpid_reaped(pid));
+                assert!(!session_root_thread.exists());
+                drop(hold_release);
+                for hold in holds {
+                    let _ = hold.await;
+                }
+            });
+        })
+        .unwrap()
+        .join()
+        .expect("initialize scheduling-failure scenario must not panic");
+}
+
+#[tokio::test]
+async fn codex_adapter_spawn_stdin_config_failure_retains_and_reaps() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fcntl_fail = evidence.path().join("fcntl-fail");
+        std::fs::write(&fcntl_fail, b"fail").unwrap();
+        let trigger = evidence.path().join("fcntl-trigger");
+        let waitpid_fail = evidence.path().join("waitpid-fail");
+        std::fs::write(&waitpid_fail, b"100000\n").unwrap();
+        let target = evidence.path().join("waitpid-target");
+        run_injected_child_test(
+            "codex_adapter_spawn_stdin_config_failure_retains_and_reaps",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_FCNTL_FAIL_FILE",
+                    fcntl_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_FCNTL_FAIL_PREFIX",
+                    "clowder-test-r3".to_owned(),
+                ),
+                (
+                    "CLOWDER_TEST_FCNTL_FAIL_TRIGGER_FILE",
+                    trigger.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_FAIL_FILE",
+                    waitpid_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_TARGET_FILE",
+                    target.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_WAIT_PREFIX",
+                    "clowder-test-r3".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let fcntl_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_FCNTL_FAIL_FILE").expect("fcntl fail file"));
+    let trigger = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_FCNTL_FAIL_TRIGGER_FILE").expect("fcntl trigger file"),
+    );
+    let waitpid_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_WAITPID_FAIL_FILE").expect("waitpid fail file"),
+    );
+    let target = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_WAITPID_TARGET_FILE").expect("waitpid target file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let pid_path = work.path().join("r3-config.pid");
+    let script = write_r3_spawn_script(work.path(), &pid_path, Some(&target), None);
+    let config = base_config(&work, script, auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let launch = std::thread::Builder::new()
+        .name("clowder-test-r3".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move { CodexAdapter::launch(config).await.map(|_| ()) })
+        })
+        .unwrap();
+    wait_for_condition(Duration::from_secs(3), || {
+        pid_file_value(&pid_path).is_some()
+    })
+    .await;
+    let pid: u32 = std::fs::read_to_string(&pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _kill_guard = KillPidOnDrop { pid };
+    std::fs::write(&target, format!("{pid}\n")).unwrap();
+    std::fs::write(&trigger, b"go").unwrap();
+    let outcome = launch.join().expect("launch thread must not panic");
+    let _ = outcome.expect_err("stdin nonblocking configuration failure must fail launch");
+    assert!(
+        !fcntl_fail.exists(),
+        "fcntl injection must have been consumed"
+    );
+    assert!(
+        waitpid_fail.exists(),
+        "waitpid fault must remain active while observing retained ownership"
+    );
+    assert!(
+        session_root.exists(),
+        "unconfirmed wait failure after nonblocking config failure must retain the directory"
+    );
+    assert!(
+        pid_alive(pid),
+        "unconfirmed wait failure must retain the unreaped child"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(session_root.exists());
+    std::fs::remove_file(&waitpid_fail).unwrap();
+    wait_for_condition(Duration::from_secs(3), || {
+        !session_root.exists() && !pid_alive(pid)
+    })
+    .await;
+    assert!(!session_root.exists());
+    assert!(!pid_alive(pid));
+    assert!(child_waitpid_reaped(pid));
+}
+
+#[tokio::test]
+async fn codex_adapter_spawn_stderr_drain_failure_retains_and_reaps() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let pthread_fail = evidence.path().join("pthread-fail");
+        let pthread_trigger = evidence.path().join("pthread-trigger");
+        let waitpid_fail = evidence.path().join("waitpid-fail");
+        std::fs::write(&waitpid_fail, b"100000\n").unwrap();
+        let target = evidence.path().join("waitpid-target");
+        run_injected_child_test(
+            "codex_adapter_spawn_stderr_drain_failure_retains_and_reaps",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    pthread_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-test-r3".to_owned(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_TRIGGER_FILE",
+                    pthread_trigger.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_FAIL_FILE",
+                    waitpid_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_TARGET_FILE",
+                    target.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_WAIT_PREFIX",
+                    "clowder-test-r3".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let pthread_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let pthread_trigger = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_TRIGGER_FILE").expect("pthread trigger"),
+    );
+    let waitpid_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_WAITPID_FAIL_FILE").expect("waitpid fail file"),
+    );
+    let target = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_WAITPID_TARGET_FILE").expect("waitpid target file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let pid_path = work.path().join("r3-stderr.pid");
+    let version_marker = work.path().join("version-ready");
+    let version_release = work.path().join("version-release");
+    let script = write_r3_spawn_script(
+        work.path(),
+        &pid_path,
+        Some(&target),
+        Some((&version_marker, &version_release)),
+    );
+    let mut config = base_config(&work, script, auth, Vec::new());
+    config.request_timeout = Duration::from_secs(30);
+    let session_root = config.session_root.clone();
+    let pthread_fail_thread = pthread_fail.clone();
+    let launch = std::thread::Builder::new()
+        .name("clowder-test-r3".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let launch_task = tokio::spawn(async move { CodexAdapter::launch(config).await });
+                wait_for_condition(Duration::from_secs(3), || version_marker.exists()).await;
+                std::fs::write(&pthread_fail_thread, b"fail").unwrap();
+                std::fs::write(&version_release, b"go").unwrap();
+                wait_for_condition(Duration::from_secs(3), || {
+                    pid_file_value(&pid_path).is_some()
+                })
+                .await;
+                let pid: u32 = std::fs::read_to_string(&pid_path)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let _kill_guard = KillPidOnDrop { pid };
+                let outcome = launch_task.await.expect("launch task must not panic");
+                assert!(
+                    outcome.is_err(),
+                    "stderr drain thread failure must fail launch"
+                );
+                assert!(
+                    !pthread_fail_thread.exists(),
+                    "stderr drain pthread injection must be consumed"
+                );
+                assert!(
+                    session_root.exists(),
+                    "unconfirmed wait failure after stderr drain failure must retain the directory"
+                );
+                assert!(
+                    pid_alive(pid),
+                    "unconfirmed wait failure must retain the app-server child"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert!(session_root.exists());
+                std::fs::remove_file(&waitpid_fail).unwrap();
+                wait_for_condition(Duration::from_secs(3), || {
+                    !session_root.exists() && !pid_alive(pid)
+                })
+                .await;
+                assert!(!session_root.exists());
+                assert!(!pid_alive(pid));
+                assert!(child_waitpid_reaped(pid));
+            });
+        })
+        .unwrap();
+    wait_for_condition(Duration::from_secs(3), || target.exists()).await;
+    std::fs::write(&pthread_trigger, b"go").unwrap();
+    launch
+        .join()
+        .expect("stderr failure scenario must not panic");
+}
+
+#[tokio::test]
+async fn codex_adapter_sync_approval_deadline_checked_inside_commit_lock() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_adapter_sync_approval_deadline_checked_inside_commit_lock",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_CLOCK_PAUSE_DIR",
+                    evidence.path().to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_CLOCK_PAUSE_COUNT", "8".to_owned()),
+                ("CLOWDER_TEST_CLOCK_JUMP_NS", "10000000000".to_owned()),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let arm = evidence.join("arm");
+    let paused = evidence.join("paused");
+    let release = evidence.join("release");
+
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_approval_gate_script(work.path());
+    let stdin_log = work.path().join("child-stdin.log");
+    let trigger = work.path().join("trigger-approval");
+    let emitted = work.path().join("approval-emitted");
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let mut cmd = Command::new(&script);
+    cmd.arg(&stdin_log)
+        .arg(&trigger)
+        .arg(&emitted)
+        .env("CODEX_HOME", config.session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(700),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let _adapter = CodexAdapter::with_transport(config, inner.clone())
+        .await
+        .unwrap();
+    wait_for_condition(Duration::from_secs(2), || {
+        std::fs::read(&stdin_log)
+            .map(|bytes| String::from_utf8_lossy(&bytes).contains("\"initialized\""))
+            .unwrap_or(false)
+    })
+    .await;
+    let before = std::fs::read(&stdin_log).expect("stdin log readable");
+    std::fs::write(&arm, b"arm").unwrap();
+    std::fs::write(&trigger, b"go").unwrap();
+    wait_for_condition(Duration::from_secs(3), || paused.exists()).await;
+    assert!(
+        paused.exists(),
+        "sync approval sender must pause at inner deadline check"
+    );
+    std::fs::write(&release, b"release").unwrap();
+    wait_for_condition(Duration::from_secs(2), || !pid_alive(pid)).await;
+    let after = std::fs::read(&stdin_log).expect("stdin log readable");
+    let text = String::from_utf8_lossy(&after);
+    assert_eq!(
+        before,
+        after,
+        "sync approval response whose absolute deadline elapsed inside the commit lock must write zero additional stdin bytes; before={} after={}",
+        String::from_utf8_lossy(&before),
+        text
+    );
+    assert!(
+        !text.contains("-32601") && !text.contains("\"id\":99"),
+        "expired approval fail-closed response must never be written"
+    );
+}
+
+#[tokio::test]
+async fn codex_adapter_version_cancel_kills_descendant_and_joins_reader_before_cleanup() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let release = evidence.path().join("release");
+        run_injected_child_test(
+            "codex_adapter_version_cancel_kills_descendant_and_joins_reader_before_cleanup",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_UNLINK_DELAY_NAME",
+                    "session-marker".to_owned(),
+                ),
+                (
+                    "CLOWDER_TEST_UNLINK_DELAY_RELEASE_FILE",
+                    release.to_string_lossy().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let delay_entered = evidence.join("delay-entered");
+    let delay_done = evidence.join("delay-done");
+    let release = evidence.join("release");
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let main_pid_path = work.path().join("version-main.pid");
+    let desc_pid_path = work.path().join("version-desc.pid");
+    let script = write_version_descendant_script(work.path(), &main_pid_path, &desc_pid_path);
+    let mut config = base_config(&work, script, auth, Vec::new());
+    config.request_timeout = Duration::from_secs(30);
+    let session_root = config.session_root.clone();
+    let launch_task = tokio::spawn(CodexAdapter::launch(config));
+    wait_for_condition(Duration::from_secs(3), || {
+        pid_file_value(&main_pid_path).is_some() && pid_file_value(&desc_pid_path).is_some()
+    })
+    .await;
+    let main_pid: u32 = std::fs::read_to_string(&main_pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let desc_pid: u32 = std::fs::read_to_string(&desc_pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _kill_guard = KillPidOnDrop { pid: desc_pid };
+    wait_for_condition(Duration::from_secs(3), || version_leader_waitable(main_pid)).await;
+    assert!(version_leader_waitable(main_pid) && !pid_running(main_pid));
+    assert!(
+        pid_running(desc_pid),
+        "descendant holding stdout must still be alive before cancellation"
+    );
+    assert!(
+        session_root.join("session-marker").exists(),
+        "descendant scenario must have created the session marker"
+    );
+    assert!(session_root.exists());
+    wait_for_condition(Duration::from_millis(500), || {
+        named_thread_present("clowder-vread")
+    })
+    .await;
+    assert!(
+        named_thread_present("clowder-vread"),
+        "version stdout reader must be observable and alive while descendant holds stdout"
+    );
+
+    let started = Instant::now();
+    launch_task.abort();
+    let cancelled = launch_task
+        .await
+        .expect_err("launch task must be cancelled");
+    assert!(
+        cancelled.is_cancelled(),
+        "launch task must be cancelled: {cancelled:?}"
+    );
+    assert!(
+        !cancelled.is_panic(),
+        "launch task must not panic: {cancelled:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "version cancellation with descendant must stay bounded"
+    );
+
+    wait_for_condition(Duration::from_secs(3), || delay_entered.exists()).await;
+    assert!(
+        delay_entered.exists(),
+        "rollback cleanup must reach session directory removal only after stop and reader join"
+    );
+    assert!(
+        !pid_running(desc_pid),
+        "descendant process must be killed as part of version process-group cleanup"
+    );
+    assert!(
+        child_waitpid_reaped(main_pid),
+        "version direct child must be reaped"
+    );
+    wait_for_condition(Duration::from_millis(500), || {
+        !named_thread_present("clowder-vread")
+    })
+    .await;
+    assert!(
+        !named_thread_present("clowder-vread"),
+        "short-lived version stdout reader must have finished before directory cleanup"
+    );
+    assert!(
+        session_root.exists(),
+        "session directory must remain until confirmed resource cleanup"
+    );
+    assert!(!delay_done.exists());
+    std::fs::write(&release, b"release").unwrap();
+    wait_for_condition(Duration::from_secs(3), || delay_done.exists()).await;
+    wait_for_condition(Duration::from_secs(3), || !session_root.exists()).await;
+    assert!(!session_root.exists());
+}
+
+#[tokio::test]
+async fn codex_adapter_real_launch_version_cancel_handoff_confirms_before_cleanup() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let release = evidence.path().join("release");
+        run_injected_child_test(
+            "codex_adapter_real_launch_version_cancel_handoff_confirms_before_cleanup",
+            evidence.path(),
+            &[
+                ("CLOWDER_TEST_UNLINK_DELAY_NAME", "delay-marker".to_owned()),
+                (
+                    "CLOWDER_TEST_UNLINK_DELAY_RELEASE_FILE",
+                    release.to_string_lossy().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let delay_entered = evidence.join("delay-entered");
+    let delay_done = evidence.join("delay-done");
+    let release = evidence.join("release");
+
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let pid_path = work.path().join("version-child.pid");
+    let script = write_hanging_version_script(work.path(), &pid_path);
+    let mut config = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    config.persistent_session = true;
+    let session_root = config.session_root.clone();
+
+    let launch_task = tokio::spawn(CodexAdapter::launch(config));
+    wait_for_condition(Duration::from_secs(3), || {
+        std::fs::read_to_string(&pid_path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .is_some()
+    })
+    .await;
+    let version_pid: u32 = std::fs::read_to_string(&pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _kill_guard = KillPidOnDrop { pid: version_pid };
+    assert!(pid_alive(version_pid));
+    assert!(session_root.exists());
+
+    // Start the competing session's deletion only after the target version
+    // child is already suspended, so its global ownership lock is held during
+    // the target cancellation rather than before launch even began.
+    let other_config = base_config(&work, script, auth, Vec::new());
+    let other_env = CodexSessionEnvironment::prepare(&other_config).unwrap();
+    std::fs::write(other_env.session_root.join("delay-marker"), b"delay").unwrap();
+    let other_finished = Arc::new(AtomicBool::new(false));
+    let other_finished_thread = Arc::clone(&other_finished);
+    let cleanup_thread = std::thread::spawn(move || {
+        other_env.cleanup_after_shutdown();
+        other_finished_thread.store(true, Ordering::SeqCst);
+    });
+    wait_for_condition(Duration::from_secs(3), || delay_entered.exists()).await;
+    assert!(delay_entered.exists());
+    assert!(
+        !delay_done.exists(),
+        "other session deletion must still be held in its deletion phase"
+    );
+    assert!(!other_finished.load(Ordering::SeqCst));
+
+    let cancel_started = Instant::now();
+    launch_task.abort();
+    let cancelled = launch_task.await;
+    let cancel_elapsed = cancel_started.elapsed();
+    assert!(cancelled.is_err(), "launch task must be cancelled");
+    assert!(
+        cancel_elapsed < Duration::from_millis(250),
+        "version-phase cancellation must not wait on another session's filesystem deletion; elapsed={cancel_elapsed:?}"
+    );
+    assert!(
+        session_root.exists(),
+        "version-phase cancellation must not delete the session directory while another session still holds the ownership lock in its deletion phase"
+    );
+    assert!(
+        !delay_done.exists() && !other_finished.load(Ordering::SeqCst),
+        "cancellation must complete while the other session is still deleting"
+    );
+
+    std::fs::write(&release, b"release").unwrap();
+    wait_for_condition(Duration::from_secs(3), || delay_done.exists()).await;
+    cleanup_thread.join().expect("other cleanup thread");
+    assert!(other_finished.load(Ordering::SeqCst));
+    wait_for_condition(Duration::from_secs(3), || !pid_alive(version_pid)).await;
+    assert!(child_waitpid_reaped(version_pid));
+    wait_for_condition(Duration::from_secs(3), || !session_root.exists()).await;
+    assert!(
+        !session_root.exists(),
+        "rollback must remove the session directory after confirmed version child exit and ownership lock availability"
+    );
+}
+
+struct SustainedFailureTransport {
+    inner: Arc<StdioTransport>,
+    confirm: Arc<AtomicBool>,
+    attempts: Arc<AtomicU64>,
+    active: Arc<AtomicUsize>,
+    max_active: Arc<AtomicUsize>,
+    threads: Arc<Mutex<HashSet<std::thread::ThreadId>>>,
+}
+
+impl SustainedFailureTransport {
+    fn begin(&self) -> bool {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        self.threads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(std::thread::current().id());
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(active, Ordering::SeqCst);
+        true
+    }
+
+    fn finish(&self) -> bool {
+        let result = if self.confirm.load(Ordering::SeqCst) {
+            self.inner.stop_blocking_confirmed()
+        } else {
+            false
+        };
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+}
+
+impl CodexTransport for SustainedFailureTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn shutdown_confirmed<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        let inner = Arc::clone(&self.inner);
+        let confirm = Arc::clone(&self.confirm);
+        let attempts = Arc::clone(&self.attempts);
+        let threads = Arc::clone(&self.threads);
+        Box::pin(async move {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            threads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(std::thread::current().id());
+            if confirm.load(Ordering::SeqCst) {
+                inner.shutdown_confirmed().await
+            } else {
+                false
+            }
+        })
+    }
+
+    fn stop_blocking(&self) {
+        self.begin();
+        std::thread::sleep(Duration::from_millis(20));
+        if self.confirm.load(Ordering::SeqCst) {
+            self.inner.stop_blocking();
+        }
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn stop_blocking_confirmed(&self) -> bool {
+        self.begin();
+        std::thread::sleep(Duration::from_millis(20));
+        self.finish()
+    }
+}
+
+#[tokio::test]
+async fn codex_adapter_last_drop_cleanup_retry_thread_failure_recovers() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-cleanup-retry-drop");
+        std::fs::write(&fail_file, b"fail").unwrap();
+        run_injected_child_test(
+            "codex_adapter_last_drop_cleanup_retry_thread_failure_recovers",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-codex-c".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let transport: Arc<dyn CodexTransport> = Arc::new(FailOnceCleanupTransport {
+        inner,
+        fail_next_stop: Arc::new(AtomicBool::new(true)),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    std::fs::write(&fail_file, b"fail").unwrap();
+    drop(adapter);
+    wait_for_condition(Duration::from_secs(3), || !fail_file.exists()).await;
+    assert!(
+        !fail_file.exists(),
+        "cleanup retry thread-creation EAGAIN injection must be consumed"
+    );
+    wait_for_condition(Duration::from_secs(4), || {
+        !pid_alive(pid) && !session_root.exists()
+    })
+    .await;
+    assert!(!pid_alive(pid));
+    assert!(child_waitpid_reaped(pid));
+    assert!(!session_root.exists());
+}
+
+#[tokio::test]
+async fn codex_adapter_no_runtime_cleanup_thread_failure_bounded_by_cross_session_lock() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let release = evidence.path().join("release");
+        let fail_file = evidence.path().join("fail-no-runtime");
+        run_injected_child_test(
+            "codex_adapter_no_runtime_cleanup_thread_failure_bounded_by_cross_session_lock",
+            evidence.path(),
+            &[
+                ("CLOWDER_TEST_UNLINK_DELAY_NAME", "delay-marker".to_owned()),
+                (
+                    "CLOWDER_TEST_UNLINK_DELAY_RELEASE_FILE",
+                    release.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-test-b".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let delay_entered = evidence.join("delay-entered");
+    let delay_done = evidence.join("delay-done");
+    let release = evidence.join("release");
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let transport: Arc<dyn CodexTransport> = inner.clone();
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+
+    let other_config = base_config(&work, script, auth, Vec::new());
+    let other_env = CodexSessionEnvironment::prepare(&other_config).unwrap();
+    std::fs::write(other_env.session_root.join("delay-marker"), b"delay").unwrap();
+    let other_finished = Arc::new(AtomicBool::new(false));
+    let other_finished_thread = Arc::clone(&other_finished);
+    let cleanup_thread = std::thread::spawn(move || {
+        other_env.cleanup_after_shutdown();
+        other_finished_thread.store(true, Ordering::SeqCst);
+    });
+    wait_for_condition(Duration::from_secs(3), || delay_entered.exists()).await;
+    assert!(delay_entered.exists());
+    assert!(!delay_done.exists());
+    assert!(!other_finished.load(Ordering::SeqCst));
+
+    std::fs::write(&fail_file, b"fail").unwrap();
+    let adapter_thread = Arc::clone(&adapter);
+    let bounded = std::thread::Builder::new()
+        .name("clowder-test-b".to_owned())
+        .spawn(move || {
+            let started = Instant::now();
+            let outcome =
+                adapter_thread.shutdown_and_wait_bounded_for_test(Duration::from_millis(250));
+            (outcome, started.elapsed())
+        })
+        .unwrap()
+        .join()
+        .expect("bounded finish thread must not panic");
+    assert!(
+        !bounded.0,
+        "cross-session deletion lock must exhaust the bounded wait"
+    );
+    assert!(
+        bounded.1 < Duration::from_millis(750),
+        "no-runtime cleanup fallback must stay bounded by the caller budget; elapsed={:?}",
+        bounded.1
+    );
+    assert!(
+        !fail_file.exists(),
+        "dedicated cleanup thread-creation EAGAIN must be consumed on the named caller"
+    );
+    assert!(
+        session_root.exists(),
+        "cross-session lock must retain the session directory until released"
+    );
+    std::fs::write(&release, b"release").unwrap();
+    cleanup_thread.join().expect("other cleanup thread");
+    assert!(other_finished.load(Ordering::SeqCst));
+    wait_for_condition(Duration::from_secs(3), || {
+        !session_root.exists() && !pid_alive(pid)
+    })
+    .await;
+    assert!(!session_root.exists());
+    assert!(!pid_alive(pid));
+    assert!(child_waitpid_reaped(pid));
+}
+
+#[tokio::test]
+async fn codex_adapter_blocking_pool_saturated_cleanup_does_not_stall_shutdown() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-saturated");
+        run_injected_child_test(
+            "codex_adapter_blocking_pool_saturated_cleanup_does_not_stall_shutdown",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-test-b".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let handle = std::thread::Builder::new()
+        .name("clowder-test-b".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let work = TempDir::new().unwrap();
+                let (_auth_source, auth) = make_auth_file(&work);
+                let script = write_hanging_stdio_script(work.path());
+                let config = base_config(&work, script.clone(), auth, Vec::new());
+                let session_root = config.session_root.clone();
+                let mut cmd = Command::new(&script);
+                cmd.env("CODEX_HOME", session_root.join("codex-home"));
+                let inner: Arc<StdioTransport> = Arc::new(
+                    StdioTransport::spawn(
+                        cmd,
+                        StdioShutdownPolicy {
+                            eof_grace: Duration::from_millis(40),
+                            term_grace: Duration::from_millis(100),
+                            poll_interval: Duration::from_millis(10),
+                        },
+                    )
+                    .unwrap(),
+                );
+                let pid = inner.pid().expect("spawned pid");
+                let _kill_guard = KillPidOnDrop { pid };
+                let transport: Arc<dyn CodexTransport> = inner;
+                let adapter = CodexAdapter::with_transport(config, transport)
+                    .await
+                    .unwrap();
+                let entered = Arc::new(AtomicBool::new(false));
+                let release = Arc::new(AtomicBool::new(false));
+                let entered_worker = Arc::clone(&entered);
+                let release_worker = Arc::clone(&release);
+                let worker = tokio::task::spawn_blocking(move || {
+                    entered_worker.store(true, Ordering::SeqCst);
+                    while !release_worker.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                });
+                wait_for_condition(Duration::from_secs(2), || entered.load(Ordering::SeqCst)).await;
+                std::fs::write(&fail_file, b"fail").unwrap();
+                let started = Instant::now();
+                tokio::time::timeout(Duration::from_secs(2), adapter.shutdown())
+                    .await
+                    .expect("saturated blocking pool must not stall cleanup");
+                assert!(
+                    started.elapsed() < Duration::from_millis(1500),
+                    "cleanup must recover without waiting for the saturated worker; elapsed={:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    !fail_file.exists(),
+                    "cleanup thread-creation EAGAIN injection must be consumed"
+                );
+                assert!(
+                    !release.load(Ordering::SeqCst),
+                    "the single blocking worker must remain occupied while cleanup completes"
+                );
+                assert!(!pid_alive(pid));
+                assert!(child_waitpid_reaped(pid));
+                assert!(!session_root.exists());
+                release.store(true, Ordering::SeqCst);
+                let _ = worker.await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+        })
+        .unwrap();
+    handle
+        .join()
+        .expect("saturated blocking-pool scenario must not panic");
+}
+
+#[tokio::test]
+async fn codex_adapter_continuous_failure_plus_thread_failure_single_retry_loop() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-continuous");
+        std::fs::write(&fail_file, b"100000\n").unwrap();
+        run_injected_child_test(
+            "codex_adapter_continuous_failure_plus_thread_failure_single_retry_loop",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-codex-c".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let initial_fail_count = fail_file_count(&fail_file);
+    let confirm = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicU64::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let threads = Arc::new(Mutex::new(HashSet::new()));
+    let transport: Arc<dyn CodexTransport> = Arc::new(SustainedFailureTransport {
+        inner,
+        confirm: Arc::clone(&confirm),
+        attempts: Arc::clone(&attempts),
+        active: Arc::clone(&active),
+        max_active: Arc::clone(&max_active),
+        threads: Arc::clone(&threads),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    let first = adapter.shutdown_and_wait_bounded_for_test(Duration::from_millis(250));
+    assert!(
+        !first,
+        "first bounded finish must report the failed stop attempt"
+    );
+    wait_for_condition(Duration::from_secs(3), || {
+        attempts.load(Ordering::SeqCst) >= 3
+    })
+    .await;
+    assert_eq!(
+        max_active.load(Ordering::SeqCst),
+        1,
+        "continuous failures with retry-thread creation failure must keep at most one loop"
+    );
+    assert!(
+        fail_file_count(&fail_file) < initial_fail_count,
+        "persistent thread-creation injection must actually have been hit"
+    );
+    assert_eq!(
+        threads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len(),
+        1,
+        "sustained retries must run on one actual cleanup driver thread"
+    );
+    assert!(
+        fail_file.exists(),
+        "persistent thread-creation fault must remain armed during sustained retries"
+    );
+    assert!(
+        pid_alive(pid),
+        "continuous failed stops must retain the live child"
+    );
+    assert!(
+        session_root.exists(),
+        "continuous failed stops must retain the session directory"
+    );
+    std::fs::remove_file(&fail_file).unwrap();
+    confirm.store(true, Ordering::SeqCst);
+    wait_for_condition(Duration::from_secs(3), || {
+        !pid_alive(pid) && !session_root.exists()
+    })
+    .await;
+    assert!(!pid_alive(pid));
+    assert!(child_waitpid_reaped(pid));
+    assert!(!session_root.exists());
+}
+
+#[tokio::test]
+async fn codex_adapter_continuous_delete_failure_thread_failure_single_retry_loop() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-delete-continuous");
+        std::fs::write(&fail_file, b"100000\n").unwrap();
+        run_injected_child_test(
+            "codex_adapter_continuous_delete_failure_thread_failure_single_retry_loop",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-codex-c".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let initial_fail_count = fail_file_count(&fail_file);
+    let confirm = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(AtomicU64::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let threads = Arc::new(Mutex::new(HashSet::new()));
+    let transport: Arc<dyn CodexTransport> = Arc::new(SustainedFailureTransport {
+        inner,
+        confirm,
+        attempts: Arc::clone(&attempts),
+        active: Arc::clone(&active),
+        max_active: Arc::clone(&max_active),
+        threads: Arc::clone(&threads),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    // Keep restarting attempts after confirmed reclamation but make the
+    // directory removal itself fail continuously until permissions recover.
+    std::fs::set_permissions(&session_root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let first = adapter.shutdown_and_wait_bounded_for_test(Duration::from_millis(250));
+    assert!(
+        !first,
+        "failing directory cleanup must not report completion"
+    );
+    wait_for_condition(Duration::from_secs(3), || {
+        attempts.load(Ordering::SeqCst) >= 3
+    })
+    .await;
+    assert_eq!(
+        max_active.load(Ordering::SeqCst),
+        1,
+        "continuous delete failures with retry-thread failure must keep at most one loop"
+    );
+    assert!(
+        fail_file_count(&fail_file) < initial_fail_count,
+        "persistent thread-creation injection must actually have been hit"
+    );
+    assert_eq!(
+        threads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len(),
+        1,
+        "sustained delete retries must run on one actual cleanup driver thread"
+    );
+    assert!(
+        fail_file.exists(),
+        "persistent thread-creation fault must remain armed during sustained delete retries"
+    );
+    assert!(
+        session_root.exists(),
+        "failed delete must retain the session directory"
+    );
+    assert!(
+        child_waitpid_reaped(pid),
+        "the stopped child must stay reaped while only directory cleanup retries"
+    );
+    std::fs::set_permissions(&session_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_file(&fail_file).unwrap();
+    wait_for_condition(Duration::from_secs(3), || !session_root.exists()).await;
+    assert!(!session_root.exists());
+    assert!(child_waitpid_reaped(pid));
+}
+
+#[tokio::test]
+async fn codex_adapter_version_timeout_with_detached_group_stdout_exits_reader() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_adapter_version_timeout_with_detached_group_stdout_exits_reader",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_CLOCK_PAUSE_DIR",
+                    evidence.path().to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_CLOCK_THREAD_PREFIX",
+                    "clowder-vcheck".to_owned(),
+                ),
+                ("CLOWDER_TEST_CLOCK_PAUSE_COUNT", "1".to_owned()),
+                ("CLOWDER_TEST_CLOCK_JUMP_NS", "10000000000".to_owned()),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let arm = evidence.join("arm");
+    let paused = evidence.join("paused");
+    let release = evidence.join("release");
+    std::fs::write(&release, b"release").unwrap();
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let main_pid_path = work.path().join("version-main.pid");
+    let desc_pid_path = work.path().join("version-detached-desc.pid");
+    let marker_path = work.path().join("version-timeout-marker");
+    let script = write_version_detached_descendant_script(
+        work.path(),
+        &main_pid_path,
+        &desc_pid_path,
+        &marker_path,
+    );
+    let mut config = base_config(&work, script, auth, Vec::new());
+    config.request_timeout = Duration::from_secs(30);
+    let session_root = config.session_root.clone();
+    let launch_task = tokio::spawn(CodexAdapter::launch(config));
+    wait_for_condition(Duration::from_secs(3), || {
+        pid_file_value(&main_pid_path).is_some() && pid_file_value(&desc_pid_path).is_some()
+    })
+    .await;
+    let main_pid: u32 = std::fs::read_to_string(&main_pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let desc_pid: u32 = std::fs::read_to_string(&desc_pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _kill_guard = KillPidOnDrop { pid: desc_pid };
+    wait_for_condition(Duration::from_secs(3), || version_leader_waitable(main_pid)).await;
+    wait_for_condition(Duration::from_millis(500), || {
+        named_thread_present("clowder-vread")
+    })
+    .await;
+    assert!(
+        named_thread_present("clowder-vread"),
+        "version stdout reader must be provably alive before the output deadline"
+    );
+    std::fs::write(&arm, b"arm").unwrap();
+    let launch = tokio::time::timeout(Duration::from_secs(2), launch_task)
+        .await
+        .expect("version timeout must not wait for a detached-group descendant holding stdout");
+    let launch = launch.expect("version launch task must not panic");
+    let error = launch.expect_err("detached stdout descendant must trigger version timeout");
+    assert!(
+        paused.exists(),
+        "injected clock jump must have fired on the version-check thread"
+    );
+    assert!(
+        matches!(&error, AdapterError::StartFailed(detail) if detail.contains("timed out")),
+        "unexpected version timeout error: {error:?}"
+    );
+    wait_for_condition(Duration::from_millis(500), || {
+        !named_thread_present("clowder-vread")
+    })
+    .await;
+    assert!(
+        !named_thread_present("clowder-vread"),
+        "bounded version stdout reader must finish after timeout"
+    );
+    assert!(
+        pid_running(desc_pid),
+        "detached process group must not be falsely assumed dead"
+    );
+    assert!(!pid_alive(main_pid));
+    assert!(child_waitpid_reaped(main_pid));
+    wait_for_condition(Duration::from_secs(3), || !session_root.exists()).await;
+    assert!(!session_root.exists());
+}
+
+#[tokio::test]
+async fn opencode_launch_stderr_drain_thread_failure_does_not_continue_silently() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-opencode-stderr");
+        run_injected_child_test(
+            "opencode_launch_stderr_drain_thread_failure_does_not_continue_silently",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-test-r7".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let fail_file_closure = fail_file.clone();
+    let outcome = std::thread::Builder::new()
+        .name("clowder-test-r7".to_owned())
+        .spawn(move || {
+            let work = TempDir::new().unwrap();
+            let pid_path = work.path().join("opencode-idle.pid");
+            let script = write_opencode_idle_script(work.path(), &pid_path);
+            let allowed = std::fs::canonicalize(work.path()).unwrap();
+            let mut config = InstanceConfig::new(
+                "r7",
+                script,
+                work.path().join("oc-root"),
+                vec![allowed],
+                ModelSelection::new("litellm", "test-model", "default"),
+            );
+            config.launch_timeout = Duration::from_secs(2);
+            std::fs::write(&fail_file_closure, b"fail").unwrap();
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                    let adapter = OpenCodeAdapter::new(config);
+                    let _ = adapter.launch().await;
+                });
+            }));
+            let payload = caught.expect_err(
+                "shared stderr drain thread-creation failure must not silently continue OpenCode launch",
+            );
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("");
+            assert!(
+                message.contains("bounded stderr drain thread could not start"),
+                "unexpected stderr drain panic payload: {message}"
+            );
+            (pid_path, work)
+        })
+        .unwrap()
+        .join()
+        .expect("OpenCode stderr-drain scenario thread must not panic");
+    let (pid_path, _work) = outcome;
+    assert!(
+        !fail_file.exists(),
+        "shared stderr drain pthread failure injection must be consumed"
+    );
+    let _ = evidence;
+    if let Ok(text) = std::fs::read_to_string(&pid_path)
+        && let Ok(pid) = text.trim().parse::<u32>()
+    {
+        assert!(
+            !pid_alive(pid),
+            "ChildGuard must reclaim the OpenCode child when stderr drain creation fails"
+        );
+    }
+}
+
+fn fail_file_count(path: &Path) -> i64 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+fn current_thread_id() -> i32 {
+    unsafe { libc::syscall(libc::SYS_gettid) as i32 }
+}
+
+fn thread_state(tid: i32) -> Option<char> {
+    let text = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).ok()?;
+    let end = text.rfind(')')?;
+    text[end + 1..].trim_start().chars().next()
+}
+
+struct SendRecordingState {
+    sent: Vec<Value>,
+    inbound: VecDeque<Value>,
+    closed: bool,
+}
+
+struct SendRecordingTransport {
+    state: Mutex<SendRecordingState>,
+    ready: Condvar,
+}
+
+impl SendRecordingTransport {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(SendRecordingState {
+                sent: Vec::new(),
+                inbound: VecDeque::new(),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn sent_frames(&self) -> Vec<Value> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sent
+            .clone()
+    }
+
+    fn push_inbound(&self, frame: Value) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.inbound.push_back(frame);
+        self.ready.notify_all();
+    }
+}
+
+impl CodexTransport for SendRecordingTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed {
+            return Err(CodexClientError::Closed);
+        }
+        state.sent.push(frame);
+        Ok(())
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(frame) = state.inbound.pop_front() {
+                return Ok(Some(frame));
+            }
+            if state.closed {
+                return Ok(None);
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn is_exited(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        Box::pin(async move {
+            self.stop_blocking();
+        })
+    }
+
+    fn stop_blocking(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.closed = true;
+        self.ready.notify_all();
+    }
+}
+
+struct GenTestTransport {
+    inner: Arc<FakeTransport>,
+    attempts: Arc<AtomicU64>,
+    allow_success: Arc<AtomicBool>,
+    block_second: Arc<AtomicBool>,
+    block_entered: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+}
+
+impl GenTestTransport {
+    fn next_attempt(&self) -> u64 {
+        self.attempts.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn finish_sync(&self, attempt: u64) -> bool {
+        if attempt <= 1 {
+            return false;
+        }
+        if self.block_second.load(Ordering::SeqCst) {
+            self.block_entered.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        self.allow_success.load(Ordering::SeqCst)
+    }
+
+    async fn finish_async(&self, attempt: u64) -> bool {
+        if attempt <= 1 {
+            return false;
+        }
+        if self.block_second.load(Ordering::SeqCst) {
+            self.block_entered.store(true, Ordering::SeqCst);
+            while !self.release.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        self.allow_success.load(Ordering::SeqCst)
+    }
+}
+
+impl CodexTransport for GenTestTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        let attempt = self.next_attempt();
+        Box::pin(async move {
+            let _ = self.finish_async(attempt).await;
+        })
+    }
+
+    fn shutdown_confirmed<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        let attempt = self.next_attempt();
+        Box::pin(async move { self.finish_async(attempt).await })
+    }
+
+    fn stop_blocking(&self) {
+        let attempt = self.next_attempt();
+        let _ = self.finish_sync(attempt);
+    }
+
+    fn stop_blocking_confirmed(&self) -> bool {
+        let attempt = self.next_attempt();
+        self.finish_sync(attempt)
+    }
+}
+
+type GenTestTransportParts = (
+    Arc<dyn CodexTransport>,
+    Arc<AtomicU64>,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+);
+
+fn install_gen_test_transport(
+    config: &CodexInstanceConfig,
+    allow_success: bool,
+    block_second: bool,
+) -> GenTestTransportParts {
+    let (inner, _handle, _state) = fake_pair(config, FakeTurnMode::Text);
+    let attempts = Arc::new(AtomicU64::new(0));
+    let allow_success_flag = Arc::new(AtomicBool::new(allow_success));
+    let block_second_flag = Arc::new(AtomicBool::new(block_second));
+    let block_entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let transport: Arc<dyn CodexTransport> = Arc::new(GenTestTransport {
+        inner,
+        attempts: Arc::clone(&attempts),
+        allow_success: Arc::clone(&allow_success_flag),
+        block_second: Arc::clone(&block_second_flag),
+        block_entered: Arc::clone(&block_entered),
+        release: Arc::clone(&release),
+    });
+    (
+        transport,
+        attempts,
+        allow_success_flag,
+        block_entered,
+        release,
+    )
+}
+
+#[tokio::test]
+async fn codex_adapter_recovery_failure_and_last_drop_cleanup_failure_recovers() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let recovery_fail = evidence.path().join("fail-recovery");
+        let cleanup_fail = evidence.path().join("fail-cleanup");
+        std::fs::write(&recovery_fail, b"fail").unwrap();
+        std::fs::write(&cleanup_fail, b"2\n").unwrap();
+        run_injected_child_test(
+            "codex_adapter_recovery_failure_and_last_drop_cleanup_failure_recovers",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    recovery_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-init".to_owned()),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_2",
+                    cleanup_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2", "clw-drop".to_owned()),
+            ],
+        );
+        return;
+    }
+    let recovery_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("recovery fail file"),
+    );
+    let cleanup_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE_2").expect("cleanup fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let transport: Arc<dyn CodexTransport> = inner;
+
+    let (adapter_tx, adapter_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let init_thread = std::thread::Builder::new()
+        .name("clw-init".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let adapter = CodexAdapter::with_transport(config, transport)
+                    .await
+                    .unwrap();
+                let _ = adapter_tx.send(adapter);
+                let _ = stop_rx.await;
+            });
+        })
+        .unwrap();
+    let adapter = adapter_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("adapter launch must complete despite first recovery failure");
+    assert!(
+        !recovery_fail.exists(),
+        "first recovery thread-creation failure injection must be consumed"
+    );
+    let drop_thread = std::thread::Builder::new()
+        .name("clw-drop".to_owned())
+        .spawn(move || {
+            drop(adapter);
+        })
+        .unwrap();
+    drop_thread.join().expect("drop thread must not panic");
+    assert!(
+        fail_file_count(&cleanup_fail) < 2,
+        "last-drop cleanup thread-creation failure injection must be consumed"
+    );
+    wait_for_condition(Duration::from_secs(4), || {
+        !pid_alive(pid) && !session_root.exists()
+    })
+    .await;
+    assert!(!pid_alive(pid));
+    assert!(child_waitpid_reaped(pid));
+    assert!(!session_root.exists());
+    let _ = stop_tx.send(());
+    init_thread.join().expect("init thread must not panic");
+}
+
+#[tokio::test]
+async fn codex_adapter_recovery_and_rollback_executor_failure_recovers() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let recovery_fail = evidence.path().join("fail-recovery-la");
+        std::fs::write(&recovery_fail, b"fail").unwrap();
+        run_injected_child_test(
+            "codex_adapter_recovery_and_rollback_executor_failure_recovers",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    recovery_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-la1".to_owned()),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_2",
+                    evidence
+                        .path()
+                        .join("fail-rollback-la")
+                        .to_string_lossy()
+                        .to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2", "clw-la1".to_owned()),
+            ],
+        );
+        return;
+    }
+    let recovery_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("recovery fail file"),
+    );
+    let rollback_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE_2").expect("rollback fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let pid_path = work.path().join("version-child.pid");
+    let script = write_hanging_version_script(work.path(), &pid_path);
+    let mut config = base_config(&work, script, auth, Vec::new());
+    config.request_timeout = Duration::from_secs(30);
+    let session_root = config.session_root.clone();
+    let handle =
+        std::thread::Builder::new()
+            .name("clw-la1".to_owned())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                let launch_task = tokio::spawn(CodexAdapter::launch(config));
+                wait_for_condition(Duration::from_secs(3), || {
+                    pid_file_value(&pid_path).is_some()
+                })
+                .await;
+                let pid: u32 = std::fs::read_to_string(&pid_path)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let _kill_guard = KillPidOnDrop { pid };
+                std::fs::write(&rollback_fail, b"100000\n").unwrap();
+                let started = Instant::now();
+                launch_task.abort();
+                let cancelled = launch_task.await.expect_err("launch task must be cancelled");
+                assert!(cancelled.is_cancelled(), "launch task must be cancelled: {cancelled:?}");
+                assert!(!cancelled.is_panic(), "launch task must not panic: {cancelled:?}");
+                assert!(
+                    started.elapsed() < Duration::from_millis(250),
+                    "cancellation with rollback scheduling failure must stay bounded; elapsed={:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    fail_file_count(&rollback_fail) < 100000,
+                    "rollback/recovery scheduling failures must consume injections"
+                );
+                assert!(
+                    session_root.exists(),
+                    "scheduling failure must retain the unconfirmed session directory"
+                );
+                assert!(pid_alive(pid), "unstarted rollback must retain the version child");
+                std::fs::remove_file(&rollback_fail).unwrap();
+                wait_for_condition(Duration::from_secs(4), || {
+                    !pid_alive(pid) && !session_root.exists()
+                })
+                .await;
+                assert!(!pid_alive(pid));
+                assert!(child_waitpid_reaped(pid));
+                assert!(!session_root.exists());
+            });
+            })
+            .unwrap();
+    handle
+        .join()
+        .expect("recovery plus rollback failure scenario must not panic");
+    assert!(
+        !recovery_fail.exists(),
+        "initial recovery thread-creation failure injection must be consumed"
+    );
+}
+
+#[tokio::test]
+async fn codex_adapter_blocking_fallback_bounded_runtime_exit_and_independent_recovery() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let dedicated_fail = evidence.path().join("fail-b2-dedicated");
+        let worker_fail = evidence.path().join("fail-b2-worker");
+        let recovery_spawn_fail = evidence.path().join("fail-b2-recovery-spawn");
+        run_injected_child_test(
+            "codex_adapter_blocking_fallback_bounded_runtime_exit_and_independent_recovery",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    dedicated_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-b2".to_owned()),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_2",
+                    worker_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2",
+                    "tokio-rt-worke".to_owned(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_3",
+                    recovery_spawn_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX_3",
+                    "clw-recovery".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let dedicated_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("dedicated fail file"),
+    );
+    let worker_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE_2").expect("worker fail file"),
+    );
+    let recovery_spawn_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE_3").expect("recovery spawn fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let attempt_threads = Arc::new(Mutex::new(HashSet::new()));
+    let confirm = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(AtomicU64::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let transport: Arc<dyn CodexTransport> = Arc::new(SustainedFailureTransport {
+        inner,
+        confirm,
+        attempts: Arc::clone(&attempts),
+        active: Arc::clone(&active),
+        max_active: Arc::clone(&max_active),
+        threads: Arc::clone(&attempt_threads),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    std::fs::set_permissions(&session_root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    std::fs::write(&dedicated_fail, b"fail").unwrap();
+    std::fs::write(&worker_fail, b"100000\n").unwrap();
+    std::fs::write(&recovery_spawn_fail, b"100000\n").unwrap();
+    let adapter = Arc::new(adapter);
+    let adapter_for_thread = Arc::clone(&adapter);
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let runtime_thread = std::thread::Builder::new()
+        .name("clw-b2".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let result = adapter_for_thread
+                    .shutdown_and_wait_bounded_for_test(Duration::from_millis(500));
+                assert!(
+                    !result,
+                    "failed first cleanup attempt must report failure, not false completion"
+                );
+            });
+            let attempts_before_drop = attempts.load(Ordering::SeqCst);
+            let drop_started = Instant::now();
+            drop(runtime);
+            let drop_elapsed = drop_started.elapsed();
+            let _ = result_tx.send((attempts_before_drop, drop_elapsed));
+        })
+        .unwrap();
+    let (attempts_before_drop, drop_elapsed) = result_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("runtime shutdown must exit within bound while cleanup fails");
+    assert!(
+        attempts_before_drop >= 1,
+        "blocking fallback attempt must have started"
+    );
+    assert!(
+        drop_elapsed < Duration::from_millis(1500),
+        "runtime shutdown must stay bounded by the finite blocking fallback; elapsed={drop_elapsed:?}"
+    );
+    assert!(
+        !dedicated_fail.exists(),
+        "first dedicated cleanup thread-creation failure must be consumed"
+    );
+    assert_eq!(
+        fail_file_count(&worker_fail),
+        100000,
+        "finite blocking fallback must not attempt to spawn a retry thread from the worker"
+    );
+    assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    assert!(child_waitpid_reaped(pid));
+    assert!(
+        session_root.exists(),
+        "failed directory deletion must retain the session directory"
+    );
+    runtime_thread
+        .join()
+        .expect("runtime thread must not panic");
+    std::fs::set_permissions(&session_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = std::fs::remove_file(&worker_fail);
+    let _ = std::fs::remove_file(&recovery_spawn_fail);
+    wait_for_condition(Duration::from_secs(4), || !session_root.exists()).await;
+    assert!(!session_root.exists());
+    assert!(child_waitpid_reaped(pid));
+}
+
+#[tokio::test]
+async fn codex_adapter_sync_waiter_target_generation_before_attempt_failure() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_adapter_sync_waiter_target_generation_before_attempt_failure",
+            evidence.path(),
+            &[
+                ("CLOWDER_TEST_PTHREAD_HOLD_PREFIX", "clw-b3s".to_owned()),
+                ("CLOWDER_TEST_PTHREAD_HOLD_INDEX", "1".to_owned()),
+                (
+                    "CLOWDER_TEST_PTHREAD_HOLD_DIR",
+                    evidence.path().to_string_lossy().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let hold_entered = evidence.join("hold-entered");
+    let hold_release = evidence.join("hold-release");
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(&work, script, auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let (transport, attempts, _allow_success, _entered, _release) =
+        install_gen_test_transport(&config, true, false);
+    let adapter = Arc::new(
+        CodexAdapter::with_transport(config, transport)
+            .await
+            .unwrap(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let caller = std::thread::Builder::new()
+        .name("clw-b3s".to_owned())
+        .spawn(move || {
+            let result = adapter.shutdown_and_wait_bounded_for_test(Duration::from_secs(2));
+            let _ = tx.send(result);
+        })
+        .unwrap();
+    wait_for_condition(Duration::from_secs(2), || hold_entered.exists()).await;
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 1,
+        "first cleanup generation must have run while caller is held"
+    );
+    wait_for_condition(Duration::from_secs(2), || {
+        attempts.load(Ordering::SeqCst) >= 2 && !session_root.exists()
+    })
+    .await;
+    std::fs::write(&hold_release, b"go").unwrap();
+    let result = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("held sync caller must resume");
+    assert!(
+        !result,
+        "sync waiter must observe its target generation failure, not later success"
+    );
+    caller.join().expect("caller thread must not panic");
+}
+
+#[tokio::test]
+async fn codex_adapter_sync_waiter_paused_after_target_observes_only_target_generation() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_adapter_sync_waiter_paused_after_target_observes_only_target_generation",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_START_GATE_PREFIX",
+                    "clw-b3s2".to_owned(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_START_GATE_DIR",
+                    evidence.path().to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_FUTEX_HOLD_PREFIX", "clw-b3s2".to_owned()),
+                (
+                    "CLOWDER_TEST_FUTEX_HOLD_DIR",
+                    evidence.path().to_string_lossy().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let gate_entered = evidence.join("gate-entered");
+    let gate_release = evidence.join("gate-release");
+    let futex_paused = evidence.join("futex-paused");
+    let futex_release = evidence.join("futex-release");
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(&work, script, auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let (transport, attempts, _allow_success, _entered, _release) =
+        install_gen_test_transport(&config, true, false);
+    let adapter = Arc::new(
+        CodexAdapter::with_transport(config, transport)
+            .await
+            .unwrap(),
+    );
+    let tid_slot = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tid_thread = Arc::clone(&tid_slot);
+    let caller = std::thread::Builder::new()
+        .name("clw-b3s2".to_owned())
+        .spawn(move || {
+            tid_thread.store(current_thread_id(), Ordering::SeqCst);
+            let result = adapter.shutdown_and_wait_bounded_for_test(Duration::from_secs(3));
+            let _ = tx.send(result);
+        })
+        .unwrap();
+    wait_for_condition(Duration::from_secs(2), || gate_entered.exists()).await;
+    let tid = tid_slot.load(Ordering::SeqCst);
+    assert!(tid > 0, "sync waiter tid must be published");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while thread_state(tid) != Some('S') {
+        assert!(
+            Instant::now() < deadline,
+            "sync waiter must enter wait state"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    std::fs::write(&gate_release, b"go").unwrap();
+    wait_for_condition(Duration::from_secs(2), || futex_paused.exists()).await;
+    assert!(
+        futex_paused.exists(),
+        "sync waiter must pause after its wait is woken but before observing later generation"
+    );
+    wait_for_condition(Duration::from_secs(3), || {
+        attempts.load(Ordering::SeqCst) >= 2 && !session_root.exists()
+    })
+    .await;
+    std::fs::write(&futex_release, b"go").unwrap();
+    let result = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("paused sync waiter must resume");
+    assert!(
+        !result,
+        "paused sync waiter must observe only its target generation failure"
+    );
+    caller.join().expect("caller thread must not panic");
+}
+
+#[tokio::test]
+async fn codex_adapter_async_waiter_target_generation_before_attempt_failure() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_adapter_async_waiter_target_generation_before_attempt_failure",
+            evidence.path(),
+            &[
+                ("CLOWDER_TEST_PTHREAD_HOLD_PREFIX", "clw-b3a".to_owned()),
+                ("CLOWDER_TEST_PTHREAD_HOLD_INDEX", "1".to_owned()),
+                (
+                    "CLOWDER_TEST_PTHREAD_HOLD_DIR",
+                    evidence.path().to_string_lossy().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let hold_entered = evidence.join("hold-entered");
+    let hold_release = evidence.join("hold-release");
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(&work, script, auth, Vec::new());
+    let (transport, attempts, allow_success, block_entered, release) =
+        install_gen_test_transport(&config, false, true);
+    let adapter = Arc::new(
+        CodexAdapter::with_transport(config, transport)
+            .await
+            .unwrap(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let caller = std::thread::Builder::new()
+        .name("clw-b3a".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let started = Instant::now();
+            runtime.block_on(async move {
+                adapter.shutdown().await;
+            });
+            let _ = tx.send(started.elapsed());
+        })
+        .unwrap();
+    wait_for_condition(Duration::from_secs(2), || {
+        hold_entered.exists() && block_entered.load(Ordering::SeqCst)
+    })
+    .await;
+    assert!(attempts.load(Ordering::SeqCst) >= 2);
+    std::fs::write(&hold_release, b"go").unwrap();
+    let elapsed = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("async waiter must return after observing its target generation failure");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "async waiter must not wait for the stuck later generation; elapsed={elapsed:?}"
+    );
+    allow_success.store(true, Ordering::SeqCst);
+    release.store(true, Ordering::SeqCst);
+    caller.join().expect("caller thread must not panic");
+}
+
+#[tokio::test]
+async fn codex_adapter_async_waiter_paused_after_target_observes_only_target_generation() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_adapter_async_waiter_paused_after_target_observes_only_target_generation",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_START_GATE_PREFIX",
+                    "clw-b3a2".to_owned(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_START_GATE_DIR",
+                    evidence.path().to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_START_GATE_ARM",
+                    evidence.path().join("arm").to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_CLOCK_PAUSE_DIR",
+                    evidence.path().to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_CLOCK_THREAD_PREFIX", "clw-b3a2".to_owned()),
+                ("CLOWDER_TEST_CLOCK_PAUSE_COUNT", "1".to_owned()),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let gate_entered = evidence.join("gate-entered");
+    let gate_release = evidence.join("gate-release");
+    let paused = evidence.join("paused");
+    let release_clock = evidence.join("release");
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(&work, script, auth, Vec::new());
+    let (transport, attempts, allow_success, block_entered, release) =
+        install_gen_test_transport(&config, false, true);
+    let adapter = Arc::new(
+        CodexAdapter::with_transport(config, transport)
+            .await
+            .unwrap(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let caller = std::thread::Builder::new()
+        .name("clw-b3a2".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let started = Instant::now();
+            runtime.block_on(async move {
+                adapter.shutdown().await;
+            });
+            let _ = tx.send(started.elapsed());
+        })
+        .unwrap();
+    wait_for_condition(Duration::from_secs(2), || {
+        gate_entered.exists() && paused.exists()
+    })
+    .await;
+    assert!(
+        paused.exists(),
+        "async waiter must pause after target selection and before observing later generation"
+    );
+    std::fs::write(&gate_release, b"go").unwrap();
+    wait_for_condition(Duration::from_secs(3), || {
+        attempts.load(Ordering::SeqCst) >= 2 && block_entered.load(Ordering::SeqCst)
+    })
+    .await;
+    std::fs::write(&release_clock, b"go").unwrap();
+    let elapsed = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("paused async waiter must return after observing target generation");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "paused async waiter must not wait for the stuck later generation; elapsed={elapsed:?}"
+    );
+    allow_success.store(true, Ordering::SeqCst);
+    release.store(true, Ordering::SeqCst);
+    caller.join().expect("caller thread must not panic");
+}
+
+#[tokio::test]
+async fn codex_adapter_async_shutdown_bounded_during_directory_lock_does_not_block_later_adapters()
+{
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let release = evidence.path().join("release");
+        run_injected_child_test(
+            "codex_adapter_async_shutdown_bounded_during_directory_lock_does_not_block_later_adapters",
+            evidence.path(),
+            &[
+                ("CLOWDER_TEST_UNLINK_DELAY_NAME", "delay-marker".to_owned()),
+                (
+                    "CLOWDER_TEST_UNLINK_DELAY_RELEASE_FILE",
+                    release.to_string_lossy().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let delay_entered = evidence.join("delay-entered");
+    let delay_done = evidence.join("delay-done");
+    let release = evidence.join("release");
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let make_adapter = |config: CodexInstanceConfig| {
+        let session_root = config.session_root.clone();
+        let mut cmd = Command::new(&script);
+        cmd.env("CODEX_HOME", session_root.join("codex-home"));
+        let inner: Arc<StdioTransport> = Arc::new(
+            StdioTransport::spawn(
+                cmd,
+                StdioShutdownPolicy {
+                    eof_grace: Duration::from_millis(40),
+                    term_grace: Duration::from_millis(100),
+                    poll_interval: Duration::from_millis(10),
+                },
+            )
+            .unwrap(),
+        );
+        let pid = inner.pid().expect("spawned pid");
+        (config, inner, session_root, pid)
+    };
+    let config1 = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    let (config1, inner1, session_root1, pid1) = make_adapter(config1);
+    let config2 = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    let (config2, inner2, session_root2, pid2) = make_adapter(config2);
+    let _kill1 = KillPidOnDrop { pid: pid1 };
+    let _kill2 = KillPidOnDrop { pid: pid2 };
+    let adapter1 = CodexAdapter::with_transport(config1, inner1.clone())
+        .await
+        .unwrap();
+    let adapter2 = CodexAdapter::with_transport(config2, inner2.clone())
+        .await
+        .unwrap();
+
+    let other_config = base_config(&work, script, auth, Vec::new());
+    let other_env = CodexSessionEnvironment::prepare(&other_config).unwrap();
+    std::fs::write(other_env.session_root.join("delay-marker"), b"delay").unwrap();
+    let other_finished = Arc::new(AtomicBool::new(false));
+    let other_finished_thread = Arc::clone(&other_finished);
+    let cleanup_thread = std::thread::spawn(move || {
+        other_env.cleanup_after_shutdown();
+        other_finished_thread.store(true, Ordering::SeqCst);
+    });
+    wait_for_condition(Duration::from_secs(3), || delay_entered.exists()).await;
+    assert!(delay_entered.exists());
+    assert!(!delay_done.exists());
+    assert!(!other_finished.load(Ordering::SeqCst));
+
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), adapter1.shutdown())
+        .await
+        .expect("async shutdown must not wait indefinitely for another session's directory lock");
+    let elapsed1 = started.elapsed();
+    assert!(
+        elapsed1 < Duration::from_secs(2),
+        "async shutdown must return at the process-reclaim confirmation boundary; elapsed={elapsed1:?}"
+    );
+    assert!(
+        child_waitpid_reaped(pid1),
+        "target PID must already be reclaimed"
+    );
+    assert!(
+        session_root1.exists(),
+        "held cross-session directory lock must not delete the directory early"
+    );
+    assert!(
+        !delay_done.exists() && !other_finished.load(Ordering::SeqCst),
+        "other session must still hold the deletion lock"
+    );
+
+    let started2 = Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), adapter2.shutdown())
+        .await
+        .expect("a directory-locked adapter must not block stopping a later adapter");
+    assert!(
+        started2.elapsed() < Duration::from_secs(2),
+        "later adapter shutdown must stay bounded while the lock is held; elapsed={:?}",
+        started2.elapsed()
+    );
+    assert!(child_waitpid_reaped(pid2));
+    assert!(session_root2.exists());
+    assert!(!delay_done.exists() && !other_finished.load(Ordering::SeqCst));
+
+    std::fs::write(&release, b"release").unwrap();
+    cleanup_thread.join().expect("other cleanup thread");
+    assert!(other_finished.load(Ordering::SeqCst));
+    wait_for_condition(Duration::from_secs(4), || {
+        !session_root1.exists() && !session_root2.exists()
+    })
+    .await;
+    assert!(!session_root1.exists());
+    assert!(!session_root2.exists());
+}
+
+#[tokio::test]
+async fn codex_client_send_submission_failure_returns_business_error_without_late_write() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-b5-client");
+        run_injected_child_test(
+            "codex_client_send_submission_failure_returns_business_error_without_late_write",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-b5c".to_owned()),
+            ],
+        );
+        return;
+    }
+    let fail_file =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("fail file"));
+    let handle = std::thread::Builder::new()
+        .name("clw-b5c".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let transport = SendRecordingTransport::new();
+                let transport_trait: Arc<dyn CodexTransport> = transport.clone();
+                let client = CodexClient::new(
+                    transport_trait,
+                    Duration::from_secs(2),
+                    ApprovalFailClosedPolicy::Decline,
+                );
+                std::fs::write(&fail_file, b"fail").unwrap();
+                let error = client
+                    .request("probe1", None)
+                    .await
+                    .expect_err("first send submission must return business error");
+                assert!(matches!(error, CodexClientError::Closed), "{error:?}");
+                assert_eq!(client.pending_request_count(), 0);
+                assert!(
+                    !fail_file.exists(),
+                    "blocking worker creation EAGAIN injection must be consumed"
+                );
+                assert!(transport.sent_frames().is_empty());
+
+                std::fs::write(&fail_file, b"fail").unwrap();
+                let error = client
+                    .send_notification("late-note", None)
+                    .await
+                    .expect_err("notification send submission must return business error");
+                assert!(matches!(error, CodexClientError::Closed), "{error:?}");
+                assert!(!fail_file.exists());
+                assert!(transport.sent_frames().is_empty());
+
+                let respond_transport = transport.clone();
+                let responder = tokio::spawn(async move {
+                    loop {
+                        if let Some(frame) =
+                            respond_transport.sent_frames().into_iter().find(|frame| {
+                                frame.get("method").and_then(Value::as_str) == Some("probe2")
+                            })
+                        {
+                            let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                            respond_transport.push_inbound(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"ok": true}
+                            }));
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                });
+                let result = client
+                    .request_result("probe2", None)
+                    .await
+                    .expect("recovered worker must allow a later request");
+                assert!(result.get("ok").is_some());
+                responder.await.unwrap();
+                let sent = transport.sent_frames();
+                assert_eq!(
+                    sent.len(),
+                    1,
+                    "only the recovered request may be written; late queued closures must not write"
+                );
+                assert_eq!(
+                    sent[0].get("method").and_then(Value::as_str),
+                    Some("probe2")
+                );
+                client.shutdown().await;
+            });
+        })
+        .unwrap();
+    handle
+        .join()
+        .expect("client submission scenario must not panic");
+}
+
+#[tokio::test]
+async fn codex_adapter_launch_initialize_send_submission_failure_reaps_and_cleans() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-b5-launch");
+        run_injected_child_test(
+            "codex_adapter_launch_initialize_send_submission_failure_reaps_and_cleans",
+            evidence.path(),
+            &[
+                ("CLOWDER_TEST_PTHREAD_HOLD_PREFIX", "clw-b5l".to_owned()),
+                // Call sequence on `clw-b5l`: 1–2=clowder-stdio-orphan,
+                // 3=stderr drain, 4=clw-recovery, 5=reserved cleanup,
+                // 6=clw-prepare, 7=clv-r-<pid> -> hold after #7 so
+                // #8 is the Tokio blocking worker creation for `initialize`.
+                ("CLOWDER_TEST_PTHREAD_HOLD_INDEX", "7".to_owned()),
+                (
+                    "CLOWDER_TEST_PTHREAD_HOLD_DIR",
+                    evidence.path().to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-b5l".to_owned()),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let hold_entered = evidence.join("hold-entered");
+    let hold_release = evidence.join("hold-release");
+    let fail_file =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("fail file"));
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let pid_path = work.path().join("b5-init-child.pid");
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fail_file_thread = fail_file.clone();
+    let pid_path_thread = pid_path.clone();
+    let session_root_thread = session_root.clone();
+    let handle = std::thread::Builder::new()
+        .name("clw-b5l".to_owned())
+        .spawn(move || {
+            let mut cmd = Command::new(&script);
+            cmd.env("CODEX_HOME", session_root_thread.join("codex-home"));
+            let inner: Arc<StdioTransport> = Arc::new(
+                StdioTransport::spawn(
+                    cmd,
+                    StdioShutdownPolicy {
+                        eof_grace: Duration::from_millis(40),
+                        term_grace: Duration::from_millis(100),
+                        poll_interval: Duration::from_millis(10),
+                    },
+                )
+                .unwrap(),
+            );
+            let pid = inner.pid().expect("spawned pid");
+            let transport: Arc<dyn CodexTransport> = inner.clone();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let outcome = runtime.block_on(async move {
+                let task = tokio::spawn(CodexAdapter::with_transport(config, transport));
+                task.await
+            });
+            let _ = tx.send((outcome, pid));
+            let _ = (&fail_file_thread, &pid_path_thread);
+        })
+        .unwrap();
+    wait_for_condition(Duration::from_secs(3), || hold_entered.exists()).await;
+    std::fs::write(&fail_file, b"fail").unwrap();
+    std::fs::write(&hold_release, b"go").unwrap();
+    let (outcome, pid) = rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("held launch task must resume after failure injection");
+    let _kill_guard = KillPidOnDrop { pid };
+    let joined = outcome.expect("launch task must not panic with a JoinError");
+    let error = joined.expect_err("initialize send submission failure must fail launch cleanly");
+    assert!(
+        matches!(error, AdapterError::Protocol(_)),
+        "unexpected launch error: {error:?}"
+    );
+    assert!(
+        !fail_file.exists(),
+        "initialize send worker creation EAGAIN injection must be consumed"
+    );
+    assert!(
+        !session_root.exists(),
+        "failed launch must remove the session directory"
+    );
+    wait_pid_gone(pid);
+    assert!(child_waitpid_reaped(pid));
+    handle
+        .join()
+        .expect("launch submission scenario must not panic");
+}
+
+fn write_ignore_term_ready_script(dir: &Path, ready: &Path) -> PathBuf {
+    let path = dir.join(format!("ignore-term-ready-{}.py", unique_suffix()));
+    let body = format!(
+        r#"#!/usr/bin/python3
+import os
+import signal
+import sys
+import time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open({ready:?}, "w") as handle:
+    handle.write(str(os.getpid()))
+    handle.flush()
+sys.stdin.read()
+while True:
+    time.sleep(0.05)
+"#,
+        ready = ready.to_string_lossy().to_string()
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+struct InjectMalformedTransport {
+    inner: Arc<StdioTransport>,
+    recv_state: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    stop_calls: Arc<AtomicU64>,
+}
+
+impl CodexTransport for InjectMalformedTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        let (lock, ready) = &*self.recv_state;
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !guard.0 {
+            guard = ready
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        if guard.1 {
+            return Ok(None);
+        }
+        guard.1 = true;
+        Ok(Some(json!(["malformed-injected-frame"])))
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn shutdown_confirmed<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        self.inner.shutdown_confirmed()
+    }
+
+    fn stop_blocking(&self) {
+        self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.stop_blocking();
+    }
+
+    fn stop_blocking_confirmed(&self) -> bool {
+        self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.stop_blocking_confirmed()
+    }
+}
+
+#[tokio::test]
+async fn codex_adapter_shared_spawn_orphan_recovery_converges_without_next_spawn() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fcntl_fail = evidence.path().join("fcntl-fail");
+        let trigger = evidence.path().join("fcntl-trigger");
+        let waitpid_fail = evidence.path().join("waitpid-fail");
+        let target = evidence.path().join("waitpid-target");
+        std::fs::write(&fcntl_fail, b"fail").unwrap();
+        std::fs::write(&waitpid_fail, b"100000\n").unwrap();
+        run_injected_child_test(
+            "codex_adapter_shared_spawn_orphan_recovery_converges_without_next_spawn",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_FCNTL_FAIL_FILE",
+                    fcntl_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_FCNTL_FAIL_PREFIX", "clw-b1s".to_owned()),
+                (
+                    "CLOWDER_TEST_FCNTL_FAIL_TRIGGER_FILE",
+                    trigger.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_FAIL_FILE",
+                    waitpid_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_TARGET_FILE",
+                    target.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_WAITPID_WAIT_PREFIX", "clw-b1s".to_owned()),
+            ],
+        );
+        return;
+    }
+    let fcntl_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_FCNTL_FAIL_FILE").expect("fcntl fail file"));
+    let trigger = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_FCNTL_FAIL_TRIGGER_FILE").expect("fcntl trigger file"),
+    );
+    let waitpid_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_WAITPID_FAIL_FILE").expect("waitpid fail file"),
+    );
+    let target = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_WAITPID_TARGET_FILE").expect("waitpid target file"),
+    );
+    let work = TempDir::new().unwrap();
+    let pid_path = work.path().join("shared-spawn.pid");
+    let script = write_r3_spawn_script(work.path(), &pid_path, Some(&target), None);
+    let home = work.path().join("codex-home");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("clw-b1s".to_owned())
+        .spawn(move || {
+            let mut cmd = Command::new(&script);
+            cmd.env("CODEX_HOME", home);
+            let result = BoundedStdioProcess::spawn(
+                cmd,
+                StdioShutdownPolicy {
+                    eof_grace: Duration::from_millis(40),
+                    term_grace: Duration::from_millis(100),
+                    poll_interval: Duration::from_millis(10),
+                },
+            );
+            let _ = tx.send(result.map(|_| ()));
+        })
+        .unwrap();
+    wait_for_condition(Duration::from_secs(3), || target.exists()).await;
+    assert!(
+        target.exists(),
+        "spawned script must publish its pid target"
+    );
+    std::fs::write(&trigger, b"go").unwrap();
+    let result = rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("shared helper spawn must return");
+    let error = result.expect_err("stdin configuration failure must fail public spawn");
+    assert!(
+        matches!(error, AdapterError::StartFailed(_)),
+        "unexpected shared helper spawn error: {error:?}"
+    );
+    spawned.join().expect("spawn thread must not panic");
+    let pid: u32 = std::fs::read_to_string(&pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _kill_guard = KillPidOnDrop { pid };
+    assert!(
+        !fcntl_fail.exists(),
+        "fcntl failure injection must be consumed"
+    );
+    assert!(
+        waitpid_fail.exists(),
+        "waitpid fault must remain active while orphaned ownership is retained"
+    );
+    assert!(
+        pid_alive(pid),
+        "failed reclamation must leave the unreaped child owned by the helper"
+    );
+    std::fs::remove_file(&waitpid_fail).unwrap();
+    wait_for_condition(Duration::from_secs(4), || {
+        !pid_alive(pid) && child_waitpid_reaped(pid)
+    })
+    .await;
+    assert!(
+        !pid_alive(pid),
+        "shared helper orphan recovery must converge without another spawn"
+    );
+    assert!(child_waitpid_reaped(pid));
+}
+
+#[tokio::test]
+async fn codex_adapter_recovery_unavailable_does_not_accept_environment_and_resets_schedule() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-b1-unavail");
+        std::fs::write(&fail_file, b"100000\n").unwrap();
+        run_injected_child_test(
+            "codex_adapter_recovery_unavailable_does_not_accept_environment_and_resets_schedule",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-b1m".to_owned()),
+            ],
+        );
+        return;
+    }
+    let fail_file =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("fail file"));
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(&work, script, auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let initial_fail_count = fail_file_count(&fail_file);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fail_file_thread = fail_file.clone();
+    let session_root_thread = session_root.clone();
+    let handle = std::thread::Builder::new()
+        .name("clw-b1m".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let (transport, _handle, _state) = fake_pair(&config, FakeTurnMode::Text);
+                let started = Instant::now();
+                let first = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    CodexAdapter::with_transport(config.clone(), transport),
+                )
+                .await
+                .expect("recovery startup attempt must be bounded");
+                assert!(
+                    started.elapsed() < Duration::from_millis(2000),
+                    "unavailable recovery must fail within the bounded window; elapsed={:?}",
+                    started.elapsed()
+                );
+                let error = first.expect_err("recovery unavailable must not accept an adapter");
+                assert!(
+                    matches!(error, AdapterError::StartFailed(_)),
+                    "unexpected unavailable recovery error: {error:?}"
+                );
+                assert!(
+                    !session_root_thread.exists(),
+                    "failed recovery guarantee must not create or accept a session directory"
+                );
+                assert!(
+                    fail_file_count(&fail_file_thread) < initial_fail_count,
+                    "recovery thread-creation injection must have been hit"
+                );
+                std::fs::remove_file(&fail_file_thread).unwrap();
+                let (transport2, _handle2, _state2) = fake_pair(&config, FakeTurnMode::Text);
+                let second = tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    CodexAdapter::with_transport(config.clone(), transport2),
+                )
+                .await
+                .expect("later healthy launch must not inherit a stuck recovery schedule")
+                .expect("fault-cleared launch must establish recovery and succeed");
+                let weak = std::sync::Arc::downgrade(&second.client());
+                second.shutdown().await;
+                drop(second);
+                wait_for_condition(Duration::from_secs(3), || weak.upgrade().is_none()).await;
+                let _ = tx.send(true);
+            });
+        })
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(6))
+        .expect("recovery availability scenario must finish");
+    handle
+        .join()
+        .expect("recovery availability thread must not panic");
+    assert!(
+        !fail_file.exists(),
+        "recovery failure file must be cleared before healthy retry"
+    );
+    assert!(
+        !session_root.exists(),
+        "healthy launch shutdown must remove the temporary session directory"
+    );
+}
+
+#[tokio::test]
+async fn codex_adapter_async_recovery_retry_cancel_and_runtime_exit_reset_schedule() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-b1-cancel");
+        std::fs::write(&fail_file, b"100000\n").unwrap();
+        run_injected_child_test(
+            "codex_adapter_async_recovery_retry_cancel_and_runtime_exit_reset_schedule",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-b1c".to_owned()),
+            ],
+        );
+        return;
+    }
+    let fail_file =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("fail file"));
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(&work, script, auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let initial_fail_count = fail_file_count(&fail_file);
+    let fail_file_thread = fail_file.clone();
+    let session_root_thread = session_root.clone();
+    let handle = std::thread::Builder::new()
+        .name("clw-b1c".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let (transport, _handle, _state) = fake_pair(&config, FakeTurnMode::Text);
+                let launch = tokio::spawn(CodexAdapter::with_transport(config, transport));
+                wait_for_condition(Duration::from_secs(2), || {
+                    fail_file_count(&fail_file_thread) < initial_fail_count
+                })
+                .await;
+                assert!(
+                    fail_file_count(&fail_file_thread) < initial_fail_count,
+                    "first recovery thread-creation failure must run before cancellation"
+                );
+                let started = Instant::now();
+                launch.abort();
+                let cancelled = launch.await.expect_err("pending launch must be cancelled");
+                assert!(cancelled.is_cancelled());
+                assert!(
+                    started.elapsed() < Duration::from_millis(500),
+                    "cancelling a runtime retry waiter must be bounded; elapsed={:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    !session_root_thread.exists(),
+                    "cancelled recovery wait must not accept a session directory"
+                );
+            });
+            // Dropping the runtime drops the retry task (and its lease guard)
+            // even if it was never polled after scheduling; ensure no process
+            // resource was retained and runtime shutdown stays bounded.
+            let started = Instant::now();
+            drop(runtime);
+            assert!(
+                started.elapsed() < Duration::from_millis(1500),
+                "runtime exit with a pending recovery retry must stay bounded; elapsed={:?}",
+                started.elapsed()
+            );
+        })
+        .unwrap();
+    handle
+        .join()
+        .expect("async recovery cancellation scenario must not panic");
+    assert!(
+        fail_file.exists(),
+        "persistent recovery fault must stay armed"
+    );
+    assert!(
+        !session_root.exists(),
+        "runtime exit must not leave an accepted session directory"
+    );
+}
+
+#[tokio::test]
+async fn codex_adapter_recovery_first_failure_runtime_destroy_last_drop_recovers() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let recovery_fail = evidence.path().join("fail-b1-runtime");
+        let cleanup_fail = evidence.path().join("fail-b1-drop");
+        std::fs::write(&recovery_fail, b"fail").unwrap();
+        std::fs::write(&cleanup_fail, b"2\n").unwrap();
+        run_injected_child_test(
+            "codex_adapter_recovery_first_failure_runtime_destroy_last_drop_recovers",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    recovery_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-init".to_owned()),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_2",
+                    cleanup_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2", "clw-drop".to_owned()),
+            ],
+        );
+        return;
+    }
+    let recovery_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("recovery fail file"),
+    );
+    let cleanup_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE_2").expect("cleanup fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let (adapter_tx, adapter_rx) = std::sync::mpsc::channel();
+    let init_thread = std::thread::Builder::new()
+        .name("clw-init".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let adapter = runtime
+                .block_on(CodexAdapter::with_transport(config, inner))
+                .expect("launch must establish the independent recovery executor");
+            drop(runtime);
+            let _ = adapter_tx.send(adapter);
+        })
+        .unwrap();
+    let adapter = adapter_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("adapter must launch before the init runtime is dropped");
+    init_thread.join().expect("init thread must not panic");
+    assert!(
+        !recovery_fail.exists(),
+        "initial recovery thread-creation failure injection must be consumed"
+    );
+    let weak_client = {
+        let client = adapter.client();
+        std::sync::Arc::downgrade(&client)
+    };
+    let drop_thread = std::thread::Builder::new()
+        .name("clw-drop".to_owned())
+        .spawn(move || {
+            drop(adapter);
+        })
+        .unwrap();
+    drop_thread.join().expect("drop thread must not panic");
+    assert!(
+        fail_file_count(&cleanup_fail) < 2,
+        "last-drop cleanup thread-creation failure injection must be consumed"
+    );
+    wait_for_condition(Duration::from_secs(4), || {
+        !pid_alive(pid) && !session_root.exists() && weak_client.upgrade().is_none()
+    })
+    .await;
+    assert!(!pid_alive(pid));
+    assert!(child_waitpid_reaped(pid));
+    assert!(!session_root.exists());
+    assert!(
+        weak_client.upgrade().is_none(),
+        "completed durable cleanup job must release the last client reference"
+    );
+}
+
+#[tokio::test]
+async fn codex_adapter_blocking_fallback_directory_lock_cleanup_runtime_exit_bounded() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let release = evidence.path().join("release");
+        let dedicated_fail = evidence.path().join("fail-b2b4-dedicated");
+        std::fs::write(&dedicated_fail, b"fail").unwrap();
+        run_injected_child_test(
+            "codex_adapter_blocking_fallback_directory_lock_cleanup_runtime_exit_bounded",
+            evidence.path(),
+            &[
+                ("CLOWDER_TEST_UNLINK_DELAY_NAME", "delay-marker".to_owned()),
+                (
+                    "CLOWDER_TEST_UNLINK_DELAY_RELEASE_FILE",
+                    release.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    dedicated_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-b2n".to_owned()),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let delay_entered = evidence.join("delay-entered");
+    let delay_done = evidence.join("delay-done");
+    let release = evidence.join("release");
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(400),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let attempts = Arc::new(AtomicU64::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let threads = Arc::new(Mutex::new(HashSet::new()));
+    let transport: Arc<dyn CodexTransport> = Arc::new(SustainedFailureTransport {
+        inner,
+        confirm: Arc::new(AtomicBool::new(true)),
+        attempts: Arc::clone(&attempts),
+        active: Arc::clone(&active),
+        max_active: Arc::clone(&max_active),
+        threads: Arc::clone(&threads),
+    });
+    let adapter = Arc::new(
+        CodexAdapter::with_transport(config, transport)
+            .await
+            .unwrap(),
+    );
+    let other_config = base_config(&work, script, auth, Vec::new());
+    let other_env = CodexSessionEnvironment::prepare(&other_config).unwrap();
+    std::fs::write(other_env.session_root.join("delay-marker"), b"delay").unwrap();
+    let other_finished = Arc::new(AtomicBool::new(false));
+    let other_finished_thread = Arc::clone(&other_finished);
+    let cleanup_thread = std::thread::spawn(move || {
+        other_env.cleanup_after_shutdown();
+        other_finished_thread.store(true, Ordering::SeqCst);
+    });
+    wait_for_condition(Duration::from_secs(3), || delay_entered.exists()).await;
+    assert!(!delay_done.exists() && !other_finished.load(Ordering::SeqCst));
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let runtime_thread = std::thread::Builder::new()
+        .name("clw-b2n".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            runtime.block_on(async move {
+                let _ = tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(deadline),
+                    adapter.shutdown(),
+                )
+                .await;
+            });
+            let attempts_before_drop = attempts.load(Ordering::SeqCst);
+            let started = Instant::now();
+            drop(runtime);
+            let drop_elapsed = started.elapsed();
+            let _ = result_tx.send((attempts_before_drop, drop_elapsed));
+        })
+        .unwrap();
+    let (attempts_before_drop, drop_elapsed) = result_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("runtime exit must be bounded while another session holds the directory lock");
+    assert!(
+        attempts_before_drop >= 1,
+        "blocking fallback must start process reclamation"
+    );
+    assert!(
+        drop_elapsed < Duration::from_millis(1500),
+        "runtime shutdown must not wait for the directory lock; elapsed={drop_elapsed:?}"
+    );
+    runtime_thread
+        .join()
+        .expect("blocking fallback runtime thread must not panic");
+    assert!(
+        child_waitpid_reaped(pid),
+        "blocking fallback must confirm real process reclamation"
+    );
+    assert!(
+        session_root.exists(),
+        "directory lock must keep the session directory retained"
+    );
+    assert!(!delay_done.exists() && !other_finished.load(Ordering::SeqCst));
+    std::fs::write(&release, b"release").unwrap();
+    cleanup_thread.join().expect("other cleanup thread");
+    assert!(other_finished.load(Ordering::SeqCst));
+    wait_for_condition(Duration::from_secs(4), || !session_root.exists()).await;
+    assert!(
+        !session_root.exists(),
+        "independent recovery executor must finish directory cleanup after lock release"
+    );
+}
+
+#[tokio::test]
+async fn codex_adapter_blocking_rollback_directory_lock_runtime_exit_bounded() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let release = evidence.path().join("release");
+        let rollback_fail = evidence.path().join("fail-b2b4-rollback");
+        run_injected_child_test(
+            "codex_adapter_blocking_rollback_directory_lock_runtime_exit_bounded",
+            evidence.path(),
+            &[
+                ("CLOWDER_TEST_UNLINK_DELAY_NAME", "delay-marker".to_owned()),
+                (
+                    "CLOWDER_TEST_UNLINK_DELAY_RELEASE_FILE",
+                    release.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    rollback_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-b2r".to_owned()),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let delay_entered = evidence.join("delay-entered");
+    let delay_done = evidence.join("delay-done");
+    let release = evidence.join("release");
+    let rollback_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("rollback fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let pid_path = work.path().join("b2r-version.pid");
+    let script = write_hanging_version_script(work.path(), &pid_path);
+    let mut config = base_config(&work, script, auth.clone(), Vec::new());
+    config.request_timeout = Duration::from_secs(30);
+    let session_root = config.session_root.clone();
+    let other_config = base_config(
+        &work,
+        write_fake_codex_script(work.path(), "codex-cli 0.179.0"),
+        auth,
+        Vec::new(),
+    );
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let runtime_thread = std::thread::Builder::new()
+        .name("clw-b2r".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            let pid = runtime.block_on(async move {
+                let launch_task = tokio::spawn(CodexAdapter::launch(config));
+                wait_for_condition(Duration::from_secs(3), || {
+                    pid_file_value(&pid_path).is_some()
+                })
+                .await;
+                let pid: u32 = std::fs::read_to_string(&pid_path)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let _kill_guard = KillPidOnDrop { pid };
+                let other_env = CodexSessionEnvironment::prepare(&other_config).unwrap();
+                std::fs::write(other_env.session_root.join("delay-marker"), b"delay").unwrap();
+                std::thread::spawn(move || {
+                    other_env.cleanup_after_shutdown();
+                });
+                wait_for_condition(Duration::from_secs(3), || delay_entered.exists()).await;
+                std::fs::write(&rollback_fail, b"fail").unwrap();
+                launch_task.abort();
+                let cancelled = launch_task.await.expect_err("launch must be cancelled");
+                assert!(cancelled.is_cancelled());
+                wait_for_condition(Duration::from_secs(3), || {
+                    !pid_alive(pid) && child_waitpid_reaped(pid)
+                })
+                .await;
+                (pid, _kill_guard)
+            });
+            let started = Instant::now();
+            drop(runtime);
+            let drop_elapsed = started.elapsed();
+            let _ = result_tx.send((pid.0, drop_elapsed, pid.1));
+        })
+        .unwrap();
+    let (pid, drop_elapsed, _kill_guard) = result_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("rollback runtime exit must be bounded while directory lock is held");
+    assert!(
+        drop_elapsed < Duration::from_millis(1500),
+        "rollback blocking fallback must not wait for the directory lock; elapsed={drop_elapsed:?}"
+    );
+    runtime_thread
+        .join()
+        .expect("rollback runtime thread must not panic");
+    assert!(
+        session_root.exists(),
+        "directory lock must keep the rollback directory retained"
+    );
+    assert!(!delay_done.exists());
+    std::fs::write(&release, b"release").unwrap();
+    wait_for_condition(Duration::from_secs(4), || !session_root.exists()).await;
+    assert!(
+        !session_root.exists(),
+        "independent rollback executor must finish cleanup after lock release"
+    );
+    assert!(child_waitpid_reaped(pid));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn codex_adapter_current_thread_runtime_launch_does_not_block_under_directory_lock() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let release = evidence.path().join("release");
+        run_injected_child_test(
+            "codex_adapter_current_thread_runtime_launch_does_not_block_under_directory_lock",
+            evidence.path(),
+            &[
+                ("CLOWDER_TEST_UNLINK_DELAY_NAME", "delay-marker".to_owned()),
+                (
+                    "CLOWDER_TEST_UNLINK_DELAY_RELEASE_FILE",
+                    release.to_string_lossy().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let delay_entered = evidence.join("delay-entered");
+    let delay_done = evidence.join("delay-done");
+    let release = evidence.join("release");
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config1 = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    let session_root1 = config1.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root1.join("codex-home"));
+    let inner1: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid1 = inner1.pid().expect("spawned pid");
+    let _kill1 = KillPidOnDrop { pid: pid1 };
+    let adapter1 = CodexAdapter::with_transport(config1, inner1.clone())
+        .await
+        .unwrap();
+    let mut persistent_config = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    persistent_config.persistent_session = true;
+    let persistent_root = persistent_config.session_root.clone();
+    let preexisting = CodexSessionEnvironment::prepare_or_reopen(&persistent_config).unwrap();
+    drop(preexisting);
+    assert!(persistent_root.exists());
+
+    let other_config = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    let other_env = CodexSessionEnvironment::prepare(&other_config).unwrap();
+    std::fs::write(other_env.session_root.join("delay-marker"), b"delay").unwrap();
+    let other_finished = Arc::new(AtomicBool::new(false));
+    let other_finished_thread = Arc::clone(&other_finished);
+    let cleanup_thread = std::thread::spawn(move || {
+        other_env.cleanup_after_shutdown();
+        other_finished_thread.store(true, Ordering::SeqCst);
+    });
+    wait_for_condition(Duration::from_secs(3), || delay_entered.exists()).await;
+    assert!(!delay_done.exists() && !other_finished.load(Ordering::SeqCst));
+
+    let timer_state = Arc::new(Mutex::new((Instant::now(), Duration::ZERO, 0u64)));
+    let timer_tick = Arc::clone(&timer_state);
+    let timer = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let now = Instant::now();
+            let mut state = timer_tick.lock().unwrap();
+            let gap = now.saturating_duration_since(state.0);
+            state.0 = now;
+            if gap > state.1 {
+                state.1 = gap;
+            }
+            state.2 += 1;
+        }
+    });
+    let (launch_b_transport, _hb, _sb) = fake_pair(&persistent_config, FakeTurnMode::Text);
+    let launch_b = tokio::spawn(CodexAdapter::with_transport(
+        persistent_config.clone(),
+        launch_b_transport,
+    ));
+    let ticks_before = timer_state.lock().unwrap().2;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    {
+        let state = timer_state.lock().unwrap();
+        assert!(
+            state.2 >= ticks_before + 3,
+            "timer task must keep advancing while the new launch waits on the held directory lock; before={ticks_before} after={}",
+            state.2
+        );
+        assert!(
+            state.1 < Duration::from_millis(250),
+            "directory-lock-blocked launch must not stall the single Tokio worker; max gap={:?}",
+            state.1
+        );
+    }
+    assert!(
+        !launch_b.is_finished(),
+        "new launch must wait off the runtime while another session holds the ownership lock"
+    );
+
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), adapter1.shutdown())
+        .await
+        .expect("existing adapter shutdown must stay bounded under held directory lock");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "existing adapter shutdown elapsed={:?}",
+        started.elapsed()
+    );
+    assert!(child_waitpid_reaped(pid1));
+    assert!(
+        session_root1.exists(),
+        "existing adapter directory stays retained while the cross-session lock is held"
+    );
+    assert!(!delay_done.exists() && !other_finished.load(Ordering::SeqCst));
+
+    let cancel_started = Instant::now();
+    launch_b.abort();
+    let cancelled = launch_b
+        .await
+        .expect_err("locked new launch must be cancellable");
+    assert!(cancelled.is_cancelled());
+    assert!(
+        cancel_started.elapsed() < Duration::from_millis(500),
+        "cancelling a directory-lock-blocked launch must be bounded; elapsed={:?}",
+        cancel_started.elapsed()
+    );
+    let (launch_c_transport, _hc, _sc) = fake_pair(&persistent_config, FakeTurnMode::Text);
+    let launch_c = tokio::spawn(CodexAdapter::with_transport(
+        persistent_config.clone(),
+        launch_c_transport,
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !launch_c.is_finished(),
+        "takeover launch also waits off the runtime while the lock is held"
+    );
+
+    std::fs::write(&release, b"release").unwrap();
+    cleanup_thread.join().expect("other cleanup thread");
+    assert!(other_finished.load(Ordering::SeqCst));
+    let adapter_c = tokio::time::timeout(Duration::from_secs(4), launch_c)
+        .await
+        .expect("takeover launch must complete after lock release")
+        .expect("takeover launch task must not panic")
+        .expect("takeover launch must establish the adapter");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        persistent_root.exists(),
+        "cancelled old launch rollback must not delete the directory taken over by the newer launch"
+    );
+    adapter_c.shutdown().await;
+    assert!(
+        persistent_root.exists(),
+        "persistent session directory must survive confirmed shutdown"
+    );
+    wait_for_condition(Duration::from_secs(4), || {
+        !session_root1.exists() && delay_done.exists()
+    })
+    .await;
+    assert!(!session_root1.exists());
+    assert!(delay_done.exists());
+    timer.abort();
+    let (_, max_gap, ticks) = {
+        let state = timer_state.lock().unwrap();
+        (state.0, state.1, state.2)
+    };
+    assert!(
+        max_gap < Duration::from_millis(250),
+        "heartbeat/timer must advance across launch wait, shutdown and cancellation; max gap={max_gap:?}, ticks={ticks}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn codex_client_send_submission_panic_hook_barrier_prevents_late_write() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-b5b4");
+        run_injected_child_test(
+            "codex_client_send_submission_panic_hook_barrier_prevents_late_write",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-b5p".to_owned()),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let hook_entered = evidence.join("hook-entered");
+    let hook_release = evidence.join("hook-release");
+    let worker_ready = evidence.join("worker-ready");
+    let client_ready = evidence.join("client-ready");
+    let start_request = evidence.join("start-request");
+    let fail_file =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("fail file"));
+    let transport = SendRecordingTransport::new();
+    let transport_trait: Arc<dyn CodexTransport> = transport.clone();
+    let hook_entered_hook = hook_entered.clone();
+    let hook_release_hook = hook_release.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        if message.contains("spawn worker thread")
+            || message.contains("Resource temporarily unavailable")
+            || message.contains("os error 11")
+        {
+            let _ = std::fs::write(&hook_entered_hook, b"hook");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !hook_release_hook.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            return;
+        }
+        eprintln!("panic: {message}");
+    }));
+    let (handle_tx, handle_rx) = std::sync::mpsc::channel::<tokio::runtime::Handle>();
+    let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let ready_thread = client_ready.clone();
+    let start_thread = start_request.clone();
+    let transport_thread = Arc::clone(&transport_trait);
+    let transport_async = transport.clone();
+    let runtime_thread = std::thread::Builder::new()
+        .name("clw-b5p".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(2)
+                .build()
+                .unwrap();
+            let _ = handle_tx.send(runtime.handle().clone());
+            let outcome = runtime.block_on(async move {
+                let client = CodexClient::new(
+                    transport_thread,
+                    Duration::from_secs(2),
+                    ApprovalFailClosedPolicy::Decline,
+                );
+                let _ = std::fs::write(&ready_thread, b"ready");
+                wait_for_condition(Duration::from_secs(2), || start_thread.exists()).await;
+                let error = client
+                    .request("probe1", None)
+                    .await
+                    .expect_err("submission failure must return a business error");
+                if !matches!(error, CodexClientError::Closed) {
+                    return Err(format!("unexpected submission error: {error:?}"));
+                }
+                if client.pending_request_count() != 0 {
+                    return Err(format!(
+                        "pending request must be rolled back; remaining={}",
+                        client.pending_request_count()
+                    ));
+                }
+                client
+                    .send_notification("health-note", None)
+                    .await
+                    .map_err(|error| format!("healthy notification failed: {error:?}"))?;
+                let respond_transport = transport_async.clone();
+                let responder = tokio::spawn(async move {
+                    loop {
+                        if let Some(frame) =
+                            respond_transport.sent_frames().into_iter().find(|frame| {
+                                frame.get("method").and_then(Value::as_str) == Some("probe2")
+                            })
+                        {
+                            let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                            respond_transport.push_inbound(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {"ok": true}
+                            }));
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                });
+                let result = client
+                    .request_result("probe2", None)
+                    .await
+                    .map_err(|error| format!("healthy follow-up request failed: {error:?}"))?;
+                if result.get("ok").is_none() {
+                    return Err("healthy follow-up request returned unexpected result".into());
+                }
+                responder
+                    .await
+                    .map_err(|error| format!("responder failed: {error:?}"))?;
+                client.shutdown().await;
+                Ok(())
+            });
+            let _ = result_tx.send(outcome);
+        })
+        .unwrap();
+    let handle = handle_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("runtime handle must be published");
+    wait_for_condition(Duration::from_secs(2), || client_ready.exists()).await;
+    std::fs::write(&fail_file, b"fail").unwrap();
+    std::fs::write(&start_request, b"go").unwrap();
+    wait_for_condition(Duration::from_secs(3), || hook_entered.exists()).await;
+    assert!(
+        hook_entered.exists(),
+        "first worker-creation panic must pause the submitter in the panic hook"
+    );
+    assert!(
+        transport.sent_frames().is_empty(),
+        "queued send closure must not write before submission confirmation"
+    );
+    let worker_handle = handle.clone();
+    let worker_marker = worker_ready.clone();
+    let _worker_handle = worker_handle.spawn_blocking(move || {
+        let _ = std::fs::write(&worker_marker, b"worker");
+    });
+    let second_handle = handle.clone();
+    let _second_handle = second_handle.spawn_blocking(|| {});
+    wait_for_condition(Duration::from_secs(2), || worker_ready.exists()).await;
+    assert!(
+        worker_ready.exists(),
+        "another thread must be able to restore the blocking worker"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        transport.sent_frames().is_empty(),
+        "restored worker must not execute the original queued send while submission is unconfirmed"
+    );
+    std::fs::write(&hook_release, b"go").unwrap();
+    result_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("client scenario must finish after the panic barrier releases")
+        .expect("client scenario assertions passed");
+    runtime_thread
+        .join()
+        .expect("client submission scenario thread must not panic");
+    assert!(
+        !fail_file.exists(),
+        "worker-creation failure injection must be consumed"
+    );
+    let sent = transport.sent_frames();
+    assert!(
+        sent.iter()
+            .all(|frame| frame.get("method").and_then(Value::as_str) != Some("probe1")),
+        "original queued send must never write after submission failure"
+    );
+    assert_eq!(
+        sent.len(),
+        2,
+        "only healthy notification and follow-up request may be written: {:?}",
+        sent.iter()
+            .map(|frame| frame.get("method").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn codex_client_stop_scheduling_failure_hands_off_without_blocking_current_thread_runtime() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let dispatcher_fail = evidence.path().join("fail-b5-dispatch");
+        let recovery_fail = evidence.path().join("fail-b5-recovery");
+        run_injected_child_test(
+            "codex_client_stop_scheduling_failure_hands_off_without_blocking_current_thread_runtime",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    dispatcher_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-b5s".to_owned()),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_2",
+                    recovery_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2",
+                    "clw-recovery".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let dispatcher_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("dispatcher fail file"),
+    );
+    let recovery_fail = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE_2").expect("recovery fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let ready = work.path().join("ignore-term.ready");
+    let script = write_ignore_term_ready_script(work.path(), &ready);
+    let script_thread = script.clone();
+    let ready_thread = ready.clone();
+    let dispatcher_fail_thread = dispatcher_fail.clone();
+    let recovery_fail_thread = recovery_fail.clone();
+    let handle = std::thread::Builder::new()
+        .name("clw-b5s".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let mut cmd = Command::new(&script_thread);
+                cmd.env("CODEX_HOME", TempDir::new().unwrap().path().join("codex-home"));
+                let inner: Arc<StdioTransport> = Arc::new(
+                    StdioTransport::spawn(
+                        cmd,
+                        StdioShutdownPolicy {
+                            eof_grace: Duration::from_millis(40),
+                            term_grace: Duration::from_millis(2500),
+                            poll_interval: Duration::from_millis(10),
+                        },
+                    )
+                    .unwrap(),
+                );
+                wait_for_condition(Duration::from_secs(3), || ready_thread.exists()).await;
+                let pid: u32 = std::fs::read_to_string(&ready_thread)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let _kill_guard = KillPidOnDrop { pid };
+                let recv_state = Arc::new((Mutex::new((false, false)), Condvar::new()));
+                let stop_calls = Arc::new(AtomicU64::new(0));
+                let transport: Arc<dyn CodexTransport> = Arc::new(InjectMalformedTransport {
+                    inner: Arc::clone(&inner),
+                    recv_state: Arc::clone(&recv_state),
+                    stop_calls: Arc::clone(&stop_calls),
+                });
+                let client = CodexClient::new(
+                    transport,
+                    Duration::from_secs(2),
+                    ApprovalFailClosedPolicy::Decline,
+                );
+                let inner_shutdown: Arc<dyn CodexTransport> = inner.clone();
+                let shutdown_task = tokio::spawn(async move {
+                    inner_shutdown.shutdown_confirmed().await
+                });
+                wait_for_condition(Duration::from_secs(2), || {
+                    inner.pid().is_none() && !inner.is_exited()
+                })
+                .await;
+                assert!(
+                    inner.pid().is_none() && !inner.is_exited(),
+                    "existing stop task must be paused in Stopping before real reclaim"
+                );
+                std::fs::write(&dispatcher_fail_thread, b"100000\n").unwrap();
+                std::fs::write(&recovery_fail_thread, b"100000\n").unwrap();
+                let timer_state = Arc::new(Mutex::new((Instant::now(), Duration::ZERO, 0u64)));
+                let timer_tick = Arc::clone(&timer_state);
+                let timer = tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        let now = Instant::now();
+                        let mut state = timer_tick.lock().unwrap();
+                        let gap = now.saturating_duration_since(state.0);
+                        state.0 = now;
+                        if gap > state.1 {
+                            state.1 = gap;
+                        }
+                        state.2 += 1;
+                    }
+                });
+                {
+                    let (lock, ready) = &*recv_state;
+                    lock.lock().unwrap().0 = true;
+                    ready.notify_all();
+                }
+                wait_for_condition(Duration::from_secs(2), || {
+                    fail_file_count(&dispatcher_fail_thread) <= 99_997
+                })
+                .await;
+                assert!(
+                    fail_file_count(&dispatcher_fail_thread) <= 99_997,
+                    "first blocking submission, dedicated stop thread and second blocking submission must all fail"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                {
+                    let state = timer_state.lock().unwrap();
+                    assert!(
+                        state.1 < Duration::from_millis(250),
+                        "stop scheduling failure must not block the current-thread runtime; max gap={:?}",
+                        state.1
+                    );
+                    assert!(state.2 >= 5, "timer must keep ticking while stop is pending");
+                }
+                assert!(
+                    !shutdown_task.is_finished(),
+                    "existing stop task must still be paused before real reclaim"
+                );
+                let drop_started = Instant::now();
+                drop(client);
+                assert!(
+                    drop_started.elapsed() < Duration::from_millis(250),
+                    "client drop under stop scheduling failure must stay bounded; elapsed={:?}",
+                    drop_started.elapsed()
+                );
+                assert!(
+                    stop_calls.load(Ordering::SeqCst) == 0,
+                    "no stop task may execute synchronously on the runtime thread; calls={}, dispatcher_count={}, recovery_count={}",
+                    stop_calls.load(Ordering::SeqCst),
+                    fail_file_count(&dispatcher_fail_thread),
+                    fail_file_count(&recovery_fail_thread)
+                );
+                std::fs::remove_file(&dispatcher_fail_thread).unwrap();
+                std::fs::remove_file(&recovery_fail_thread).unwrap();
+                wait_for_condition(Duration::from_secs(5), || {
+                    stop_calls.load(Ordering::SeqCst) >= 2
+                })
+                .await;
+                assert!(
+                    stop_calls.load(Ordering::SeqCst) == 2,
+                    "queued close and drop must each execute their idempotent stop once; calls={}",
+                    stop_calls.load(Ordering::SeqCst)
+                );
+                let stopped = tokio::time::timeout(Duration::from_secs(5), shutdown_task)
+                    .await
+                    .expect("existing stop task must finish after real reclaim")
+                    .expect("existing stop task must not panic");
+                assert!(stopped, "existing stop task must confirm reclamation");
+                assert!(!pid_alive(pid));
+                assert!(child_waitpid_reaped(pid));
+                assert!(inner.is_exited());
+                timer.abort();
+                let state = timer_state.lock().unwrap();
+                assert!(
+                    state.1 < Duration::from_millis(250),
+                    "timer must stay responsive through fault recovery; max gap={:?}",
+                    state.1
+                );
+            });
+            let started = Instant::now();
+            drop(runtime);
+            assert!(
+                started.elapsed() < Duration::from_millis(1500),
+                "runtime shutdown after recovered stop must stay bounded; elapsed={:?}",
+                started.elapsed()
+            );
+        })
+        .unwrap();
+    handle
+        .join()
+        .expect("stop scheduling failure scenario must not panic");
+    assert!(!dispatcher_fail.exists());
+    assert!(!recovery_fail.exists());
+}
+
+#[tokio::test]
+async fn codex_adapter_recovery_submission_drop_resets_schedule_and_recovers() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-b1-submit");
+        std::fs::write(&fail_file, b"100000\n").unwrap();
+        run_injected_child_test(
+            "codex_adapter_recovery_submission_drop_resets_schedule_and_recovers",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-b1f".to_owned()),
+            ],
+        );
+        return;
+    }
+    let fail_file =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("fail file"));
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(&work, script, auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let initial = fail_file_count(&fail_file);
+    let fail_thread = fail_file.clone();
+    let dead_thread = std::thread::Builder::new()
+        .name("clw-b1f".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let handle = runtime.handle().clone();
+            runtime.shutdown_background();
+            let _enter = handle.enter();
+            let transport: Arc<dyn CodexTransport> = SendRecordingTransport::new();
+            let client = CodexClient::new(
+                transport,
+                Duration::from_secs(2),
+                ApprovalFailClosedPolicy::Decline,
+            );
+            assert!(
+                fail_file_count(&fail_thread) < initial,
+                "dead-runtime submission attempt must hit the recovery thread fault"
+            );
+            // The dead runtime drops the spawned retry future synchronously
+            // before its first poll; the pre-constructed lease guard must
+            // reset the scheduling marker here.
+            std::mem::forget(client);
+        })
+        .unwrap();
+    dead_thread
+        .join()
+        .expect("dead-runtime thread must not panic");
+    let after_dead = fail_file_count(&fail_file);
+    assert!(after_dead < initial);
+    let (adapter_tx, adapter_rx) = std::sync::mpsc::channel();
+    let config_thread = config.clone();
+    let fail_file_thread = fail_file.clone();
+    let active_thread = std::thread::Builder::new()
+        .name("clw-b1f2".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let adapter = runtime
+                .block_on(async move {
+                    let (transport, _handle, _state) =
+                        fake_pair(&config_thread, FakeTurnMode::Text);
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        CodexAdapter::with_transport(config_thread, transport),
+                    )
+                    .await
+                })
+                .expect("bounded recovery wait must finish");
+            let _ = (adapter_tx.send(adapter), fail_file_thread);
+        })
+        .unwrap();
+    wait_for_condition(Duration::from_secs(2), || {
+        fail_file_count(&fail_file) < after_dead
+    })
+    .await;
+    assert!(
+        fail_file_count(&fail_file) < after_dead,
+        "active launch recovery attempt must hit the still-armed fault"
+    );
+    std::fs::remove_file(&fail_file).unwrap();
+    let adapter = adapter_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("active launch handler must finish")
+        .expect("submission-dropped schedule lease must allow a fresh retry after fault clear");
+    active_thread
+        .join()
+        .expect("active launch thread must not panic");
+    assert!(
+        session_root.exists(),
+        "recovered launch must accept and prepare its session directory"
+    );
+    adapter.shutdown().await;
+    wait_for_condition(Duration::from_secs(3), || !session_root.exists()).await;
+    assert!(!session_root.exists());
+    assert!(!fail_file.exists());
+}
+
+fn count_threads_named(expected: &str) -> usize {
+    let Ok(entries) = std::fs::read_dir("/proc/self/task") else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            std::fs::read_to_string(entry.path().join("comm"))
+                .map(|name| name.trim() == expected)
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+struct TrackingSendTransport {
+    sent: Arc<Mutex<Vec<Value>>>,
+    closed: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl TrackingSendTransport {
+    fn new(sent: Arc<Mutex<Vec<Value>>>) -> Arc<Self> {
+        Arc::new(Self {
+            sent,
+            closed: Arc::new((Mutex::new(false), Condvar::new())),
+        })
+    }
+
+    fn close(&self) {
+        let (lock, ready) = &*self.closed;
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        ready.notify_all();
+    }
+}
+
+impl CodexTransport for TrackingSendTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        let (lock, _) = &*self.closed;
+        if *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+            return Err(CodexClientError::Closed);
+        }
+        self.sent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(frame);
+        Ok(())
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        let (lock, ready) = &*self.closed;
+        let mut closed = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*closed {
+            closed = ready
+                .wait(closed)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        Ok(None)
+    }
+
+    fn is_exited(&self) -> bool {
+        let (lock, _) = &*self.closed;
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn shutdown<'a>(&'a self) -> clowder_daemon::adapter::AdapterFuture<'a, ()> {
+        self.close();
+        Box::pin(async {})
+    }
+
+    fn stop_blocking(&self) {
+        self.close();
+    }
+}
+
+struct PausedInitFailTransport {
+    entered: Arc<AtomicBool>,
+    release: Arc<(Mutex<bool>, Condvar)>,
+    closed: AtomicBool,
+}
+
+impl PausedInitFailTransport {
+    fn new(entered: Arc<AtomicBool>, release: Arc<(Mutex<bool>, Condvar)>) -> Arc<Self> {
+        Arc::new(Self {
+            entered,
+            release,
+            closed: AtomicBool::new(false),
+        })
+    }
+}
+
+impl CodexTransport for PausedInitFailTransport {
+    fn send(&self, _frame: Value) -> Result<(), CodexClientError> {
+        self.entered.store(true, Ordering::SeqCst);
+        let (lock, ready) = &*self.release;
+        let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*released {
+            released = ready
+                .wait(released)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        Err(CodexClientError::Closed)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        while !self.closed.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(None)
+    }
+
+    fn is_exited(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn shutdown<'a>(&'a self) -> clowder_daemon::adapter::AdapterFuture<'a, ()> {
+        self.closed.store(true, Ordering::SeqCst);
+        Box::pin(async {})
+    }
+
+    fn stop_blocking(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn codex_transport_public_spawn_requires_orphan_recovery_without_runtime() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let pthread_fail = evidence.path().join("fail-n1a-pthread");
+        let fcntl_fail = evidence.path().join("fail-n1a-fcntl");
+        let fcntl_trigger = evidence.path().join("trigger-n1a-fcntl");
+        let waitpid_fail = evidence.path().join("fail-n1a-waitpid");
+        let target = evidence.path().join("target-n1a-pid");
+        std::fs::write(&pthread_fail, b"100000\n").unwrap();
+        std::fs::write(&fcntl_fail, b"1\n").unwrap();
+        std::fs::write(&waitpid_fail, b"100000\n").unwrap();
+        run_injected_child_test(
+            "codex_transport_public_spawn_requires_orphan_recovery_without_runtime",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    pthread_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-n1a".to_owned()),
+                (
+                    "CLOWDER_TEST_FCNTL_FAIL_FILE",
+                    fcntl_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_FCNTL_FAIL_PREFIX", "clw-n1a".to_owned()),
+                (
+                    "CLOWDER_TEST_FCNTL_FAIL_TRIGGER_FILE",
+                    fcntl_trigger.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_FAIL_FILE",
+                    waitpid_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_TARGET_FILE",
+                    target.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_WAITPID_WAIT_PREFIX", "clw-n1a".to_owned()),
+            ],
+        );
+        return;
+    }
+    let pthread_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail"));
+    let fcntl_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_FCNTL_FAIL_FILE").expect("fcntl fail"));
+    let fcntl_trigger = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_FCNTL_FAIL_TRIGGER_FILE").expect("fcntl trigger"),
+    );
+    let waitpid_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_WAITPID_FAIL_FILE").expect("waitpid fail"));
+    let target =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_WAITPID_TARGET_FILE").expect("target"));
+    let work = TempDir::new().unwrap();
+    let pid_path = work.path().join("n1a-phase1.pid");
+    let script1 = write_r3_spawn_script(work.path(), &pid_path, Some(&target), None);
+    let home = work.path().join("codex-home");
+
+    // Phase 1: no Tokio runtime, orphan recovery thread creation fails.
+    // Public `StdioTransport::spawn` must fail before spawning any OS child.
+    let initial_pthread = fail_file_count(&pthread_fail);
+    let script1_thread = script1.clone();
+    let home_thread = home.clone();
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    let t1 = std::thread::Builder::new()
+        .name("clw-n1a".to_owned())
+        .spawn(move || {
+            let mut cmd = Command::new(&script1_thread);
+            cmd.env("CODEX_HOME", home_thread);
+            let res = StdioTransport::spawn(cmd, StdioShutdownPolicy::default());
+            let _ = tx1.send(res.map(|_| ()));
+        })
+        .unwrap();
+    // Unblock fcntl trigger if the buggy old code bypassed the prerequisite
+    // and spawned the child anyway.
+    std::fs::write(&fcntl_trigger, b"go").unwrap();
+    let res1 = rx1
+        .recv_timeout(Duration::from_secs(3))
+        .expect("public StdioTransport::spawn must return promptly");
+    t1.join().expect("phase 1 thread must not panic");
+    let err1 =
+        res1.expect_err("public StdioTransport::spawn must fail when orphan recovery cannot start");
+    assert!(
+        matches!(err1, AdapterError::StartFailed(_)),
+        "unexpected error: {err1:?}"
+    );
+    assert!(
+        fail_file_count(&pthread_fail) < initial_pthread,
+        "orphan recovery thread creation must be attempted before spawning child"
+    );
+    assert!(
+        !pid_path.exists() && fcntl_fail.exists(),
+        "public StdioTransport::spawn must NOT spawn a child when orphan recovery thread cannot start"
+    );
+
+    // Phase 2: clear orphan thread failure (still NO Tokio runtime), inject
+    // mid-spawn fcntl + waitpid failure, then clear waitpid failure and verify
+    // convergence without any runtime or future spawn.
+    std::fs::remove_file(&pthread_fail).unwrap();
+    let _ = std::fs::remove_file(&fcntl_trigger);
+    let _ = std::fs::remove_file(&target);
+    let pid_path2 = work.path().join("n1a-phase2.pid");
+    let script2 = write_r3_spawn_script(work.path(), &pid_path2, Some(&target), None);
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let t2 = std::thread::Builder::new()
+        .name("clw-n1a".to_owned())
+        .spawn(move || {
+            let mut cmd = Command::new(&script2);
+            cmd.env("CODEX_HOME", home);
+            let res = StdioTransport::spawn(cmd, StdioShutdownPolicy::default());
+            let _ = tx2.send(res.map(|_| ()));
+        })
+        .unwrap();
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    while !target.exists() && Instant::now() < wait_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(target.exists(), "phase 2 child must publish its pid");
+    std::fs::write(&fcntl_trigger, b"go").unwrap();
+    let res2 = rx2
+        .recv_timeout(Duration::from_secs(3))
+        .expect("phase 2 spawn must return");
+    t2.join().expect("phase 2 thread must not panic");
+    assert!(res2.is_err());
+    let pid: u32 = std::fs::read_to_string(&pid_path2)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _kill_guard = KillPidOnDrop { pid };
+    assert!(
+        pid_alive(pid),
+        "child must stay unreaped while waitpid fails"
+    );
+    std::fs::remove_file(&waitpid_fail).unwrap();
+    let converge_deadline = Instant::now() + Duration::from_secs(4);
+    while (pid_alive(pid) || !child_waitpid_reaped(pid)) && Instant::now() < converge_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !pid_alive(pid),
+        "no-runtime orphan must be reaped without next spawn"
+    );
+    assert!(child_waitpid_reaped(pid));
+}
+
+fn thread_usage() -> (Duration, libc::c_long, libc::c_long) {
+    let mut usage = std::mem::MaybeUninit::uninit();
+    // SAFETY: getrusage initializes the entire output on success.
+    assert_eq!(
+        unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) },
+        0
+    );
+    let usage = unsafe { usage.assume_init() };
+    let duration = |time: libc::timeval| {
+        Duration::from_secs(time.tv_sec as u64) + Duration::from_micros(time.tv_usec as u64)
+    };
+    (
+        duration(usage.ru_utime) + duration(usage.ru_stime),
+        usage.ru_nvcsw,
+        usage.ru_nivcsw,
+    )
+}
+
+#[test]
+fn codex_transport_standalone_no_runtime_last_drop_recovers_on_stop_and_recovery_thread_failure() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        // The orphan hook can race Drop for the queued stop slot. Deny its
+        // retry spawns too, so only direct handoff to an existing worker can reap.
+        run_injected_child_test(
+            "codex_transport_standalone_no_runtime_last_drop_recovers_on_stop_and_recovery_thread_failure",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_ALWAYS_FAIL_PREFIX",
+                    "clowder-stdio-o".into(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_HOLD_DIR",
+                    evidence.path().display().to_string(),
+                ),
+                ("CLOWDER_TEST_WAITPID_HOLD_PREFIX", "clowder-stdio-o".into()),
+                (
+                    "CLOWDER_TEST_WAITPID_HOLD_TARGET_FILE",
+                    evidence.path().join("pid").display().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").unwrap());
+    let work = TempDir::new().unwrap();
+    let script = write_hanging_stdio_script(work.path());
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", work.path().join("codex-home"));
+    let transport = StdioTransport::spawn(
+        cmd,
+        StdioShutdownPolicy {
+            eof_grace: Duration::from_millis(40),
+            term_grace: Duration::from_millis(100),
+            poll_interval: Duration::from_millis(10),
+        },
+    )
+    .expect("standalone StdioTransport::spawn must succeed");
+    let pid = transport.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    std::fs::write(evidence.join("pid"), pid.to_string()).unwrap();
+
+    // Drop the standalone transport on a thread with NO Tokio runtime while
+    // both `clowder-codex-stop` and `clw-recovery` thread creation fail.
+    let drop_thread = std::thread::Builder::new()
+        .name("clw-n1b".to_owned())
+        .spawn(move || {
+            // Arm only this creator. Keep the injector's file I/O out of the
+            // measured path, even on a slow filesystem.
+            let remaining = unsafe {
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    c"clowder_test_pthread_fail_remaining".as_ptr(),
+                )
+                .cast::<libc::c_uint>()
+            };
+            assert!(!remaining.is_null());
+            // SAFETY: the preloaded test library defines this unsigned int
+            // in the calling thread's TLS and stays loaded for its lifetime.
+            unsafe { remaining.write(100_000) };
+            let (cpu_start, waits, preemptions) = thread_usage();
+            let started = Instant::now();
+            drop(transport);
+            let elapsed = started.elapsed();
+            let (cpu_end, waits_end, preemptions_end) = thread_usage();
+            assert_eq!(
+                unsafe { remaining.read() },
+                99_998,
+                "both stop and recovery thread creation must fail exactly once"
+            );
+            let cpu = cpu_end - cpu_start;
+            let only_preempted = waits == waits_end && preemptions_end > preemptions;
+            let budget = Duration::from_millis(250);
+            // A runnable thread can be preempted for the entire budget. Keep
+            // the wall bound for any voluntary wait and the CPU bound for spins.
+            assert!(
+                cpu < budget && (elapsed < budget || only_preempted),
+                "standalone transport drop must stay bounded; elapsed={elapsed:?}, cpu={cpu:?}, \
+                 waits={waits}..{waits_end}, preemptions={preemptions}..{preemptions_end}"
+            );
+        })
+        .unwrap();
+    drop_thread.join().expect("drop thread must not panic");
+
+    // Even with NO runtime and NO new spawn, the pre-established orphan
+    // recovery driver must reclaim the child.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let entered = evidence.join("waitpid-hold-entered");
+    while !entered.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        entered.exists(),
+        "orphan worker must claim the dropped child"
+    );
+    assert!(pid_alive(pid), "Drop must return before the worker reaps");
+    std::fs::write(evidence.join("waitpid-hold-release"), b"go").unwrap();
+    while (pid_alive(pid) || !child_waitpid_reaped(pid)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !pid_alive(pid),
+        "standalone no-runtime last drop must converge without runtime or next spawn"
+    );
+    assert!(child_waitpid_reaped(pid));
+}
+
+#[test]
+fn codex_transport_last_drop_unconfirmed_wait_failure_retains_and_reaps_without_new_spawn() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let waitpid_fail = evidence.path().join("fail-n1c-waitpid");
+        let target = evidence.path().join("target-n1c-pid");
+        run_injected_child_test(
+            "codex_transport_last_drop_unconfirmed_wait_failure_retains_and_reaps_without_new_spawn",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_WAITPID_FAIL_FILE",
+                    waitpid_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_TARGET_FILE",
+                    target.to_string_lossy().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let waitpid_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_WAITPID_FAIL_FILE").expect("waitpid fail"));
+    let target =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_WAITPID_TARGET_FILE").expect("target"));
+    let work = TempDir::new().unwrap();
+    let script = write_hanging_stdio_script(work.path());
+
+    // Part A: standalone `StdioTransport` (no runtime) whose last drop stop
+    // executes but hits persistent `wait` failure.
+    let mut cmd1 = Command::new(&script);
+    cmd1.env("CODEX_HOME", work.path().join("codex-home-1"));
+    let transport1 = StdioTransport::spawn(cmd1, StdioShutdownPolicy::default()).unwrap();
+    let pid1 = transport1.pid().expect("pid1");
+    let _kill1 = KillPidOnDrop { pid: pid1 };
+    std::fs::write(&target, format!("{pid1}\n")).unwrap();
+    std::fs::write(&waitpid_fail, b"100000\n").unwrap();
+    drop(transport1);
+    let wait_hit = Instant::now() + Duration::from_secs(3);
+    while fail_file_count(&waitpid_fail) == 100_000 && Instant::now() < wait_hit {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        fail_file_count(&waitpid_fail) < 100_000,
+        "stop slot must have executed and hit waitpid failure"
+    );
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        pid_alive(pid1),
+        "child must remain unconfirmed while waitpid fails"
+    );
+    std::fs::remove_file(&waitpid_fail).unwrap();
+    let deadline1 = Instant::now() + Duration::from_secs(4);
+    while (pid_alive(pid1) || !child_waitpid_reaped(pid1)) && Instant::now() < deadline1 {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !pid_alive(pid1) && child_waitpid_reaped(pid1),
+        "unconfirmed standalone transport drop must retain ownership and confirm ECHILD after fault clears"
+    );
+
+    // Part B: standalone `CodexClient` owning `Arc<StdioTransport>` where last
+    // drop hits persistent `wait` failure; verify both ECHILD and Weak release.
+    let mut cmd2 = Command::new(&script);
+    cmd2.env("CODEX_HOME", work.path().join("codex-home-2"));
+    let transport2 = Arc::new(StdioTransport::spawn(cmd2, StdioShutdownPolicy::default()).unwrap());
+    let pid2 = transport2.pid().expect("pid2");
+    let _kill2 = KillPidOnDrop { pid: pid2 };
+    let weak_transport2 = Arc::downgrade(&transport2);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client2 = runtime.block_on(async {
+        CodexClient::new(
+            transport2.clone(),
+            Duration::from_secs(2),
+            ApprovalFailClosedPolicy::Decline,
+        )
+    });
+    drop(transport2);
+    drop(runtime);
+    std::fs::write(&target, format!("{pid2}\n")).unwrap();
+    std::fs::write(&waitpid_fail, b"100000\n").unwrap();
+    drop(client2);
+    let wait_hit2 = Instant::now() + Duration::from_secs(3);
+    while fail_file_count(&waitpid_fail) == 100_000 && Instant::now() < wait_hit2 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(fail_file_count(&waitpid_fail) < 100_000);
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(
+        weak_transport2.upgrade().is_some(),
+        "unconfirmed client drop must retain transport ownership while wait fails"
+    );
+    std::fs::remove_file(&waitpid_fail).unwrap();
+    let deadline2 = Instant::now() + Duration::from_secs(4);
+    while (pid_alive(pid2) || !child_waitpid_reaped(pid2) || weak_transport2.upgrade().is_some())
+        && Instant::now() < deadline2
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!pid_alive(pid2));
+    assert!(child_waitpid_reaped(pid2));
+    assert!(
+        weak_transport2.upgrade().is_none(),
+        "last transport reference must be released once wait confirms ECHILD"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn codex_adapter_hung_orphan_recovery_does_not_block_spawn_registration_or_heartbeat() {
+    check_hung_orphan(
+        "codex_adapter_hung_orphan_recovery_does_not_block_spawn_registration_or_heartbeat",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn codex_hung_orphan_allows_other_reaps_and_stop_slots_before_release() {
+    check_hung_orphan(
+        "codex_hung_orphan_allows_other_reaps_and_stop_slots_before_release",
+        true,
+    )
+    .await;
+}
+
+async fn check_hung_orphan(name: &str, independent: bool) {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fcntl_fail = evidence.path().join("fail-n2a-fcntl");
+        let fcntl_trigger = evidence.path().join("trigger-n2a-fcntl");
+        let waitpid_fail = evidence.path().join("fail-n2a-waitpid");
+        let target = evidence.path().join("target-n2a-pid");
+        std::fs::write(&fcntl_fail, b"2\n").unwrap();
+        std::fs::write(&waitpid_fail, b"100000\n").unwrap();
+        run_injected_child_test(
+            name,
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    evidence.path().join("custom").display().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-custom".into()),
+                (
+                    "CLOWDER_TEST_FCNTL_FAIL_FILE",
+                    fcntl_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_FCNTL_FAIL_PREFIX", "clw-n2a".to_owned()),
+                (
+                    "CLOWDER_TEST_FCNTL_FAIL_TRIGGER_FILE",
+                    fcntl_trigger.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_FAIL_FILE",
+                    waitpid_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_TARGET_FILE",
+                    target.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_WAITPID_WAIT_PREFIX", "clw-n2a".to_owned()),
+                (
+                    "CLOWDER_TEST_WAITPID_HOLD_DIR",
+                    evidence.path().to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_HOLD_TARGET_FILE",
+                    target.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_HOLD_PREFIX",
+                    "clowder-stdio-o".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").expect("evidence"));
+    let fcntl_trigger = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_FCNTL_FAIL_TRIGGER_FILE").expect("fcntl trigger"),
+    );
+    let waitpid_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_WAITPID_FAIL_FILE").expect("waitpid fail"));
+    let target =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_WAITPID_TARGET_FILE").expect("target"));
+    let hold_entered = evidence.join("waitpid-hold-entered");
+    let hold_release = evidence.join("waitpid-hold-release");
+    let work = TempDir::new().unwrap();
+
+    // 1. Register orphan A and hang its reclamation inside `clowder-stdio-orphan`.
+    let pid_a_path = work.path().join("n2a-orphan-a.pid");
+    let script_a = write_r3_spawn_script(work.path(), &pid_a_path, Some(&target), None);
+    let home_a = work.path().join("home-a");
+    let t_a = std::thread::Builder::new()
+        .name("clw-n2a".to_owned())
+        .spawn(move || {
+            let mut cmd = Command::new(&script_a);
+            cmd.env("CODEX_HOME", home_a);
+            let _ = BoundedStdioProcess::spawn(cmd, StdioShutdownPolicy::default());
+        })
+        .unwrap();
+    wait_for_condition(Duration::from_secs(3), || target.exists()).await;
+    std::fs::write(&fcntl_trigger, b"go").unwrap();
+    t_a.join().expect("orphan A thread");
+    let pid_a: u32 = std::fs::read_to_string(&pid_a_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _kill_a = KillPidOnDrop { pid: pid_a };
+    wait_for_condition(Duration::from_secs(3), || hold_entered.exists()).await;
+    assert!(
+        hold_entered.exists(),
+        "orphan recovery thread must be hung inside waitpid for orphan A"
+    );
+
+    // 2. While orphan A's waitpid is hung, verify:
+    //    (a) current-thread Tokio heartbeat keeps advancing,
+    //    (b) another spawn on the current-thread runtime succeeds promptly,
+    //    (c) another orphan registration succeeds without waiting for orphan A.
+    let timer_state = Arc::new(Mutex::new((Instant::now(), Duration::ZERO, 0u64)));
+    let timer_tick = Arc::clone(&timer_state);
+    let timer = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let now = Instant::now();
+            let mut state = timer_tick.lock().unwrap();
+            let gap = now.saturating_duration_since(state.0);
+            state.0 = now;
+            if gap > state.1 {
+                state.1 = gap;
+            }
+            state.2 += 1;
+        }
+    });
+
+    let healthy_script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let spawn_started = Instant::now();
+    let mut healthy_cmd = Command::new(&healthy_script);
+    healthy_cmd.env("CODEX_HOME", work.path().join("home-healthy"));
+    let healthy = StdioTransport::spawn(healthy_cmd, StdioShutdownPolicy::default())
+        .expect("healthy spawn must not block on hung orphan recovery");
+    assert!(
+        spawn_started.elapsed() < Duration::from_millis(500),
+        "healthy spawn must stay non-blocking while orphan recovery is hung; elapsed={:?}",
+        spawn_started.elapsed()
+    );
+    let healthy_pid = healthy.pid().expect("healthy pid");
+    let _kill_healthy = KillPidOnDrop { pid: healthy_pid };
+
+    // Register orphan B while orphan A is still hung in waitpid.
+    let _ = std::fs::remove_file(&fcntl_trigger);
+    let pid_b_path = work.path().join("n2a-orphan-b.pid");
+    let script_b = write_r3_spawn_script(work.path(), &pid_b_path, None, None);
+    let home_b = work.path().join("home-b");
+    let (tx_b, rx_b) = std::sync::mpsc::channel();
+    let t_b = std::thread::Builder::new()
+        .name("clw-n2a".to_owned())
+        .spawn(move || {
+            let mut cmd = Command::new(&script_b);
+            cmd.env("CODEX_HOME", home_b);
+            let res = BoundedStdioProcess::spawn(cmd, StdioShutdownPolicy::default());
+            let _ = tx_b.send(res.is_err());
+        })
+        .unwrap();
+    wait_for_condition(Duration::from_secs(3), || {
+        pid_file_value(&pid_b_path).is_some()
+    })
+    .await;
+    if independent {
+        std::fs::copy(&pid_b_path, &target).unwrap();
+    }
+    let reg_started = Instant::now();
+    std::fs::write(&fcntl_trigger, b"go").unwrap();
+    let b_failed = rx_b
+        .recv_timeout(Duration::from_secs(2))
+        .expect("orphan B registration must not block behind hung orphan A");
+    assert!(b_failed);
+    assert!(
+        reg_started.elapsed() < Duration::from_secs(1),
+        "orphan registration must stay bounded; elapsed={:?}",
+        reg_started.elapsed()
+    );
+    t_b.join().expect("orphan B thread");
+    let pid_b: u32 = std::fs::read_to_string(&pid_b_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _kill_b = KillPidOnDrop { pid: pid_b };
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    {
+        let state = timer_state.lock().unwrap();
+        assert!(state.2 >= 4, "current-thread heartbeat must keep ticking");
+        assert!(
+            state.1 < Duration::from_millis(250),
+            "hung orphan recovery must not stall current-thread heartbeat; max gap={:?}",
+            state.1
+        );
+    }
+
+    // 3. Release orphan A's waitpid hold and waitpid fault; verify convergence.
+    if independent {
+        assert!(pid_alive(pid_b), "B must be registered unreaped");
+    }
+    std::fs::remove_file(&waitpid_fail).unwrap();
+    if independent {
+        let (guard, weak) = drop_custom_without_runtime(&evidence.join("custom"));
+        let progressed = condition_within(Duration::from_secs(2), || {
+            !pid_alive(pid_b) && weak.upgrade().is_none()
+        })
+        .await;
+        assert!(
+            progressed,
+            "blocked behind A: B alive={}, stop pending={}",
+            pid_alive(pid_b),
+            weak.upgrade().is_some()
+        );
+        assert!(child_waitpid_reaped(pid_b) && child_waitpid_reaped(guard.pid));
+        assert!(!evidence.join("waitpid-hold-done").exists());
+    }
+    std::fs::write(&hold_release, b"go").unwrap();
+    healthy.shutdown().await;
+    drop(healthy);
+    wait_for_condition(Duration::from_secs(4), || {
+        !pid_alive(pid_a)
+            && child_waitpid_reaped(pid_a)
+            && !pid_alive(pid_b)
+            && child_waitpid_reaped(pid_b)
+            && child_waitpid_reaped(healthy_pid)
+    })
+    .await;
+    timer.abort();
+    assert!(child_waitpid_reaped(pid_a));
+    assert!(child_waitpid_reaped(pid_b));
+}
+
+#[test]
+fn codex_adapter_orphan_real_echild_identity_lost_does_not_signal_old_pid() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let kill_log = evidence.path().join("kill-n2b.log");
+        let kill_target = evidence.path().join("kill-n2b.target");
+        let fcntl_fail = evidence.path().join("fail-n2b-fcntl");
+        let fcntl_trigger = evidence.path().join("trigger-n2b-fcntl");
+        let waitpid_fail = evidence.path().join("fail-n2b-waitpid");
+        let waitpid_target = evidence.path().join("target-n2b-waitpid");
+        run_injected_child_test(
+            "codex_adapter_orphan_real_echild_identity_lost_does_not_signal_old_pid",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_KILL_LOG_FILE",
+                    kill_log.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_KILL_TARGET_PID_FILE",
+                    kill_target.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_FCNTL_FAIL_FILE",
+                    fcntl_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_FCNTL_FAIL_PREFIX", "clw-n2b".to_owned()),
+                (
+                    "CLOWDER_TEST_FCNTL_FAIL_TRIGGER_FILE",
+                    fcntl_trigger.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_FAIL_FILE",
+                    waitpid_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_WAITPID_TARGET_FILE",
+                    waitpid_target.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_WAITPID_WAIT_PREFIX", "clw-n2b".to_owned()),
+            ],
+        );
+        return;
+    }
+    let kill_log = PathBuf::from(std::env::var_os("CLOWDER_TEST_KILL_LOG_FILE").expect("kill log"));
+    let kill_target =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_KILL_TARGET_PID_FILE").expect("kill target"));
+    let fcntl_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_FCNTL_FAIL_FILE").expect("fcntl fail"));
+    let fcntl_trigger = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_FCNTL_FAIL_TRIGGER_FILE").expect("fcntl trigger"),
+    );
+    let waitpid_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_WAITPID_FAIL_FILE").expect("waitpid fail"));
+    let waitpid_target = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_WAITPID_TARGET_FILE").expect("waitpid target"),
+    );
+    let work = TempDir::new().unwrap();
+    let script = write_hanging_stdio_script(work.path());
+
+    // Part A: real child externally reaped -> kernel returns real ECHILD.
+    // `force_kill_blocking()` and `Drop` must detect identity loss and send
+    // ZERO signals to the old numeric PID/PGID.
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", work.path().join("home-a"));
+    let process = BoundedStdioProcess::spawn(cmd, StdioShutdownPolicy::default()).unwrap();
+    let pid = process.pid().expect("spawned pid");
+    unsafe {
+        let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        let mut status: libc::c_int = 0;
+        let rc = libc::waitpid(pid as libc::pid_t, &mut status, 0);
+        assert_eq!(rc, pid as libc::pid_t, "external reap must succeed");
+    }
+    assert!(child_waitpid_reaped(pid));
+    std::fs::write(&kill_target, format!("{pid}\n")).unwrap();
+    process.force_kill_blocking();
+    assert!(
+        process.pid().is_none() && process.has_exited(),
+        "identity-lost process must transition to terminal state"
+    );
+    drop(process);
+    std::thread::sleep(Duration::from_millis(200));
+    let logged_a = std::fs::read_to_string(&kill_log).unwrap_or_default();
+    assert!(
+        logged_a.is_empty(),
+        "real ECHILD / identity-lost process must never receive signals to old PID/PGID; logged={logged_a:?}"
+    );
+
+    // Part B: orphaned process in `clowder-stdio-orphan` whose child is
+    // externally reaped before the orphan loop succeeds. Once waitpid fault
+    // clears, `clowder-stdio-orphan` observes real ECHILD + missing /proc
+    // identity, stops retrying, and sends ZERO signals to the old PID/PGID.
+    let _ = std::fs::remove_file(&kill_target);
+    let _ = std::fs::remove_file(&kill_log);
+    let pid_b_path = work.path().join("n2b-orphan.pid");
+    let script_b = write_r3_spawn_script(work.path(), &pid_b_path, Some(&waitpid_target), None);
+    std::fs::write(&fcntl_fail, b"1\n").unwrap();
+    std::fs::write(&waitpid_fail, b"100000\n").unwrap();
+    let home_b = work.path().join("home-b");
+    let t_b = std::thread::Builder::new()
+        .name("clw-n2b".to_owned())
+        .spawn(move || {
+            let mut cmd = Command::new(&script_b);
+            cmd.env("CODEX_HOME", home_b);
+            let _ = BoundedStdioProcess::spawn(cmd, StdioShutdownPolicy::default());
+        })
+        .unwrap();
+    let pid_wait_deadline = Instant::now() + Duration::from_secs(3);
+    while !waitpid_target.exists() && Instant::now() < pid_wait_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(waitpid_target.exists(), "orphan B must publish its pid");
+    std::fs::write(&fcntl_trigger, b"go").unwrap();
+    t_b.join().expect("orphan B thread");
+    let pid_b: u32 = std::fs::read_to_string(&pid_b_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Clear waitpid fault, externally reap pid_b first, then arm kill logger
+    // and let `clowder-stdio-orphan` run several 50ms ticks.
+    std::fs::remove_file(&waitpid_fail).unwrap();
+    unsafe {
+        let _ = libc::kill(pid_b as libc::pid_t, libc::SIGKILL);
+        let mut status: libc::c_int = 0;
+        let _ = libc::waitpid(pid_b as libc::pid_t, &mut status, 0);
+    }
+    std::fs::write(&kill_target, format!("{pid_b}\n")).unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    let logged_b = std::fs::read_to_string(&kill_log).unwrap_or_default();
+    assert!(
+        logged_b.is_empty(),
+        "orphan loop must stop retrying and never signal an externally reaped/invalid PID; logged={logged_b:?}"
+    );
+}
+
+#[tokio::test]
+async fn codex_adapter_blocking_fallback_process_stop_scheduling_failure_is_bounded_and_recovers() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let caller_fail = evidence.path().join("fail-n3-caller");
+        let worker_fail = evidence.path().join("fail-n3-worker");
+        let recovery_fail = evidence.path().join("fail-n3-recovery");
+        run_injected_child_test(
+            "codex_adapter_blocking_fallback_process_stop_scheduling_failure_is_bounded_and_recovers",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    caller_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-n3c".to_owned()),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_2",
+                    worker_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2", "clw-n3b".to_owned()),
+                // Cover both the Tokio worker and its independent reap worker.
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_4",
+                    worker_fail.display().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX_4", "clw-reap".to_owned()),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_3",
+                    recovery_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX_3",
+                    "clw-recovery".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let caller_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("caller fail"));
+    let worker_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE_2").expect("worker fail"));
+    let recovery_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE_3").expect("recovery fail"));
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let adapter = CodexAdapter::with_transport(config, inner).await.unwrap();
+    let weak_client = Arc::downgrade(&adapter.client());
+
+    let caller_fail_t = caller_fail.clone();
+    let worker_fail_t = worker_fail.clone();
+    let recovery_fail_t = recovery_fail.clone();
+    let (res_tx, res_rx) = std::sync::mpsc::channel();
+    let runner = std::thread::Builder::new()
+        .name("clw-n3c".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .thread_name("clw-n3b")
+                .build()
+                .unwrap();
+            // Pre-create the single blocking worker before arming faults so
+            // `start_cleanup_driver` falls back onto it when dedicated cleanup
+            // thread creation fails.
+            runtime.block_on(async {
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+            });
+            std::fs::write(&caller_fail_t, b"100000\n").unwrap();
+            std::fs::write(&worker_fail_t, b"100000\n").unwrap();
+            std::fs::write(&recovery_fail_t, b"100000\n").unwrap();
+            let shutdown_started = Instant::now();
+            runtime.block_on(async move {
+                adapter.shutdown().await;
+            });
+            let shutdown_elapsed = shutdown_started.elapsed();
+            let drop_started = Instant::now();
+            drop(runtime);
+            let drop_elapsed = drop_started.elapsed();
+            let _ = res_tx.send((shutdown_elapsed, drop_elapsed));
+        })
+        .unwrap();
+
+    let (shutdown_elapsed, drop_elapsed) = res_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("shutdown and runtime exit must remain bounded when all stop executors fail");
+    runner.join().expect("runner thread must not panic");
+    assert!(
+        shutdown_elapsed < Duration::from_millis(2000),
+        "shutdown under blocking-fallback stop scheduling failure must be bounded; elapsed={shutdown_elapsed:?}"
+    );
+    assert!(
+        drop_elapsed < Duration::from_millis(1500),
+        "runtime exit must be bounded; elapsed={drop_elapsed:?}"
+    );
+    assert!(
+        fail_file_count(&caller_fail) < 100_000,
+        "dedicated cleanup thread creation must have failed"
+    );
+    assert!(
+        fail_file_count(&worker_fail) <= 99_998,
+        "blocking fallback must have run and hit background shutdown + stop scheduling failures; remaining={}",
+        fail_file_count(&worker_fail)
+    );
+    assert!(
+        session_root.exists(),
+        "directory must stay retained while process stop is still unconfirmed"
+    );
+
+    // Clear all faults: independent recovery must finish stop, reap,
+    // directory deletion, and release the last client reference.
+    std::fs::remove_file(&caller_fail).unwrap();
+    std::fs::remove_file(&worker_fail).unwrap();
+    std::fs::remove_file(&recovery_fail).unwrap();
+    wait_for_condition(Duration::from_secs(4), || {
+        !pid_alive(pid)
+            && child_waitpid_reaped(pid)
+            && !session_root.exists()
+            && weak_client.upgrade().is_none()
+    })
+    .await;
+    assert!(!pid_alive(pid));
+    assert!(child_waitpid_reaped(pid));
+    assert!(!session_root.exists());
+    assert!(weak_client.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn codex_adapter_blocking_fallback_force_stopping_wait_is_bounded_and_recovers() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let caller_fail = evidence.path().join("fail-n3f-caller");
+        let recovery_fail = evidence.path().join("fail-n3f-recovery");
+        run_injected_child_test(
+            "codex_adapter_blocking_fallback_force_stopping_wait_is_bounded_and_recovers",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    caller_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-n3f".to_owned()),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_2",
+                    recovery_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2",
+                    "clw-recovery".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let caller_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("caller fail"));
+    let recovery_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE_2").expect("recovery fail"));
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> =
+        Arc::new(StdioTransport::spawn(cmd, StdioShutdownPolicy::default()).unwrap());
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let adapter =
+        CodexAdapter::with_transport(config, Arc::clone(&inner) as Arc<dyn CodexTransport>)
+            .await
+            .unwrap();
+    let weak_client = Arc::downgrade(&adapter.client());
+
+    // Put the transport into `StopPhase::Stopping` with an unexecuted StopSlot
+    // (shutdown thread + stop thread + blocking worker all fail on `clw-n3f`).
+    let caller_fail_t = caller_fail.clone();
+    let recovery_fail_t = recovery_fail.clone();
+    let (res_tx, res_rx) = std::sync::mpsc::channel();
+    let runner = std::thread::Builder::new()
+        .name("clw-n3f".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            // Warm up the blocking worker so `drop(adapter)`'s Force cleanup
+            // fallback runs on it while `inner` is already `Stopping`.
+            runtime.block_on(async {
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+            });
+            std::fs::write(&caller_fail_t, b"100000\n").unwrap();
+            std::fs::write(&recovery_fail_t, b"100000\n").unwrap();
+            // Trigger `Stopping` with unexecuted `StopSlot` by polling
+            // `inner.shutdown_confirmed()` once on a separate no-worker runtime
+            // or cancelling after spawn_background_shutdown fails.
+            let inner_clone = Arc::clone(&inner);
+            let sub_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            sub_rt.block_on(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(20),
+                    inner_clone.shutdown_confirmed(),
+                )
+                .await;
+            });
+            drop(sub_rt);
+            // Now `inner` is in `StopPhase::Stopping` with an unexecuted
+            // `StopSlot`. Dropping `adapter` inside `runtime` triggers Force
+            // cleanup whose dedicated thread fails and falls back to the
+            // blocking worker (`stop_and_finalize_blocking_until`).
+            runtime.block_on(async move {
+                drop(adapter);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+            let drop_started = Instant::now();
+            drop(runtime);
+            let _ = res_tx.send(drop_started.elapsed());
+        })
+        .unwrap();
+
+    let drop_elapsed = res_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("force blocking fallback on Stopping transport must exit runtime within budget");
+    runner.join().expect("runner thread must not panic");
+    assert!(
+        drop_elapsed < Duration::from_millis(1500),
+        "runtime exit on Force-Stopping blocking fallback must be bounded; elapsed={drop_elapsed:?}"
+    );
+    assert!(session_root.exists());
+
+    std::fs::remove_file(&caller_fail).unwrap();
+    std::fs::remove_file(&recovery_fail).unwrap();
+    wait_for_condition(Duration::from_secs(4), || {
+        !pid_alive(pid)
+            && child_waitpid_reaped(pid)
+            && !session_root.exists()
+            && weak_client.upgrade().is_none()
+    })
+    .await;
+    assert!(!pid_alive(pid));
+    assert!(child_waitpid_reaped(pid));
+    assert!(!session_root.exists());
+    assert!(weak_client.upgrade().is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn codex_adapter_prepare_threads_bounded_under_repeated_launch_abort_while_locked() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let release = evidence.path().join("release");
+        run_injected_child_test(
+            "codex_adapter_prepare_threads_bounded_under_repeated_launch_abort_while_locked",
+            evidence.path(),
+            &[
+                ("CLOWDER_TEST_UNLINK_DELAY_NAME", "delay-marker".to_owned()),
+                (
+                    "CLOWDER_TEST_UNLINK_DELAY_RELEASE_FILE",
+                    release.to_string_lossy().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").expect("evidence"));
+    let delay_entered = evidence.join("delay-entered");
+    let release = evidence.join("release");
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+
+    // Hold global `ownership_table` lock via another session's cleanup.
+    let other_config = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    let other_env = CodexSessionEnvironment::prepare(&other_config).unwrap();
+    std::fs::write(other_env.session_root.join("delay-marker"), b"delay").unwrap();
+    let cleanup_thread = std::thread::spawn(move || {
+        other_env.cleanup_after_shutdown();
+    });
+    wait_for_condition(Duration::from_secs(3), || delay_entered.exists()).await;
+
+    let mut cancelled_roots = Vec::new();
+    let mut peak_prepare_threads = 0usize;
+    for _ in 0..24 {
+        let cfg = base_config(&work, script.clone(), auth.clone(), Vec::new());
+        cancelled_roots.push(cfg.session_root.clone());
+        let (transport, _h, _s) = fake_pair(&cfg, FakeTurnMode::Text);
+        let task = tokio::spawn(CodexAdapter::with_transport(cfg, transport));
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        peak_prepare_threads = peak_prepare_threads.max(count_threads_named("clw-prepare"));
+        task.abort();
+        let err = task.await.expect_err("launch must be cancelled");
+        assert!(err.is_cancelled());
+    }
+    let active_while_locked = count_threads_named("clw-prepare");
+    peak_prepare_threads = peak_prepare_threads.max(active_while_locked);
+    assert!(
+        peak_prepare_threads <= 4,
+        "clw-prepare OS threads must stay bounded under repeated launch/abort while locked; peak={peak_prepare_threads} active={active_while_locked}"
+    );
+
+    // Release the ownership lock: blocked prepare threads must exit cleanly
+    // without creating any of the 24 cancelled directories.
+    std::fs::write(&release, b"release").unwrap();
+    cleanup_thread.join().expect("other cleanup thread");
+    wait_for_condition(Duration::from_secs(3), || {
+        count_threads_named("clw-prepare") == 0
+    })
+    .await;
+    assert_eq!(count_threads_named("clw-prepare"), 0);
+    for root in &cancelled_roots {
+        assert!(
+            !root.exists(),
+            "cancelled launch must not create directory after lock release: {}",
+            root.display()
+        );
+    }
+
+    // Subsequent healthy launch must succeed immediately.
+    let healthy_cfg = base_config(&work, script, auth, Vec::new());
+    let healthy_root = healthy_cfg.session_root.clone();
+    let (healthy_transport, _h, _s) = fake_pair(&healthy_cfg, FakeTurnMode::Text);
+    let adapter = CodexAdapter::with_transport(healthy_cfg, healthy_transport)
+        .await
+        .expect("healthy launch must succeed after bounded prepare cancellations");
+    adapter.shutdown().await;
+    wait_for_condition(Duration::from_secs(3), || !healthy_root.exists()).await;
+    assert!(!healthy_root.exists());
+}
+
+#[tokio::test]
+async fn codex_adapter_cancelled_late_prepare_does_not_steal_new_launch_generation_on_init_failure()
+{
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_adapter_cancelled_late_prepare_does_not_steal_new_launch_generation_on_init_failure",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_START_GATE_PREFIX",
+                    "clw-b4old".to_owned(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_START_GATE_DIR",
+                    evidence.path().to_string_lossy().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").expect("evidence"));
+    let gate_entered = evidence.join("gate-entered");
+    let gate_release = evidence.join("gate-release");
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+
+    // Warm up `clw-recovery` first on the main thread so `clw-b4old`'s first
+    // spawned thread is `clw-prepare` (paused at the start gate).
+    let warmup_cfg = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    let (wt, _wh, _ws) = fake_pair(&warmup_cfg, FakeTurnMode::Text);
+    let warmup = CodexAdapter::with_transport(warmup_cfg, wt).await.unwrap();
+    warmup.shutdown().await;
+
+    // Persistent session directory `P` does NOT exist yet!
+    let mut persistent_cfg = base_config(&work, script, auth, Vec::new());
+    persistent_cfg.persistent_session = true;
+    let persistent_root = persistent_cfg.session_root.clone();
+    assert!(!persistent_root.exists());
+
+    // 1. Start old launch B on `clw-b4old`; its `clw-prepare` thread pauses
+    //    at the start gate before acquiring `ownership_table`.
+    let old_cfg = persistent_cfg.clone();
+    let (old_done_tx, old_done_rx) = std::sync::mpsc::channel();
+    let gate_entered_t = gate_entered.clone();
+    let old_thread = std::thread::Builder::new()
+        .name("clw-b4old".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let (tb, _hb, _sb) = fake_pair(&old_cfg, FakeTurnMode::Text);
+                let launch_b = tokio::spawn(CodexAdapter::with_transport(old_cfg, tb));
+                wait_for_condition(Duration::from_secs(3), || gate_entered_t.exists()).await;
+                assert!(
+                    gate_entered_t.exists(),
+                    "old prepare thread must be paused at start gate"
+                );
+                launch_b.abort();
+                let cancelled = launch_b.await.expect_err("old launch B must be cancelled");
+                assert!(cancelled.is_cancelled());
+            });
+            let _ = old_done_tx.send(());
+        })
+        .unwrap();
+    old_done_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("old launch B cancellation must complete while prepare is paused");
+    old_thread.join().expect("old thread must not panic");
+    assert!(
+        !persistent_root.exists(),
+        "paused cancelled launch B must not have created persistent directory"
+    );
+
+    // 2. New launch C creates `P` (`created=true`, owns `G_C`) and pauses
+    //    inside `initialize` (before failing).
+    let init_entered = Arc::new(AtomicBool::new(false));
+    let init_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let transport_c: Arc<dyn CodexTransport> =
+        PausedInitFailTransport::new(Arc::clone(&init_entered), Arc::clone(&init_release));
+    let launch_c = tokio::spawn(CodexAdapter::with_transport(persistent_cfg, transport_c));
+    wait_for_condition(Duration::from_secs(3), || {
+        init_entered.load(Ordering::SeqCst)
+    })
+    .await;
+    assert!(
+        init_entered.load(Ordering::SeqCst),
+        "new launch C must reach initialize"
+    );
+    assert!(
+        persistent_root.exists(),
+        "new launch C must have newly created the persistent directory"
+    );
+
+    // 3. Release old cancelled launch B's late `clw-prepare` thread while C is
+    //    still in `initialize`. B must observe cancellation after acquiring
+    //    `ownership_table` and MUST NOT reopen `P` or overwrite C's generation.
+    std::fs::write(&gate_release, b"go").unwrap();
+    wait_for_condition(Duration::from_secs(3), || {
+        count_threads_named("clw-prepare") == 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        persistent_root.exists(),
+        "late cancelled B must not delete active launch C's directory"
+    );
+
+    // 4. Now let new launch C fail `initialize`: because C newly created `P`
+    //    and still owns `G_C`, C's rollback MUST delete `P`.
+    {
+        let (lock, ready) = &*init_release;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+    }
+    let c_outcome = tokio::time::timeout(Duration::from_secs(3), launch_c)
+        .await
+        .expect("launch C must finish")
+        .expect("launch C task must not panic");
+    assert!(
+        c_outcome.is_err(),
+        "launch C must fail after injected initialize error"
+    );
+    wait_for_condition(Duration::from_secs(3), || !persistent_root.exists()).await;
+    assert!(
+        !persistent_root.exists(),
+        "new launch C's newly created persistent directory must roll back cleanly after late cancelled B"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn codex_adapter_prepare_thread_failure_and_both_cancel_windows() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let prepare_fail = evidence.path().join("fail-n4c-prepare");
+        let release = evidence.path().join("release");
+        run_injected_child_test(
+            "codex_adapter_prepare_thread_failure_and_both_cancel_windows",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    prepare_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-n4c".to_owned()),
+                ("CLOWDER_TEST_UNLINK_DELAY_NAME", "delay-marker".to_owned()),
+                (
+                    "CLOWDER_TEST_UNLINK_DELAY_RELEASE_FILE",
+                    release.to_string_lossy().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").expect("evidence"));
+    let prepare_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("prepare fail"));
+    let delay_entered = evidence.join("delay-entered");
+    let release = evidence.join("release");
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+
+    // Warm up `clw-recovery` first so `clw-n4c` hits `clw-prepare` directly.
+    let warmup_cfg = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    let (wt, _wh, _ws) = fake_pair(&warmup_cfg, FakeTurnMode::Text);
+    let warmup = CodexAdapter::with_transport(warmup_cfg, wt).await.unwrap();
+    warmup.shutdown().await;
+
+    // Sub-case A: `clw-prepare` thread creation fails -> StartFailed, no dir,
+    // permit released for later launch.
+    let fail_cfg = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    let fail_root = fail_cfg.session_root.clone();
+    std::fs::write(&prepare_fail, b"1\n").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::Builder::new()
+        .name("clw-n4c".to_owned())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let res = rt.block_on(async move {
+                let (tr, _h, _s) = fake_pair(&fail_cfg, FakeTurnMode::Text);
+                CodexAdapter::with_transport(fail_cfg, tr).await.map(|_| ())
+            });
+            let _ = tx.send(res);
+        })
+        .unwrap();
+    let err = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("prepare failure must return")
+        .expect_err("prepare thread creation failure must return error");
+    t.join().expect("thread must not panic");
+    assert!(matches!(err, AdapterError::StartFailed(_)));
+    assert!(
+        !prepare_fail.exists(),
+        "prepare thread fault must be consumed"
+    );
+    assert!(
+        !fail_root.exists(),
+        "failed prepare must not create directory"
+    );
+
+    // Sub-case B: cancel BEFORE environment is produced (prepare thread is
+    // already spawned and waiting on `ownership_table`).
+    let other_cfg = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    let other_env = CodexSessionEnvironment::prepare(&other_cfg).unwrap();
+    std::fs::write(other_env.session_root.join("delay-marker"), b"delay").unwrap();
+    let other_thread = std::thread::spawn(move || {
+        other_env.cleanup_after_shutdown();
+    });
+    wait_for_condition(Duration::from_secs(3), || delay_entered.exists()).await;
+
+    let before_cfg = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    let before_root = before_cfg.session_root.clone();
+    let (bt, _bh, _bs) = fake_pair(&before_cfg, FakeTurnMode::Text);
+    let before_task = tokio::spawn(CodexAdapter::with_transport(before_cfg, bt));
+    wait_for_condition(Duration::from_secs(2), || {
+        count_threads_named("clw-prepare") >= 1
+    })
+    .await;
+    before_task.abort();
+    assert!(before_task.await.unwrap_err().is_cancelled());
+    std::fs::write(&release, b"go").unwrap();
+    other_thread.join().expect("other cleanup thread");
+    wait_for_condition(Duration::from_secs(3), || {
+        count_threads_named("clw-prepare") == 0
+    })
+    .await;
+    assert!(
+        !before_root.exists(),
+        "cancel before env production must not leave directory"
+    );
+
+    // Sub-case C: cancel AFTER environment is produced (directory exists on
+    // disk while initialize is in flight) -> durable rollback removes dir.
+    let after_cfg = base_config(&work, script, auth, Vec::new());
+    let after_root = after_cfg.session_root.clone();
+    let entered = Arc::new(AtomicBool::new(false));
+    let rel = Arc::new((Mutex::new(false), Condvar::new()));
+    let tr_after: Arc<dyn CodexTransport> =
+        PausedInitFailTransport::new(Arc::clone(&entered), Arc::clone(&rel));
+    let after_task = tokio::spawn(CodexAdapter::with_transport(after_cfg, tr_after));
+    wait_for_condition(Duration::from_secs(3), || {
+        entered.load(Ordering::SeqCst) && after_root.exists()
+    })
+    .await;
+    assert!(after_root.exists());
+    after_task.abort();
+    assert!(after_task.await.unwrap_err().is_cancelled());
+    {
+        let (lock, ready) = &*rel;
+        *lock.lock().unwrap() = true;
+        ready.notify_all();
+    }
+    wait_for_condition(Duration::from_secs(4), || !after_root.exists()).await;
+    assert!(
+        !after_root.exists(),
+        "cancel after env production must roll back newly created directory"
+    );
+}
+
+#[test]
+fn codex_client_send_submission_failure_releases_frame_and_transport_without_worker_recovery() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-n5-worker");
+        run_injected_child_test(
+            "codex_client_send_submission_failure_releases_frame_and_transport_without_worker_recovery",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-n5".to_owned()),
+            ],
+        );
+        return;
+    }
+    let fail_file =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("fail file"));
+    let fail_thread = fail_file.clone();
+    let handle = std::thread::Builder::new()
+        .name("clw-n5".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let sent_log = Arc::new(Mutex::new(Vec::new()));
+                let transport = TrackingSendTransport::new(Arc::clone(&sent_log));
+                let weak_transport = Arc::downgrade(&transport);
+                let client = CodexClient::new(
+                    transport,
+                    Duration::from_secs(2),
+                    ApprovalFailClosedPolicy::Decline,
+                );
+                // Continuously fail first blocking worker creation and keep
+                // the runtime alive WITHOUT restoring workers yet.
+                std::fs::write(&fail_thread, b"100000\n").unwrap();
+                for idx in 0..3 {
+                    let payload = json!({"idx": idx, "blob": "x".repeat(65536)});
+                    let req_err = client
+                        .request("req-fail", Some(payload.clone()))
+                        .await
+                        .expect_err("request must return business error on submission failure");
+                    assert!(
+                        matches!(req_err, CodexClientError::Closed),
+                        "unexpected request error: {req_err:?}"
+                    );
+                    assert_eq!(
+                        client.pending_request_count(),
+                        0,
+                        "pending requests must stay zero after submission failure"
+                    );
+                    let note_err = client
+                        .send_notification("note-fail", Some(payload))
+                        .await
+                        .expect_err("notification must return business error on submission failure");
+                    assert!(
+                        matches!(note_err, CodexClientError::Closed),
+                        "unexpected notification error: {note_err:?}"
+                    );
+                }
+                assert!(
+                    fail_file_count(&fail_thread) <= 99_994,
+                    "all 6 submissions must have hit worker creation failure; remaining={}",
+                    fail_file_count(&fail_thread)
+                );
+                assert!(sent_log.lock().unwrap().is_empty());
+
+                // Shut down and drop the client WHILE the runtime stays alive
+                // and blocking workers are STILL unavailable. Unrun queued
+                // closures must NOT retain SendControl, frame, or transport!
+                client.shutdown().await;
+                drop(client);
+                wait_for_condition(Duration::from_secs(1), || {
+                    weak_transport.upgrade().is_none()
+                })
+                .await;
+                assert!(
+                    weak_transport.upgrade().is_none(),
+                    "last transport reference must be released immediately after submission failure even while runtime stays alive with unrun queued closures"
+                );
+
+                // Now restore worker creation and drain all 6 queued closures
+                // through a barrier on the SAME runtime: zero late writes!
+                std::fs::remove_file(&fail_thread).unwrap();
+                tokio::task::spawn_blocking(|| ())
+                    .await
+                    .expect("barrier task must drain all previously queued send closures");
+                assert!(
+                    sent_log.lock().unwrap().is_empty(),
+                    "restored worker must not execute any late writes from failed submissions; sent={}",
+                    sent_log.lock().unwrap().len()
+                );
+            });
+            let started = Instant::now();
+            drop(runtime);
+            assert!(started.elapsed() < Duration::from_millis(1500));
+        })
+        .unwrap();
+    handle.join().expect("send release scenario must not panic");
+    assert!(!fail_file.exists());
+}
+
+#[test]
+fn codex_client_stop_scheduling_failure_late_worker_drain_deduplicates_close_slot() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let dispatcher_fail = evidence.path().join("fail-n6-dispatch");
+        let recovery_fail = evidence.path().join("fail-n6-recovery");
+        run_injected_child_test(
+            "codex_client_stop_scheduling_failure_late_worker_drain_deduplicates_close_slot",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    dispatcher_fail.to_string_lossy().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-n6s".to_owned()),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_2",
+                    recovery_fail.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2",
+                    "clw-recovery".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let dispatcher_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("dispatcher fail"));
+    let recovery_fail =
+        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE_2").expect("recovery fail"));
+    let work = TempDir::new().unwrap();
+    let ready = work.path().join("ignore-term-n6.ready");
+    let script = write_ignore_term_ready_script(work.path(), &ready);
+    let script_thread = script.clone();
+    let ready_thread = ready.clone();
+    let dispatcher_fail_thread = dispatcher_fail.clone();
+    let recovery_fail_thread = recovery_fail.clone();
+    let handle = std::thread::Builder::new()
+        .name("clw-n6s".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let mut cmd = Command::new(&script_thread);
+                cmd.env("CODEX_HOME", TempDir::new().unwrap().path().join("codex-home"));
+                let inner: Arc<StdioTransport> = Arc::new(
+                    StdioTransport::spawn(
+                        cmd,
+                        StdioShutdownPolicy {
+                            eof_grace: Duration::from_millis(40),
+                            term_grace: Duration::from_millis(2500),
+                            poll_interval: Duration::from_millis(10),
+                        },
+                    )
+                    .unwrap(),
+                );
+                wait_for_condition(Duration::from_secs(3), || ready_thread.exists()).await;
+                let pid: u32 = std::fs::read_to_string(&ready_thread)
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let _kill_guard = KillPidOnDrop { pid };
+                let recv_state = Arc::new((Mutex::new((false, false)), Condvar::new()));
+                let stop_calls = Arc::new(AtomicU64::new(0));
+                let transport_concrete = Arc::new(InjectMalformedTransport {
+                    inner: Arc::clone(&inner),
+                    recv_state: Arc::clone(&recv_state),
+                    stop_calls: Arc::clone(&stop_calls),
+                });
+                let weak_transport = Arc::downgrade(&transport_concrete);
+                let weak_inner = Arc::downgrade(&inner);
+                let client = CodexClient::new(
+                    transport_concrete,
+                    Duration::from_secs(2),
+                    ApprovalFailClosedPolicy::Decline,
+                );
+                let inner_shutdown: Arc<dyn CodexTransport> = Arc::clone(&inner) as Arc<dyn CodexTransport>;
+                let shutdown_task =
+                    tokio::spawn(async move { inner_shutdown.shutdown_confirmed().await });
+                wait_for_condition(Duration::from_secs(2), || {
+                    inner.pid().is_none() && !inner.is_exited()
+                })
+                .await;
+                std::fs::write(&dispatcher_fail_thread, b"100000\n").unwrap();
+                std::fs::write(&recovery_fail_thread, b"100000\n").unwrap();
+                {
+                    let (lock, ready) = &*recv_state;
+                    lock.lock().unwrap().0 = true;
+                    ready.notify_all();
+                }
+                wait_for_condition(Duration::from_secs(2), || {
+                    fail_file_count(&dispatcher_fail_thread) <= 99_997
+                })
+                .await;
+                drop(client);
+                assert_eq!(stop_calls.load(Ordering::SeqCst), 0);
+
+                // Clear faults so `clw-recovery` executes the close slot and
+                // drop slot once each.
+                std::fs::remove_file(&dispatcher_fail_thread).unwrap();
+                std::fs::remove_file(&recovery_fail_thread).unwrap();
+                wait_for_condition(Duration::from_secs(5), || {
+                    stop_calls.load(Ordering::SeqCst) >= 2
+                })
+                .await;
+                let stopped = tokio::time::timeout(Duration::from_secs(5), shutdown_task)
+                    .await
+                    .expect("existing shutdown must finish")
+                    .expect("existing shutdown must not panic");
+                assert!(stopped);
+                assert!(inner.is_exited());
+                drop(inner);
+
+                // Actively create a blocking worker on the ORIGINAL runtime
+                // and drain its FIFO blocking queue with a barrier. Any late
+                // closure from `close_connection`'s first submission MUST see
+                // the shared StopSlot already claimed and NOT call stop again.
+                tokio::task::spawn_blocking(|| ())
+                    .await
+                    .expect("barrier must drain all late queued blocking closures");
+                assert_eq!(
+                    stop_calls.load(Ordering::SeqCst),
+                    2,
+                    "draining original runtime blocking queue must not re-execute close_connection stop; calls={}",
+                    stop_calls.load(Ordering::SeqCst)
+                );
+                wait_for_condition(Duration::from_secs(3), || {
+                    weak_transport.upgrade().is_none() && weak_inner.upgrade().is_none()
+                })
+                .await;
+                assert!(!pid_alive(pid));
+                assert!(child_waitpid_reaped(pid));
+                assert!(weak_transport.upgrade().is_none());
+                assert!(weak_inner.upgrade().is_none());
+            });
+            let started = Instant::now();
+            drop(runtime);
+            assert!(started.elapsed() < Duration::from_millis(1500));
+        })
+        .unwrap();
+    handle.join().expect("late drain scenario must not panic");
+    assert!(!dispatcher_fail.exists());
+    assert!(!recovery_fail.exists());
+}
 
 fn which_codex() -> PathBuf {
     if let Some(binary) = std::env::var_os("CODEX_BIN") {
@@ -5769,4 +15706,588 @@ async fn codex_real_read_only_sandbox_denial_has_no_marker_side_effect() {
     );
     adapter.shutdown().await;
     assert_eq!(metadata_fingerprint(&auth), before);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ReapCase {
+    VersionLost,
+    VersionWaitLost,
+    Version,
+    Raw,
+    RawLost,
+    Force,
+    Custom,
+}
+
+fn check_paused_reap(name: &str, case: ReapCase) {
+    let identity_lost = matches!(
+        case,
+        ReapCase::VersionLost | ReapCase::VersionWaitLost | ReapCase::RawLost
+    );
+    let raw = matches!(case, ReapCase::Raw | ReapCase::RawLost);
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let path = |file: &str| evidence.path().join(file).display().to_string();
+        let mut faults = vec![
+            ("CLOWDER_TEST_PTHREAD_FAIL_FILE", path("fail")),
+            ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-budget".into()),
+            ("CLOWDER_TEST_PTHREAD_FAIL_FILE_2", path("fail-retry")),
+            ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2", "clw-recovery".into()),
+            ("CLOWDER_TEST_WAITPID_HOLD_DIR", path("")),
+            (
+                "CLOWDER_TEST_WAITPID_HOLD_PREFIX",
+                if case == ReapCase::RawLost {
+                    "clw-budget"
+                } else {
+                    "tokio-rt-worke"
+                }
+                .into(),
+            ),
+            ("CLOWDER_TEST_WAITPID_HOLD_PREFIX_2", "clw-reap".into()),
+            ("CLOWDER_TEST_WAITPID_HOLD_TARGET_FILE", path("pid")),
+            ("CLOWDER_TEST_KILL_LOG_FILE", path("signals")),
+            ("CLOWDER_TEST_KILL_TARGET_PID_FILE", path("lost")),
+            ("CLOWDER_TEST_FCNTL_FAIL_FILE", path("fcntl")),
+            ("CLOWDER_TEST_FCNTL_FAIL_PREFIX", "clw-budget".into()),
+            ("CLOWDER_TEST_FCNTL_FAIL_TRIGGER_FILE", path("fail")),
+            ("CLOWDER_TEST_WAITPID_FAIL_FILE", path("first-wait")),
+            ("CLOWDER_TEST_WAITPID_TARGET_FILE", path("pid")),
+        ];
+        if case == ReapCase::VersionLost {
+            faults.push(("CLOWDER_TEST_WAITID_ONLY", "1".into()));
+        } else if case == ReapCase::VersionWaitLost {
+            faults.push(("CLOWDER_TEST_WAITPID_BLOCKING_ONLY", "1".into()));
+        }
+        run_injected_child_test(name, evidence.path(), &faults);
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").unwrap());
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let target = dir.join("pid");
+    let script = match case {
+        ReapCase::Version | ReapCase::VersionLost | ReapCase::VersionWaitLost => {
+            write_hanging_version_script(work.path(), &target)
+        }
+        ReapCase::Raw | ReapCase::RawLost => {
+            std::fs::write(dir.join("fcntl"), b"1").unwrap();
+            write_r3_spawn_script(work.path(), &target, None, None)
+        }
+        _ => write_fake_codex_script(work.path(), "codex-cli 0.179.0"),
+    };
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let root = config.session_root.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let entered = dir.join("waitpid-hold-entered");
+    let runner = std::thread::Builder::new()
+        .name("clw-budget".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            let weak = rt.block_on(async move {
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                if !matches!(case, ReapCase::Force | ReapCase::Custom) {
+                    let launch = tokio::spawn(CodexAdapter::launch(config));
+                    if raw {
+                        assert!(launch.await.unwrap().is_err());
+                    } else {
+                        wait_for_condition(Duration::from_secs(2), || {
+                            target.with_file_name("fail").exists()
+                        })
+                        .await;
+                        launch.abort();
+                        assert!(launch.await.unwrap_err().is_cancelled());
+                    }
+                    None
+                } else {
+                    let mut cmd = Command::new(script);
+                    cmd.env("CODEX_HOME", config.session_root.join("codex-home"));
+                    let inner = Arc::new(
+                        StdioTransport::spawn(cmd, StdioShutdownPolicy::default()).unwrap(),
+                    );
+                    let pid = inner.pid().unwrap();
+                    let transport: Arc<dyn CodexTransport> = if case == ReapCase::Custom {
+                        Arc::new(SustainedFailureTransport {
+                            inner,
+                            confirm: Arc::new(AtomicBool::new(true)),
+                            attempts: Arc::default(),
+                            active: Arc::default(),
+                            max_active: Arc::default(),
+                            threads: Arc::default(),
+                        })
+                    } else {
+                        inner
+                    };
+                    let adapter = CodexAdapter::with_transport(config, transport)
+                        .await
+                        .unwrap();
+                    let weak = Arc::downgrade(&adapter.client());
+                    std::fs::write(&target, pid.to_string()).unwrap();
+                    wait_for_condition(Duration::from_secs(2), || {
+                        target.with_file_name("fail").exists()
+                    })
+                    .await;
+                    drop(adapter);
+                    Some(weak)
+                }
+            });
+            // Exercise an active blocking fallback. Dropping the runtime
+            // earlier can discard a queued task before it ever starts.
+            rt.block_on(wait_for_condition(Duration::from_secs(3), || {
+                entered.exists()
+            }));
+            let started = Instant::now();
+            drop(rt);
+            tx.send((started.elapsed(), weak)).unwrap();
+        })
+        .unwrap();
+    let wait = |file: &str| {
+        let start = Instant::now();
+        while !dir.join(file).exists()
+            || (file == "pid" && pid_file_value(&dir.join(file)).is_none())
+        {
+            assert!(start.elapsed() < Duration::from_secs(3), "missing {file}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait("pid");
+    let pid = std::fs::read_to_string(dir.join("pid"))
+        .unwrap()
+        .trim()
+        .parse::<u32>()
+        .unwrap();
+    let _kill = KillPidOnDrop { pid };
+    if case == ReapCase::Raw {
+        std::fs::write(dir.join("first-wait"), b"1").unwrap();
+    }
+    std::fs::write(dir.join("fail-retry"), b"100000").unwrap();
+    std::fs::write(dir.join("fail"), b"1").unwrap();
+    wait("waitpid-hold-entered");
+    assert!(root.exists());
+    if identity_lost {
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+            assert_eq!(
+                libc::waitpid(pid as i32, std::ptr::null_mut(), 0),
+                pid as i32
+            );
+        }
+        assert!(!pid_alive(pid));
+        std::fs::write(dir.join("lost"), pid.to_string()).unwrap();
+    }
+    let early = (!identity_lost)
+        .then(|| rx.recv_timeout(Duration::from_millis(2250)).ok())
+        .flatten();
+    assert!(root.exists());
+    std::fs::write(dir.join("waitpid-hold-release"), b"go").unwrap();
+    wait("waitpid-hold-done");
+    let exited_while_paused = early.is_some();
+    let (elapsed, weak) = early.unwrap_or_else(|| rx.recv_timeout(Duration::from_secs(1)).unwrap());
+    runner.join().unwrap();
+    std::fs::remove_file(dir.join("fail-retry")).unwrap();
+    if identity_lost {
+        std::thread::sleep(Duration::from_millis(800));
+        let signals = std::fs::read_to_string(dir.join("signals")).unwrap_or_default();
+        assert!(signals.is_empty(), "stale signals: {signals}");
+        assert!(!named_thread_present("clowder-codex-l"));
+        assert!(!named_thread_present("clowder-vcheck"));
+        assert!(root.exists());
+    } else {
+        assert!(
+            exited_while_paused && elapsed < Duration::from_millis(1500),
+            "runtime exit during waitpid pause took {elapsed:?}"
+        );
+        let start = Instant::now();
+        while root.exists()
+            || weak
+                .as_ref()
+                .is_some_and(|client| client.upgrade().is_some())
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "recovery did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!pid_alive(pid) && child_waitpid_reaped(pid));
+    }
+}
+
+#[test]
+fn codex_version_real_echild_ends_rollback_without_stale_signals() {
+    check_paused_reap(
+        "codex_version_real_echild_ends_rollback_without_stale_signals",
+        ReapCase::VersionLost,
+    );
+}
+
+#[test]
+fn codex_version_echild_during_blocking_wait_never_resignals() {
+    check_paused_reap(
+        "codex_version_echild_during_blocking_wait_never_resignals",
+        ReapCase::VersionWaitLost,
+    );
+}
+
+#[test]
+fn codex_spawn_config_real_echild_preserves_session_directory() {
+    check_paused_reap(
+        "codex_spawn_config_real_echild_preserves_session_directory",
+        ReapCase::RawLost,
+    );
+}
+
+#[test]
+fn codex_version_paused_reap_releases_blocking_runtime() {
+    check_paused_reap(
+        "codex_version_paused_reap_releases_blocking_runtime",
+        ReapCase::Version,
+    );
+}
+
+#[test]
+fn codex_raw_stdio_paused_reap_releases_blocking_runtime() {
+    check_paused_reap(
+        "codex_raw_stdio_paused_reap_releases_blocking_runtime",
+        ReapCase::Raw,
+    );
+}
+
+#[test]
+fn codex_force_paused_reap_releases_blocking_runtime() {
+    check_paused_reap(
+        "codex_force_paused_reap_releases_blocking_runtime",
+        ReapCase::Force,
+    );
+}
+
+#[test]
+fn codex_custom_paused_reap_releases_blocking_runtime() {
+    check_paused_reap(
+        "codex_custom_paused_reap_releases_blocking_runtime",
+        ReapCase::Custom,
+    );
+}
+
+async fn check_lost_transport(name: &str, initialize: bool, shutdown: bool) {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            name,
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_KILL_LOG_FILE",
+                    evidence.path().join("signals").display().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_KILL_TARGET_PID_FILE",
+                    evidence.path().join("lost").display().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").unwrap());
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = if initialize {
+        write_hang_initialize_script(work.path(), &dir.join("running"))
+    } else {
+        write_fake_codex_script(work.path(), "codex-cli 0.179.0")
+    };
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let root = config.session_root.clone();
+    let mut cmd = Command::new(script);
+    cmd.env("CODEX_HOME", root.join("codex-home"));
+    let transport = Arc::new(StdioTransport::spawn(cmd, StdioShutdownPolicy::default()).unwrap());
+    let weak = Arc::downgrade(&transport);
+    let pid = transport.pid().unwrap();
+    let _guard = KillPidOnDrop { pid };
+    let mut launch = tokio::spawn(CodexAdapter::with_transport(config, transport));
+    let mut adapter = None;
+    if initialize {
+        wait_for_condition(Duration::from_secs(2), || {
+            dir.join("running").exists() && root.exists()
+        })
+        .await;
+    } else {
+        adapter = Some((&mut launch).await.unwrap().unwrap());
+    }
+    unsafe {
+        assert_eq!(libc::kill(pid as i32, libc::SIGKILL), 0);
+        assert_eq!(
+            libc::waitpid(pid as i32, std::ptr::null_mut(), 0),
+            pid as i32
+        );
+    }
+    std::fs::write(dir.join("lost"), pid.to_string()).unwrap();
+    if let Some(adapter) = adapter {
+        let client = Arc::downgrade(&adapter.client());
+        if shutdown {
+            adapter.shutdown().await;
+            assert!(!adapter.shutdown_and_wait_bounded_for_test(Duration::from_millis(100)));
+        }
+        drop(adapter);
+        assert!(
+            condition_within(Duration::from_secs(2), || client.upgrade().is_none()).await,
+            "cleanup retained client"
+        );
+    } else {
+        assert!(launch.await.unwrap().is_err());
+    }
+    assert!(
+        condition_within(Duration::from_secs(2), || weak.upgrade().is_none()).await,
+        "rollback retained transport"
+    );
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(root.exists());
+    assert!(!dir.join("signals").exists());
+    assert!(!named_thread_present("clowder-codex-l"));
+    assert!(!named_thread_present("clowder-codex-c"));
+}
+
+#[tokio::test]
+async fn codex_shutdown_identity_lost_preserves_directory_and_releases_client() {
+    check_lost_transport(
+        "codex_shutdown_identity_lost_preserves_directory_and_releases_client",
+        false,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_drop_identity_lost_preserves_directory_and_releases_client() {
+    check_lost_transport(
+        "codex_drop_identity_lost_preserves_directory_and_releases_client",
+        false,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_initialize_identity_lost_preserves_directory_and_releases_transport() {
+    check_lost_transport(
+        "codex_initialize_identity_lost_preserves_directory_and_releases_transport",
+        true,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_started_cleanup_unavailable_stop_does_not_block_later_shutdown() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_started_cleanup_unavailable_stop_does_not_block_later_shutdown",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    evidence.path().join("stop").display().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clowder-codex-c".into()),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_2",
+                    evidence.path().join("retry").display().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2", "clw-recovery".into()),
+            ],
+        );
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").unwrap());
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let first = CodexAdapter::launch(base_config(&work, script.clone(), auth.clone(), Vec::new()))
+        .await
+        .unwrap();
+    let later = CodexAdapter::launch(base_config(&work, script, auth, Vec::new()))
+        .await
+        .unwrap();
+    let first_pid = first.client().pid().unwrap();
+    let later_pid = later.client().pid().unwrap();
+    let _guards = [
+        KillPidOnDrop { pid: first_pid },
+        KillPidOnDrop { pid: later_pid },
+    ];
+    let root = first.session_environment().session_root.clone();
+    let weak = Arc::downgrade(&first.client());
+    std::fs::write(dir.join("stop"), b"100000").unwrap();
+    std::fs::write(dir.join("retry"), b"100000").unwrap();
+    tokio::time::timeout(Duration::from_millis(5500), first.shutdown())
+        .await
+        .expect("started cleanup blocked shutdown");
+    assert!(fail_file_count(&dir.join("stop")) <= 99997);
+    assert!(root.exists() && pid_alive(first_pid));
+    drop(first);
+    std::fs::remove_file(dir.join("stop")).unwrap();
+    later.shutdown().await;
+    assert!(child_waitpid_reaped(later_pid));
+    std::fs::remove_file(dir.join("retry")).unwrap();
+    wait_for_condition(Duration::from_secs(2), || {
+        !root.exists() && weak.upgrade().is_none()
+    })
+    .await;
+    assert!(child_waitpid_reaped(first_pid));
+}
+
+struct CustomChild {
+    fail_once: AtomicBool,
+    child: Mutex<std::process::Child>,
+    io: Arc<TrackingSendTransport>,
+}
+
+impl CodexTransport for CustomChild {
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.io.recv()
+    }
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.io.send(frame)
+    }
+    fn is_exited(&self) -> bool {
+        self.io.is_exited()
+    }
+    fn shutdown(&self) -> AdapterFuture<'_, ()> {
+        Box::pin(async { self.stop_blocking() })
+    }
+    fn stop_blocking_confirmed(&self) -> bool {
+        if self.fail_once.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        self.stop_blocking();
+        true
+    }
+
+    fn stop_blocking(&self) {
+        let mut child = self.child.lock().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        self.io.close();
+    }
+}
+
+fn drop_custom_without_runtime(fail: &Path) -> (KillPidOnDrop, std::sync::Weak<CustomChild>) {
+    let child = Command::new("sleep").arg("30").spawn().unwrap();
+    let guard = KillPidOnDrop { pid: child.id() };
+    let transport = Arc::new(CustomChild {
+        fail_once: AtomicBool::new(true),
+        child: Mutex::new(child),
+        io: TrackingSendTransport::new(Arc::default()),
+    });
+    let weak = Arc::downgrade(&transport);
+    let fail = fail.to_owned();
+    std::thread::Builder::new()
+        .name("clw-custom".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            std::fs::write(&fail, b"1").unwrap();
+            let client = rt.block_on(async {
+                CodexClient::new(
+                    transport,
+                    Duration::from_secs(1),
+                    ApprovalFailClosedPolicy::Decline,
+                )
+            });
+            assert!(!fail.exists());
+            drop(rt);
+            std::fs::write(&fail, b"100000").unwrap();
+            drop(client);
+            assert!(fail_file_count(&fail) <= 99998);
+            std::fs::remove_file(fail).unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    (guard, weak)
+}
+
+#[tokio::test]
+async fn codex_custom_child_last_drop_recovers_without_runtime_or_stdio_spawn() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_custom_child_last_drop_recovers_without_runtime_or_stdio_spawn",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    evidence.path().join("fail").display().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-custom".into()),
+            ],
+        );
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").unwrap());
+    let (guard, weak) = drop_custom_without_runtime(&dir.join("fail"));
+    assert!(
+        condition_within(Duration::from_secs(2), || weak.upgrade().is_none()).await,
+        "custom child stranded"
+    );
+    assert!(!pid_alive(guard.pid) && child_waitpid_reaped(guard.pid));
+}
+
+#[test]
+fn codex_custom_child_rejected_when_both_drivers_unavailable() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        std::fs::write(evidence.path().join("fail"), b"100000").unwrap();
+        run_injected_child_test(
+            "codex_custom_child_rejected_when_both_drivers_unavailable",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    evidence.path().join("fail").display().to_string(),
+                ),
+                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-reject".into()),
+            ],
+        );
+        return;
+    }
+    let child = Command::new("sleep").arg("30").spawn().unwrap();
+    let guard = KillPidOnDrop { pid: child.id() };
+    let transport = Arc::new(CustomChild {
+        fail_once: AtomicBool::new(true),
+        child: Mutex::new(child),
+        io: TrackingSendTransport::new(Arc::default()),
+    });
+    let weak = Arc::downgrade(&transport);
+    std::thread::Builder::new()
+        .name("clw-reject".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let client = rt.block_on(async {
+                CodexClient::new(
+                    transport,
+                    Duration::from_secs(1),
+                    ApprovalFailClosedPolicy::Decline,
+                )
+            });
+            drop(rt);
+            assert!(
+                client.process_exited(),
+                "rejected transport must be stopped before returning"
+            );
+            drop(client);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(weak.upgrade().is_none());
+    assert!(!pid_alive(guard.pid) && child_waitpid_reaped(guard.pid));
 }
