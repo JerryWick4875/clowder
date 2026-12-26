@@ -11100,6 +11100,7 @@ mod daemon_connection_tests {
     };
     use crate::limiter::LoginRateLimiter;
     use clowder_protocol::{CHAT_EVENT_TYPE, TARGET_REQUEST_TYPE};
+    use std::collections::VecDeque;
     use std::pin::Pin;
     use std::sync::Mutex;
     use std::task::{Context, Poll, Waker};
@@ -17120,5 +17121,400 @@ mod daemon_connection_tests {
                 "generation must be released after write_timeout"
             );
         }
+    }
+
+    struct FakeDaemonStreamState {
+        queue: VecDeque<Result<Message, axum::Error>>,
+        poll_count: usize,
+        pending_count: usize,
+    }
+
+    #[derive(Clone)]
+    struct FakeDaemonStream {
+        state: Arc<Mutex<FakeDaemonStreamState>>,
+    }
+
+    impl FakeDaemonStream {
+        fn new() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(FakeDaemonStreamState {
+                    queue: VecDeque::new(),
+                    poll_count: 0,
+                    pending_count: 0,
+                })),
+            }
+        }
+
+        fn push(&self, item: Result<Message, axum::Error>) {
+            self.state.lock().unwrap().queue.push_back(item);
+        }
+
+        fn poll_count(&self) -> usize {
+            self.state.lock().unwrap().poll_count
+        }
+
+        fn pending_count(&self) -> usize {
+            self.state.lock().unwrap().pending_count
+        }
+    }
+
+    impl Stream for FakeDaemonStream {
+        type Item = Result<Message, axum::Error>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let mut guard = self.state.lock().unwrap();
+            guard.poll_count += 1;
+            if let Some(item) = guard.queue.pop_front() {
+                Poll::Ready(Some(item))
+            } else {
+                guard.pending_count += 1;
+                Poll::Pending
+            }
+        }
+    }
+
+    async fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(std::pin::Pin::new(&mut *fut).poll(cx))).await
+    }
+
+    struct ReaderHarness {
+        _dir: tempfile::TempDir,
+        _resolve_rx: crate::delegation::ResolveOutboundReceiver,
+        _control_tx: mpsc::UnboundedSender<DaemonSocketControl>,
+        targets: Arc<TargetBroker>,
+        environment_id: String,
+        generation: u64,
+        stream: FakeDaemonStream,
+        control_rx: mpsc::UnboundedReceiver<DaemonSocketControl>,
+        target_outbound: mpsc::UnboundedReceiver<TargetOutbound>,
+        reader: Pin<Box<dyn Future<Output = ()>>>,
+    }
+
+    fn build_reader_harness(fixture: ConnectionFixture) -> ReaderHarness {
+        let ConnectionFixture {
+            _dir,
+            state,
+            presence: _,
+            targets,
+            connection,
+            environment_id,
+            generation,
+            session_id: _,
+            request_id: _,
+        } = fixture;
+        let crate::targets::TargetConnection {
+            outbound: target_outbound,
+            pending: target_pending,
+            chat_pending,
+            interaction_pending,
+            stop_pending,
+            file_pending,
+            git_pending,
+            delegation_submit_pending,
+            delegation_cancel_pending,
+            ..
+        } = connection;
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let harness_control_tx = control_tx.clone();
+        let (resolve_outbound, resolve_rx) =
+            crate::delegation::resolve_outbound_channel(control_tx.clone());
+        let stream = FakeDaemonStream::new();
+        let reader_stream = stream.clone();
+        let reader: Pin<Box<dyn Future<Output = ()>>> = Box::pin(run_daemon_reader(
+            reader_stream,
+            state,
+            environment_id.clone(),
+            "alice".to_owned(),
+            generation,
+            DaemonReaderPending {
+                target: target_pending,
+                chat: chat_pending,
+                interaction: interaction_pending,
+                stop: stop_pending,
+                file: file_pending,
+                git: git_pending,
+                delegation_submit: delegation_submit_pending,
+                delegation_cancel: delegation_cancel_pending,
+                delegation_sync_round: None,
+                resolve_outbound,
+            },
+            control_tx,
+        ));
+        ReaderHarness {
+            _dir,
+            _resolve_rx: resolve_rx,
+            _control_tx: harness_control_tx,
+            targets,
+            environment_id,
+            generation,
+            stream,
+            control_rx,
+            target_outbound,
+            reader,
+        }
+    }
+
+    fn describe_control_result(
+        result: Result<DaemonSocketControl, mpsc::error::TryRecvError>,
+    ) -> String {
+        match result {
+            Ok(DaemonSocketControl::Send(message)) => {
+                format!("Send({})", describe_message(&message))
+            }
+            Ok(DaemonSocketControl::Close { code, reason }) => {
+                format!("Close {{ code: {code}, reason: \"{reason}\" }}")
+            }
+            Ok(DaemonSocketControl::Disconnected) => "Disconnected".to_owned(),
+            Err(mpsc::error::TryRecvError::Empty) => "Empty".to_owned(),
+            Err(mpsc::error::TryRecvError::Disconnected) => "DisconnectedChannel".to_owned(),
+        }
+    }
+
+    async fn poll_reader_expect_pending(harness: &mut ReaderHarness, context: &str) {
+        let polled = poll_once(&mut harness.reader).await;
+        if !matches!(polled, Poll::Pending) {
+            let control = harness.control_rx.try_recv();
+            panic!(
+                "{context}: reader returned Poll::Ready(()) instead of staying pending; control={}",
+                describe_control_result(control)
+            );
+        }
+    }
+
+    fn assert_liveness_close(control: DaemonSocketControl) {
+        match control {
+            DaemonSocketControl::Close { code, reason } => {
+                assert_eq!(code, 4408, "unexpected close code");
+                assert_eq!(reason, "liveness_timeout", "unexpected close reason");
+            }
+            other => panic!(
+                "expected Close(4408, liveness_timeout), got {}",
+                describe_control_result(Ok(other))
+            ),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daemon_reader_prefers_ready_ping_over_expired_idle_timeout() {
+        let mut harness = build_reader_harness(connection_fixture());
+        poll_reader_expect_pending(&mut harness, "initial poll").await;
+
+        for round in 0..64 {
+            tokio::time::advance(Duration::from_millis(2500)).await;
+            let ws_ping = round % 2 == 1;
+            if ws_ping {
+                harness
+                    .stream
+                    .push(Ok(Message::Ping(b"hb".to_vec().into())));
+            } else {
+                harness.stream.push(Ok(Message::Text("ping".into())));
+            }
+            if round < 32 {
+                tokio::time::advance(Duration::from_millis(500)).await;
+            } else {
+                tokio::time::advance(Duration::from_millis(1000)).await;
+            }
+            poll_reader_expect_pending(&mut harness, &format!("round {round} after frame")).await;
+            let control = harness.control_rx.try_recv();
+            match control {
+                Ok(DaemonSocketControl::Send(Message::Text(text))) => {
+                    assert!(!ws_ping, "round {round}: text ping produced text pong");
+                    assert_eq!(text.as_str(), r#"{"type":"pong"}"#, "round {round}");
+                }
+                Ok(DaemonSocketControl::Send(Message::Pong(payload))) => {
+                    assert!(ws_ping, "round {round}: ws ping produced ws pong");
+                    assert_eq!(payload.as_ref(), b"hb", "round {round}");
+                }
+                other => panic!(
+                    "round {round}: expected pong before any close, got {}",
+                    describe_control_result(other)
+                ),
+            }
+            let extra = harness.control_rx.try_recv();
+            assert!(
+                matches!(extra, Err(mpsc::error::TryRecvError::Empty)),
+                "round {round}: unexpected extra control frame {}",
+                describe_control_result(extra)
+            );
+        }
+
+        tokio::time::advance(WS_LIVENESS_TIMEOUT).await;
+        let polled = poll_once(&mut harness.reader).await;
+        assert!(
+            matches!(polled, Poll::Ready(())),
+            "pure silence after active frames must still end the reader"
+        );
+        assert_liveness_close(
+            harness
+                .control_rx
+                .try_recv()
+                .expect("liveness timeout must send Close(4408)"),
+        );
+        assert!(
+            matches!(
+                harness.control_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "liveness timeout must not emit extra control frames"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daemon_reader_prefers_ready_target_response_over_expired_idle_timeout() {
+        let mut harness = build_reader_harness(connection_fixture());
+        let environment_id = harness.environment_id.clone();
+        let generation = harness.generation;
+
+        for round in 0..64 {
+            let request_targets = Arc::clone(&harness.targets);
+            let env_for_request = environment_id.clone();
+            let target_waiter = tokio::spawn(async move {
+                request_targets
+                    .check_directory(
+                        &env_for_request,
+                        "opencode-work",
+                        "/tmp/work",
+                        generation,
+                        "alice",
+                    )
+                    .await
+            });
+            let queued = harness
+                .target_outbound
+                .recv()
+                .await
+                .expect("target request must be queued");
+
+            poll_reader_expect_pending(&mut harness, &format!("round {round} before frame")).await;
+            tokio::time::advance(Duration::from_millis(2500)).await;
+            let wire = json!({
+                "type": TARGET_RESPONSE_TYPE,
+                "request_id": queued.request_id.clone(),
+                "environment_id": environment_id,
+                "action": "check_directory",
+                "ok": true,
+                "instance_id": "opencode-work",
+                "directory": "/tmp/work",
+                "canonical_directory": "/tmp/work",
+                "interactions": ["permission"],
+                "supports_interrupt": true,
+            })
+            .to_string();
+            harness.stream.push(Ok(Message::Text(wire.into())));
+            tokio::time::advance(Duration::from_millis(500)).await;
+            poll_reader_expect_pending(&mut harness, &format!("round {round} after response"))
+                .await;
+
+            let control = harness.control_rx.try_recv();
+            assert!(
+                matches!(control, Err(mpsc::error::TryRecvError::Empty)),
+                "round {round}: target_response must not trigger a close, got {}",
+                describe_control_result(control)
+            );
+            let (waiter_generation, response, capabilities_rejected) = target_waiter
+                .await
+                .expect("target waiter task must not panic")
+                .unwrap_or_else(|error| panic!("round {round}: target waiter failed: {error:?}"));
+            assert_eq!(waiter_generation, generation, "round {round}");
+            assert_eq!(response.request_id, queued.request_id, "round {round}");
+            assert!(response.ok, "round {round}");
+            assert_eq!(response.directory.as_deref(), Some("/tmp/work"));
+            assert!(!capabilities_rejected, "round {round}");
+            assert!(
+                harness
+                    .targets
+                    .is_generation_current(&environment_id, generation),
+                "round {round}: connection generation must stay current"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daemon_reader_closes_with_4408_after_pure_liveness_timeout() {
+        let mut harness = build_reader_harness(connection_fixture());
+        poll_reader_expect_pending(&mut harness, "initial poll").await;
+        assert!(harness.stream.poll_count() >= 1);
+        assert!(harness.stream.pending_count() >= 1);
+
+        tokio::time::advance(WS_LIVENESS_TIMEOUT - Duration::from_millis(1)).await;
+        poll_reader_expect_pending(&mut harness, "at 2999ms").await;
+        let control = harness.control_rx.try_recv();
+        assert!(
+            matches!(control, Err(mpsc::error::TryRecvError::Empty)),
+            "2999ms must not close the connection, got {}",
+            describe_control_result(control)
+        );
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let polled = poll_once(&mut harness.reader).await;
+        assert!(
+            matches!(polled, Poll::Ready(())),
+            "deadline at 3000ms must end the reader"
+        );
+        assert_liveness_close(
+            harness
+                .control_rx
+                .try_recv()
+                .expect("liveness timeout at 3000ms must send Close(4408)"),
+        );
+        assert!(
+            matches!(
+                harness.control_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "liveness timeout must not emit extra control frames"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn daemon_reader_resets_idle_window_after_handling_ready_frame() {
+        let mut harness = build_reader_harness(connection_fixture());
+        poll_reader_expect_pending(&mut harness, "initial poll").await;
+
+        tokio::time::advance(WS_LIVENESS_TIMEOUT - Duration::from_millis(1)).await;
+        harness.stream.push(Ok(Message::Text("ping".into())));
+        poll_reader_expect_pending(&mut harness, "after frame at 2999ms").await;
+        match harness.control_rx.try_recv() {
+            Ok(DaemonSocketControl::Send(Message::Text(text))) => {
+                assert_eq!(text.as_str(), r#"{"type":"pong"}"#);
+            }
+            other => panic!(
+                "expected pong after frame at 2999ms, got {}",
+                describe_control_result(other)
+            ),
+        }
+        assert!(matches!(
+            harness.control_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        tokio::time::advance(WS_LIVENESS_TIMEOUT - Duration::from_millis(1)).await;
+        poll_reader_expect_pending(&mut harness, "at 2999ms after frame").await;
+        let control = harness.control_rx.try_recv();
+        assert!(
+            matches!(control, Err(mpsc::error::TryRecvError::Empty)),
+            "2999ms after handled frame must not close the connection, got {}",
+            describe_control_result(control)
+        );
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let polled = poll_once(&mut harness.reader).await;
+        assert!(
+            matches!(polled, Poll::Ready(())),
+            "deadline 3000ms after handled frame must end the reader"
+        );
+        assert_liveness_close(
+            harness
+                .control_rx
+                .try_recv()
+                .expect("reset liveness deadline must send Close(4408)"),
+        );
+        assert!(
+            matches!(
+                harness.control_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "liveness timeout must not emit extra control frames"
+        );
     }
 }
