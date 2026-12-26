@@ -98,3 +98,9 @@ POST 成功响应严格校验 12 字段（含布尔 `idempotent_replay`），只
 200 仅接受 `confirmed`/`failed`，202 仅接受 `accepted`/`partially_confirmed`/`unconfirmed`，且 target `outcome` 严格校验 7 种 schema 枚举，否则 fail-closed。operation response 与 `idempotent_replay` 仅展示操作与逐 target 结果，不能伪造委派终态；委派终态只以最新权威 tree projection（含初始 GET、取消 GET、重开树 GET）为准。target 错误按白名单展示固定安全文案（含 `cancel_unconfirmed` 与 `delegation_uncertain`），`binding_mismatch`、`query_failed`、`invalid_state_transition`、`not_found` 及未知合法 Daemon rejected code 统一使用通用 fallback，不渲染原文、token、密钥、任务文本或 PII。
 
 真实浏览器 Run-and-Prove 使用同一个 A Server 临时 SQLite 与受控 `s5-117-v03` preset，覆盖 owner-a/owner-b、真实 owner-scoped 404、临时移除并恢复 Delegation capability 的 403、epoch、submitting、queued、sealed partial 和多 target projection。fake daemon 只能证明 Server 路由或 ACK 边界，不能替代真实 Daemon 收敛、generation fencing 或 owner 隔离。不可达的 `429 limit_exceeded` 与无法稳定触发的 429/500 浏览器场景记录为 BLOCKED，不写成通过。
+
+### 从调用树查看子会话
+
+在父会话打开「调用树」，选中已确认子会话的节点后点击「查看子会话」。只读窗口展示委派状态、结果摘要和子会话详情中的消息。回复取最近一页事件，历史不完整时会提示。首轮委派可能尚无普通聊天记录。点击「返回父会话」或按 Esc 回到原位置，父草稿保持不变。接管、取消和下一轮补充仍在调用树中操作。
+
+入口按树上的父子关系核对，子会话无需出现在会话列表。重新加载调用树时重新核对详情。关系、控制权代次或环境绑定变化、目标被撤销、详情返回 403 或 404 时关闭原视图。后续子工作区仅在 [ChildSession](src/ChildSession.tsx) 的详情核对成功分支使用 `node.child_session_id`、`environment`（含当前 `connection_generation`）和 `returnToParent`。缺少有效在线代次时不使用父环境代替。

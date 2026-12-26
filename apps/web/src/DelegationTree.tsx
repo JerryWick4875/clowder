@@ -128,6 +128,7 @@ export interface DelegationPage {
 }
 
 export interface DelegationTreeProps {
+  renderChild?: (node: ConfirmedChild, status: string, refreshing: boolean) => ReactNode
   sessionId: string
   connection: 'connecting' | 'connected' | 'reconnecting'
   environmentStatus?: 'online' | 'offline' | 'revoked' | null
@@ -641,6 +642,27 @@ function mergeRoots(
   return changed ? next : existing
 }
 
+export type ConfirmedChild = DelegationNode & { child_session_id: string }
+
+function hasConfirmedPath(
+  node: DelegationNode,
+  sessionId: string,
+  roots: DelegationNode[],
+  index: Map<string, DelegationNode>,
+): node is ConfirmedChild {
+  if (!node.child_session_id || !/^[A-Za-z0-9_-]+$/.test(node.child_session_id) ||
+      node.child_session_id === sessionId || node.child_session_id === node.parent_session_id ||
+      node.state === 'submitting') return false
+  if (node.parent_delegation_id === null) {
+    return roots.includes(node) && node.parent_session_id === sessionId &&
+      node.depth === 1 && node.root_delegation_id === node.delegation_id
+  }
+  const parent = index.get(node.parent_delegation_id)
+  return !!parent && parent.children.includes(node) && parent.depth + 1 === node.depth &&
+    parent.child_session_id === node.parent_session_id && parent.root_delegation_id === node.root_delegation_id &&
+    hasConfirmedPath(parent, sessionId, roots, index)
+}
+
 interface TreeRow {
   node: DelegationNode
   level: number
@@ -749,6 +771,7 @@ export function DelegationTree({
   onSessionExpired,
   environmentStatuses = {},
   csrfToken = '',
+  renderChild,
   onSnapshotUpdate,
   onTakeoverRefresh,
   refreshNonce = 0,
@@ -1144,6 +1167,11 @@ export function DelegationTree({
           <strong>调用树</strong>
         </div>
         <Badge tone="neutral">调用树只读查看</Badge>
+        {selectedNode && renderChild && !error && !takeoverUnavailable && (
+          hasConfirmedPath(selectedNode, sessionId, roots, nodeIndex)
+            ? renderChild(selectedNode, LIFECYCLE_LABEL[selectedNode.state], loading)
+            : <span className={styles.hint}>尚未确认子会话。</span>
+        )}
       </header>
       {notice && (
         <p role="status" className={styles.offlineNotice}>

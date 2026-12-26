@@ -41,6 +41,8 @@ import {
   type ParsedTargetCapabilities,
 } from './TargetCapabilityMatrix'
 import styles from './App.module.css'
+import { ChildSession } from './ChildSession'
+import type { ConfirmedChild } from './DelegationTree'
 
 const MAX_ACTIVE_PENDING_EVENTS = 100
 const MAX_ACTIVE_PENDING_BYTES = 32 * 1024
@@ -2818,6 +2820,46 @@ function requestStateLabel(
     default:
       return { label: '正在提交', tone: 'neutral' }
   }
+}
+
+function readChildHistory(data: unknown, node: ConfirmedChild) {
+  if (!isRecord(data) || !Array.isArray(data.requests)) return null
+  const session = parseSession(data.session)
+  const page = parseEventPage(data)
+  if (!session || session.id !== node.child_session_id || !page) return null
+  const target = node.target_snapshot
+  const keys = Object.keys(target) as Array<keyof typeof target>
+  if (keys.some(key => session[key] !== target[key])) return null
+  const last = page.events.at(-1)?.seq ?? 0
+  if (page.latest_seq !== last || page.last_seq !== last) return null
+  const requests: ChatRequest[] = []
+  for (const item of data.requests) {
+    const request = parseRequest(item)
+    if (!request || request.session_id !== session.id) return null
+    requests.push(request)
+  }
+  if (!requests.length) return <p>暂无聊天记录。首轮委派可能只在调用树中有记录。</p>
+  return (
+    <>
+      {page.has_more && <p>仅显示最近一页事件，较早的回复可能不完整。</p>}
+      {requests.map(request => {
+        const view = assistantView(page.events.filter(event => event.request_id === request.request_id))
+        const state = view.terminal
+          ? terminalLabel(view.terminal.status, view.terminal.error)
+          : requestStateLabel(request.state)
+        return (
+          <article key={request.request_id}>
+            <div>本轮消息 <Badge tone={state.tone}>{state.label}</Badge></div>
+            <p>{request.text}</p>
+            <strong>Agent 回复</strong>
+            {view.tools.map(tool => <small key={tool.id}>工具调用 · {tool.name ?? '未知名称'}</small>)}
+            {view.texts.map(text => <p key={text.id}>{text.text}</p>)}
+            {!view.texts.length && <small>当前记录暂无文字回复。</small>}
+          </article>
+        )
+      })}
+    </>
+  )
 }
 
 function useHistoryScroll(sessionId: string | null) {
@@ -6504,6 +6546,28 @@ export function Chat({
           environmentStatuses={Object.fromEntries((environments ?? []).map((environment) => [environment.id, environment.status]))}
           csrfToken={csrfToken}
           refreshNonce={delegationRefreshNonce}
+          renderChild={(node, status, refreshing) => {
+            const environment = environments?.find(item => item.id === node.target_snapshot.environment_id)
+            if (!environment || environment.status === 'revoked' ||
+                environment.system_account !== node.target_snapshot.system_account) {
+              return <span>子会话环境不可用。</span>
+            }
+            return (
+              <ChildSession
+                key={JSON.stringify([
+                  node.delegation_id, node.parent_session_id, node.parent_delegation_id, node.child_session_id,
+                  node.target_snapshot, node.controller_kind, node.controller_id, node.controller_epoch,
+                  environment.status, environment.connection_generation, connection,
+                ])}
+                node={node}
+                environment={environment}
+                status={status}
+                refreshing={refreshing}
+                readHistory={readChildHistory}
+                onSessionExpired={expireSession}
+              />
+            )
+          }}
           onSnapshotUpdate={handleDelegationSnapshot}
           controllerSnapshots={Object.fromEntries(epochStore.current.snapshots)}
           tombstonedChildSessionIds={Array.from(epochStore.current.tombstones.keys())}
