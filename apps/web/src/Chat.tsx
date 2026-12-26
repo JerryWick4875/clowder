@@ -34,6 +34,7 @@ import {
 } from 'lucide-react'
 import { DelegationTree } from './DelegationTree'
 import { SessionDiff } from './SessionDiff'
+import { AgentReply } from './AgentReply'
 import { SessionFiles } from './SessionFiles'
 import type { ChatTarget, TargetEnvironment } from './TargetSelection'
 import {
@@ -6196,8 +6197,8 @@ export function Chat({
                         </p>
                       )}
                       {view.texts.map((text) => (
-                        <div key={text.id} className={styles.messageText}>
-                          {text.text}
+                        <div key={text.id}>
+                          <AgentReply text={text.text} />
                           {!text.final && !view.terminal && (
                             <small className={styles.streaming}>正在输出…</small>
                           )}

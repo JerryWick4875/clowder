@@ -209,6 +209,128 @@ test('会话列表可重新打开历史、显示工具终态但不在界面展�
   expect(fetchMock.mock.calls.every(([url]) => !String(url).includes('interrupt'))).toBe(true)
 })
 
+async function openAgentReply(initial: string) {
+  const request = detailA.requests[0]!
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (url !== '/api/sessions/' + sessionA.id) throw new Error('Unexpected request')
+    return json(200, {
+      ...detailA,
+      requests: [{ ...request, text: '[原文](https://example.org)' }],
+      events: [
+        { ...detailA.events[2], seq: 1, event: { ...detailA.events[2]!.event, name: '**工具**' } },
+        { request_id: request.request_id, seq: 2, event: { kind: 'delta', message_id: 'a', delta: initial } },
+      ],
+    })
+  })
+  const { rerender } = render(<Chat {...props} />)
+  fireEvent.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+  await screen.findByText('正在输出…')
+  let seq = 2
+  return (event: object) => {
+    const data = {
+      type: 'chat_event', session_id: sessionA.id, request_id: request.request_id,
+      seq: ++seq, event: { message_id: 'a', ...event },
+    }
+    rerender(<Chat {...props} chatEvents={[{ nonce: seq, data }]} />)
+  }
+}
+
+test('markdown_stream_fence 分段围栏闭合前显示原文，完整回复替换增量且不重复代码', async () => {
+  const first = '```ts\n  const x = 1\n``'
+  const send = await openAgentReply(first)
+  const turn = within(screen.getByRole('article', { name: '一轮对话' }))
+  expect(turn.getByText(/const x/).textContent).toContain(first)
+  expect(turn.queryByRole('code')).toBeNull()
+  send({ kind: 'delta', delta: '`' })
+  expect(await turn.findByRole('code')).toHaveProperty('textContent', '  const x = 1\n')
+  send({ kind: 'text', text: first + '`\n\n执行完毕' })
+  expect(await turn.findByText('执行完毕')).toBeTruthy()
+  expect(turn.getAllByRole('code')).toHaveLength(1)
+  expect(turn.queryByText('正在输出…')).toBeNull()
+})
+
+test('scroll_anchor_fence 长代码围栏闭合后横向阅读位置保留，后续输出不重置', async () => {
+  const code = Array.from({ length: 120 }, (_, i) => 'line ' + i + ' : ' + 'x'.repeat(180) + '\n').join('')
+  const source = '~~~txt\n' + code
+  const send = await openAgentReply(source)
+  const turn = within(screen.getByRole('article', { name: '一轮对话' }))
+  const raw = turn.getByText(/line 40 :/).closest('pre')
+  expect(raw).toHaveProperty('textContent', source)
+  expect(turn.queryByRole('button', { name: '复制代码' })).toBeNull()
+  raw!.scrollLeft = 40
+  send({ kind: 'delta', delta: '~~~' })
+  const rendered = await turn.findByRole('code')
+  expect(rendered.textContent).toBe(code)
+  expect(rendered.closest('pre')).toHaveProperty('scrollLeft', 40)
+  send({ kind: 'delta', delta: '\n\n继续输出' })
+  expect(await turn.findByText('继续输出')).toBeTruthy()
+  expect(turn.getByRole('code').closest('pre')).toHaveProperty('scrollLeft', 40)
+})
+
+test('copy_preserves_code 点击才复制，保留缩进、换行和空行，复制期间继续输出', async () => {
+  const pending = deferred<void>()
+  const writeText = vi.fn().mockReturnValueOnce(pending.promise).mockRejectedValueOnce(new Error())
+  vi.stubGlobal('navigator', { clipboard: { writeText } })
+  const code = '  first\r\n\tsecond  \r\n\r\n'
+  const send = await openAgentReply('~~~~sh\r\n' + code + '~~~~')
+  const copy = screen.getByRole('button', { name: '复制代码' })
+  expect(writeText).not.toHaveBeenCalled()
+  copy.focus()
+  fireEvent.click(copy)
+  expect(writeText).toHaveBeenCalledWith(code)
+  send({ kind: 'delta', delta: '\n\n更多内容' })
+  expect(await screen.findByText('更多内容')).toBeTruthy()
+  expect(document.activeElement).toBe(copy)
+  pending.resolve()
+  expect(await screen.findByText('已复制')).toBeTruthy()
+  fireEvent.click(copy)
+  expect(await screen.findByText(/请手动选择代码复制/)).toBeTruthy()
+  expect(screen.getByText(/first/)).toHaveProperty('textContent', code)
+  expect(writeText).toHaveBeenCalledTimes(2)
+})
+
+test('unsafe_markup_inert 只让 Agent 正文中的 HTTP(S) 链接可操作，原始标记与图片不加载', async () => {
+  await openAgentReply([
+    '<img src="https://example.org/photo"><script>noop()</script>',
+    '![图片](https://example.org/pic) [无效](//example.org) [本地](/api)',
+    '[未知](javascript:void) [数据](data:text/html,example) [坏地址](https://)',
+    '[帮助](https://example.org/docs) [状态](http://example.org/health)',
+  ].join('\n'))
+  const article = screen.getByRole('article', { name: '一轮对话' })
+  const turn = within(article)
+  expect(turn.getByText('[原文](https://example.org)')).toBeTruthy()
+  expect(turn.getByText('工具调用：**工具**')).toBeTruthy()
+  expect(article.querySelector('img, script, iframe')).toBeNull()
+  expect(turn.getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual([
+    'https://example.org/docs', 'http://example.org/health',
+  ])
+  expect(turn.getByRole('link', { name: '帮助' }).getAttribute('rel')).toContain('noreferrer')
+})
+
+test('scroll_anchor_stable 向上阅读时流式列表和表格更新不跳底，主动返回才继续跟随', async () => {
+  let resize!: () => void
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(callback: () => void) { resize = callback }
+    observe() {}
+    disconnect() {}
+  })
+  const send = await openAgentReply('**操作建议**\n\n- 查看日志\n- 运行 `pwd`')
+  const history = screen.getByRole('region', { name: '消息历史' })
+  Object.defineProperties(history, { scrollHeight: { value: 800 }, clientHeight: { value: 200 } })
+  history.scrollTop = 55
+  fireEvent.scroll(history)
+  send({ kind: 'delta', delta: '\n\n服务 | 状态\n--- | ---\nWeb | 正常' })
+  expect(await within(history).findByRole('cell', { name: '正常' })).toBeTruthy()
+  expect(within(history).getByText('操作建议').tagName).toBe('STRONG')
+  expect(within(history).getByText('pwd').tagName).toBe('CODE')
+  expect(within(history).getByText('查看日志').tagName).toBe('LI')
+  resize()
+  expect(history.scrollTop).toBe(55)
+  fireEvent.click(screen.getByRole('button', { name: '回到底部' }))
+  expect(history.scrollTop).toBe(history.scrollHeight)
+})
+
 test('Chat 真实接线调用树与取消控制：只发 body epoch 与完整 snapshot header，仅触发一次共享树 GET 不重拉详情', async () => {
   const user = userEvent.setup()
   const cancelCalls: Array<{ url: string; init?: RequestInit }> = []
