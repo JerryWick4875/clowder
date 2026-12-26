@@ -91,6 +91,17 @@ impl CodexClientError {
 /// include credentials, stderr or raw frames in errors.
 pub trait CodexTransport: Send + Sync {
     fn send(&self, frame: Value) -> Result<(), CodexClientError>;
+    /// Cancellable bounded send used by probe RPC paths. Implementations may
+    /// abort the write and kill the unusable transport when `cancelled` is
+    /// raised; the default forwards to `send` for test/synthetic transports.
+    fn send_cancellable(
+        &self,
+        frame: Value,
+        cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), CodexClientError> {
+        let _ = cancelled;
+        self.send(frame)
+    }
     /// Blocking read of the next JSON object frame. `Ok(None)` means EOF.
     fn recv(&self) -> Result<Option<Value>, CodexClientError>;
     fn is_exited(&self) -> bool;

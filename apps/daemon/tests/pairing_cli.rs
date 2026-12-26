@@ -3419,3 +3419,614 @@ async fn hermes_blocked_initialize_disconnect_reaps_gateway_processes() {
 async fn hermes_blocked_initialize_timeout_reaps_gateway_processes() {
     run_blocking_hermes_initialize_case("timeout", Some("1")).await;
 }
+
+async fn run_post_init_hermes_shutdown_case(scenario: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("hermes-post-init-state");
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = std::fs::canonicalize(&work).unwrap();
+    let config_source_dir = dir.path().join("post-init-config");
+    std::fs::create_dir_all(&config_source_dir).unwrap();
+    let config_source = config_source_dir.join("config.yaml");
+    std::fs::write(
+        &config_source,
+        "model:\n  provider: custom\n  base_url: http://127.0.0.1:9\n  api_key: test-placeholder\n  default: fake-model\n",
+    )
+    .unwrap();
+    let config_source = std::fs::canonicalize(&config_source).unwrap();
+    let installs_source_dir = dir.path().join("post-init-installs");
+    let installs_source = installs_source_dir.join("installs");
+    std::fs::create_dir_all(&installs_source).unwrap();
+    let installs_source = std::fs::canonicalize(&installs_source).unwrap();
+    let root = dir.path().join("post-init-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+
+    let pids_file = dir.path().join("post-init-pids.json");
+    let agent_pid_file = dir.path().join("post-init-agent.pid");
+    let session_new_marker = dir.path().join("post-init-session-new");
+    let eof_marker = dir.path().join("post-init-eof");
+    let mode = if scenario == "error_cancel" {
+        "error"
+    } else {
+        "block"
+    };
+    let handler_script = dir.path().join("fake-hermes-post-init.py");
+    std::fs::write(
+        &handler_script,
+        r#"#!/usr/bin/python3
+import json, os, signal, subprocess, sys, time
+
+PIDS_PATH = sys.argv[1]
+AGENT_PID_PATH = sys.argv[2]
+SESSION_NEW_PATH = sys.argv[3]
+EOF_PATH = sys.argv[4]
+MODE = sys.argv[5]
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(AGENT_PID_PATH, "w", encoding="utf-8") as handle:
+    handle.write(str(os.getpid()))
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+def spawn_children():
+    children = []
+    ordinary = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        env=os.environ.copy(),
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    children.append(ordinary.pid)
+    stubborn = subprocess.Popen(
+        [sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"],
+        env=os.environ.copy(),
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    children.append(stubborn.pid)
+    tmp = PIDS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(children))
+    os.replace(tmp, PIDS_PATH)
+
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        spawn_children()
+        send({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "fake-hermes", "version": "1.0.0"},
+                "agentCapabilities": {"loadSession": True},
+                "authMethods": [],
+            },
+        })
+    elif method == "initialized":
+        continue
+    elif method == "session/new":
+        with open(SESSION_NEW_PATH, "w", encoding="utf-8") as handle:
+            handle.write("seen")
+        if MODE == "error":
+            send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "blocked"}})
+    elif method == "session/cancel":
+        continue
+    elif request_id is not None:
+        send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "unknown"}})
+with open(EOF_PATH, "w", encoding="utf-8") as handle:
+    handle.write("eof")
+time.sleep(10)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&handler_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = dir.path().join("instances.json");
+    std::fs::write(
+        &config,
+        json!({"instances": [{
+            "id": "hermes-work",
+            "tool": "hermes",
+            "binary": handler_script,
+            "args": [
+                pids_file.display().to_string(),
+                agent_pid_file.display().to_string(),
+                session_new_marker.display().to_string(),
+                eof_marker.display().to_string(),
+                mode,
+            ],
+            "config_sources": [
+                {"kind": "hermes_config_read_only", "path": config_source},
+                {"kind": "hermes_installs_read_only_link", "path": installs_source},
+                {"kind": "credential_broker_loopback", "endpoint": "http://127.0.0.1:9"}
+            ],
+            "root": root,
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let envs: Vec<(&str, &str)> = if scenario == "timeout_disconnect" {
+        vec![("CLOWDER_DAEMON_PROBE_TIMEOUT_SECS", "1")]
+    } else {
+        Vec::new()
+    };
+    let (child, _stdin) = spawn_daemon(&args, &envs);
+    let kill_guard = ProcessKillGuard::new();
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "post-init hermes websocket subscription",
+    );
+    let request_id = format!("hermes_post_init_{scenario}");
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": request_id,
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "hermes-work",
+            "directory": work.display().to_string(),
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    wait_until(
+        Duration::from_secs(10),
+        || {
+            agent_pid_file.exists()
+                && pids_file.exists()
+                && session_new_marker.exists()
+                && std::fs::read_to_string(&pids_file)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Vec<i32>>(&text).ok())
+                    .is_some_and(|pids| pids.len() == 2)
+        },
+        "initialized Hermes reached blocked session/new",
+    );
+    let agent_pid: i32 = std::fs::read_to_string(&agent_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let child_pids: Vec<i32> =
+        serde_json::from_str(&std::fs::read_to_string(&pids_file).unwrap()).unwrap();
+    let mut all_pids = vec![agent_pid];
+    all_pids.extend(child_pids.iter().copied());
+    kill_guard.set(all_pids.clone());
+    for pid in &all_pids {
+        assert!(
+            process_running(*pid),
+            "{scenario}: pid {pid} should be running after successful initialize"
+        );
+    }
+    let sessions = root.join(clowder_daemon::acp::HERMES_SESSIONS_DIR);
+    let entries: Vec<_> = std::fs::read_dir(&sessions)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "{scenario}: expected one isolated hermes session"
+    );
+    let hermes_home = entries[0].path().join("home").join(".hermes");
+
+    // `client.shutdown()` closes stdin before its term grace; the EOF marker
+    // proves the coordinator is inside the asynchronous adapter shutdown.
+    wait_until(
+        Duration::from_secs(8),
+        || eof_marker.exists(),
+        "Hermes teardown started and closed stdin",
+    );
+    match scenario {
+        "error_cancel" => {
+            let _ = stub.state.control.send(WsControl::Text(
+                json!({
+                    "type": "target_cancel",
+                    "request_id": request_id,
+                    "environment_id": "env-randomized",
+                })
+                .to_string(),
+            ));
+        }
+        "timeout_disconnect" => {
+            let _ = stub.state.control.send(WsControl::Drop);
+            wait_until(
+                Duration::from_secs(15),
+                || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
+                "reconnect after disconnect during post-init Hermes shutdown",
+            );
+        }
+        other => panic!("unknown scenario {other}"),
+    }
+    wait_until(
+        Duration::from_secs(15),
+        || all_pids.iter().all(|pid| !process_running(*pid)),
+        "post-init Hermes shutdown converges after abort/disconnect",
+    );
+    assert!(
+        clowder_daemon::acp::find_hermes_home_processes(&hermes_home).is_empty(),
+        "{scenario}: no isolated HERMES_HOME process may remain"
+    );
+    assert!(
+        stub.state
+            .target_responses
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|value| value["request_id"] != json!(request_id)),
+        "{scenario}: aborted/timed-out shutdown must not emit a stale response"
+    );
+    let list_id = format!("hermes_post_init_list_{scenario}");
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": list_id,
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed = wait_target_response(&stub, &list_id, Duration::from_secs(5));
+    assert_eq!(listed["ok"], json!(true), "{listed}");
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(8));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_initialized_session_new_error_cancel_drains_teardown_and_gateway() {
+    run_post_init_hermes_shutdown_case("error_cancel").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_initialized_session_new_timeout_disconnect_drains_teardown_and_gateway() {
+    run_post_init_hermes_shutdown_case("timeout_disconnect").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_concurrent_cancel_cleanup_keeps_list_and_cross_instance_responsive_and_reports_residuals()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("hermes-concurrent-cancel-state");
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = std::fs::canonicalize(&work).unwrap();
+    let fake = support::start_fake().await;
+    let fast_pid_file = dir.path().join("hermes-fast.pid");
+    let fast_script = dir.path().join("hermes-fast.sh");
+    unix_script(
+        &fast_script,
+        &format!(
+            "#!/bin/sh\necho $$ > '{}'\nprintf 'server listening on %s\\n' '{}'\nexec sleep 30\n",
+            fast_pid_file.display(),
+            fake.base_url()
+        ),
+    );
+
+    let config_source_dir = dir.path().join("concurrent-config");
+    std::fs::create_dir_all(&config_source_dir).unwrap();
+    let config_source = config_source_dir.join("config.yaml");
+    std::fs::write(
+        &config_source,
+        "model:\n  provider: custom\n  base_url: http://127.0.0.1:9\n  api_key: test-placeholder\n  default: fake-model\n",
+    )
+    .unwrap();
+    let config_source = std::fs::canonicalize(&config_source).unwrap();
+    let installs_source_dir = dir.path().join("concurrent-installs");
+    let installs_source = installs_source_dir.join("installs");
+    std::fs::create_dir_all(&installs_source).unwrap();
+    let installs_source = std::fs::canonicalize(&installs_source).unwrap();
+
+    let mut instances = Vec::new();
+    let mut hermes_pids_files = Vec::new();
+    let mut sigterm_markers = Vec::new();
+    let mut roots = Vec::new();
+    for index in 0..2 {
+        let root = dir.path().join(format!("concurrent-hermes-root-{index}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let pids_file = dir.path().join(format!("concurrent-pids-{index}.json"));
+        let agent_pid_file = dir.path().join(format!("concurrent-agent-{index}.pid"));
+        let sigterm_marker = dir
+            .path()
+            .join(format!("concurrent-sigterm-{index}.marker"));
+        let script = dir
+            .path()
+            .join(format!("fake-hermes-concurrent-{index}.py"));
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/python3
+import json, os, signal, subprocess, sys, time
+PIDS_PATH = sys.argv[1]
+AGENT_PID_PATH = sys.argv[2]
+SIGTERM_MARKER = sys.argv[3]
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(AGENT_PID_PATH, "w", encoding="utf-8") as handle:
+    handle.write(str(os.getpid()))
+def spawn_children():
+    ordinary = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        env=os.environ.copy(), start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    stubborn = subprocess.Popen(
+        [sys.executable, "-c",
+         "import signal,sys,time\n"
+         "marker=sys.argv[1]\n"
+         "def handler(*args):\n"
+         "    open(marker,'w').write('sigterm')\n"
+         "    time.sleep(120)\n"
+         "signal.signal(signal.SIGTERM, handler)\n"
+         "while True: time.sleep(1)\n",
+         SIGTERM_MARKER],
+        env=os.environ.copy(), start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    children = [ordinary.pid, stubborn.pid]
+    tmp = PIDS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(children))
+    os.replace(tmp, PIDS_PATH)
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    if message.get("method") == "initialize":
+        spawn_children()
+        time.sleep(120)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        instances.push(json!({
+            "id": format!("hermes-{index}"),
+            "tool": "hermes",
+            "binary": script,
+            "args": [
+                pids_file.display().to_string(),
+                agent_pid_file.display().to_string(),
+                sigterm_marker.display().to_string(),
+            ],
+            "config_sources": [
+                {"kind": "hermes_config_read_only", "path": config_source},
+                {"kind": "hermes_installs_read_only_link", "path": installs_source},
+                {"kind": "credential_broker_loopback", "endpoint": "http://127.0.0.1:9"}
+            ],
+            "root": root,
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }));
+        hermes_pids_files.push(pids_file);
+        sigterm_markers.push(sigterm_marker);
+        roots.push(root);
+    }
+    instances.push(json!({
+        "id": "fast",
+        "tool": "opencode",
+        "binary": fast_script,
+        "root": dir.path().join("concurrent-fast-root"),
+        "allowed_directories": [work],
+        "system_account": account.clone(),
+    }));
+    let config = dir.path().join("instances.json");
+    std::fs::write(&config, json!({"instances": instances}).to_string()).unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let (child, _stdin) = spawn_daemon(&args, &[]);
+    let kill_guard = ProcessKillGuard::new();
+    wait_until(
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "concurrent hermes websocket subscription",
+    );
+    for index in 0..2 {
+        let _ = stub.state.control.send(WsControl::Text(
+            json!({
+                "type": "target_request",
+                "request_id": format!("concurrent_hermes_{index}"),
+                "environment_id": "env-randomized",
+                "action": "check_directory",
+                "instance_id": format!("hermes-{index}"),
+                "directory": work.display().to_string(),
+                "expected_system_account": account.clone(),
+            })
+            .to_string(),
+        ));
+    }
+    wait_until(
+        Duration::from_secs(10),
+        || {
+            hermes_pids_files.iter().all(|path| {
+                std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Vec<i32>>(&text).ok())
+                    .is_some_and(|pids| pids.len() == 2)
+            })
+        },
+        "both concurrent Hermes fixtures spawned gateway children",
+    );
+    let mut all_pids = Vec::new();
+    for path in &hermes_pids_files {
+        let pids: Vec<i32> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        all_pids.extend(pids);
+    }
+    let agent_pid_paths: Vec<_> = (0..2)
+        .map(|index| dir.path().join(format!("concurrent-agent-{index}.pid")))
+        .collect();
+    for path in &agent_pid_paths {
+        let pid: i32 = std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        all_pids.push(pid);
+    }
+    kill_guard.set(all_pids.clone());
+    for pid in &all_pids {
+        assert!(process_running(*pid), "fixture pid {pid} should be running");
+    }
+    // Cancel both blocked launches concurrently.
+    for index in 0..2 {
+        let _ = stub.state.control.send(WsControl::Text(
+            json!({
+                "type": "target_cancel",
+                "request_id": format!("concurrent_hermes_{index}"),
+                "environment_id": "env-randomized",
+            })
+            .to_string(),
+        ));
+    }
+    wait_until(
+        Duration::from_secs(8),
+        || sigterm_markers.iter().all(|path| path.exists()),
+        "background Hermes cleanup sent SIGTERM to both stubborn gateways",
+    );
+    // Both background cleanups are now inside their bounded grace window
+    // (stubborn gateways ignore SIGTERM and stay alive). The single-threaded
+    // daemon runtime must still answer list_instances and another instance.
+    let stubborn_pids: Vec<i32> = hermes_pids_files
+        .iter()
+        .map(|path| {
+            let pids: Vec<i32> =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            pids[1]
+        })
+        .collect();
+    for pid in &stubborn_pids {
+        assert!(
+            process_running(*pid),
+            "stubborn gateway {pid} should still be in cleanup grace"
+        );
+    }
+    let list_id = "concurrent_cleanup_list";
+    let list_started = Instant::now();
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": list_id,
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed = wait_target_response(&stub, list_id, Duration::from_secs(2));
+    assert_eq!(listed["ok"], json!(true), "{listed}");
+    let list_elapsed = list_started.elapsed();
+    let check_id = "concurrent_cleanup_fast";
+    let check_started = Instant::now();
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": check_id,
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "fast",
+            "directory": work.display().to_string(),
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let checked = wait_target_response(&stub, check_id, Duration::from_secs(5));
+    assert_eq!(checked["ok"], json!(true), "{checked}");
+    let check_elapsed = check_started.elapsed();
+    assert!(
+        list_elapsed < Duration::from_millis(450),
+        "list response waited for blocking cleanup: {list_elapsed:?}"
+    );
+    assert!(
+        check_elapsed < Duration::from_millis(1500),
+        "cross-instance check waited for blocking cleanup: {check_elapsed:?}"
+    );
+    for pid in &stubborn_pids {
+        assert!(
+            process_running(*pid),
+            "runtime responses must arrive while cleanup is still converging (pid {pid})"
+        );
+    }
+    wait_until(
+        Duration::from_secs(8),
+        || all_pids.iter().all(|pid| !process_running(*pid)),
+        "concurrent Hermes launch cleanup converged with no residual processes",
+    );
+    for root in &roots {
+        let sessions = root.join(clowder_daemon::acp::HERMES_SESSIONS_DIR);
+        let entries: Vec<_> = std::fs::read_dir(&sessions)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let home = entries[0].path().join("home").join(".hermes");
+        assert!(
+            clowder_daemon::acp::find_hermes_home_processes(&home).is_empty(),
+            "no residual process may remain for {home:?}"
+        );
+    }
+    // Daemon stays healthy and its capacity is restored after both cancels.
+    let _ = stub.state.control.send(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "concurrent_cleanup_list_after",
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed_after = wait_target_response(
+        &stub,
+        "concurrent_cleanup_list_after",
+        Duration::from_secs(5),
+    );
+    assert_eq!(listed_after["ok"], json!(true), "{listed_after}");
+    let _ = stub
+        .state
+        .control
+        .send(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(8));
+    let fast_pid: i32 = std::fs::read_to_string(&fast_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    wait_until(
+        Duration::from_secs(5),
+        || !process_running(fast_pid),
+        "fast instance stops on daemon exit",
+    );
+    let _ = fake;
+}

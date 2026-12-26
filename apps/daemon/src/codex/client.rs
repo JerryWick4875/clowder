@@ -314,7 +314,33 @@ impl CodexClient {
         if let Some(params) = params {
             frame["params"] = params;
         }
-        if let Err(error) = self.state.transport.send(frame) {
+        let write_cancelled = Arc::new(AtomicBool::new(false));
+        struct WriteCancelGuard {
+            flag: Arc<AtomicBool>,
+            armed: bool,
+        }
+        impl Drop for WriteCancelGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        let mut write_guard = WriteCancelGuard {
+            flag: Arc::clone(&write_cancelled),
+            armed: true,
+        };
+        let transport = Arc::clone(&self.state.transport);
+        let send_result = tokio::task::spawn_blocking(move || {
+            transport.send_cancellable(frame, &write_cancelled)
+        })
+        .await;
+        write_guard.armed = false;
+        let send_result = match send_result {
+            Ok(result) => result,
+            Err(_) => Err(CodexClientError::Closed),
+        };
+        if let Err(error) = send_result {
             guard.remove_with(error);
             return Err(error);
         }
@@ -547,7 +573,7 @@ async fn dispatcher_loop(
 }
 
 struct StdioProcessState {
-    process: Option<BoundedStdioProcess>,
+    process: Option<Arc<BoundedStdioProcess>>,
     started: bool,
     stopped: bool,
     shutdown_task: Option<std::thread::JoinHandle<()>>,
@@ -588,7 +614,7 @@ impl StdioTransport {
         cmd: Command,
         policy: StdioShutdownPolicy,
     ) -> Result<Self, crate::opencode::AdapterError> {
-        let process = BoundedStdioProcess::spawn(cmd, policy)?;
+        let process = Arc::new(BoundedStdioProcess::spawn(cmd, policy)?);
         let stdout = process.take_stdout().ok_or_else(|| {
             crate::opencode::AdapterError::StartFailed("codex stdout pipe unavailable".into())
         })?;
@@ -621,7 +647,7 @@ impl StdioTransport {
         cmd
     }
 
-    fn spawn_background_shutdown(&self, process: Option<BoundedStdioProcess>) {
+    fn spawn_background_shutdown(&self, process: Option<Arc<BoundedStdioProcess>>) {
         let shared = Arc::clone(&self.shared);
         // A persistent std thread (an equivalent non-cancellible boundary)
         // performs the bounded shutdown with its own current-thread runtime.
@@ -671,25 +697,46 @@ impl StdioTransport {
     }
 }
 
-impl CodexTransport for StdioTransport {
-    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+impl StdioTransport {
+    fn write_frame(
+        &self,
+        frame: Value,
+        cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), CodexClientError> {
         let mut bytes = serde_json::to_vec(&frame).map_err(|_| CodexClientError::Malformed)?;
         bytes.push(b'\n');
         if bytes.len() > MAX_STDIO_RPC_FRAME_BYTES {
             return Err(CodexClientError::Malformed);
         }
-        let guard = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.stopped || guard.started {
-            return Err(CodexClientError::Closed);
-        }
-        let process = guard.process.as_ref().ok_or(CodexClientError::Closed)?;
+        let process = {
+            let guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.stopped || guard.started {
+                return Err(CodexClientError::Closed);
+            }
+            Arc::clone(guard.process.as_ref().ok_or(CodexClientError::Closed)?)
+        };
         process
-            .write_stdin(&bytes)
+            .write_stdin_bounded(&bytes, Duration::from_millis(250), cancelled)
             .map_err(|_| CodexClientError::WriteFailed)
+    }
+}
+
+impl CodexTransport for StdioTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.write_frame(frame, &cancelled)
+    }
+
+    fn send_cancellable(
+        &self,
+        frame: Value,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<(), CodexClientError> {
+        self.write_frame(frame, cancelled)
     }
 
     fn recv(&self) -> Result<Option<Value>, CodexClientError> {
@@ -787,8 +834,10 @@ impl CodexTransport for StdioTransport {
                 guard.started = true;
                 if let Some(process) = guard.process.take() {
                     drop(guard);
-                    // Dropping BoundedStdioProcess closes stdio, SIGKILLs the
-                    // isolated process group and reaps the child synchronously.
+                    // Kill first so a concurrent writer holding an Arc clone
+                    // cannot keep the process group alive, then drop the
+                    // owned reference to close stdio and reap the child.
+                    process.terminate_now();
                     drop(process);
                     let notify = {
                         let mut guard = self

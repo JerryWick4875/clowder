@@ -655,6 +655,14 @@ impl CodexTransport for InteractionTransport {
         self.inner.send(frame)
     }
 
+    fn send_cancellable(
+        &self,
+        frame: Value,
+        cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), CodexClientError> {
+        self.inner.send_cancellable(frame, cancelled)
+    }
+
     fn recv(&self) -> Result<Option<Value>, CodexClientError> {
         loop {
             match self.inner.recv()? {

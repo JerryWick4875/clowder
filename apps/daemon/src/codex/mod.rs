@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -311,6 +311,8 @@ fn terminate_version_child(child: &mut std::process::Child) {
 struct VersionCheckControl {
     cancelled: AtomicBool,
     pid: AtomicI32,
+    finished: Mutex<bool>,
+    finished_cv: Condvar,
 }
 
 impl VersionCheckControl {
@@ -318,6 +320,8 @@ impl VersionCheckControl {
         Self {
             cancelled: AtomicBool::new(false),
             pid: AtomicI32::new(0),
+            finished: Mutex::new(false),
+            finished_cv: Condvar::new(),
         }
     }
 
@@ -329,9 +333,41 @@ impl VersionCheckControl {
         }
     }
 
+    fn mark_finished(&self) {
+        let mut finished = self
+            .finished
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *finished = true;
+        self.finished_cv.notify_all();
+    }
+
+    fn wait_finished(&self) {
+        let mut finished = self
+            .finished
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*finished {
+            finished = self
+                .finished_cv
+                .wait(finished)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
+}
+
+/// Test-only seam: delays PID publication after `spawn()` inside the blocking
+/// version check worker so a cancellation can be injected exactly in the
+/// spawn-to-publish window. Production default is 0 ms.
+static VERSION_CHECK_PUBLISH_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+#[doc(hidden)]
+pub fn configure_version_check_publish_delay_for_test(delay_ms: u64) {
+    VERSION_CHECK_PUBLISH_DELAY_MS.store(delay_ms, Ordering::SeqCst);
 }
 
 struct VersionCheckCancelGuard {
@@ -340,7 +376,11 @@ struct VersionCheckCancelGuard {
 
 impl Drop for VersionCheckCancelGuard {
     fn drop(&mut self) {
+        // Cancellation must not release the caller's execution budget until
+        // the blocking worker has actually stopped and reaped the child,
+        // including the window after `spawn()` but before PID publication.
         self.control.cancel_and_kill();
+        self.control.wait_finished();
     }
 }
 
@@ -369,6 +409,10 @@ fn verify_codex_version(
         }
     })?;
     let child_pid = child.id() as i32;
+    let publish_delay_ms = VERSION_CHECK_PUBLISH_DELAY_MS.load(Ordering::SeqCst);
+    if publish_delay_ms > 0 {
+        std::thread::sleep(Duration::from_millis(publish_delay_ms));
+    }
     control.pid.store(child_pid, Ordering::SeqCst);
     if control.is_cancelled() {
         terminate_version_child(&mut child);
@@ -657,7 +701,14 @@ impl CodexAdapter {
             control: Arc::clone(&version_control),
         };
         let version_task_control = Arc::clone(&version_control);
+        struct VersionTaskFinishGuard(Arc<VersionCheckControl>);
+        impl Drop for VersionTaskFinishGuard {
+            fn drop(&mut self) {
+                self.0.mark_finished();
+            }
+        }
         let version_result = tokio::task::spawn_blocking(move || {
+            let _finish = VersionTaskFinishGuard(Arc::clone(&version_task_control));
             verify_codex_version(&version_config, &version_env, &version_task_control)
         })
         .await;

@@ -14,6 +14,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1469,6 +1470,14 @@ pub trait AdapterFactory: Send + Sync {
         &'a self,
         request: AdapterLaunchRequest<'a>,
     ) -> AdapterFuture<'a, Result<Arc<dyn AgentAdapter>, AdapterError>>;
+
+    /// Wait for background cleanup owned by this tool (for example a
+    /// cancelled launch's isolated-home process sweep) and surface residual or
+    /// failure summaries. Tools without asynchronous cleanup complete
+    /// immediately.
+    fn flush_pending_cleanups(&self) -> AdapterFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Registry mapping stable tool IDs to their `AdapterFactory`.
@@ -1641,7 +1650,14 @@ pub struct ProcessShutdownReport {
 pub struct BoundedStdioProcess {
     inner: Mutex<Option<ManagedStdioInner>>,
     policy: StdioShutdownPolicy,
+    dead: AtomicBool,
+    spawned_pid: AtomicI32,
 }
+
+/// Upper bound for one stdin frame write. A probe write that cannot make
+/// progress within this budget fails closed and kills the unusable child so
+/// the single-threaded Daemon runtime is never wedged on a full pipe.
+const STDIN_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 
 struct ManagedStdioInner {
     child: Child,
@@ -1681,7 +1697,19 @@ impl BoundedStdioProcess {
                 )));
             }
         };
+        let spawned_pid = child.id() as i32;
         let stdin = child.stdin.take();
+        #[cfg(unix)]
+        if let Some(stdin) = stdin.as_ref() {
+            use std::os::unix::io::AsRawFd;
+            let fd = stdin.as_raw_fd();
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+        }
         let stdout = child.stdout.take();
         if let Some(stderr) = child.stderr.take() {
             spawn_bounded_stderr_drain(stderr);
@@ -1694,6 +1722,8 @@ impl BoundedStdioProcess {
                 process_group,
             })),
             policy,
+            dead: AtomicBool::new(false),
+            spawned_pid: AtomicI32::new(spawned_pid),
         })
     }
 
@@ -1709,17 +1739,111 @@ impl BoundedStdioProcess {
     /// handle to callers. Shutdown can therefore always close the same handle
     /// first and preserve the EOF → SIGTERM → SIGKILL ordering.
     pub fn write_stdin(&self, bytes: &[u8]) -> std::io::Result<()> {
+        static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
+        self.write_stdin_bounded(bytes, STDIN_WRITE_TIMEOUT, &NEVER_CANCELLED)
+    }
+
+    /// Bounded, cancellable write used by probe RPC paths. The stdin pipe is
+    /// non-blocking; if a write cannot progress before `timeout` or a
+    /// cancellation flag is raised, the process group is killed so the
+    /// adapter is reliably evicted instead of wedging the runtime.
+    pub fn write_stdin_bounded(
+        &self,
+        bytes: &[u8],
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> std::io::Result<()> {
+        let deadline = Instant::now() + timeout;
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.dead.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "process is dead",
+            ));
+        }
         let inner = guard
             .as_mut()
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "process exited"))?;
+        let pid = inner.child.id() as i32;
         let stdin = inner.stdin.as_mut().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stdin is closed")
         })?;
-        std::io::Write::write_all(stdin, bytes)
+        let mut written = 0usize;
+        while written < bytes.len() {
+            if cancelled.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                drop(guard);
+                self.fail_and_kill(pid);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "stdin write cancelled or timed out",
+                ));
+            }
+            match std::io::Write::write(stdin, &bytes[written..]) {
+                Ok(0) => {
+                    drop(guard);
+                    self.fail_and_kill(pid);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "stdin write returned zero",
+                    ));
+                }
+                Ok(count) => written += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::io::AsRawFd;
+                        let fd = stdin.as_raw_fd();
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let slice = remaining.min(Duration::from_millis(10));
+                        if slice.is_zero() {
+                            continue;
+                        }
+                        let mut pollfd = libc::pollfd {
+                            fd,
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        };
+                        let millis = slice.as_millis().max(1).min(i32::MAX as u128) as i32;
+                        unsafe {
+                            libc::poll(&mut pollfd, 1, millis);
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                Err(error) => {
+                    drop(guard);
+                    self.fail_and_kill(pid);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn terminate_now(&self) {
+        self.fail_and_kill(self.spawned_pid.load(Ordering::SeqCst));
+    }
+
+    fn fail_and_kill(&self, pid: i32) {
+        self.dead.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        if pid > 0 {
+            unsafe {
+                let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+        }
     }
 
     /// Close the process-owned stdin, producing EOF for the child.
@@ -1745,6 +1869,9 @@ impl BoundedStdioProcess {
 
     /// True once the child has exited or been shut down.
     pub fn has_exited(&self) -> bool {
+        if self.dead.load(Ordering::SeqCst) {
+            return true;
+        }
         let mut guard = self
             .inner
             .lock()

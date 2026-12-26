@@ -2182,6 +2182,22 @@ async fn probe_target_common(
         }
         return Err(target_response_failure(&response));
     }
+    // Once an anomalous capability projection was detected, later catalog or
+    // model errors must not clear the fail-closed `blocked` marker (which
+    // would let a subsequent compat-only update restore the rejected
+    // capabilities). Only a fresh, valid instance answer may unblock.
+    let clear_or_keep_blocked =
+        |record_id: &str, generation: u64, instance_id: &str, blocked: bool| {
+            if blocked {
+                state
+                    .targets
+                    .set_instance_capabilities_blocked(record_id, generation, instance_id);
+            } else {
+                state
+                    .targets
+                    .clear_instance_capabilities(record_id, generation, instance_id);
+            }
+        };
     let canonical_directory = match response
         .canonical_directory
         .clone()
@@ -2189,9 +2205,12 @@ async fn probe_target_common(
     {
         Some(value) => value,
         None => {
-            state
-                .targets
-                .clear_instance_capabilities(&record.id, generation, input.instance_id);
+            clear_or_keep_blocked(
+                &record.id,
+                generation,
+                input.instance_id,
+                capabilities_rejected,
+            );
             return Err(TargetProbeFailure {
                 status: StatusCode::BAD_GATEWAY,
                 code: "target_mismatch",
@@ -2199,9 +2218,12 @@ async fn probe_target_common(
         }
     };
     if validate_model_catalog(&response).is_err() {
-        state
-            .targets
-            .clear_instance_capabilities(&record.id, generation, input.instance_id);
+        clear_or_keep_blocked(
+            &record.id,
+            generation,
+            input.instance_id,
+            capabilities_rejected,
+        );
         return Err(TargetProbeFailure {
             status: StatusCode::BAD_GATEWAY,
             code: "target_mismatch",
@@ -2221,9 +2243,12 @@ async fn probe_target_common(
                             .any(|variant| variant == &model.variant)
             });
         if !available {
-            state
-                .targets
-                .clear_instance_capabilities(&record.id, generation, input.instance_id);
+            clear_or_keep_blocked(
+                &record.id,
+                generation,
+                input.instance_id,
+                capabilities_rejected,
+            );
             return Err(TargetProbeFailure {
                 status: StatusCode::UNPROCESSABLE_ENTITY,
                 code: "model_unavailable",

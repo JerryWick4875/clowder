@@ -139,7 +139,7 @@ enum FrameEvent {
 }
 
 struct AcpClientInner {
-    process: BoundedStdioProcess,
+    process: Arc<BoundedStdioProcess>,
     frames: Mutex<Receiver<FrameEvent>>,
     request_gate: Arc<Mutex<()>>,
     initialized: AtomicBool,
@@ -313,7 +313,7 @@ impl AcpClient {
         });
         Self {
             inner: Arc::new(AcpClientInner {
-                process,
+                process: Arc::new(process),
                 frames: Mutex::new(rx),
                 request_gate: Arc::new(Mutex::new(())),
                 initialized: AtomicBool::new(false),
@@ -373,10 +373,54 @@ impl AcpClient {
         })
     }
 
+    /// Bounded, cancellable write for async probe/handshake paths. The
+    /// blocking write runs off the Tokio runtime thread and observes a
+    /// cancellation flag when the caller future is dropped, killing the
+    /// unusable adapter process so it is reliably evicted.
+    async fn write_bytes_cancellable(&self, bytes: Vec<u8>) -> Result<(), AcpError> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(AcpError::Closed);
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        struct WriteCancelGuard {
+            flag: Arc<AtomicBool>,
+            armed: bool,
+        }
+        impl Drop for WriteCancelGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        let mut guard = WriteCancelGuard {
+            flag: Arc::clone(&cancelled),
+            armed: true,
+        };
+        let process = Arc::clone(&self.inner.process);
+        let result = tokio::task::spawn_blocking(move || {
+            process.write_stdin_bounded(&bytes, Duration::from_millis(250), &cancelled)
+        })
+        .await;
+        guard.armed = false;
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => {
+                self.mark_closed();
+                Err(AcpError::Closed)
+            }
+            Err(_) => {
+                self.inner.process.terminate_now();
+                self.mark_closed();
+                Err(AcpError::Closed)
+            }
+        }
+    }
+
     async fn send_request_bytes(&self, method: &str, params: Value) -> Result<u64, AcpError> {
         let id = self.allocate_id()?;
         let bytes = request_frame(id, method, Some(params))?;
-        self.write_bytes(&bytes)?;
+        self.write_bytes_cancellable(bytes).await?;
         Ok(id)
     }
 
@@ -427,7 +471,7 @@ impl AcpClient {
     /// `ensure_initialized` gate.
     async fn reject_server_request(&self, id: &Value) -> Result<(), AcpError> {
         let frame = error_response_frame(id, RPC_METHOD_NOT_FOUND, "Method not found")?;
-        self.write_bytes(&frame)?;
+        self.write_bytes_cancellable(frame).await?;
         self.inner
             .rejected_server_requests
             .fetch_add(1, Ordering::SeqCst);
@@ -497,7 +541,7 @@ impl AcpClient {
             }
         });
         let bytes = request_frame(id, "initialize", Some(params))?;
-        self.write_bytes(&bytes)?;
+        self.write_bytes_cancellable(bytes).await?;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -550,7 +594,7 @@ impl AcpClient {
                         .load_session
                         .store(load_session, Ordering::SeqCst);
                     let initialized = notification_frame("initialized", None)?;
-                    self.write_bytes(&initialized)?;
+                    self.write_bytes_cancellable(initialized).await?;
                     self.inner.initialized.store(true, Ordering::SeqCst);
                     return Ok(AcpInitialize {
                         protocol_version: ACP_PROTOCOL_VERSION,
@@ -645,7 +689,7 @@ impl AcpClient {
             return Err(AcpError::UnknownMethod);
         }
         let bytes = notification_frame(method, params)?;
-        self.write_bytes(&bytes)
+        self.write_bytes_cancellable(bytes).await
     }
 
     /// Begin a turn request while keeping exclusive ownership of the request

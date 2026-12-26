@@ -71,4 +71,18 @@ impl AdapterFactory for HermesStubFactory {
     ) -> AdapterFuture<'a, Result<Arc<dyn crate::adapter::AgentAdapter>, AdapterError>> {
         Box::pin(launch_hermes(request))
     }
+
+    fn flush_pending_cleanups(&self) -> AdapterFuture<'_, ()> {
+        Box::pin(async {
+            let outcomes = hermes::wait_pending_hermes_cleanups().await;
+            for (context, residual, failed) in outcomes {
+                if residual > 0 || failed {
+                    eprintln!(
+                        "Hermes 清理汇总未收敛：{} 残留进程 {} 个，失败={}。",
+                        context, residual, failed
+                    );
+                }
+            }
+        })
+    }
 }

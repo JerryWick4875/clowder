@@ -4362,3 +4362,253 @@ async fn get_instances_returns_429_for_local_lane_limit_and_daemon_limit() {
         json!("concurrency_limit_exceeded")
     );
 }
+
+#[tokio::test]
+async fn bot_composite_anomalous_projection_with_model_or_catalog_errors_keeps_blocked_against_legacy_updates()
+ {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+    let generation = environment_generation(&server, &client, &cookie, &env_id).await;
+    announce_instance_catalog(&mut daemon, &server, &client, &cookie, &env_id).await;
+    let sessions = create_legacy_sessions(
+        &mut daemon,
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        generation,
+    )
+    .await;
+    let session_id = sessions[0].clone();
+    let directory = "/workspace/demo";
+
+    async fn spawn_bot_create(
+        server: &TestServer,
+        client: &reqwest::Client,
+        cookie: &str,
+        csrf: &str,
+        body: Value,
+    ) -> tokio::task::JoinHandle<reqwest::Response> {
+        let url = server.url("/api/bots");
+        let origin = server.origin();
+        let client = client.clone();
+        let cookie = cookie.to_owned();
+        let csrf = csrf.to_owned();
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .header("Cookie", cookie)
+                .header("X-CSRF-Token", csrf)
+                .header("Origin", origin)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        })
+    }
+
+    let cross_tool = capability_projection_json("codex", "oc-demo", generation, true, true);
+
+    // Case 1: Bot probe received ok=true cross-tool projection + valid catalog
+    // + empty models -> selected model unavailable. The capability rejection
+    // must stay blocked through the later model error.
+    let pending = spawn_bot_create(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        json!({
+            "name": "composite-model-missing",
+            "environment_id": env_id,
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "connection_generation": generation,
+            "model": {"provider_id": "opencode", "id": "model-demo", "variant": "default"}
+        }),
+    )
+    .await;
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": env_id,
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "canonical_directory": directory,
+            "models": [],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": cross_tool,
+        }),
+    )
+    .await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 422);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("model_unavailable")
+    );
+
+    // Case 2: anomalous projection + invalid canonical directory.
+    let pending = spawn_bot_create(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        json!({
+            "name": "composite-bad-canonical",
+            "environment_id": env_id,
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "connection_generation": generation,
+            "model": {"provider_id": "opencode", "id": "model-demo", "variant": "default"}
+        }),
+    )
+    .await;
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": env_id,
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "canonical_directory": "relative/bad",
+            "models": [{
+                "provider_id": "opencode",
+                "id": "model-demo",
+                "name": "Model Demo",
+                "variants": ["default"],
+                "tools": true,
+            }],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": cross_tool,
+        }),
+    )
+    .await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("target_mismatch")
+    );
+
+    // Case 3: anomalous projection + invalid model catalog entry.
+    let pending = spawn_bot_create(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        json!({
+            "name": "composite-bad-catalog",
+            "environment_id": env_id,
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "connection_generation": generation,
+            "model": {"provider_id": "opencode", "id": "model-demo", "variant": "default"}
+        }),
+    )
+    .await;
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": env_id,
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "canonical_directory": directory,
+            "models": [{
+                "provider_id": "opencode",
+                "id": "model-demo",
+                "name": "Model Demo",
+                "variants": [""],
+                "tools": true,
+            }],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": cross_tool,
+        }),
+    )
+    .await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("target_mismatch")
+    );
+
+    // A later legacy compat-only update (no capabilities projection) must not
+    // clear the blocked marker or restore the rejected capabilities.
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": env_id,
+            "connection_generation": generation,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": session_id,
+                "state": "synced",
+                "active_interactions": [],
+                "interactions": ["permission"],
+                "supports_interrupt": true,
+            }],
+        }),
+    )
+    .await;
+    // Order a round-trip target request after chat_sync_done so we know the
+    // Server processed the legacy update before asserting the negative view.
+    let pending = spawn_get_instances(&server, &client, &cookie, &env_id);
+    let request = next_target_request(&mut daemon).await;
+    send_instances_response(&mut daemon, &request, json!([instance("oc-demo", "alice")])).await;
+    assert_eq!(pending.await.unwrap().status(), 200);
+
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(false),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("unknown"),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interactions"],
+        json!([]),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["tool"],
+        json!("opencode"),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked"),
+        "{detail}"
+    );
+}

@@ -2936,10 +2936,51 @@ mod probe_concurrency_tests {
         launch_drops: Mutex<HashMap<String, usize>>,
         launch_gates: Mutex<HashMap<String, Arc<Gate>>>,
         probe_gates: Mutex<HashMap<String, Arc<Gate>>>,
+        validate_gates: Mutex<HashMap<String, Arc<SyncGate>>>,
         probe_calls: Mutex<Vec<(String, String)>>,
         spawn_child_ids: Mutex<std::collections::HashSet<String>>,
         child_pids: Mutex<Vec<(String, u32)>>,
         shutdown_calls: AtomicUsize,
+    }
+
+    /// Blocking gate used inside the synchronous directory-validation stage.
+    struct SyncGate {
+        entered: AtomicBool,
+        released: AtomicBool,
+        lock: Mutex<()>,
+        changed: std::sync::Condvar,
+    }
+
+    impl SyncGate {
+        fn new() -> Self {
+            Self {
+                entered: AtomicBool::new(false),
+                released: AtomicBool::new(false),
+                lock: Mutex::new(()),
+                changed: std::sync::Condvar::new(),
+            }
+        }
+
+        fn enter_and_wait(&self) {
+            self.entered.store(true, Ordering::SeqCst);
+            let mut guard = self.lock.lock().unwrap();
+            while !self.released.load(Ordering::SeqCst) {
+                guard = self.changed.wait(guard).unwrap();
+            }
+        }
+
+        async fn wait_entered(&self) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !self.entered.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "validation gate entry timeout");
+                tokio::task::yield_now().await;
+            }
+        }
+
+        fn release(&self) {
+            self.released.store(true, Ordering::SeqCst);
+            self.changed.notify_all();
+        }
     }
 
     struct Gate {
@@ -2995,6 +3036,19 @@ mod probe_concurrency_tests {
                 .unwrap()
                 .insert(id.to_owned(), Arc::clone(&gate));
             gate
+        }
+
+        fn block_validate(&self, directory: &str) -> Arc<SyncGate> {
+            let gate = Arc::new(SyncGate::new());
+            self.validate_gates
+                .lock()
+                .unwrap()
+                .insert(directory.to_owned(), Arc::clone(&gate));
+            gate
+        }
+
+        fn clear_validate_gate(&self, directory: &str) {
+            self.validate_gates.lock().unwrap().remove(directory);
         }
 
         fn clear_launch_gate(&self, id: &str) {
@@ -3261,6 +3315,25 @@ mod probe_concurrency_tests {
 
         fn is_available(&self, _def: &InstanceDef) -> bool {
             true
+        }
+
+        fn validate_directory(
+            &self,
+            def: &InstanceDef,
+            directory: &Path,
+        ) -> Result<std::path::PathBuf, AdapterError> {
+            let key = directory.to_string_lossy().into_owned();
+            let gate = self
+                .control
+                .validate_gates
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned();
+            if let Some(gate) = gate {
+                gate.enter_and_wait();
+            }
+            clowder_daemon::adapter::validate_allowed_directory(&def.allowed_directories, directory)
         }
 
         fn launch<'a>(
@@ -3539,7 +3612,15 @@ mod probe_concurrency_tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
 
         probe_gate.release();
-        let mut ids = Vec::new();
+        // Cross-request responses may be observed out of order; execution
+        // order is the FIFO invariant. Independently verify each response id
+        // is unique and bound to its request content.
+        let expected_dirs = HashMap::from([
+            ("req_same_1", d1_text.clone()),
+            ("req_same_2", d2_text.clone()),
+            ("req_same_3", d3_text.clone()),
+        ]);
+        let mut seen = std::collections::HashSet::new();
         for _ in 0..3 {
             let response = timeout(Duration::from_secs(1), rx.recv())
                 .await
@@ -3547,9 +3628,16 @@ mod probe_concurrency_tests {
                 .expect("same-instance response");
             let response = parse_message(response);
             assert!(response.ok, "{response:?}");
-            ids.push(response.request_id);
+            assert!(
+                seen.insert(response.request_id.clone()),
+                "duplicate response id"
+            );
+            let expected = expected_dirs
+                .get(response.request_id.as_str())
+                .unwrap_or_else(|| panic!("unexpected response id {}", response.request_id));
+            assert_eq!(response.directory.as_deref(), Some(expected.as_str()));
         }
-        assert_eq!(ids, vec!["req_same_1", "req_same_2", "req_same_3"]);
+        assert_eq!(seen.len(), 3);
         assert_eq!(control.launch_count("same"), 1);
         assert_eq!(
             control.probe_order(),
@@ -4200,6 +4288,15 @@ mod probe_concurrency_tests {
         assert_eq!(snapshot.running_checks, 0);
         assert_eq!(snapshot.active_requests, 0);
         assert!(snapshot.rejected_total >= 1);
+        // Directly inspect every semaphore after the mixed success / reject /
+        // timeout / cancel / disconnect path: admit 2, exec 1, list 2, and
+        // all six instances independently recovered all 4 permits.
+        let permits = coordinator.available_permits();
+        assert_eq!(permits.check_admit_available, 2, "{permits:?}");
+        assert_eq!(permits.check_exec_available, 1, "{permits:?}");
+        assert_eq!(permits.list_admit_available, 2, "{permits:?}");
+        assert_eq!(permits.instance_admit_available, vec![4; 6], "{permits:?}");
+        assert_eq!(permits.max_probe_tasks, 4, "{permits:?}");
 
         // A final request proves every permit was returned.
         assert!(coordinator.dispatch(
@@ -4221,6 +4318,11 @@ mod probe_concurrency_tests {
         assert_eq!(coordinator.metrics().active_requests, 0);
         assert_eq!(coordinator.metrics().active_checks, 0);
         assert_eq!(coordinator.metrics().running_checks, 0);
+        let permits = coordinator.available_permits();
+        assert_eq!(permits.check_admit_available, 2, "{permits:?}");
+        assert_eq!(permits.check_exec_available, 1, "{permits:?}");
+        assert_eq!(permits.list_admit_available, 2, "{permits:?}");
+        assert_eq!(permits.instance_admit_available, vec![4; 6], "{permits:?}");
     }
 
     fn assert_default_probe_permits_restored(coordinator: &TargetProbeCoordinator) {
@@ -4474,7 +4576,12 @@ mod probe_concurrency_tests {
         assert!(rx.try_recv().is_err());
 
         probe_gate.release();
-        let mut ids = Vec::new();
+        let expected_dirs = HashMap::from([
+            ("req_fifo_0", dir_texts[0].clone()),
+            ("req_fifo_1", dir_texts[1].clone()),
+            ("req_fifo_3", dir_texts[3].clone()),
+        ]);
+        let mut seen = std::collections::HashSet::new();
         for _ in 0..3 {
             let response = timeout(Duration::from_secs(2), rx.recv())
                 .await
@@ -4482,9 +4589,16 @@ mod probe_concurrency_tests {
                 .expect("FIFO response");
             let response = parse_message(response);
             assert!(response.ok, "{response:?}");
-            ids.push(response.request_id);
+            assert!(
+                seen.insert(response.request_id.clone()),
+                "duplicate response id"
+            );
+            let expected = expected_dirs
+                .get(response.request_id.as_str())
+                .unwrap_or_else(|| panic!("unexpected response id {}", response.request_id));
+            assert_eq!(response.directory.as_deref(), Some(expected.as_str()));
         }
-        assert_eq!(ids, vec!["req_fifo_0", "req_fifo_1", "req_fifo_3"]);
+        assert_eq!(seen.len(), 3);
         assert_eq!(
             control.probe_order(),
             vec![
@@ -4502,6 +4616,161 @@ mod probe_concurrency_tests {
         assert_eq!(metrics.rejected_total, 0);
         assert_eq!(metrics.cancelled_before_start_total, 1);
         assert_default_probe_permits_restored(&coordinator);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admission_fifo_prevents_later_request_overtaking_delayed_directory_validation() {
+        let work = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(work.path()).unwrap();
+        let first_dir = root.join("delayed_validate_first");
+        let second_dir = root.join("delayed_validate_second");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+        let first_text = first_dir.to_string_lossy().into_owned();
+        let second_text = second_dir.to_string_lossy().into_owned();
+        let control = Arc::new(ControlledControl::default());
+        let registry = build_registry(&work, &["same"], Arc::clone(&control));
+        let coordinator = Arc::new(TargetProbeCoordinator::new(registry.instance_count()));
+        let validate_gate = control.block_validate(&first_text);
+        let (outbound, mut rx) = mpsc::channel(32);
+        let (_conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_validate_first", "same", &first_text),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        validate_gate.wait_entered().await;
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_validate_second", "same", &second_text),
+            outbound.clone(),
+            conn_rx.clone(),
+            deadline,
+            &mut tasks,
+        ));
+        wait_metrics(&coordinator, |m| {
+            m.active_checks == 2 && m.active_requests == 2
+        })
+        .await;
+        // Give the later task time to finish its own validation and reach the
+        // FIFO wait; it must not launch or probe ahead of the delayed head.
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(control.launch_count("same"), 0);
+        assert!(
+            control.probe_order().is_empty(),
+            "{:?}",
+            control.probe_order()
+        );
+        assert!(rx.try_recv().is_err());
+        validate_gate.release();
+        control.clear_validate_gate(&first_text);
+
+        let expected_dirs = HashMap::from([
+            ("req_validate_first", first_text.clone()),
+            ("req_validate_second", second_text.clone()),
+        ]);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..2 {
+            let response = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("validation FIFO response timeout")
+                .expect("validation FIFO response");
+            let response = parse_message(response);
+            assert!(response.ok, "{response:?}");
+            assert!(
+                seen.insert(response.request_id.clone()),
+                "duplicate response id"
+            );
+            let expected = expected_dirs
+                .get(response.request_id.as_str())
+                .unwrap_or_else(|| panic!("unexpected response id {}", response.request_id));
+            assert_eq!(response.directory.as_deref(), Some(expected.as_str()));
+        }
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            control.probe_order(),
+            vec![format!("same:{first_text}"), format!("same:{second_text}"),]
+        );
+        assert_eq!(control.launch_count("same"), 1);
+        join_tasks(&mut tasks).await;
+        assert_default_probe_permits_restored(&coordinator);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn instance_slot_lock_timeout_preserves_capabilities_and_does_not_shutdown_holder() {
+        let work = TempDir::new().unwrap();
+        let directory = dir_text(&work);
+        let control = Arc::new(ControlledControl::default());
+        let registry = build_registry(&work, &["same"], Arc::clone(&control));
+
+        // Confirm healthy capabilities, then hold the instance slot from an
+        // independent `handle_shared()` task (outside the coordinator).
+        let prefill = registry
+            .handle_shared(check_request("req_slot_prefill", "same", &directory))
+            .await;
+        assert!(prefill.ok, "{prefill:?}");
+        assert!(registry.probed_capabilities("same").is_some());
+        assert_eq!(control.shutdown_calls.load(Ordering::SeqCst), 0);
+
+        let probe_gate = control.block_probe("same");
+        let holder_registry = Arc::clone(&registry);
+        let holder_request = check_request("req_slot_holder", "same", &directory);
+        let holder =
+            tokio::spawn(async move { holder_registry.handle_shared(holder_request).await });
+        probe_gate.wait_entered().await;
+
+        let coordinator = Arc::new(TargetProbeCoordinator::new(registry.instance_count()));
+        let (outbound, mut rx) = mpsc::channel(32);
+        let (_conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        assert!(coordinator.dispatch(
+            Arc::clone(&registry),
+            check_request("req_slot_timeout", "same", &directory),
+            outbound.clone(),
+            conn_rx.clone(),
+            Instant::now() + Duration::from_millis(60),
+            &mut tasks,
+        ));
+        let timed_out = parse_message(
+            timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("instance slot timeout response timeout")
+                .expect("instance slot timeout response"),
+        );
+        assert_eq!(timed_out.request_id, "req_slot_timeout");
+        assert_eq!(timed_out.error.as_deref(), Some("query_failed"));
+        assert!(
+            registry.probed_capabilities("same").is_some(),
+            "instance lock wait timeout must preserve confirmed capabilities"
+        );
+        assert_eq!(
+            control.shutdown_calls.load(Ordering::SeqCst),
+            0,
+            "instance lock wait timeout must not shutdown the holder adapter"
+        );
+        wait_metrics(&coordinator, |m| {
+            m.active_checks == 0 && m.active_requests == 0 && m.running_checks == 0
+        })
+        .await;
+        join_tasks(&mut tasks).await;
+        assert_default_probe_permits_restored(&coordinator);
+
+        probe_gate.release();
+        let held = timeout(Duration::from_secs(1), holder)
+            .await
+            .expect("holder join timeout")
+            .expect("holder join");
+        assert!(held.ok, "{held:?}");
+        assert_eq!(control.shutdown_calls.load(Ordering::SeqCst), 0);
+        assert!(registry.probed_capabilities("same").is_some());
     }
 
     #[tokio::test]
@@ -4848,7 +5117,10 @@ mod probe_concurrency_tests {
     mod codex_probe_cancellation_tests {
         use super::*;
         use clowder_daemon::adapter::{AdapterRegistry, AgentAdapter, ProcessLifecyclePolicy};
-        use clowder_daemon::codex::{CodexAdapter, CodexInstanceConfig, CodexStubFactory};
+        use clowder_daemon::codex::{
+            CodexAdapter, CodexInstanceConfig, CodexStubFactory,
+            configure_version_check_publish_delay_for_test,
+        };
         use clowder_daemon::targets::{
             ConfigSource, ConfigSourceKind, InstanceDef, TargetProbeCoordinator, TargetRegistry,
         };
@@ -4960,6 +5232,123 @@ mod probe_concurrency_tests {
             }
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn production_codex_version_cancel_during_pid_publish_window_holds_exec_budget_until_reaped()
+         {
+            struct DelayReset;
+            impl Drop for DelayReset {
+                fn drop(&mut self) {
+                    configure_version_check_publish_delay_for_test(0);
+                }
+            }
+            configure_version_check_publish_delay_for_test(800);
+            let _reset = DelayReset;
+            let work = TempDir::new().unwrap();
+            let directory = std::fs::canonicalize(work.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let pid_a = work.path().join("version-a.pid");
+            let pid_b = work.path().join("version-b.pid");
+            let script_a = work.path().join("fake-codex-a.sh");
+            let script_b = work.path().join("fake-codex-b.sh");
+            write_script(
+                &script_a,
+                &format!(
+                    "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                    pid_a.display()
+                ),
+            );
+            write_script(
+                &script_b,
+                &format!(
+                    "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                    pid_b.display()
+                ),
+            );
+            let (def_a, _) = codex_def(&work, "codex-a", &script_a);
+            let (def_b, _) = codex_def(&work, "codex-b", &script_b);
+            let registry = Arc::new(
+                TargetRegistry::new("env_pair", effective_account(), vec![def_a, def_b])
+                    .with_adapter_registry(Arc::new(AdapterRegistry::with_builtin_tools())),
+            );
+            let limits = clowder_daemon::targets::TargetProbeLimits {
+                max_concurrent_checks: 1,
+                max_queued_checks: 2,
+                max_in_flight_per_instance: 4,
+                max_in_flight_list_instances: 4,
+            };
+            let coordinator = Arc::new(
+                clowder_daemon::targets::TargetProbeCoordinator::with_limits(
+                    registry.instance_count(),
+                    limits,
+                ),
+            );
+            let (outbound, mut rx) = mpsc::channel(32);
+            let (_conn_tx, conn_rx) = watch::channel(false);
+            let mut tasks = JoinSet::new();
+
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                codex_request("req_publish_a", "codex-a", &directory),
+                outbound.clone(),
+                conn_rx.clone(),
+                Instant::now() + Duration::from_secs(5),
+                &mut tasks,
+            ));
+            // The child is spawned but its PID is not published to the worker
+            // control yet (the controlled delay holds the publish window).
+            let pid_a_value: i32 = wait_for_file(&pid_a, "version-a pid")
+                .await
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(process_alive(pid_a_value));
+            assert!(coordinator.cancel_request("req_publish_a"));
+            // Second request admitted at execution cap=1 must wait until the
+            // first worker has stopped and reaped its child.
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                codex_request("req_publish_b", "codex-b", &directory),
+                outbound.clone(),
+                conn_rx.clone(),
+                Instant::now() + Duration::from_secs(5),
+                &mut tasks,
+            ));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                process_alive(pid_a_value),
+                "first version child should still be in the publish window"
+            );
+            assert!(
+                !pid_b.exists(),
+                "next probe started before the cancelled worker converged"
+            );
+            wait_process_gone(pid_a_value, "cancelled publish-window child").await;
+            let pid_b_value: i32 = wait_for_file(&pid_b, "version-b pid")
+                .await
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(!process_alive(pid_a_value));
+            assert!(process_alive(pid_b_value));
+            assert!(coordinator.cancel_request("req_publish_b"));
+            wait_metrics(&coordinator, |m| {
+                m.active_requests == 0 && m.active_checks == 0 && m.running_checks == 0
+            })
+            .await;
+            join_tasks(&mut tasks).await;
+            assert!(tasks.is_empty());
+            wait_process_gone(pid_b_value, "second cancelled publish-window child").await;
+            assert!(rx.try_recv().is_err());
+            let permits = coordinator.available_permits();
+            assert_eq!(permits.check_admit_available, 3, "{permits:?}");
+            assert_eq!(permits.check_exec_available, 1, "{permits:?}");
+            assert_eq!(permits.list_admit_available, 4, "{permits:?}");
+            assert_eq!(permits.instance_admit_available, vec![4, 4]);
+            assert_eq!(permits.max_probe_tasks, 7);
+        }
+
         #[tokio::test]
         async fn production_codex_slow_version_cancel_reaps_child_and_restores_budget() {
             let work = TempDir::new().unwrap();
@@ -5020,6 +5409,7 @@ mod probe_concurrency_tests {
                 })
                 .await;
                 assert!(coordinator.cancel_request(&request_id));
+                tokio::time::sleep(Duration::from_millis(20)).await;
                 wait_metrics(&coordinator, |m| {
                     m.active_requests == 0 && m.active_checks == 0 && m.running_checks == 0
                 })
@@ -5034,6 +5424,214 @@ mod probe_concurrency_tests {
                 assert_eq!(permits.list_admit_available, 4, "{permits:?}");
                 assert_eq!(permits.instance_admit_available, vec![4]);
                 assert_eq!(coordinator.metrics().rejected_total, 0);
+            }
+        }
+
+        #[tokio::test]
+        async fn production_codex_stopped_stdin_repeated_cancel_keeps_list_responsive_and_evicts_dead_adapter()
+         {
+            fn process_dead(pid: i32) -> bool {
+                match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    Err(_) => true,
+                    Ok(stat) => stat
+                        .rsplit_once(')')
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                        .is_some_and(|state| state == "Z" || state == "X"),
+                }
+            }
+            let work = TempDir::new().unwrap();
+            let directory = std::fs::canonicalize(work.path())
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let launch_log = work.path().join("codex-app-server-launches.log");
+            let ready_file = work.path().join("codex-app-server-ready.pid");
+            let script = work.path().join("fake-codex-stop-reading.py");
+            let script_body = r#"#!/usr/bin/python3
+import fcntl, json, os, sys, time
+if '--version' in sys.argv:
+    print('codex-cli 0.179.0', flush=True)
+    sys.exit(0)
+LAUNCH_LOG = __LAUNCH_LOG__
+READY_FILE = __READY_FILE__
+with open(LAUNCH_LOG, 'a', encoding='utf-8') as handle:
+    handle.write(str(os.getpid()) + '\n')
+try:
+    fcntl.fcntl(0, 1031, 4096)
+except Exception:
+    pass
+with open(os.path.join(os.path.dirname(LAUNCH_LOG), 'pipe-size'), 'w', encoding='utf-8') as handle:
+    handle.write(str(fcntl.fcntl(0, 1032)))
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\n')
+    sys.stdout.flush()
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    method = message.get('method')
+    mid = message.get('id')
+    if method == 'initialize':
+        send({'jsonrpc': '2.0', 'id': mid, 'result': {'codexHome': os.environ.get('CODEX_HOME', '')}})
+    elif method == 'initialized':
+        with open(READY_FILE, 'w', encoding='utf-8') as handle:
+            handle.write(str(os.getpid()))
+        break
+    elif mid is not None:
+        send({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32601, 'message': 'unknown'}})
+# Handshake complete: stop reading stdin entirely so repeated cancelled
+# probe writes fill the bounded pipe.
+time.sleep(120)
+"#
+            .replace("__LAUNCH_LOG__", &format!("{:?}", launch_log.display().to_string()))
+            .replace("__READY_FILE__", &format!("{:?}", ready_file.display().to_string()));
+            write_script(&script, &script_body);
+            let (def, _) = codex_def(&work, "codex-stop", &script);
+            let registry = Arc::new(
+                TargetRegistry::new("env_pair", effective_account(), vec![def])
+                    .with_adapter_registry(Arc::new(AdapterRegistry::with_builtin_tools())),
+            );
+            let coordinator = Arc::new(clowder_daemon::targets::TargetProbeCoordinator::new(
+                registry.instance_count(),
+            ));
+            let (outbound, mut rx) = mpsc::channel(64);
+            let (_conn_tx, conn_rx) = watch::channel(false);
+            let mut tasks = JoinSet::new();
+
+            let launch_count = || -> usize {
+                std::fs::read_to_string(&launch_log)
+                    .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+                    .unwrap_or(0)
+            };
+            let latest_launch = || -> Option<i32> {
+                std::fs::read_to_string(&launch_log).ok().and_then(|text| {
+                    text.lines()
+                        .last()
+                        .and_then(|line| line.trim().parse().ok())
+                })
+            };
+            let ready_pid = || -> Option<i32> {
+                std::fs::read_to_string(&ready_file)
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok())
+            };
+
+            let mut launches_seen = 0usize;
+            let mut expect_new_launch = false;
+            let mut evicted_pid: Option<i32> = None;
+            for round in 0..200 {
+                let request_id = format!("req_stop_stdin_{round}");
+                assert!(coordinator.dispatch(
+                    Arc::clone(&registry),
+                    codex_request(&request_id, "codex-stop", &directory),
+                    outbound.clone(),
+                    conn_rx.clone(),
+                    Instant::now() + Duration::from_secs(5),
+                    &mut tasks,
+                ));
+                // Wait for the app-server handshake. When the previous adapter
+                // was evicted, require seeing its replacement launch.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let launches = launch_count();
+                    let ready = ready_pid();
+                    let ready_for_latest = latest_launch().is_some() && ready == latest_launch();
+                    let advanced = !expect_new_launch || launches > launches_seen;
+                    if ready_for_latest && advanced {
+                        launches_seen = launches;
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "codex handshake timeout (launches={launches}, expected_new={expect_new_launch})"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let current_pid = latest_launch().unwrap();
+                expect_new_launch = false;
+                let pipe_size: usize = std::fs::read_to_string(work.path().join("pipe-size"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                assert_eq!(pipe_size, 4096, "test child pipe size not shrunk");
+                // Let the probe write its model/list request (blocking once
+                // the non-reading child's 4 KiB stdin pipe is full).
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let list_id = format!("req_stop_stdin_list_{round}");
+                assert!(coordinator.dispatch(
+                    Arc::clone(&registry),
+                    list_request(&list_id),
+                    outbound.clone(),
+                    conn_rx.clone(),
+                    Instant::now() + Duration::from_secs(5),
+                    &mut tasks,
+                ));
+                let mut list_response = None;
+                let list_deadline = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < list_deadline {
+                    match timeout(Duration::from_millis(250), rx.recv()).await {
+                        Ok(Some(message)) => {
+                            let response = parse_message(message);
+                            if response.request_id == list_id {
+                                list_response = Some(response);
+                                break;
+                            }
+                            panic!(
+                                "probe response must not complete while cancelled: {response:?}"
+                            );
+                        }
+                        Ok(None) => panic!("outbound channel closed"),
+                        Err(_) => {}
+                    }
+                }
+                let list_response = list_response
+                    .expect("list_instances must stay responsive during blocked probe write");
+                assert!(list_response.ok, "{list_response:?}");
+                assert!(
+                    list_response
+                        .instances
+                        .iter()
+                        .any(|item| item.id == "codex-stop")
+                );
+                assert!(coordinator.cancel_request(&request_id));
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                wait_metrics(&coordinator, |m| {
+                    m.active_requests == 0 && m.active_checks == 0 && m.running_checks == 0
+                })
+                .await;
+                if process_dead(current_pid) {
+                    evicted_pid = Some(current_pid);
+                    expect_new_launch = true;
+                }
+                if let Some(pid) = evicted_pid {
+                    // The blocked-write adapter was evicted; verify the next
+                    // probe launched a fresh app-server and is usable.
+                    if !expect_new_launch && current_pid != pid {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                evicted_pid.is_some(),
+                "blocked stdin write never evicted the stopped-reading adapter"
+            );
+            assert!(
+                launch_count() >= 2,
+                "evicted adapter was not replaced by a fresh launch"
+            );
+            assert!(rx.try_recv().is_err());
+            join_tasks(&mut tasks).await;
+            assert!(tasks.is_empty());
+            registry.shutdown_shared().await;
+            if let Ok(text) = std::fs::read_to_string(&launch_log) {
+                for line in text.lines() {
+                    if let Ok(pid) = line.trim().parse::<i32>() {
+                        wait_process_gone(pid, "stopped codex app-server").await;
+                    }
+                }
             }
         }
 
@@ -5141,6 +5739,342 @@ for line in sys.stdin:
             adapter.shutdown().await;
             wait_process_gone(pid, "codex app-server after shutdown").await;
             assert_eq!(adapter.client().pending_len(), 0);
+        }
+    }
+}
+
+mod hermes_probe_write_tests {
+    use super::*;
+    use clowder_daemon::acp::find_hermes_home_processes;
+    use clowder_daemon::adapter::AdapterRegistry;
+    use clowder_daemon::targets::{
+        ConfigSource, ConfigSourceKind, InstanceDef, TargetProbeCoordinator, TargetRegistry,
+    };
+    use clowder_protocol::{
+        TARGET_ACTION_CHECK_DIRECTORY, TARGET_ACTION_LIST_INSTANCES, TARGET_REQUEST_TYPE,
+        TargetRequest, TargetResponse,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use tokio::sync::{mpsc, watch};
+    use tokio::task::JoinSet;
+    use tokio::time::{Duration, Instant, timeout};
+    use tokio_tungstenite::tungstenite::Message;
+
+    fn hermes_request(id: &str, instance: &str, directory: &str) -> TargetRequest {
+        TargetRequest {
+            message_type: TARGET_REQUEST_TYPE.into(),
+            request_id: id.into(),
+            environment_id: "env_pair".into(),
+            action: TARGET_ACTION_CHECK_DIRECTORY.into(),
+            instance_id: Some(instance.into()),
+            directory: Some(directory.into()),
+            expected_system_account: Some(effective_account()),
+        }
+    }
+
+    fn list_request(id: &str) -> TargetRequest {
+        TargetRequest {
+            message_type: TARGET_REQUEST_TYPE.into(),
+            request_id: id.into(),
+            environment_id: "env_pair".into(),
+            action: TARGET_ACTION_LIST_INSTANCES.into(),
+            instance_id: None,
+            directory: None,
+            expected_system_account: Some(effective_account()),
+        }
+    }
+
+    fn parse_message(message: Message) -> TargetResponse {
+        match message {
+            Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+            _ => panic!("expected text target response"),
+        }
+    }
+
+    async fn wait_metrics(
+        coordinator: &TargetProbeCoordinator,
+        mut predicate: impl FnMut(clowder_daemon::targets::TargetProbeMetricsSnapshot) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let snapshot = coordinator.metrics();
+            if predicate(snapshot) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "metrics timeout: {snapshot:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn process_dead(pid: i32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .is_some_and(|state| state == "Z" || state == "X"),
+        }
+    }
+
+    #[tokio::test]
+    async fn production_hermes_stopped_stdin_repeated_cancel_keeps_list_responsive_and_evicts_dead_adapter()
+     {
+        let work = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(work.path()).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = std::fs::canonicalize(&project).unwrap();
+        let config_dir = root.join("config-source");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_source = config_dir.join("config.yaml");
+        std::fs::write(
+            &config_source,
+            "model:\n  provider: custom\n  base_url: http://127.0.0.1:9\n  api_key: test-placeholder\n  default: fake-model\n",
+        )
+        .unwrap();
+        let config_source = std::fs::canonicalize(&config_source).unwrap();
+        let installs_dir = root.join("installs-source");
+        let installs_source = installs_dir.join("installs");
+        std::fs::create_dir_all(&installs_source).unwrap();
+        let installs_source = std::fs::canonicalize(&installs_source).unwrap();
+        let instance_root = root.join("hermes-root");
+        std::fs::create_dir_all(&instance_root).unwrap();
+        let instance_root = std::fs::canonicalize(&instance_root).unwrap();
+        let launch_log = root.join("hermes-app-server-launches.log");
+        let ready_file = root.join("hermes-app-server-ready.pid");
+        let script = root.join("fake-hermes-stop-reading.py");
+        let body = r#"#!/usr/bin/python3
+import fcntl, json, os, sys, time
+LAUNCH_LOG = __LAUNCH_LOG__
+READY_FILE = __READY_FILE__
+with open(LAUNCH_LOG, 'a', encoding='utf-8') as handle:
+    handle.write(str(os.getpid()) + '\n')
+try:
+    fcntl.fcntl(0, 1031, 4096)
+except Exception:
+    pass
+with open(os.path.join(os.path.dirname(LAUNCH_LOG), 'pipe-size'), 'w', encoding='utf-8') as handle:
+    handle.write(str(fcntl.fcntl(0, 1032)))
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(',', ':')) + '\n')
+    sys.stdout.flush()
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    method = message.get('method')
+    mid = message.get('id')
+    if method == 'initialize':
+        send({'jsonrpc': '2.0', 'id': mid, 'result': {
+            'protocolVersion': 1,
+            'agentInfo': {'name': 'fake-hermes', 'version': '1.0.0'},
+            'agentCapabilities': {'loadSession': True},
+            'authMethods': [],
+        }})
+    elif method == 'initialized':
+        with open(READY_FILE, 'w', encoding='utf-8') as handle:
+            handle.write(str(os.getpid()))
+        break
+    elif method == 'session/cancel':
+        continue
+    elif mid is not None:
+        send({'jsonrpc': '2.0', 'id': mid, 'error': {'code': -32601, 'message': 'unknown'}})
+# Handshake complete: stop reading stdin so repeated cancelled session/new
+# probe writes fill the bounded pipe.
+time.sleep(120)
+"#
+        .replace(
+            "__LAUNCH_LOG__",
+            &format!("{:?}", launch_log.display().to_string()),
+        )
+        .replace(
+            "__READY_FILE__",
+            &format!("{:?}", ready_file.display().to_string()),
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let def = InstanceDef {
+            id: "hermes-stop".into(),
+            tool: "hermes".into(),
+            binary: std::fs::canonicalize(&script).unwrap(),
+            args: Vec::new(),
+            env_allowlist: Vec::new(),
+            config_sources: vec![
+                ConfigSource {
+                    kind: ConfigSourceKind::HermesConfigReadOnly,
+                    path: Some(config_source.clone()),
+                    endpoint: None,
+                },
+                ConfigSource {
+                    kind: ConfigSourceKind::HermesInstallsReadOnlyLink,
+                    path: Some(installs_source.clone()),
+                    endpoint: None,
+                },
+                ConfigSource {
+                    kind: ConfigSourceKind::CredentialBrokerLoopback,
+                    path: None,
+                    endpoint: Some("http://127.0.0.1:9".into()),
+                },
+            ],
+            root: instance_root.clone(),
+            allowed_directories: vec![project.clone()],
+            allowed_git_metadata_roots: Vec::new(),
+            system_account: Some(effective_account()),
+        };
+        let registry = Arc::new(
+            TargetRegistry::new("env_pair", effective_account(), vec![def])
+                .with_adapter_registry(Arc::new(AdapterRegistry::with_builtin_tools())),
+        );
+        let coordinator = Arc::new(TargetProbeCoordinator::new(registry.instance_count()));
+        let (outbound, mut rx) = mpsc::channel(64);
+        let (_conn_tx, conn_rx) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        let directory = project.to_string_lossy().into_owned();
+
+        let launch_count = || -> usize {
+            std::fs::read_to_string(&launch_log)
+                .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+                .unwrap_or(0)
+        };
+        let latest_launch = || -> Option<i32> {
+            std::fs::read_to_string(&launch_log).ok().and_then(|text| {
+                text.lines()
+                    .last()
+                    .and_then(|line| line.trim().parse().ok())
+            })
+        };
+        let ready_pid = || -> Option<i32> {
+            std::fs::read_to_string(&ready_file)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+        };
+        let mut launches_seen = 0usize;
+        let mut expect_new_launch = false;
+        let mut evicted_pid: Option<i32> = None;
+        for round in 0..200 {
+            let request_id = format!("req_hermes_stop_{round}");
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                hermes_request(&request_id, "hermes-stop", &directory),
+                outbound.clone(),
+                conn_rx.clone(),
+                Instant::now() + Duration::from_secs(5),
+                &mut tasks,
+            ));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let launches = launch_count();
+                let ready = ready_pid();
+                let ready_for_latest = latest_launch().is_some() && ready == latest_launch();
+                let advanced = !expect_new_launch || launches > launches_seen;
+                if ready_for_latest && advanced {
+                    launches_seen = launches;
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "hermes handshake timeout (launches={launches}, expected_new={expect_new_launch})"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let current_pid = latest_launch().unwrap();
+            expect_new_launch = false;
+            let pipe_size: usize = std::fs::read_to_string(root.join("pipe-size"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(pipe_size, 4096, "hermes test child pipe size not shrunk");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let list_id = format!("req_hermes_stop_list_{round}");
+            assert!(coordinator.dispatch(
+                Arc::clone(&registry),
+                list_request(&list_id),
+                outbound.clone(),
+                conn_rx.clone(),
+                Instant::now() + Duration::from_secs(5),
+                &mut tasks,
+            ));
+            let mut list_response = None;
+            let list_deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < list_deadline {
+                match timeout(Duration::from_millis(250), rx.recv()).await {
+                    Ok(Some(message)) => {
+                        let response = parse_message(message);
+                        if response.request_id == list_id {
+                            list_response = Some(response);
+                            break;
+                        }
+                        panic!("hermes probe response completed while cancelled: {response:?}");
+                    }
+                    Ok(None) => panic!("outbound channel closed"),
+                    Err(_) => {}
+                }
+            }
+            let list_response = list_response
+                .expect("list_instances must stay responsive during blocked Hermes probe write");
+            assert!(list_response.ok, "{list_response:?}");
+            assert!(
+                list_response
+                    .instances
+                    .iter()
+                    .any(|item| item.id == "hermes-stop")
+            );
+            assert!(coordinator.cancel_request(&request_id));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            wait_metrics(&coordinator, |m| {
+                m.active_requests == 0 && m.active_checks == 0 && m.running_checks == 0
+            })
+            .await;
+            if process_dead(current_pid) {
+                evicted_pid = Some(current_pid);
+                expect_new_launch = true;
+            }
+            if let Some(pid) = evicted_pid
+                && !expect_new_launch
+                && current_pid != pid
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            evicted_pid.is_some(),
+            "blocked Hermes stdin write never evicted the stopped-reading adapter"
+        );
+        assert!(
+            launch_count() >= 2,
+            "evicted Hermes adapter was not replaced by a fresh launch"
+        );
+        assert!(rx.try_recv().is_err());
+        while !tasks.is_empty() {
+            let _ = timeout(Duration::from_secs(3), tasks.join_next())
+                .await
+                .expect("hermes task join timeout");
+        }
+        registry.shutdown_shared().await;
+        if let Ok(text) = std::fs::read_to_string(&launch_log) {
+            for line in text.lines() {
+                if let Ok(pid) = line.trim().parse::<i32>() {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while process_alive(pid) {
+                        assert!(Instant::now() < deadline, "hermes pid {pid} survived");
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            }
+        }
+        let sessions = instance_root.join(clowder_daemon::acp::HERMES_SESSIONS_DIR);
+        if let Ok(entries) = std::fs::read_dir(&sessions) {
+            for entry in entries.flatten() {
+                let home = entry.path().join("home").join(".hermes");
+                assert!(
+                    find_hermes_home_processes(&home).is_empty(),
+                    "no residual Hermes process may remain for {home:?}"
+                );
+            }
         }
     }
 }

@@ -743,6 +743,10 @@ impl TargetRegistry {
             if let Some(adapter) = adapter {
                 adapter.shutdown().await;
             }
+            let tool = self.instances[index].def.tool.clone();
+            if let Some(factory) = self.adapter_registry.get(&tool) {
+                factory.flush_pending_cleanups().await;
+            }
         }
     }
 
@@ -765,6 +769,17 @@ impl TargetRegistry {
             }
         }
         futures_util::future::join_all(adapters.iter().map(|adapter| adapter.shutdown())).await;
+        // Drain any background cleanup that outlived an aborted probe task or
+        // cancelled launch (for example a disconnected Hermes teardown).
+        let mut seen_tools = HashSet::new();
+        for item in &self.instances {
+            if !seen_tools.insert(item.def.tool.clone()) {
+                continue;
+            }
+            if let Some(factory) = self.adapter_registry.get(&item.def.tool) {
+                factory.flush_pending_cleanups().await;
+            }
+        }
     }
 
     /// Compatibility `&mut self` wrapper for existing callers.
@@ -2045,6 +2060,9 @@ async fn run_check_task(task: CheckTask) {
             if let Some(adapter) = slot.adapter.take() {
                 adapter.shutdown().await;
             }
+            // Keep the execution permit until any cancelled launch's
+            // background cleanup (e.g. isolated Hermes home sweep) converges.
+            check.factory.flush_pending_cleanups().await;
             drop(slot);
             drop(exec_permit);
             drop(turn_guard);
@@ -2064,11 +2082,13 @@ async fn run_check_task(task: CheckTask) {
                     adapter.shutdown().await;
                 }
             }
+            check.factory.flush_pending_cleanups().await;
             drop(slot);
             drop(exec_permit);
             drop(turn_guard);
         }
         RunOutcome::ConnCancel => {
+            check.factory.flush_pending_cleanups().await;
             drop(slot);
             drop(exec_permit);
             drop(turn_guard);
