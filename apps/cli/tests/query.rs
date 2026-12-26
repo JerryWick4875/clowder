@@ -75,6 +75,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "method": self.command,
             "path": self.path,
             "auth_ok": auth == "Bearer " + expected_token,
+            "idempotency_key": self.headers.get("Idempotency-Key"),
             "token_in_path": expected_token in self.path,
             "token_in_body": expected_token in raw.decode(errors="replace"),
             "body": body,
@@ -1247,9 +1248,11 @@ fn submit_disconnect_continue_and_request_state_contracts_are_stable() {
     assert_eq!(logged.len(), 2);
     assert_eq!(logged[0]["method"], "POST");
     assert_eq!(logged[1]["method"], "POST");
+    assert_eq!(logged[1]["path"], "/api/sessions");
     assert_eq!(logged[1]["body"]["session_id"], "ses_demo");
     assert_eq!(logged[1]["body"].get("environment_id"), None);
     assert_eq!(logged[1]["body"].get("model"), None);
+    assert_eq!(logged[1]["idempotency_key"], "contract-key-2");
     assert!(logged[1]["auth_ok"].as_bool().unwrap());
     let state = run_cli(&[
         "query",
@@ -1269,6 +1272,10 @@ fn submit_disconnect_continue_and_request_state_contracts_are_stable() {
     assert!(raw.contains("[REDACTED]"));
     assert_eq!(json_line(&state)["request"]["request_id"], "req_demo");
     assert_eq!(fs::read(&profile_path).unwrap(), before);
+    let logged = requests(&fixture.log);
+    assert_eq!(logged.len(), 3);
+    assert_eq!(logged[2]["method"], "GET");
+    assert_eq!(logged[2]["path"], "/api/requests/req_demo");
 
     let disconnect_root = tempdir().unwrap();
     let disconnect = start_server(
