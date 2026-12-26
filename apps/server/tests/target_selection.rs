@@ -2088,6 +2088,40 @@ async fn session_detail(
         .unwrap()
 }
 
+async fn assert_session_capabilities_blocked(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    session_id: &str,
+) {
+    let detail = session_detail(server, client, cookie, session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(false),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("unknown"),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interactions"],
+        json!([]),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["tool"],
+        json!("opencode"),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked"),
+        "{detail}"
+    );
+}
+
 #[tokio::test]
 async fn unknown_capability_clears_generation_cache_and_projects_blocked() {
     let fixture = Fixture::new();
@@ -3858,4 +3892,959 @@ async fn malformed_projection_or_tool_mismatch_fails_closed() {
         second_detail["target_capabilities"]["supports_interrupt"],
         json!(false)
     );
+}
+
+#[tokio::test]
+async fn concurrency_limit_returns_429_and_preserves_confirmed_instance_capabilities() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+    let generation = environment_generation(&server, &client, &cookie, &env_id).await;
+    announce_instance_catalog(&mut daemon, &server, &client, &cookie, &env_id).await;
+
+    let session_id = "clw_ses_cap_limit_0001";
+    let directory = "/workspace/demo";
+    {
+        let conn = rusqlite::Connection::open(&fixture.db).unwrap();
+        conn.execute(
+            "UPDATE accounts SET capabilities = ?1 WHERE id = 1",
+            rusqlite::params![
+                serde_json::to_string(&[
+                    "read_targets",
+                    "write_sessions",
+                    "control_stop",
+                    "files",
+                    "delegation"
+                ])
+                .unwrap()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chat_sessions
+                (id, account_id, environment_id, instance_id, directory, canonical_directory,
+                 provider_id, model_id, variant, created_at, updated_at, bot_id, bot_snapshot)
+             VALUES (?1, 1, ?2, 'oc-demo', ?3, ?3, 'opencode', 'model-demo', 'default', 100, 100, NULL, NULL)",
+            rusqlite::params![session_id, &env_id, directory],
+        )
+        .unwrap();
+    }
+
+    // 1. Confirm healthy capabilities first.
+    let projection = capability_projection_json("opencode", "oc-demo", generation, true, true);
+    let check_future = spawn_check(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        json!({
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "connection_generation": generation
+        }),
+    );
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "canonical_directory": directory,
+            "models": [],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": projection,
+        }),
+    )
+    .await;
+    assert_eq!(check_future.await.unwrap().status(), 200);
+    let detail = session_detail(&server, &client, &cookie, session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("supported")
+    );
+
+    // 2. Fill the per-connection check lane (16) without answering the daemon
+    // requests; the 17th check must fail fast with 429.
+    let mut held_checks = Vec::new();
+    for _ in 0..16 {
+        held_checks.push(spawn_check(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &env_id,
+            json!({
+                "instance_id": "oc-demo",
+                "directory": directory,
+                "connection_generation": generation
+            }),
+        ));
+    }
+    for _ in 0..16 {
+        let _ = next_target_request(&mut daemon).await;
+    }
+
+    let overflow = client
+        .post(server.url(&format!("/api/environments/{env_id}/target/check")))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .json(&json!({
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "connection_generation": generation
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overflow.status(), 429);
+    assert_eq!(
+        overflow.json::<Value>().await.unwrap()["error"],
+        json!("concurrency_limit_exceeded")
+    );
+
+    // 3. Delegation target resolve maps the same capacity rejection to
+    // 429 limit_exceeded + Retry-After: 1 without clearing site capabilities.
+    let resolve = browser_post(
+        &server,
+        &client,
+        "/api/delegations/target/resolve",
+        &cookie,
+        &csrf,
+        &server.origin(),
+        json!({
+            "parent_session_id": session_id,
+            "target": {
+                "environment_id": env_id,
+                "instance_id": "oc-demo",
+                "system_account": "alice",
+                "directory": directory,
+                "provider_id": "opencode",
+                "model_id": "model-demo",
+                "variant": "default"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(resolve.status(), 429);
+    assert_eq!(
+        resolve
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        resolve.json::<Value>().await.unwrap()["error"],
+        json!("limit_exceeded")
+    );
+
+    let detail = session_detail(&server, &client, &cookie, session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("supported")
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("supported")
+    );
+
+    for handle in held_checks {
+        handle.abort();
+        let _ = handle.await;
+    }
+}
+
+#[tokio::test]
+async fn daemon_concurrency_limit_projection_matrix_is_fail_closed_and_preserves_capabilities() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+    let generation = environment_generation(&server, &client, &cookie, &env_id).await;
+    announce_instance_catalog(&mut daemon, &server, &client, &cookie, &env_id).await;
+    let sessions = create_legacy_sessions(
+        &mut daemon,
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        generation,
+    )
+    .await;
+    let session_id = sessions[0].clone();
+    let directory = "/workspace/demo";
+
+    struct ProbeContext<'a> {
+        server: &'a TestServer,
+        client: &'a reqwest::Client,
+        cookie: &'a str,
+        csrf: &'a str,
+        env_id: &'a str,
+        generation: u64,
+        directory: &'a str,
+    }
+
+    impl ProbeContext<'_> {
+        async fn confirm_supported(&self, daemon: &mut WsStream) {
+            let projection =
+                capability_projection_json("opencode", "oc-demo", self.generation, true, true);
+            let check_future = spawn_check(
+                self.server,
+                self.client,
+                self.cookie,
+                self.csrf,
+                self.env_id,
+                json!({
+                    "instance_id": "oc-demo",
+                    "directory": self.directory,
+                    "connection_generation": self.generation
+                }),
+            );
+            let request = next_target_request(daemon).await;
+            send_frame(
+                daemon,
+                json!({
+                    "type": "target_response",
+                    "request_id": request["request_id"],
+                    "environment_id": request["environment_id"],
+                    "action": "check_directory",
+                    "ok": true,
+                    "instance_id": "oc-demo",
+                    "directory": self.directory,
+                    "canonical_directory": self.directory,
+                    "models": [],
+                    "interactions": ["permission"],
+                    "supports_interrupt": true,
+                    "capabilities": projection,
+                }),
+            )
+            .await;
+            assert_eq!(check_future.await.unwrap().status(), 200);
+        }
+
+        async fn send_rate_limited_check(
+            &self,
+            daemon: &mut WsStream,
+            capabilities: Option<Value>,
+        ) -> reqwest::Response {
+            let check_future = spawn_check(
+                self.server,
+                self.client,
+                self.cookie,
+                self.csrf,
+                self.env_id,
+                json!({
+                    "instance_id": "oc-demo",
+                    "directory": self.directory,
+                    "connection_generation": self.generation
+                }),
+            );
+            let request = next_target_request(daemon).await;
+            let mut frame = json!({
+                "type": "target_response",
+                "request_id": request["request_id"],
+                "environment_id": request["environment_id"],
+                "action": "check_directory",
+                "ok": false,
+                "instance_id": "oc-demo",
+                "directory": self.directory,
+                "interactions": ["permission"],
+                "supports_interrupt": true,
+                "supports_delegation": true,
+                "error": "concurrency_limit_exceeded",
+            });
+            if let Some(capabilities) = capabilities {
+                frame["capabilities"] = capabilities;
+            }
+            send_frame(daemon, frame).await;
+            check_future.await.unwrap()
+        }
+    }
+
+    let probe = ProbeContext {
+        server: &server,
+        client: &client,
+        cookie: &cookie,
+        csrf: &csrf,
+        env_id: &env_id,
+        generation,
+        directory,
+    };
+
+    // 1. Ordinary 429 limit_exceeded from the Daemon with no capabilities:
+    // healthy confirmed capabilities survive at instance and session level.
+    probe.confirm_supported(&mut daemon).await;
+    let before = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        before["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        before["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+    assert_eq!(
+        before["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("supported")
+    );
+
+    let ordinary = probe.send_rate_limited_check(&mut daemon, None).await;
+    assert_eq!(ordinary.status(), 429);
+    assert_eq!(
+        ordinary.json::<Value>().await.unwrap()["error"],
+        json!("concurrency_limit_exceeded")
+    );
+    let after_ordinary = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        after_ordinary["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    assert_eq!(
+        after_ordinary["target_capabilities"]["interactions"],
+        json!(["permission"])
+    );
+    assert_eq!(
+        after_ordinary["target_capabilities"]["interrupt_capability"],
+        json!("supported")
+    );
+    assert_eq!(
+        after_ordinary["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("supported")
+    );
+
+    // 2. 429 + structurally valid projection for a different tool (codex vs
+    // catalog opencode): must fail closed to blocked even though !ok, while
+    // the 429 category remains. Both instance and session views show blocked.
+    let cross_tool = capability_projection_json("codex", "oc-demo", generation, true, true);
+    let cross = probe
+        .send_rate_limited_check(&mut daemon, Some(cross_tool))
+        .await;
+    assert_eq!(cross.status(), 429);
+    assert_eq!(
+        cross.json::<Value>().await.unwrap()["error"],
+        json!("concurrency_limit_exceeded")
+    );
+    let after_cross = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        after_cross["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(
+        after_cross["target_capabilities"]["interactions"],
+        json!([])
+    );
+    assert_eq!(
+        after_cross["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+    assert_eq!(
+        after_cross["target_capabilities"]["capabilities"]["tool"],
+        json!("opencode")
+    );
+    assert_eq!(
+        after_cross["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked")
+    );
+
+    // 3. Restore healthy capabilities, then 429 + PresentInvalid malformed
+    // projection fails closed identically regardless of !ok and rate-limit code.
+    probe.confirm_supported(&mut daemon).await;
+    let restored = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        restored["target_capabilities"]["supports_interrupt"],
+        json!(true)
+    );
+    let invalid = probe
+        .send_rate_limited_check(&mut daemon, Some(json!({"tool": "opencode", "bad": true})))
+        .await;
+    assert_eq!(invalid.status(), 429);
+    assert_eq!(
+        invalid.json::<Value>().await.unwrap()["error"],
+        json!("concurrency_limit_exceeded")
+    );
+    let after_invalid = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        after_invalid["target_capabilities"]["supports_interrupt"],
+        json!(false)
+    );
+    assert_eq!(
+        after_invalid["target_capabilities"]["interactions"],
+        json!([])
+    );
+    assert_eq!(
+        after_invalid["target_capabilities"]["interrupt_capability"],
+        json!("unknown")
+    );
+    assert_eq!(
+        after_invalid["target_capabilities"]["capabilities"]["tool"],
+        json!("opencode")
+    );
+    assert_eq!(
+        after_invalid["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked")
+    );
+}
+
+#[tokio::test]
+async fn get_instances_returns_429_for_local_lane_limit_and_daemon_limit() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+
+    // Local 429: occupy all four list_instances fast-lane permits without
+    // answering the four Daemon requests; the fifth GET fails fast with 429.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(spawn_get_instances(&server, &client, &cookie, &env_id));
+    }
+    for _ in 0..4 {
+        let request = next_target_request(&mut daemon).await;
+        assert_eq!(request["action"], json!("list_instances"));
+    }
+    let local = client
+        .get(server.url(&format!("/api/environments/{env_id}/instances")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(local.status(), 429);
+    assert_eq!(
+        local.json::<Value>().await.unwrap()["error"],
+        json!("concurrency_limit_exceeded")
+    );
+    for handle in held {
+        handle.abort();
+        let _ = handle.await;
+    }
+    // Drain the daemon-side leftovers from the aborted HTTP waiters (each
+    // cancellation may leave a queued request that Daemon never sees; only
+    // socket frames that were already written need draining).
+    while let Ok(value) = timeout(Duration::from_millis(50), ws_receive_json(&mut daemon)).await {
+        if value["type"] != json!("target_request") {
+            break;
+        }
+    }
+
+    // Daemon 429: one in-flight GET receives an explicit Daemon
+    // concurrency_limit_exceeded rejection -> HTTP 429 with same category.
+    let pending = spawn_get_instances(&server, &client, &cookie, &env_id);
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": request["environment_id"],
+            "action": "list_instances",
+            "ok": false,
+            "error": "concurrency_limit_exceeded",
+        }),
+    )
+    .await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 429);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("concurrency_limit_exceeded")
+    );
+}
+
+#[tokio::test]
+async fn bot_composite_anomalous_projection_with_model_or_catalog_errors_keeps_blocked_against_legacy_updates()
+ {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+    let generation = environment_generation(&server, &client, &cookie, &env_id).await;
+    announce_instance_catalog(&mut daemon, &server, &client, &cookie, &env_id).await;
+    let sessions = create_legacy_sessions(
+        &mut daemon,
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        generation,
+    )
+    .await;
+    let session_id = sessions[0].clone();
+    let directory = "/workspace/demo";
+
+    async fn spawn_bot_create(
+        server: &TestServer,
+        client: &reqwest::Client,
+        cookie: &str,
+        csrf: &str,
+        body: Value,
+    ) -> tokio::task::JoinHandle<reqwest::Response> {
+        let url = server.url("/api/bots");
+        let origin = server.origin();
+        let client = client.clone();
+        let cookie = cookie.to_owned();
+        let csrf = csrf.to_owned();
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .header("Cookie", cookie)
+                .header("X-CSRF-Token", csrf)
+                .header("Origin", origin)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        })
+    }
+
+    let cross_tool = capability_projection_json("codex", "oc-demo", generation, true, true);
+
+    // Case 1: Bot probe received ok=true cross-tool projection + valid catalog
+    // + empty models -> selected model unavailable. The capability rejection
+    // must stay blocked through the later model error.
+    let pending = spawn_bot_create(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        json!({
+            "name": "composite-model-missing",
+            "environment_id": env_id,
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "connection_generation": generation,
+            "model": {"provider_id": "opencode", "id": "model-demo", "variant": "default"}
+        }),
+    )
+    .await;
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": env_id,
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "canonical_directory": directory,
+            "models": [],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": cross_tool,
+        }),
+    )
+    .await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 422);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("model_unavailable")
+    );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
+
+    // Case 2: anomalous projection + invalid canonical directory.
+    let pending = spawn_bot_create(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        json!({
+            "name": "composite-bad-canonical",
+            "environment_id": env_id,
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "connection_generation": generation,
+            "model": {"provider_id": "opencode", "id": "model-demo", "variant": "default"}
+        }),
+    )
+    .await;
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": env_id,
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "canonical_directory": "relative/bad",
+            "models": [{
+                "provider_id": "opencode",
+                "id": "model-demo",
+                "name": "Model Demo",
+                "variants": ["default"],
+                "tools": true,
+            }],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": cross_tool,
+        }),
+    )
+    .await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("target_mismatch")
+    );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
+
+    // Case 3: anomalous projection + invalid model catalog entry.
+    let pending = spawn_bot_create(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        json!({
+            "name": "composite-bad-catalog",
+            "environment_id": env_id,
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "connection_generation": generation,
+            "model": {"provider_id": "opencode", "id": "model-demo", "variant": "default"}
+        }),
+    )
+    .await;
+    let request = next_target_request(&mut daemon).await;
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "target_response",
+            "request_id": request["request_id"],
+            "environment_id": env_id,
+            "action": "check_directory",
+            "ok": true,
+            "instance_id": "oc-demo",
+            "directory": directory,
+            "canonical_directory": directory,
+            "models": [{
+                "provider_id": "opencode",
+                "id": "model-demo",
+                "name": "Model Demo",
+                "variants": [""],
+                "tools": true,
+            }],
+            "interactions": ["permission"],
+            "supports_interrupt": true,
+            "capabilities": cross_tool,
+        }),
+    )
+    .await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("target_mismatch")
+    );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
+
+    // A later legacy compat-only update (no capabilities projection) must not
+    // clear the blocked marker or restore the rejected capabilities.
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": env_id,
+            "connection_generation": generation,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": session_id,
+                "state": "synced",
+                "active_interactions": [],
+                "interactions": ["permission"],
+                "supports_interrupt": true,
+            }],
+        }),
+    )
+    .await;
+    // Order a round-trip target request after chat_sync_done so we know the
+    // Server processed the legacy update before asserting the negative view.
+    let pending = spawn_get_instances(&server, &client, &cookie, &env_id);
+    let request = next_target_request(&mut daemon).await;
+    send_instances_response(&mut daemon, &request, json!([instance("oc-demo", "alice")])).await;
+    assert_eq!(pending.await.unwrap().status(), 200);
+
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(
+        detail["target_capabilities"]["supports_interrupt"],
+        json!(false),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interrupt_capability"],
+        json!("unknown"),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["interactions"],
+        json!([]),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["tool"],
+        json!("opencode"),
+        "{detail}"
+    );
+    assert_eq!(
+        detail["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked"),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn composite_anomaly_missing_canonical_or_invalid_interactions_and_ordinary_error_stay_blocked()
+ {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    let (env_id, credential) =
+        pair_with_daemon(&server, &client, &cookie, &csrf, "laptop", "alice").await;
+    let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+    assert_eq!(
+        ws_receive_json(&mut daemon).await["type"],
+        json!("daemon_ready")
+    );
+    let generation = environment_generation(&server, &client, &cookie, &env_id).await;
+    announce_instance_catalog(&mut daemon, &server, &client, &cookie, &env_id).await;
+    let sessions = create_legacy_sessions(
+        &mut daemon,
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        &env_id,
+        generation,
+    )
+    .await;
+    let session_id = sessions[0].clone();
+    let directory = "/workspace/demo";
+    let cross_tool = capability_projection_json("codex", "oc-demo", generation, true, true);
+    let valid_projection =
+        capability_projection_json("opencode", "oc-demo", generation, true, true);
+    let valid_models = json!([{
+        "provider_id": "opencode",
+        "id": "model-demo",
+        "name": "Model Demo",
+        "variants": ["default"],
+        "tools": true,
+    }]);
+
+    macro_rules! send_check {
+        ($overrides:expr) => {{
+            let pending = spawn_check(
+                &server,
+                &client,
+                &cookie,
+                &csrf,
+                &env_id,
+                json!({
+                    "instance_id": "oc-demo",
+                    "directory": directory,
+                    "connection_generation": generation,
+                }),
+            );
+            let request = next_target_request(&mut daemon).await;
+            let mut frame = json!({
+                "type": "target_response",
+                "request_id": request["request_id"],
+                "environment_id": env_id,
+                "action": "check_directory",
+                "ok": true,
+                "instance_id": "oc-demo",
+                "directory": directory,
+                "canonical_directory": directory,
+                "models": valid_models,
+                "interactions": ["permission"],
+                "supports_interrupt": true,
+                "capabilities": valid_projection,
+            });
+            if let Some(object) = $overrides.as_object() {
+                for (key, value) in object {
+                    if value.is_null() && key == "capabilities" {
+                        frame.as_object_mut().unwrap().remove("capabilities");
+                    } else {
+                        frame[key] = value.clone();
+                    }
+                }
+            }
+            send_frame(&mut daemon, frame).await;
+            pending.await.unwrap()
+        }};
+    }
+
+    macro_rules! restore {
+        () => {{
+            let response = send_check!(json!({}));
+            assert_eq!(response.status(), 200);
+            let detail = session_detail(&server, &client, &cookie, &session_id).await;
+            assert_eq!(
+                detail["target_capabilities"]["supports_interrupt"],
+                json!(true),
+                "{detail}"
+            );
+            assert_eq!(
+                detail["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+                json!("supported"),
+                "{detail}"
+            );
+        }};
+    }
+
+    // Case A: anomalous projection + ok=true missing canonical_directory in the
+    // same response. Binding is valid (action/instance/directory match), but the
+    // anomalous projection must still block instead of being cleared.
+    restore!();
+    let response = send_check!(json!({
+        "canonical_directory": null,
+        "capabilities": cross_tool,
+    }));
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("target_mismatch")
+    );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
+
+    // Case A2: PresentInvalid malformed projection + missing canonical
+    // directory in the same response must also block, not clear blocked.
+    restore!();
+    let response = send_check!(json!({
+        "canonical_directory": null,
+        "capabilities": {"tool": "opencode", "bad": true},
+    }));
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("target_mismatch")
+    );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
+
+    // Case B: anomalous projection + illegal interactions in the same
+    // response. Must fail closed and preserve blocked.
+    restore!();
+    let response = send_check!(json!({
+        "interactions": ["permission", "bogus"],
+        "capabilities": cross_tool,
+    }));
+    assert_eq!(response.status(), 502);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        json!("target_mismatch")
+    );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
+
+    // Cross-request: after an anomalous projection blocks, an ordinary failure
+    // response (no capability projection) must not clear the blocked marker.
+    restore!();
+    let blocked = send_check!(json!({"capabilities": cross_tool}));
+    assert_eq!(blocked.status(), 200);
+    let blocked_body: Value = blocked.json().await.unwrap();
+    assert_eq!(
+        blocked_body["target_capabilities"]["supports_interrupt"],
+        json!(false),
+        "{blocked_body}"
+    );
+    assert_eq!(
+        blocked_body["target_capabilities"]["capabilities"]["supports_interrupt"]["state"],
+        json!("blocked"),
+        "{blocked_body}"
+    );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
+    let ordinary_failure = send_check!(json!({
+        "ok": false,
+        "error": "query_failed",
+        "canonical_directory": null,
+        "capabilities": null,
+        "interactions": [],
+    }));
+    assert_eq!(ordinary_failure.status(), 502);
+    assert_eq!(
+        ordinary_failure.json::<Value>().await.unwrap()["error"],
+        json!("query_failed")
+    );
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
+
+    // Legacy compat updates still cannot restore capabilities after blocked.
+    send_frame(
+        &mut daemon,
+        json!({
+            "type": "chat_sync_done",
+            "environment_id": env_id,
+            "connection_generation": generation,
+            "expected_system_account": "alice",
+            "sessions": [{
+                "session_id": session_id,
+                "state": "synced",
+                "active_interactions": [],
+                "interactions": ["permission"],
+                "supports_interrupt": true,
+            }],
+        }),
+    )
+    .await;
+    let pending = spawn_get_instances(&server, &client, &cookie, &env_id);
+    let request = next_target_request(&mut daemon).await;
+    send_instances_response(&mut daemon, &request, json!([instance("oc-demo", "alice")])).await;
+    assert_eq!(pending.await.unwrap().status(), 200);
+    assert_session_capabilities_blocked(&server, &client, &cookie, &session_id).await;
 }

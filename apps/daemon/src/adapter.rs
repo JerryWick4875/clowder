@@ -13,9 +13,13 @@ use std::future::Future;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 
 use clowder_protocol::{
     CapabilityEntry, CapabilitySource, ConfigOptionChoiceProjection, ConfigOptionProjection,
@@ -1498,6 +1502,14 @@ pub trait AdapterFactory: Send + Sync {
         &'a self,
         request: AdapterLaunchRequest<'a>,
     ) -> AdapterFuture<'a, Result<Arc<dyn AgentAdapter>, AdapterError>>;
+
+    /// Wait for background cleanup owned by this tool (for example a
+    /// cancelled launch's isolated-home process sweep) and surface residual or
+    /// failure summaries. Tools without asynchronous cleanup complete
+    /// immediately.
+    fn flush_pending_cleanups(&self) -> AdapterFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Registry mapping stable tool IDs to their `AdapterFactory`.
@@ -1513,11 +1525,11 @@ impl AdapterRegistry {
         }
     }
 
-    /// Default production registry containing the built-in OpenCode v2 adapter
-    /// plus the fail-closed Codex / Hermes stub factories. The stubs report
-    /// `is_available() == false` and reject every adapter method, so an
-    /// instance configured for them lists as `not_installed` until #96 / #97
-    /// replace them.
+    /// Default production registry containing the built-in OpenCode v2,
+    /// Codex app-server, and Hermes ACP adapters. `CodexStubFactory` and
+    /// `HermesStubFactory` are retained historical names, but they are real
+    /// production factories that check executable availability and launch the
+    /// actual adapters; instances configured for them probe real tool output.
     pub fn with_builtin_tools() -> Self {
         let mut registry = Self::with_default_opencode();
         registry.register(Arc::new(crate::codex::CodexStubFactory));
@@ -1661,22 +1673,862 @@ pub struct ProcessShutdownReport {
     pub elapsed: Duration,
 }
 
-/// Managed stdio child process with process-group isolation, bounded stderr
-/// draining, ordered `stdin -> SIGTERM -> SIGKILL` shutdown, and drop-time
-/// leak protection.
-///
-/// Designed for non-OpenCode stdio adapters (Codex App Server, ACP tools such
-/// as Hermes) without requiring `tokio/process`.
-pub struct BoundedStdioProcess {
-    inner: Mutex<Option<ManagedStdioInner>>,
-    policy: StdioShutdownPolicy,
+/// Async/sync cleanup completion handle shared by launch guards, adapters and
+/// request/connection scopes. Exactly one completion is recorded and every
+/// waiter observes the same terminal outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupOutcome {
+    pub context: &'static str,
+    pub residual: usize,
+    pub failed: bool,
 }
 
-struct ManagedStdioInner {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: Option<ChildStdout>,
+impl CleanupOutcome {
+    pub fn ok(context: &'static str) -> Self {
+        Self {
+            context,
+            residual: 0,
+            failed: false,
+        }
+    }
+
+    pub fn failed(context: &'static str) -> Self {
+        Self {
+            context,
+            residual: 0,
+            failed: true,
+        }
+    }
+}
+
+type CleanupJob = Box<dyn FnOnce(&tokio::runtime::Runtime) + Send>;
+
+/// Reserve a single-use cleanup worker *before* acquiring a child or
+/// home. Launch fails if either resource is unavailable. No thread
+/// creation, runtime construction or shared queue is needed on Drop.
+#[derive(Clone)]
+pub(crate) struct CleanupWorker(std::sync::mpsc::SyncSender<CleanupJob>);
+
+impl CleanupWorker {
+    pub(crate) async fn reserve() -> Result<Self, AdapterError> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CleanupJob>(1);
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let unavailable = || AdapterError::StartFailed("cleanup worker unavailable".into());
+        std::thread::Builder::new()
+            .name("clowder-cleanup".into())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                if ready.send(()).is_ok()
+                    && let Ok(job) = rx.recv()
+                {
+                    job(&runtime);
+                }
+            })
+            .map_err(|_| unavailable())?;
+        wait.await.map_err(|_| unavailable())?;
+        Ok(Self(tx))
+    }
+
+    pub(crate) fn submit(&self, job: impl FnOnce(&tokio::runtime::Runtime) + Send + 'static) {
+        // The launch guard transfers this single submission right to
+        // the adapter only after a successful handshake.
+        self.0
+            .try_send(Box::new(job))
+            .expect("unique cleanup owner");
+    }
+}
+
+pub struct CleanupHandle {
+    done: AtomicBool,
+    outcome: Mutex<Option<CleanupOutcome>>,
+    notify: tokio::sync::Notify,
+    done_cv: Condvar,
+}
+
+impl std::fmt::Debug for CleanupHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CleanupHandle")
+            .field("done", &self.done.load(Ordering::SeqCst))
+            .finish()
+    }
+}
+
+impl CleanupHandle {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: AtomicBool::new(false),
+            outcome: Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+            done_cv: Condvar::new(),
+        })
+    }
+
+    /// Publish the terminal outcome before flipping `done`, so a waiter that
+    /// observes completion always sees the real result instead of a fallback
+    /// diagnostic.
+    pub fn complete(&self, outcome: CleanupOutcome) {
+        {
+            let mut slot = self
+                .outcome
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_some() {
+                return;
+            }
+            *slot = Some(outcome);
+            self.done.store(true, Ordering::SeqCst);
+        }
+        self.notify.notify_waiters();
+        self.done_cv.notify_all();
+    }
+
+    pub fn complete_if_pending(&self, outcome: CleanupOutcome) {
+        if self.done.load(Ordering::SeqCst) {
+            return;
+        }
+        self.complete(outcome);
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+
+    pub fn outcome_now(&self) -> Option<CleanupOutcome> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub async fn wait(&self) -> CleanupOutcome {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(outcome) = self.outcome_now() {
+                return outcome;
+            }
+            notified.await;
+        }
+    }
+
+    /// Blocking wait for dedicated cleanup/owner threads or bounded sync
+    /// teardown paths; never called from a cancelled probe runtime future.
+    pub fn wait_blocking(&self) -> CleanupOutcome {
+        let mut slot = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(outcome) = slot.clone() {
+                return outcome;
+            }
+            slot = self
+                .done_cv
+                .wait(slot)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+/// Owner-scoped set of cleanup handles. Waiting only covers handles registered
+/// into this scope (one probe request or one daemon connection), never
+/// unrelated chat cleanups or cleanups registered later by other owners.
+#[derive(Default)]
+pub struct CleanupScope {
+    handles: Mutex<Vec<Arc<CleanupHandle>>>,
+}
+
+impl std::fmt::Debug for CleanupScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CleanupScope")
+            .field("active", &self.pending_count())
+            .finish()
+    }
+}
+
+impl CleanupScope {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn register(&self, handle: Arc<CleanupHandle>) {
+        let mut handles = self
+            .handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        handles.retain(|entry| !entry.is_done());
+        if !handles.iter().any(|entry| Arc::ptr_eq(entry, &handle)) {
+            handles.push(handle);
+        }
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|entry| !entry.is_done())
+            .count()
+    }
+
+    pub fn record_count(&self) -> usize {
+        self.handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// Await and remove the handles that were registered when this wait
+    /// started. Handles registered afterwards belong to a later owner and are
+    /// deliberately left in the scope instead of extending this wait.
+    pub async fn wait_all(&self) -> Vec<CleanupOutcome> {
+        let snapshot: Vec<Arc<CleanupHandle>> = self
+            .handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let mut outcomes = Vec::with_capacity(snapshot.len());
+        for handle in &snapshot {
+            outcomes.push(handle.wait().await);
+        }
+        let mut handles = self
+            .handles
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        handles.retain(|entry| {
+            !snapshot.iter().any(|waited| Arc::ptr_eq(waited, entry)) || !entry.is_done()
+        });
+        outcomes
+    }
+}
+
+#[derive(Clone)]
+pub struct CleanupContext {
+    pub request: Arc<CleanupScope>,
+    pub connection: Arc<CleanupScope>,
+}
+
+impl CleanupContext {
+    pub fn register(&self, handle: Arc<CleanupHandle>) {
+        self.request.register(Arc::clone(&handle));
+        self.connection.register(handle);
+    }
+}
+
+tokio::task_local! {
+    static CLEANUP_CONTEXT: CleanupContext;
+}
+
+/// Run one probe request under its own and the connection's cleanup scopes.
+pub async fn with_cleanup_context<F: Future>(context: CleanupContext, future: F) -> F::Output {
+    CLEANUP_CONTEXT.scope(context, future).await
+}
+
+/// Register a cleanup handle with the active request/connection scopes (if
+/// called from a scoped probe). Outside a probe the handle stays solely with
+/// its creator/background thread and never enters a process-wide pending list.
+pub fn register_cleanup(handle: Arc<CleanupHandle>) {
+    let _ = CLEANUP_CONTEXT.try_with(|context| {
+        context.register(handle);
+    });
+}
+
+/// Capture the active request/connection cleanup context while the scoped
+/// launch future is being polled, so a Drop guard can still register its own
+/// cleanup handle even when the future is dropped outside a poll.
+pub fn current_cleanup_context() -> Option<CleanupContext> {
+    CLEANUP_CONTEXT.try_with(Clone::clone).ok()
+}
+
+/// Bounded stdout stderr diagnostics are printed directly; no process-wide
+/// unbounded table of completed cleanups is kept.
+pub fn report_cleanup_outcomes(outcomes: &[CleanupOutcome]) {
+    for outcome in outcomes {
+        if outcome.residual > 0 || outcome.failed {
+            eprintln!(
+                "后台清理汇总未收敛：{} 残留 {} 项，失败={}。",
+                outcome.context, outcome.residual, outcome.failed
+            );
+        }
+    }
+}
+
+/// Bounded asynchronous write policy for managed stdio children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdioWritePolicy {
+    /// One pending target-probe frame: the 250 ms budget covers queue wait
+    /// and pipe writes. Cancellation before any byte is written is safe and
+    /// leaves the child reusable; a partial or blocked write fails closed and
+    /// kills the child.
+    Probe,
+    /// Normal chat/execution write: queued on the same single writer boundary
+    /// under the caller's request/turn deadline (no short probe budget).
+    /// Cancellation before any byte is written is safe; cancellation after a
+    /// partial write is an explicit fail-closed connection teardown instead of
+    /// leaving a truncated JSON frame on a reusable pipe.
+    Chat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdioWriteErrorKind {
+    Closed,
+    CancelledBeforeWrite,
+    CancelledAfterPartial,
+    TimedOut,
+    WriteFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StdioWriteError {
+    kind: StdioWriteErrorKind,
+}
+
+impl StdioWriteError {
+    fn new(kind: StdioWriteErrorKind) -> Self {
+        Self { kind }
+    }
+
+    pub fn kind(&self) -> StdioWriteErrorKind {
+        self.kind
+    }
+}
+
+impl std::fmt::Display for StdioWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self.kind {
+            StdioWriteErrorKind::Closed => "stdio process is closed",
+            StdioWriteErrorKind::CancelledBeforeWrite => "stdio write cancelled before any byte",
+            StdioWriteErrorKind::CancelledAfterPartial => {
+                "stdio write cancelled after partial bytes; connection must stop"
+            }
+            StdioWriteErrorKind::TimedOut => "stdio write timed out or blocked",
+            StdioWriteErrorKind::WriteFailed => "stdio write failed",
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for StdioWriteError {}
+
+/// Upper bound for one probe stdin frame write, including queue wait.
+const STDIN_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+const STDIO_WRITE_QUEUE_CAPACITY: usize = 32;
+const STDIO_ACTOR_POLL_SLICE: Duration = Duration::from_millis(4);
+const STDIO_WRITE_POLL_SLICE: Duration = Duration::from_millis(5);
+
+/// Command-path-scoped failure injection: only the explicitly configured
+/// executable path gets the non-blocking setup failure, so concurrent tests
+/// and unrelated launches keep their normal conditions.
+static FAIL_STDIN_NONBLOCK_COMMANDS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn canonical_command_program(program: &Path) -> PathBuf {
+    std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf())
+}
+
+/// Test-only seam: force non-blocking stdin setup to fail only for launches of
+/// this exact command path.
+#[doc(hidden)]
+pub fn configure_stdin_nonblock_failure_for_test(binary: &Path, fail: bool) {
+    let key = canonical_command_program(binary);
+    let mut entries = FAIL_STDIN_NONBLOCK_COMMANDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    entries.retain(|entry| entry != &key);
+    if fail {
+        entries.push(key);
+    }
+}
+
+fn stdin_nonblock_failure_configured(cmd: &Command) -> bool {
+    let program = canonical_command_program(Path::new(cmd.get_program()));
+    FAIL_STDIN_NONBLOCK_COMMANDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&program)
+}
+
+/// Ownership is sampled at the signal site, independent of lifecycle state.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct ManagedSignal {
+    pub target: i32,
+    pub owned: bool,
+}
+
+#[doc(hidden)]
+pub struct SignalAudit(Arc<Mutex<Vec<ManagedSignal>>>);
+type AuditObserver = std::sync::Weak<Mutex<Vec<ManagedSignal>>>;
+static PROCESS_SIGNAL_AUDIT: Mutex<Vec<AuditObserver>> = Mutex::new(Vec::new());
+
+#[doc(hidden)]
+pub fn begin_process_signal_audit_for_test() -> SignalAudit {
+    let audit = SignalAudit(Arc::default());
+    let mut observers = PROCESS_SIGNAL_AUDIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    observers.retain(|entry| entry.strong_count() > 0);
+    observers.push(Arc::downgrade(&audit.0));
+    audit
+}
+#[doc(hidden)]
+pub fn take_process_signal_audit_for_test(audit: SignalAudit) -> Vec<ManagedSignal> {
+    audit.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn audit_managed_signal(target: i32) {
+    let mut observers = PROCESS_SIGNAL_AUDIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if observers.is_empty() {
+        return;
+    }
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            target.unsigned_abs(),
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    observers.retain(|entry| {
+        let Some(observer) = entry.upgrade() else {
+            return false;
+        };
+        observer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(ManagedSignal {
+                target,
+                owned: rc == 0,
+            });
+        true
+    });
+}
+
+struct ProcessLifecycle {
+    inner: Mutex<LifecycleState>,
+}
+
+struct LifecycleState {
+    child: Option<Child>,
     process_group: bool,
+    original_pid: i32,
+    reaped: bool,
+    before_reap: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// Observe exit without releasing the PID. Only the child owner may
+/// sweep the group, finish temporary resource cleanup and finally reap.
+fn child_exited(pid: u32, blocking: bool) -> std::io::Result<bool> {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: waitid fills the supplied siginfo and does not reap the child.
+    loop {
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOWAIT | if blocking { 0 } else { libc::WNOHANG },
+            )
+        };
+        if result == 0 {
+            break;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    // SAFETY: waitid succeeded and the buffer was zero-initialized.
+    Ok(unsafe { info.assume_init().si_pid() } != 0)
+}
+
+pub(crate) fn try_reap_group(
+    child: &mut Child,
+    group: bool,
+    cleanup: &mut Option<Box<dyn FnOnce() + Send>>,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let pid = child.id();
+    if !child_exited(pid, false)? {
+        return Ok(None);
+    }
+    if group {
+        let target = -(pid as i32);
+        audit_managed_signal(target);
+        unsafe {
+            libc::kill(target, libc::SIGKILL);
+        }
+    }
+    if let Some(cleanup) = cleanup.take() {
+        cleanup();
+    }
+    child.wait().map(Some)
+}
+
+pub(crate) fn terminate_group(
+    child: &mut Child,
+    group: bool,
+    cleanup: &mut Option<Box<dyn FnOnce() + Send>>,
+) {
+    if !matches!(try_reap_group(child, group, cleanup), Ok(None)) {
+        return;
+    }
+    let pid = child.id() as i32;
+    if group {
+        audit_managed_signal(-pid);
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    audit_managed_signal(pid);
+    let _ = child.kill();
+    if cleanup.is_some()
+        && child_exited(child.id(), true).unwrap_or(false)
+        && let Some(cleanup) = cleanup.take()
+    {
+        cleanup();
+    }
+    let _ = child.wait();
+}
+
+impl ProcessLifecycle {
+    fn new(child: Child, process_group: bool) -> Self {
+        let original_pid = child.id() as i32;
+        Self {
+            inner: Mutex::new(LifecycleState {
+                child: Some(child),
+                process_group,
+                original_pid,
+                reaped: false,
+                before_reap: None,
+            }),
+        }
+    }
+
+    fn original_pid(&self) -> i32 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .original_pid
+    }
+
+    fn live_pid(&self) -> Option<u32> {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.reaped || state.child.is_none() {
+            None
+        } else {
+            u32::try_from(state.original_pid).ok()
+        }
+    }
+
+    fn is_reaped(&self) -> bool {
+        let state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.reaped || state.child.is_none()
+    }
+
+    fn try_reap(&self) -> bool {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let group = state.process_group;
+        let LifecycleState {
+            child, before_reap, ..
+        } = &mut *state;
+        if let Some(child) = child.as_mut() {
+            match try_reap_group(child, group, before_reap) {
+                Ok(None) => return false,
+                Err(e) if e.raw_os_error() != Some(libc::ECHILD) => return false,
+                _ => {}
+            }
+        }
+        state.child = None;
+        state.reaped = true;
+        true
+    }
+
+    fn send_signal_locked(state: &mut LifecycleState, signal: libc::c_int) {
+        #[cfg(unix)]
+        {
+            let Some(child) = state.child.as_mut() else {
+                return;
+            };
+            let pid = child.id() as i32;
+            if pid <= 0 {
+                return;
+            }
+            if state.process_group {
+                audit_managed_signal(-pid);
+                unsafe {
+                    let _ = libc::kill(-(pid as libc::pid_t), signal);
+                }
+            }
+            audit_managed_signal(pid);
+            unsafe {
+                let _ = libc::kill(pid as libc::pid_t, signal);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = state;
+            let _ = signal;
+        }
+    }
+
+    /// Send SIGTERM to a live, not-yet-reaped child. Returns false if already
+    /// reaped/exited.
+    fn signal_term_if_alive(&self) -> bool {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.reaped || state.child.is_none() {
+            return false;
+        }
+        let group = state.process_group;
+        let LifecycleState {
+            child, before_reap, ..
+        } = &mut *state;
+        let exited = match child.as_mut() {
+            Some(child) => !matches!(try_reap_group(child, group, before_reap), Ok(None)),
+            None => true,
+        };
+        if exited {
+            state.child = None;
+            state.reaped = true;
+            return false;
+        }
+        Self::send_signal_locked(&mut state, libc::SIGTERM);
+        true
+    }
+
+    /// Serialize SIGKILL and reap in the same lifecycle critical section. Once
+    /// the child has been reaped (by a prior `try_reap` or here), no numeric
+    /// PID is ever signalled again, so PID/process-group reuse is impossible.
+    fn terminate_and_reap(&self) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(mut child) = state.child.take() else {
+            state.reaped = true;
+            return;
+        };
+        terminate_group(&mut child, state.process_group, &mut state.before_reap);
+        state.reaped = true;
+        state.child = None;
+    }
+}
+
+impl Drop for ProcessLifecycle {
+    fn drop(&mut self) {
+        self.terminate_and_reap();
+    }
+}
+
+struct StdioWriteJob {
+    bytes: Vec<u8>,
+    policy: StdioWritePolicy,
+    deadline: Option<Instant>,
+    cancel: Arc<AtomicBool>,
+    reply: StdioWriteReply,
+}
+
+enum StdioWriteReply {
+    Async(tokio::sync::oneshot::Sender<Result<(), StdioWriteError>>),
+    Sync(Arc<SyncWriteWait>),
+}
+
+impl StdioWriteReply {
+    fn send(self, result: Result<(), StdioWriteError>) {
+        match self {
+            Self::Async(sender) => {
+                let _ = sender.send(result);
+            }
+            Self::Sync(wait) => wait.complete(result),
+        }
+    }
+}
+
+struct SyncWriteWait {
+    state: Mutex<Option<Result<(), StdioWriteError>>>,
+    ready: std::sync::Condvar,
+}
+
+impl SyncWriteWait {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(None),
+            ready: std::sync::Condvar::new(),
+        })
+    }
+
+    fn complete(&self, result: Result<(), StdioWriteError>) {
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+        self.ready.notify_all();
+    }
+
+    fn wait(
+        &self,
+        external_cancel: Option<&AtomicBool>,
+        cancel_job: &AtomicBool,
+        deadline: Option<Instant>,
+    ) -> Result<(), StdioWriteError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(result) = *state {
+                return result;
+            }
+            if let Some(flag) = external_cancel
+                && flag.load(Ordering::SeqCst)
+            {
+                cancel_job.store(true, Ordering::SeqCst);
+            }
+            let now = Instant::now();
+            if let Some(deadline) = deadline
+                && now >= deadline
+            {
+                cancel_job.store(true, Ordering::SeqCst);
+                return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
+            }
+            let mut slice = Duration::from_millis(3);
+            if let Some(deadline) = deadline {
+                slice = slice.min(deadline.saturating_duration_since(now));
+            }
+            let (next, _) = self
+                .ready
+                .wait_timeout(state, slice.max(Duration::from_millis(1)))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+    }
+}
+
+struct StdioQueueState {
+    jobs: std::collections::VecDeque<StdioWriteJob>,
+    closed: bool,
+}
+
+struct ProcessInner {
+    lifecycle: ProcessLifecycle,
+    policy: StdioShutdownPolicy,
+    dead: AtomicBool,
+    shutdown_started: AtomicBool,
+    shutdown_requested: AtomicBool,
+    exited: AtomicBool,
+    actor_exited: AtomicBool,
+    stop_actor: AtomicBool,
+    close_requested: AtomicBool,
+    force_terminate: AtomicBool,
+    stdin_closed: AtomicBool,
+    probe_in_progress: Mutex<bool>,
+    queue: Mutex<StdioQueueState>,
+    actor_cv: std::sync::Condvar,
+    space_cv: std::sync::Condvar,
+    space_notify: tokio::sync::Notify,
+    shutdown_notify: tokio::sync::Notify,
+    shutdown_report: Mutex<Option<ProcessShutdownReport>>,
+    stdout: Mutex<Option<ChildStdout>>,
+}
+
+impl ProcessInner {
+    fn actor_exited(&self) {
+        self.actor_exited.store(true, Ordering::SeqCst);
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.closed = true;
+        let drained: Vec<StdioWriteJob> = queue.jobs.drain(..).collect();
+        drop(queue);
+        for job in drained {
+            job.reply
+                .send(Err(StdioWriteError::new(StdioWriteErrorKind::Closed)));
+        }
+        self.space_cv.notify_all();
+        self.space_notify.notify_waiters();
+    }
+
+    fn write_admission_closed(&self) -> bool {
+        self.stdin_closed.load(Ordering::SeqCst)
+            || self.shutdown_requested.load(Ordering::SeqCst)
+            || self.stop_actor.load(Ordering::SeqCst)
+            || self.force_terminate.load(Ordering::SeqCst)
+            || self.dead.load(Ordering::SeqCst)
+            || self.exited.load(Ordering::SeqCst)
+    }
+
+    /// Close write admission and fail every queued job with `Closed` (or a
+    /// caller-selected terminal kind). Idempotent: jobs are drained once.
+    fn close_write_admission(&self, error: StdioWriteErrorKind) {
+        let drained = {
+            let mut queue = self
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.closed = true;
+            let drained: Vec<StdioWriteJob> = queue.jobs.drain(..).collect();
+            drained
+        };
+        if drained.is_empty() {
+            return;
+        }
+        for job in drained {
+            job.reply.send(Err(StdioWriteError::new(error)));
+        }
+        self.space_cv.notify_all();
+        self.space_notify.notify_waiters();
+    }
+
+    fn mark_failed_closed(&self) {
+        self.dead.store(true, Ordering::SeqCst);
+        self.exited.store(true, Ordering::SeqCst);
+        self.close_write_admission(StdioWriteErrorKind::Closed);
+    }
+
+    /// Reap a direct child that already exited and close all write admission.
+    /// Returns true once the child is known reaped/terminal.
+    fn reap_and_mark_exited(&self) -> bool {
+        if self.exited.load(Ordering::SeqCst) || self.dead.load(Ordering::SeqCst) {
+            self.close_write_admission(StdioWriteErrorKind::Closed);
+            return true;
+        }
+        if self.lifecycle.try_reap() {
+            self.exited.store(true, Ordering::SeqCst);
+            self.close_write_admission(StdioWriteErrorKind::Closed);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Managed stdio child process with process-group isolation, bounded stderr
+/// draining, a single bounded writer actor shared by all async/sync frames,
+/// ordered `stdin -> SIGTERM -> SIGKILL` shutdown, and drop-time leak
+/// protection.
+///
+/// Status queries and Drop never wait on a write/pipe lock: writes are owned
+/// by one dedicated actor thread and all lifecycle signals/reaps are
+/// serialized in the lifecycle critical section.
+pub struct BoundedStdioProcess {
+    inner: Arc<ProcessInner>,
 }
 
 impl std::fmt::Debug for BoundedStdioProcess {
@@ -1684,15 +2536,16 @@ impl std::fmt::Debug for BoundedStdioProcess {
         let pid = self.pid();
         f.debug_struct("BoundedStdioProcess")
             .field("pid", &pid)
-            .field("policy", &self.policy)
+            .field("policy", &self.inner.policy)
             .finish()
     }
 }
 
 impl BoundedStdioProcess {
     /// Configure `cmd` with piped `stdin`/`stdout`/`stderr` and Unix process
-    /// group isolation (`setpgid(0, 0)`), spawn it, and start a fixed-buffer
-    /// background thread to drain and discard `stderr`.
+    /// group isolation (`setpgid(0, 0)`), set stdin non-blocking (failing the
+    /// spawn explicitly if that cannot be guaranteed), spawn it, and start a
+    /// dedicated single-writer actor plus bounded stderr drain.
     pub fn spawn(mut cmd: Command, policy: StdioShutdownPolicy) -> Result<Self, AdapterError> {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1711,128 +2564,815 @@ impl BoundedStdioProcess {
             }
         };
         let stdin = child.stdin.take();
+        #[cfg(unix)]
+        let stdin_fd = {
+            use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+            match stdin {
+                Some(stdin) => {
+                    let raw = stdin.as_raw_fd();
+                    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+                    let set = if flags >= 0 {
+                        unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) }
+                    } else {
+                        -1
+                    };
+                    if flags < 0 || set < 0 || stdin_nonblock_failure_configured(&cmd) {
+                        let pid = child.id() as i32;
+                        if pid > 0 {
+                            if process_group {
+                                unsafe {
+                                    let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+                                }
+                            }
+                            unsafe {
+                                let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                            }
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(AdapterError::StartFailed(
+                            "stdio stdin could not be made non-blocking".into(),
+                        ));
+                    }
+                    Some(unsafe { OwnedFd::from_raw_fd(stdin.into_raw_fd()) })
+                }
+                None => None,
+            }
+        };
+        #[cfg(not(unix))]
+        let stdin_fd: Option<std::fs::File> = None;
         let stdout = child.stdout.take();
         if let Some(stderr) = child.stderr.take() {
             spawn_bounded_stderr_drain(stderr);
         }
-        Ok(Self {
-            inner: Mutex::new(Some(ManagedStdioInner {
-                child,
-                stdin,
-                stdout,
-                process_group,
-            })),
+        let lifecycle = ProcessLifecycle::new(child, process_group);
+        let inner = Arc::new(ProcessInner {
+            lifecycle,
             policy,
-        })
+            dead: AtomicBool::new(false),
+            shutdown_started: AtomicBool::new(false),
+            shutdown_requested: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            actor_exited: AtomicBool::new(false),
+            stop_actor: AtomicBool::new(false),
+            close_requested: AtomicBool::new(false),
+            force_terminate: AtomicBool::new(false),
+            stdin_closed: AtomicBool::new(false),
+            probe_in_progress: Mutex::new(false),
+            queue: Mutex::new(StdioQueueState {
+                jobs: std::collections::VecDeque::new(),
+                closed: false,
+            }),
+            actor_cv: std::sync::Condvar::new(),
+            space_cv: std::sync::Condvar::new(),
+            space_notify: tokio::sync::Notify::new(),
+            shutdown_notify: tokio::sync::Notify::new(),
+            shutdown_report: Mutex::new(None),
+            stdout: Mutex::new(stdout),
+        });
+        let actor_inner = Arc::clone(&inner);
+        let spawned = std::thread::Builder::new()
+            .name("clowder-stdio-writer".to_owned())
+            .spawn(move || stdio_actor_main(actor_inner, stdin_fd));
+        if spawned.is_err() {
+            inner.lifecycle.terminate_and_reap();
+            inner.mark_failed_closed();
+            return Err(AdapterError::StartFailed(
+                "stdio writer actor could not start".into(),
+            ));
+        }
+        Ok(Self { inner })
+    }
+
+    /// Transfer temporary resource ownership before the handshake.
+    /// A child that exited during spawn may already have been reaped.
+    pub(crate) fn before_reap(&self, cleanup: impl FnOnce() + Send + 'static) {
+        let mut state = self
+            .inner
+            .lifecycle
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.reaped {
+            drop(state);
+            cleanup();
+        } else {
+            state.before_reap = Some(Box::new(cleanup));
+        }
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(|inner| inner.child.id())
-    }
-
-    /// Write bytes to the process-owned stdin without exposing the pipe
-    /// handle to callers. Shutdown can therefore always close the same handle
-    /// first and preserve the EOF → SIGTERM → SIGKILL ordering.
-    pub fn write_stdin(&self, bytes: &[u8]) -> std::io::Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let inner = guard
-            .as_mut()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "process exited"))?;
-        let stdin = inner.stdin.as_mut().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stdin is closed")
-        })?;
-        std::io::Write::write_all(stdin, bytes)
-    }
-
-    /// Close the process-owned stdin, producing EOF for the child.
-    pub fn close_stdin(&self) {
-        if let Some(inner) = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_mut()
-        {
-            drop(inner.stdin.take());
+        if self.inner.shutdown_started.load(Ordering::SeqCst) {
+            return None;
         }
+        self.inner.lifecycle.live_pid()
+    }
+
+    /// Legacy synchronous write used by tests and simple callers. It uses the
+    /// same single writer boundary in chat mode (no probe kill policy).
+    pub fn write_stdin(&self, bytes: &[u8]) -> std::io::Result<()> {
+        match self
+            .inner
+            .submit_sync(bytes, StdioWritePolicy::Chat, None, None)
+        {
+            Ok(()) => Ok(()),
+            Err(error) => Err(write_error_to_io(error)),
+        }
+    }
+
+    pub(crate) fn write_stdin_until(&self, bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
+        self.inner
+            .submit_sync(bytes, StdioWritePolicy::Chat, Some(deadline), None)
+            .map_err(write_error_to_io)
+    }
+
+    /// Legacy bounded/cancellable synchronous write. Probe budget includes
+    /// queue wait; cancellation before any byte is written leaves the child
+    /// reusable, while a blocked/partial write kills it via the serialized
+    /// lifecycle owner.
+    pub fn write_stdin_bounded(
+        &self,
+        bytes: &[u8],
+        timeout: Duration,
+        cancelled: &AtomicBool,
+    ) -> std::io::Result<()> {
+        match self.inner.submit_sync(
+            bytes,
+            StdioWritePolicy::Probe,
+            Some(Instant::now() + timeout),
+            Some(cancelled),
+        ) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(write_error_to_io(error)),
+        }
+    }
+
+    /// Async write through the shared single-writer boundary. Dropping the
+    /// future raises the job's cancellation flag: cancellation before any
+    /// byte (or before the write attempt) is safe; partial/blocked writes are
+    /// failed closed and kill the child.
+    pub async fn write_async(
+        &self,
+        bytes: Vec<u8>,
+        policy: StdioWritePolicy,
+    ) -> Result<(), StdioWriteError> {
+        self.write_async_until(bytes, policy, None).await
+    }
+
+    /// Async write with an absolute caller deadline covering both queue wait
+    /// and pipe write. `Probe` additionally caps at its own 250 ms budget.
+    pub async fn write_async_until(
+        &self,
+        bytes: Vec<u8>,
+        policy: StdioWritePolicy,
+        deadline: Option<Instant>,
+    ) -> Result<(), StdioWriteError> {
+        struct CancelOnDrop {
+            flag: Option<Arc<AtomicBool>>,
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if let Some(flag) = self.flag.take() {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut guard = CancelOnDrop {
+            flag: Some(Arc::clone(&cancel)),
+        };
+        let result = self
+            .inner
+            .submit_async(bytes, policy, cancel, deadline)
+            .await;
+        guard.flag = None;
+        result
+    }
+
+    /// Signal the serializer to kill and reap immediately, without waiting on
+    /// any pipe/write lock and without signalling an already reaped PID.
+    pub fn terminate_now(&self) {
+        self.inner.force_terminate.store(true, Ordering::SeqCst);
+        self.inner.close_requested.store(true, Ordering::SeqCst);
+        self.inner.lifecycle.terminate_and_reap();
+        self.inner.stdin_closed.store(true, Ordering::SeqCst);
+        self.inner.mark_failed_closed();
+        self.inner.actor_cv.notify_all();
+    }
+
+    /// Close stdin to produce EOF without blocking on an in-flight write; the
+    /// writer actor observes the flag within one poll slice and drops the
+    /// pipe write end.
+    pub fn close_stdin(&self) {
+        self.inner.close_requested.store(true, Ordering::SeqCst);
+        self.inner.actor_cv.notify_all();
     }
 
     /// Take ownership of the child's `stdout` handle for reading framed output.
     pub fn take_stdout(&self) -> Option<ChildStdout> {
         self.inner
+            .stdout
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_mut()
-            .and_then(|inner| inner.stdout.take())
+            .take()
     }
 
-    /// True once the child has exited or been shut down.
+    /// True once the child has exited/been shut down, or while a probe write
+    /// cancellation has not yet converged (so callers never reuse an adapter
+    /// while an old cancelled write task is still in flight).
     pub fn has_exited(&self) -> bool {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match guard.as_mut() {
-            Some(inner) => matches!(inner.child.try_wait(), Ok(Some(_))),
-            None => true,
+        if self.inner.dead.load(Ordering::SeqCst)
+            || self.inner.shutdown_started.load(Ordering::SeqCst)
+            || self.inner.exited.load(Ordering::SeqCst)
+        {
+            return true;
         }
+        if *self
+            .inner
+            .probe_in_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return true;
+        }
+        self.inner.reap_and_mark_exited()
     }
 
     /// Close stdin (EOF), wait up to `eof_grace`, then send `SIGTERM` to the
     /// child's process group and wait up to `term_grace`, then escalate to
-    /// `SIGKILL` and reap the child off the Tokio worker thread.
+    /// `SIGKILL` and reap the child in the serialized lifecycle actor.
     pub async fn shutdown(&self) -> ProcessShutdownReport {
-        let inner = self
-            .inner
+        self.inner.shutdown_started.store(true, Ordering::SeqCst);
+        self.inner.shutdown_requested.store(true, Ordering::SeqCst);
+        self.inner.close_requested.store(true, Ordering::SeqCst);
+        self.inner.actor_cv.notify_all();
+        loop {
+            let notified = self.inner.shutdown_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(report) = self
+                .inner
+                .shutdown_report
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+            {
+                return report;
+            }
+            if self.inner.actor_exited.load(Ordering::SeqCst) {
+                return self
+                    .inner
+                    .shutdown_report
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    .unwrap_or_else(empty_shutdown_report);
+            }
+            notified.await;
+        }
+    }
+}
+
+impl ProcessInner {
+    fn submit_sync(
+        &self,
+        bytes: &[u8],
+        policy: StdioWritePolicy,
+        deadline: Option<Instant>,
+        external_cancel: Option<&AtomicBool>,
+    ) -> Result<(), StdioWriteError> {
+        if self.write_admission_closed() {
+            return Err(StdioWriteError::new(StdioWriteErrorKind::Closed));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let wait = SyncWriteWait::new();
+        let job = StdioWriteJob {
+            bytes: bytes.to_vec(),
+            policy,
+            deadline,
+            cancel: Arc::clone(&cancel),
+            reply: StdioWriteReply::Sync(Arc::clone(&wait)),
+        };
+        // Acquire bounded queue space using the absolute deadline created at
+        // submission, so queue wait counts against the same budget.
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if self.write_admission_closed() || queue.closed {
+                return Err(StdioWriteError::new(StdioWriteErrorKind::Closed));
+            }
+            if let Some(flag) = external_cancel
+                && flag.load(Ordering::SeqCst)
+            {
+                return Err(StdioWriteError::new(
+                    StdioWriteErrorKind::CancelledBeforeWrite,
+                ));
+            }
+            let now = Instant::now();
+            if let Some(deadline) = deadline
+                && now >= deadline
+            {
+                return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
+            }
+            if queue.jobs.len() < STDIO_WRITE_QUEUE_CAPACITY {
+                break;
+            }
+            let mut slice = Duration::from_millis(3);
+            if let Some(deadline) = deadline {
+                slice = slice.min(deadline.saturating_duration_since(now));
+            }
+            let (next, _) = self
+                .space_cv
+                .wait_timeout(queue, slice.max(Duration::from_millis(1)))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue = next;
+        }
+        if self.write_admission_closed() || queue.closed {
+            return Err(StdioWriteError::new(StdioWriteErrorKind::Closed));
+        }
+        if let Some(flag) = external_cancel
+            && flag.load(Ordering::SeqCst)
+        {
+            return Err(StdioWriteError::new(
+                StdioWriteErrorKind::CancelledBeforeWrite,
+            ));
+        }
+        if let Some(deadline) = deadline
+            && Instant::now() >= deadline
+        {
+            return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
+        }
+
+        queue.jobs.push_back(job);
+        drop(queue);
+        self.actor_cv.notify_all();
+        wait.wait(external_cancel, &cancel, deadline)
+    }
+
+    async fn submit_async(
+        &self,
+        bytes: Vec<u8>,
+        policy: StdioWritePolicy,
+        cancel: Arc<AtomicBool>,
+        deadline_hint: Option<Instant>,
+    ) -> Result<(), StdioWriteError> {
+        let deadline = match policy {
+            StdioWritePolicy::Probe => {
+                let probe_deadline = Instant::now() + STDIN_WRITE_TIMEOUT;
+                Some(
+                    deadline_hint
+                        .map(|hint| hint.min(probe_deadline))
+                        .unwrap_or(probe_deadline),
+                )
+            }
+            StdioWritePolicy::Chat => deadline_hint,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut pending_bytes = Some(bytes);
+        let mut pending_tx = Some(tx);
+        loop {
+            if self.write_admission_closed() || cancel.load(Ordering::SeqCst) {
+                let kind = if cancel.load(Ordering::SeqCst) {
+                    StdioWriteErrorKind::CancelledBeforeWrite
+                } else {
+                    StdioWriteErrorKind::Closed
+                };
+                return Err(StdioWriteError::new(kind));
+            }
+            if let Some(deadline) = deadline
+                && Instant::now() >= deadline
+            {
+                return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
+            }
+            let notified = self.space_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let pushed = {
+                let mut queue = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if queue.closed || self.write_admission_closed() {
+                    return Err(StdioWriteError::new(StdioWriteErrorKind::Closed));
+                }
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(StdioWriteError::new(
+                        StdioWriteErrorKind::CancelledBeforeWrite,
+                    ));
+                }
+                if let Some(deadline) = deadline
+                    && Instant::now() >= deadline
+                {
+                    return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
+                }
+                if queue.jobs.len() < STDIO_WRITE_QUEUE_CAPACITY {
+                    queue.jobs.push_back(StdioWriteJob {
+                        bytes: pending_bytes.take().expect("bytes pushed once"),
+                        policy,
+                        deadline,
+                        cancel: Arc::clone(&cancel),
+                        reply: StdioWriteReply::Async(
+                            pending_tx.take().expect("reply channel pushed once"),
+                        ),
+                    });
+                    true
+                } else {
+                    false
+                }
+            };
+            if pushed {
+                self.actor_cv.notify_all();
+                break;
+            }
+            if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
+                }
+                tokio::select! {
+                    _ = notified => {}
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                }
+            } else {
+                notified.await;
+            }
+        }
+        if let Some(deadline) = deadline {
+            let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+            tokio::pin!(sleep);
+            tokio::select! {
+                result = rx => result.unwrap_or_else(|_| {
+                    Err(StdioWriteError::new(StdioWriteErrorKind::Closed))
+                }),
+                _ = &mut sleep => {
+                    cancel.store(true, Ordering::SeqCst);
+                    Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut))
+                }
+            }
+        } else {
+            rx.await
+                .unwrap_or_else(|_| Err(StdioWriteError::new(StdioWriteErrorKind::Closed)))
+        }
+    }
+}
+
+fn write_error_to_io(error: StdioWriteError) -> std::io::Error {
+    use std::io::{Error, ErrorKind};
+    let kind = match error.kind() {
+        StdioWriteErrorKind::Closed => ErrorKind::BrokenPipe,
+        StdioWriteErrorKind::CancelledBeforeWrite => ErrorKind::Interrupted,
+        StdioWriteErrorKind::CancelledAfterPartial => ErrorKind::BrokenPipe,
+        StdioWriteErrorKind::TimedOut => ErrorKind::TimedOut,
+        StdioWriteErrorKind::WriteFailed => ErrorKind::BrokenPipe,
+    };
+    Error::new(kind, error.to_string())
+}
+
+fn empty_shutdown_report() -> ProcessShutdownReport {
+    ProcessShutdownReport {
+        pid: None,
+        exited_cleanly_after_eof: false,
+        escalated_to_sigterm: false,
+        escalated_to_sigkill: false,
+        elapsed: Duration::ZERO,
+    }
+}
+
+fn stdio_actor_main(inner: Arc<ProcessInner>, mut stdin: Option<std::os::fd::OwnedFd>) {
+    loop {
+        if inner.stop_actor.load(Ordering::SeqCst) {
+            break;
+        }
+        if inner.shutdown_requested.load(Ordering::SeqCst) {
+            if let Some(fd) = stdin.take() {
+                drop(fd);
+            }
+            inner.stdin_closed.store(true, Ordering::SeqCst);
+            let report = perform_actor_shutdown(&inner);
+            *inner
+                .shutdown_report
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(report);
+            inner.shutdown_notify.notify_waiters();
+            break;
+        }
+        if inner.force_terminate.swap(false, Ordering::SeqCst) {
+            if let Some(fd) = stdin.take() {
+                drop(fd);
+            }
+            inner.stdin_closed.store(true, Ordering::SeqCst);
+            inner.lifecycle.terminate_and_reap();
+            inner.mark_failed_closed();
+        }
+        if inner.close_requested.load(Ordering::SeqCst) && stdin.is_some() {
+            if let Some(fd) = stdin.take() {
+                drop(fd);
+            }
+            inner.stdin_closed.store(true, Ordering::SeqCst);
+        }
+        // A direct child that already exited closes write admission and ends
+        // the actor: late/subsequent writes must fail Closed instead of
+        // landing on a pipe still held open by a descendant.
+        if inner.exited.load(Ordering::SeqCst)
+            || inner.dead.load(Ordering::SeqCst)
+            || inner.reap_and_mark_exited()
+        {
+            break;
+        }
+        let job = {
+            let mut queue = inner
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(job) = queue.jobs.pop_front() {
+                drop(queue);
+                inner.space_cv.notify_one();
+                inner.space_notify.notify_waiters();
+                Some(job)
+            } else {
+                let (next, _) = inner
+                    .actor_cv
+                    .wait_timeout(queue, STDIO_ACTOR_POLL_SLICE)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                queue = next;
+                if let Some(job) = queue.jobs.pop_front() {
+                    drop(queue);
+                    inner.space_cv.notify_one();
+                    inner.space_notify.notify_waiters();
+                    Some(job)
+                } else {
+                    drop(queue);
+                    if inner.exited.load(Ordering::SeqCst)
+                        || inner.dead.load(Ordering::SeqCst)
+                        || inner.reap_and_mark_exited()
+                    {
+                        break;
+                    }
+                    None
+                }
+            }
+        };
+        let Some(job) = job else {
+            continue;
+        };
+        let result = run_stdio_write(&inner, stdin.as_ref().map(|fd| fd.as_raw_fd()), &job);
+        if matches!(
+            result,
+            Err(error) if matches!(
+                error.kind(),
+                StdioWriteErrorKind::TimedOut
+                    | StdioWriteErrorKind::WriteFailed
+                    | StdioWriteErrorKind::CancelledAfterPartial
+            )
+        ) {
+            inner.lifecycle.terminate_and_reap();
+            inner.mark_failed_closed();
+        }
+        if job.policy == StdioWritePolicy::Probe {
+            *inner
+                .probe_in_progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = false;
+        }
+        if inner.close_requested.load(Ordering::SeqCst) && stdin.is_some() {
+            if let Some(fd) = stdin.take() {
+                drop(fd);
+            }
+            inner.stdin_closed.store(true, Ordering::SeqCst);
+        }
+        job.reply.send(result);
+    }
+    inner.actor_exited();
+    if inner.shutdown_requested.load(Ordering::SeqCst)
+        && inner
+            .shutdown_report
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        let policy = self.policy;
-        let Some(inner) = inner else {
-            return ProcessShutdownReport {
-                pid: None,
-                exited_cleanly_after_eof: false,
-                escalated_to_sigterm: false,
-                escalated_to_sigkill: false,
-                elapsed: Duration::ZERO,
-            };
+            .is_none()
+    {
+        *inner
+            .shutdown_report
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(empty_shutdown_report());
+        inner.shutdown_notify.notify_waiters();
+    }
+}
+
+fn run_stdio_write(
+    inner: &ProcessInner,
+    fd: Option<std::os::fd::RawFd>,
+    job: &StdioWriteJob,
+) -> Result<(), StdioWriteError> {
+    #[cfg(unix)]
+    {
+        let Some(fd) = fd else {
+            return Err(StdioWriteError::new(StdioWriteErrorKind::Closed));
         };
-        match tokio::task::spawn_blocking(move || shutdown_stdio_inner(inner, policy)).await {
-            Ok(report) => report,
-            Err(_) => ProcessShutdownReport {
-                pid: None,
-                exited_cleanly_after_eof: false,
-                escalated_to_sigterm: false,
-                escalated_to_sigkill: false,
-                elapsed: Duration::ZERO,
-            },
+        let mut written = 0usize;
+        let mut attempted = false;
+        while written < job.bytes.len() {
+            // Serialize the first nonblocking syscall with a post-cancel
+            // status query. A queued job can never publish a late attempt.
+            let mut probe = (job.policy == StdioWritePolicy::Probe).then(|| {
+                inner
+                    .probe_in_progress
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
+            if job.cancel.load(Ordering::SeqCst) {
+                let tainted = written > 0 || (job.policy == StdioWritePolicy::Probe && attempted);
+                if tainted {
+                    // Partial/probed frame cannot be safely reused on the
+                    // connection: fail closed and let the actor stop/reap it.
+                    return Err(StdioWriteError::new(
+                        StdioWriteErrorKind::CancelledAfterPartial,
+                    ));
+                }
+                return Err(StdioWriteError::new(
+                    StdioWriteErrorKind::CancelledBeforeWrite,
+                ));
+            }
+            if let Some(active) = probe.as_mut() {
+                **active = true;
+            }
+            if inner.shutdown_requested.load(Ordering::SeqCst)
+                || inner.close_requested.load(Ordering::SeqCst)
+                || inner.force_terminate.load(Ordering::SeqCst)
+                || inner.stop_actor.load(Ordering::SeqCst)
+                || inner.dead.load(Ordering::SeqCst)
+                || inner.exited.load(Ordering::SeqCst)
+            {
+                return Err(StdioWriteError::new(StdioWriteErrorKind::Closed));
+            }
+            if let Some(deadline) = job.deadline
+                && Instant::now() >= deadline
+            {
+                return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
+            }
+            attempted = true;
+            let rc = unsafe {
+                libc::write(
+                    fd,
+                    job.bytes[written..].as_ptr() as *const libc::c_void,
+                    job.bytes.len() - written,
+                )
+            };
+            if rc > 0 {
+                written += rc as usize;
+                if written == job.bytes.len()
+                    && let Some(active) = probe.as_mut()
+                {
+                    **active = false;
+                }
+                continue;
+            }
+            let error = std::io::Error::last_os_error();
+            drop(probe);
+            match error.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                    let now = Instant::now();
+                    let mut slice = STDIO_WRITE_POLL_SLICE;
+                    if let Some(deadline) = job.deadline {
+                        let remaining = deadline.saturating_duration_since(now);
+                        if remaining.is_zero() {
+                            return Err(StdioWriteError::new(StdioWriteErrorKind::TimedOut));
+                        }
+                        slice = slice.min(remaining);
+                    }
+                    let mut pollfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let millis = slice.as_millis().max(1).min(i32::MAX as u128) as i32;
+                    unsafe {
+                        libc::poll(&mut pollfd, 1, millis);
+                    }
+                }
+                _ => {
+                    return Err(StdioWriteError::new(StdioWriteErrorKind::WriteFailed));
+                }
+            }
         }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (inner, fd, job);
+        Err(StdioWriteError::new(StdioWriteErrorKind::Closed))
+    }
+}
+
+fn perform_actor_shutdown(inner: &ProcessInner) -> ProcessShutdownReport {
+    let start = Instant::now();
+    let pid = u32::try_from(inner.lifecycle.original_pid()).ok();
+    let policy = inner.policy;
+    // Step 1: stdin was already closed by the caller before entering here.
+    if inner.lifecycle.try_reap() {
+        return ProcessShutdownReport {
+            pid,
+            exited_cleanly_after_eof: true,
+            escalated_to_sigterm: false,
+            escalated_to_sigkill: false,
+            elapsed: start.elapsed(),
+        };
+    }
+    if !policy.eof_grace.is_zero() {
+        let deadline = Instant::now() + policy.eof_grace;
+        loop {
+            if inner.force_terminate.swap(false, Ordering::SeqCst) {
+                inner.lifecycle.terminate_and_reap();
+                break;
+            }
+            if inner.lifecycle.try_reap() {
+                return ProcessShutdownReport {
+                    pid,
+                    exited_cleanly_after_eof: true,
+                    escalated_to_sigterm: false,
+                    escalated_to_sigkill: false,
+                    elapsed: start.elapsed(),
+                };
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(
+                policy
+                    .poll_interval
+                    .max(Duration::from_millis(5))
+                    .min(deadline.saturating_duration_since(now)),
+            );
+        }
+    }
+    if inner.lifecycle.is_reaped() {
+        return ProcessShutdownReport {
+            pid,
+            exited_cleanly_after_eof: true,
+            escalated_to_sigterm: false,
+            escalated_to_sigkill: false,
+            elapsed: start.elapsed(),
+        };
+    }
+    // Step 2: SIGTERM the isolated process group and wait term_grace.
+    let signalled = inner.lifecycle.signal_term_if_alive();
+    if signalled {
+        let deadline = Instant::now() + policy.term_grace;
+        loop {
+            if inner.force_terminate.swap(false, Ordering::SeqCst) {
+                inner.lifecycle.terminate_and_reap();
+                return ProcessShutdownReport {
+                    pid,
+                    exited_cleanly_after_eof: false,
+                    escalated_to_sigterm: true,
+                    escalated_to_sigkill: true,
+                    elapsed: start.elapsed(),
+                };
+            }
+            if inner.lifecycle.try_reap() {
+                return ProcessShutdownReport {
+                    pid,
+                    exited_cleanly_after_eof: false,
+                    escalated_to_sigterm: true,
+                    escalated_to_sigkill: false,
+                    elapsed: start.elapsed(),
+                };
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(
+                policy
+                    .poll_interval
+                    .max(Duration::from_millis(5))
+                    .min(deadline.saturating_duration_since(now)),
+            );
+        }
+    }
+    // Step 3: escalate to SIGKILL and reap in the lifecycle critical section.
+    inner.lifecycle.terminate_and_reap();
+    inner.exited.store(true, Ordering::SeqCst);
+    ProcessShutdownReport {
+        pid,
+        exited_cleanly_after_eof: false,
+        escalated_to_sigterm: signalled,
+        escalated_to_sigkill: true,
+        elapsed: start.elapsed(),
     }
 }
 
 impl Drop for BoundedStdioProcess {
     fn drop(&mut self) {
-        let inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(mut inner) = inner {
-            // Cancellation/drop path must never block for long grace periods:
-            // close stdio pipes, force-kill the process group, and reap.
-            drop(inner.stdin.take());
-            drop(inner.stdout.take());
-            if !matches!(inner.child.try_wait(), Ok(Some(_))) {
-                kill_child_process_group(&mut inner.child, inner.process_group, true);
-                let _ = inner.child.wait();
-            }
-        }
+        self.inner.stop_actor.store(true, Ordering::SeqCst);
+        self.inner.close_requested.store(true, Ordering::SeqCst);
+        self.inner.lifecycle.terminate_and_reap();
+        self.inner.stdin_closed.store(true, Ordering::SeqCst);
+        self.inner.mark_failed_closed();
+        self.inner.actor_cv.notify_all();
     }
 }
 
@@ -1916,71 +3456,6 @@ fn kill_child_process_group(child: &mut Child, process_group: bool, force_kill: 
         if force_kill {
             let _ = child.kill();
         }
-    }
-}
-
-fn shutdown_stdio_inner(
-    mut inner: ManagedStdioInner,
-    policy: StdioShutdownPolicy,
-) -> ProcessShutdownReport {
-    let start = Instant::now();
-    let pid = Some(inner.child.id());
-
-    // Step 1: Close stdin first to give stdio servers a clean EOF shutdown.
-    drop(inner.stdin.take());
-    if matches!(inner.child.try_wait(), Ok(Some(_))) {
-        drop(inner.stdout.take());
-        return ProcessShutdownReport {
-            pid,
-            exited_cleanly_after_eof: true,
-            escalated_to_sigterm: false,
-            escalated_to_sigkill: false,
-            elapsed: start.elapsed(),
-        };
-    }
-    if !policy.eof_grace.is_zero()
-        && wait_until_exited(
-            &mut inner.child,
-            Instant::now() + policy.eof_grace,
-            policy.poll_interval,
-        )
-    {
-        drop(inner.stdout.take());
-        return ProcessShutdownReport {
-            pid,
-            exited_cleanly_after_eof: true,
-            escalated_to_sigterm: false,
-            escalated_to_sigkill: false,
-            elapsed: start.elapsed(),
-        };
-    }
-
-    // Step 2: Drop stdout and send SIGTERM to the isolated process group.
-    drop(inner.stdout.take());
-    kill_child_process_group(&mut inner.child, inner.process_group, false);
-    if wait_until_exited(
-        &mut inner.child,
-        Instant::now() + policy.term_grace,
-        policy.poll_interval,
-    ) {
-        return ProcessShutdownReport {
-            pid,
-            exited_cleanly_after_eof: false,
-            escalated_to_sigterm: true,
-            escalated_to_sigkill: false,
-            elapsed: start.elapsed(),
-        };
-    }
-
-    // Step 3: Escalate to SIGKILL for the entire process group and reap.
-    kill_child_process_group(&mut inner.child, inner.process_group, true);
-    let _ = inner.child.wait();
-    ProcessShutdownReport {
-        pid,
-        exited_cleanly_after_eof: false,
-        escalated_to_sigterm: true,
-        escalated_to_sigkill: true,
-        elapsed: start.elapsed(),
     }
 }
 
@@ -2121,6 +3596,7 @@ pub const MAX_CONSECUTIVE_EMPTY_FRAMES: usize = 64;
 /// instead of growing memory.
 pub struct BoundedFrameReader {
     stdout: ChildStdout,
+    stop: Option<Arc<AtomicBool>>,
     buffer: Vec<u8>,
     max_frame_bytes: usize,
 }
@@ -2129,9 +3605,15 @@ impl BoundedFrameReader {
     pub fn new(stdout: ChildStdout, max_frame_bytes: usize) -> Self {
         Self {
             stdout,
+            stop: None,
             buffer: Vec::new(),
             max_frame_bytes,
         }
+    }
+
+    pub(crate) fn with_stop(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
     }
 
     /// Blocking read of the next frame (call via `spawn_blocking`). Returns
@@ -2151,6 +3633,29 @@ impl BoundedFrameReader {
             }
             if self.buffer.len() > self.max_frame_bytes {
                 return Err(StdioRpcError::FrameTooLarge);
+            }
+            if let Some(stop) = &self.stop {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                // Sole reader of this pipe. POLLIN/HUP guarantees a read
+                // won't wait for a full frame or a descendant to close it.
+                let mut fd = libc::pollfd {
+                    fd: self.stdout.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut fd, 1, 10) };
+                if ready == 0
+                    || (ready < 0
+                        && std::io::Error::last_os_error().kind()
+                            == std::io::ErrorKind::Interrupted)
+                {
+                    continue;
+                }
+                if ready < 0 {
+                    return Err(StdioRpcError::PeerClosed);
+                }
             }
             let mut chunk = [0u8; 8192];
             let read = self
