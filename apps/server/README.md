@@ -200,7 +200,7 @@ Daemon 端点绕过浏览器会话守卫，但不能使用浏览器 cookie 认�
 
 - `GET /api/ws`：WSS 握手要求登录、同源 `Origin`（以及存在时的 `Sec-Fetch-Site: same-origin`）。连接建立后先发送 `{"type":"ready"}`，随后立即发送当前 `{"type":"directory","environments":[...],"invitations":[...]}` 快照（首次连接与重连都直接取得正确快照，不依赖 REST 竞态）；邀请或目录发生变化时向每个已登录浏览器连接推送新的完整快照（结构同上述 REST 响应，不含邀请代码或凭据），支持 `ping`/`pong`。退出登录、会话过期或服务端轮询发现会话无效时以 `4401`（`session_revoked`）关闭；存储故障时 REST 返回 `500 {"error":"internal_error"}`，已建立连接以 `1011` 关闭以便重连。配对/目录写入失败返回 5xx，不伪装成 401。
 
-响应带有 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 和 HSTS 等安全头。日志只记录事件类别和数字/随机环境或邀请编号，不记录密码、cookie、邀请代码、Daemon 凭据或请求体。数据库只保存邀请与 Daemon 凭据的 SHA-256 哈希。
+响应带有 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 和 HSTS 等安全头。`clowder-server serve` 的 tracing 日志写到 stderr，读取 `RUST_LOG` 过滤（未设置或无效时回退 `info`），保持人读格式、级别与既有字段，关闭 target、时间与颜色；成功写出的每个事件为单行，完整事件正文中的控制字符与 Unicode 行/段分隔符做一次可见转义并恰以一个 LF 结束。既有事件按白名单只记录事件类别、数字与随机环境、邀请、请求、会话、Bot 等不透明标识及白名单结果或错误类别，不记录密码、cookie、邀请代码、Daemon 凭据或请求体。数据库只保存邀请与 Daemon 凭据的 SHA-256 哈希。
 
 ## 检查与测试
 
