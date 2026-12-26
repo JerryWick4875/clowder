@@ -25,6 +25,7 @@ export interface DelegationSupplementProps {
   environmentStatuses: Readonly<Record<string, 'online' | 'offline' | 'revoked'>>
   /** Defensive unit-test input; Tree never fabricates this from projection. */
   unsupported?: boolean
+  checking?: boolean
   connection: 'connecting' | 'connected' | 'reconnecting'
   csrfToken: string
   childSnapshot?: ChildSnapshot | null
@@ -179,7 +180,7 @@ function hasControlChars(value: string): boolean {
   return false
 }
 
-function isBrowserAccountController(node: SupplementNode): boolean {
+export function isBrowserAccountController(node: SupplementNode): boolean {
   return node.controller_kind === 'http_browser' && BROWSER_ACCOUNT_ID_RE.test(node.controller_id)
 }
 
@@ -386,6 +387,7 @@ export function DelegationSupplement({
   targetEnvironmentId,
   environmentStatuses,
   unsupported = false,
+  checking,
   connection,
   csrfToken,
   childSnapshot = null,
@@ -600,6 +602,7 @@ export function DelegationSupplement({
   const textIsBlank = text.trim().length === 0
   const phaseBusy = phase === 'submitting' || phase === 'awaiting_projection'
   const canSubmit =
+    !checking &&
     renderComposer &&
     !textIsBlank &&
     inputValidationError === '' &&

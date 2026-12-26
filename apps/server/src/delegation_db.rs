@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use clowder_protocol::{
-    DELEGATION_EVENT_ACK_TYPE, DelegationCancelAck, DelegationCancelAckOutcome,
+    ChatStopAck, DELEGATION_EVENT_ACK_TYPE, DelegationCancelAck, DelegationCancelAckOutcome,
     DelegationCancelScope, DelegationEventAck, DelegationEventData, DelegationEventFrame,
     DelegationPrincipalKind, DelegationResultDeliveryState, DelegationState, DelegationSyncBatch,
     DelegationSyncCursor, DelegationSyncDone, DelegationSyncState, DelegationTerminalState,
@@ -15,9 +15,9 @@ use clowder_protocol::{
     is_valid_delegation_event_identity, is_valid_delegation_id, is_valid_delegation_label,
     is_valid_delegation_task_text, is_valid_delegation_variant, is_valid_environment_id,
     is_valid_instance_id, is_valid_request_key, is_valid_sha256_hex, is_valid_system_account,
-    parse_chat_references_json, validate_delegation_cancel_ack, validate_delegation_event_data,
-    validate_delegation_result_summary, validate_delegation_sync_batch,
-    validate_delegation_sync_done,
+    parse_chat_references_json, validate_chat_stop_ack, validate_delegation_cancel_ack,
+    validate_delegation_event_data, validate_delegation_result_summary,
+    validate_delegation_sync_batch, validate_delegation_sync_done,
 };
 use rusqlite::{
     Connection, OptionalExtension, TransactionBehavior, params, params_from_iter, types::Value,
@@ -1628,6 +1628,10 @@ pub(crate) enum CancelTransportFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CancelTargetSettlementInput {
     ChatStopAck(StopOutcome),
+    /// Late same-generation `chat_stop_ack` consumed only after timeout
+    /// settlement. Rejections from a late ACK always converge to `failed`; the
+    /// in-flight `NotActive` lifecycle-derived branches must never be reused.
+    LateChatStopAck(StopOutcome),
     ChatStopTransportError(CancelTransportFailure),
     DelegationCancelAck {
         outcome: DelegationCancelAckOutcome,
@@ -1641,6 +1645,10 @@ pub(crate) struct SettleCancelTargetResult {
     pub(crate) updated: bool,
     pub(crate) stop_failed_event: Option<(i64, ChatEventRecord)>,
 }
+
+/// `(delegation_id, optional exclusive stop_failed event)` returned after a
+/// same-generation late `chat_stop_ack` converges a `current_turn` target.
+pub(crate) type LateChatStopAckConvergence = (String, Option<(i64, ChatEventRecord)>);
 
 /// Delegation target / cancel_outcome error code whitelist (S5-100 §5.4).
 pub(crate) fn validate_cancel_target_error_code(
@@ -3561,6 +3569,50 @@ impl Store {
         Ok(row)
     }
 
+    pub(crate) fn lookup_browser_delegation(
+        &self,
+        account_id: i64,
+        login_id: i64,
+        csrf_token: &str,
+        caller_id: &str,
+        parent_session_id: &str,
+        request_key: &str,
+    ) -> Result<(String, DelegationState), DelegationDbError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        // The login may have expired or been replaced while reading the request body.
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM login_sessions
+                WHERE id = ?1 AND account_id = ?2 AND csrf_token = ?3 AND expires_at > ?4)",
+            params![
+                login_id,
+                account_id,
+                csrf_token,
+                crate::auth::now_unix_secs()
+            ],
+            |row| row.get(0),
+        )?;
+        if !active {
+            return Err(DelegationDbError::Unauthenticated);
+        }
+        check_owner_has_capability_tx(&tx, account_id, Capability::Delegation)?;
+        let (id, state): (String, String) = tx.query_row(
+            "SELECT d.id, d.state FROM delegations d
+             JOIN chat_sessions p ON p.id = d.parent_session_id AND p.account_id = d.account_id
+             WHERE d.account_id = ?1 AND d.caller_kind = 'http_browser'
+               AND d.caller_id = ?2 AND d.parent_session_id = ?3 AND d.request_key = ?4
+               AND d.parent_delegation_id IS NULL AND d.depth = 1
+               AND NOT EXISTS (SELECT 1 FROM delegations outer_d WHERE outer_d.child_session_id = p.id)",
+            params![account_id, caller_id, parent_session_id, request_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?.ok_or(DelegationDbError::NotFound)?;
+        tx.commit()?;
+        Ok((
+            id,
+            DelegationState::from_db_str(&state).ok_or(StoreError::InvalidSchema)?,
+        ))
+    }
+
     /// Dedicated atomic, read-only authorization + lookup for parent Daemon WSS
     /// `resolve_delegation` (S5 #210).
     /// Runs inside a single database mutex acquisition and SQLite read transaction,
@@ -5272,6 +5324,12 @@ impl Store {
             let Some(reason) = status.reason else {
                 continue;
             };
+            // A replacement can finish sync before the old connection tears
+            // down. Seal its outstanding stops before advancing the fence,
+            // including on delegations that were already uncertain.
+            if generation > delegation.target_connection_generation {
+                converge_or_seal_unsettled_cancel_targets_tx(&tx, Some(&delegation.id), now)?;
+            }
             if delegation.state == DelegationState::Uncertain {
                 // Preserve a more specific existing uncertain reason and never
                 // append a duplicate verification_required event; only advance
@@ -6501,6 +6559,29 @@ impl Store {
                 Some("query_failed".to_owned()),
                 Some("stop_failed"),
             ),
+            CancelTargetSettlementInput::LateChatStopAck(outcome) => match outcome {
+                StopOutcome::Accepted => (CancelTargetOutcome::Cancelling, None, None),
+                StopOutcome::Unauthorized => (
+                    CancelTargetOutcome::Failed,
+                    Some("binding_mismatch".to_owned()),
+                    Some("unauthorized"),
+                ),
+                StopOutcome::Conflict => (
+                    CancelTargetOutcome::Failed,
+                    Some("invalid_state_transition".to_owned()),
+                    Some("conflict"),
+                ),
+                StopOutcome::Failed => (
+                    CancelTargetOutcome::Failed,
+                    Some("query_failed".to_owned()),
+                    Some("stop_failed"),
+                ),
+                StopOutcome::NotActive => (
+                    CancelTargetOutcome::Failed,
+                    Some("invalid_state_transition".to_owned()),
+                    Some("not_active"),
+                ),
+            },
             CancelTargetSettlementInput::ChatStopTransportError(failure) => match failure {
                 CancelTransportFailure::Timeout => (
                     CancelTargetOutcome::Unconfirmed,
@@ -6695,6 +6776,90 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(settled.updated)
+    }
+
+    /// Monotonic late `chat_stop_ack` convergence for `#114` `current_turn`
+    /// cancellations after a same-generation transport timeout. ONLY touches a
+    /// single matching `scope = 'current_turn'` target in
+    /// `unconfirmed(cancel_unconfirmed)` whose delegation, request, account and
+    /// exclusive `cancel:{cancel_id}:stop_requested` marker are still current and
+    /// active. Ordinary ADR-0018 `event_id IS NULL` stop markers are never
+    /// written or converged.
+    pub(crate) fn apply_late_chat_stop_ack(
+        &self,
+        ack: &ChatStopAck,
+        owner: Option<(&str, &str)>,
+        now: i64,
+    ) -> Result<Option<LateChatStopAckConvergence>, DelegationDbError> {
+        if !validate_chat_stop_ack(ack) {
+            return Ok(None);
+        }
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let delegation_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM delegations WHERE child_session_id = ?1",
+                params![ack.session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(delegation_id) = delegation_id else {
+            return Ok(None);
+        };
+        let Some(delegation) = read_delegation_tx(&tx, &delegation_id)? else {
+            return Ok(None);
+        };
+        if delegation.child_session_id.as_deref() != Some(ack.session_id.as_str())
+            || delegation.target_environment_id != ack.environment_id
+            || delegation.target_connection_generation != ack.connection_generation
+            || delegation.target_system_account != ack.expected_system_account
+        {
+            return Ok(None);
+        }
+        let cancel_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT t.cancel_id
+                 FROM cancel_operation_targets t
+                 JOIN cancel_operations c ON c.cancel_id = t.cancel_id
+                 WHERE t.delegation_id = ?1
+                   AND c.scope = 'current_turn'
+                   AND t.outcome = 'unconfirmed'
+                   AND t.error_code = 'cancel_unconfirmed'
+                 ORDER BY c.created_at ASC, t.cancel_id ASC",
+            )?;
+            stmt.query_map(params![delegation.id], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if cancel_ids.len() != 1 {
+            return Ok(None);
+        }
+        let cancel_id = &cancel_ids[0];
+        // A handoff is bound to its original operation, even if a later
+        // retry now owns the only timed-out target for this same turn.
+        if let Some((expected_cancel, expected_target)) = owner
+            && (cancel_id != expected_cancel || delegation.id != expected_target)
+        {
+            return Ok(None);
+        }
+        let Some(binding) = lookup_current_turn_binding_tx(&tx, &delegation, cancel_id, false)?
+        else {
+            return Ok(None);
+        };
+        if binding.request_id != ack.request_id || !binding.is_marker_still_active {
+            return Ok(None);
+        }
+        let settled = Self::settle_cancel_operation_target_tx(
+            &tx,
+            cancel_id,
+            &delegation.id,
+            CancelTargetSettlementInput::LateChatStopAck(ack.outcome),
+            now,
+        )?;
+        if !settled.updated {
+            return Ok(None);
+        }
+        tx.commit()?;
+        Ok(Some((delegation.id, settled.stop_failed_event)))
     }
 
     /// Converge an unsettled continuation-turn `current_turn` cancel operation
@@ -8294,10 +8459,12 @@ mod tests {
             let join = thread::spawn(move || {
                 let _mark = mark;
                 ws.claim_chat_retry_with_controller(
-                    s1_id,
-                    "req_race_base_0123456789abc",
+                    &ws.find_chat_session_for_account(s1_id, 1).unwrap().unwrap(),
+                    &ws.find_chat_request_for_account("req_race_base_0123456789abc", 1)
+                        .unwrap()
+                        .unwrap(),
                     1,
-                    "att_retry_stale",
+                    Some("att_retry_stale"),
                     None,
                     19,
                     browser_exp(5),

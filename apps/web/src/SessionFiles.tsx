@@ -21,6 +21,7 @@ import {
   type ReferenceRead,
   type ReferenceTargetEntry,
 } from './Chat'
+import { ExcerptRange, PreviewContent, type CopyExcerpt, type RenderExcerpt } from './Excerpt'
 import styles from './SessionFiles.module.css'
 
 type ContentKind = 'text' | 'binary' | 'invalid_utf8'
@@ -103,6 +104,7 @@ interface TreeRow {
 }
 
 interface ExpectedEnvelope {
+  childTarget?: SessionFilesProps['childTarget']
   action: 'tree' | 'read'
   sessionId: string
   environmentId: string
@@ -126,6 +128,9 @@ export interface SessionFilesProps {
   connectionGeneration: number | null
   connection: 'connecting' | 'connected' | 'reconnecting'
   onSessionExpired: () => void
+  childTarget?: Pick<ChatReference['binding'], 'instance_id' | 'system_account'>
+  onCopy?: CopyExcerpt
+  renderExcerpt?: RenderExcerpt
   /** Adds a complete text preview as a draft reference; omitted hides the control. */
   onAddReference?: (reference: ChatReference) => void
   /** How the active draft relates to a candidate (`absent` / `added` / `changed`). */
@@ -338,6 +343,9 @@ function parseFileEnvelope(value: unknown): FileEnvelope | null {
 
 function bindingMatches(binding: FileBinding | null, expected: ExpectedEnvelope): boolean {
   if (!binding) return false
+  const target = expected.childTarget
+  if (target && (!binding.account.trim() || binding.instance_id !== target.instance_id ||
+      binding.system_account !== target.system_account)) return false
   if (binding.session_id !== expected.sessionId) return false
   if (binding.environment_id !== expected.environmentId) return false
   if (binding.connection_generation !== expected.generation) return false
@@ -371,7 +379,7 @@ async function fetchFileEnvelope(
 ): Promise<FetchResult> {
   let response: Response
   try {
-    response = await fetch(url, { credentials: 'same-origin', signal })
+    response = await fetch(url, { credentials: 'same-origin', cache: 'no-store', signal })
   } catch (error) {
     if (signal.aborted || isAbortError(error)) return { kind: 'cancelled' }
     return { kind: 'error', code: 'network_error' }
@@ -600,6 +608,9 @@ export function SessionFiles({
   connectionGeneration,
   connection,
   onSessionExpired,
+  childTarget,
+  onCopy,
+  renderExcerpt,
   onAddReference,
   referenceStatus,
   onReferenceObserved,
@@ -727,6 +738,7 @@ export function SessionFiles({
           action: 'tree',
           sessionId,
           environmentId,
+          childTarget,
           root: directory,
           generation: generationAtRequest,
           path: '',
@@ -766,6 +778,7 @@ export function SessionFiles({
     sessionId,
     environmentId,
     directory,
+    childTarget,
     generation,
     environmentStatus,
     connection,
@@ -817,6 +830,7 @@ export function SessionFiles({
           action: 'read',
           sessionId,
           environmentId,
+          childTarget,
           root: directory,
           generation: generationAtRequest,
           path,
@@ -1095,6 +1109,15 @@ export function SessionFiles({
   const candidateStatus =
     referenceCandidate && referenceStatus ? referenceStatus(referenceCandidate) : null
 
+  if (childTarget && preview.status === 'error') {
+    return (
+      <div>
+        <p role="alert">{errorMessage(preview.errorCode ?? 'query_failed')}</p>
+        <Button onClick={retryTree}>重新读取子工作区</Button>
+      </div>
+    )
+  }
+
   return (
     <aside id="session-files-panel" className={styles.panel} aria-label="文件面板">
       <header className={styles.header}>
@@ -1318,6 +1341,9 @@ export function SessionFiles({
                   </Button>
                 )}
               </div>
+              {referenceCandidate && (onCopy || renderExcerpt) && preview.content && (
+                <ExcerptRange source={preview} reference={referenceCandidate} render={renderExcerpt} onCopy={onCopy} />
+              )}
               {preview.contentKind === 'text' && preview.truncated && (
                 <p role="status" className={styles.truncationNote}>
                   <Badge tone="warning">已截断</Badge>
@@ -1331,14 +1357,12 @@ export function SessionFiles({
                       文件内容为空。
                     </p>
                   ) : (
-                    <div
-                      className={styles.codeWrap}
-                      role="region"
-                      aria-label={`文件内容：${preview.path}`}
-                      tabIndex={0}
+                    <PreviewContent
+                      label={`文件内容：${preview.path}`}
+                      numberedText={referenceCandidate && (onCopy || renderExcerpt) ? preview.content : undefined}
                     >
                       <CodeBlock>{preview.content}</CodeBlock>
-                    </div>
+                    </PreviewContent>
                   )
                 ) : (
                   <p role="alert" className={styles.errorText}>

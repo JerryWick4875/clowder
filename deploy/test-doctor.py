@@ -1,0 +1,354 @@
+"""Run against a local build in a private Linux mount namespace."""
+import hashlib
+import json
+from pathlib import Path
+import secrets
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+
+
+def digest(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+class Doctor(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        self.prefix = base / "install"
+        binaries = self.prefix / "bin"
+        binaries.mkdir(parents=True)
+        for name in ("server", "daemon", "cli"):
+            shutil.copy(Path("target/debug") / f"clowder-{name}", binaries)
+        (self.prefix / "web").mkdir()
+        (self.prefix / "web/index.html").write_text("<html></html>")
+        self.manifest = self.prefix / "manifest.json"
+        self.manifest.write_text(json.dumps(dict(commit="a" * 40, protocol_version=1,
+                                                server_schema=8, daemon_chat_schema=4)))
+        self.write_sums()
+        self.root = base / "cold ?#"
+        self.root.mkdir(mode=0o700)
+        self.db = self.root / "clowder.db"
+        self.key = self.root / "key"
+        self.key.touch(mode=0o600)
+        self.cert = self.root / "cert"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                        "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=localhost",
+                        "-keyout", "/dev/null", "-out", self.cert], check=True, capture_output=True)
+        self.server = binaries / "clowder-server"
+        self.args = ["deploy/doctor.sh", "--role", "server", "--prefix", self.prefix,
+                     "--offline-snapshot", self.root, "--cert", self.cert, "--key", self.key]
+
+    def write_sums(self):
+        sums = self.prefix / "SHA256SUMS"
+        sums.write_text("".join(f"{digest(p)}  {p.relative_to(self.prefix)}\n"
+                                for p in sorted(self.prefix.rglob("*"), key=str)
+                                if p.is_file() and p != sums))
+
+    def inventory(self):
+        return [(p, p.lstat().st_mode, p.lstat().st_mtime_ns,
+                 digest(p) if not p.is_symlink() and p.is_file() and p.stat().st_nlink == 1
+                 and p.name not in ("key", "identity.json") and p.stat().st_mode & 0o400 else None)
+                for p in sorted(self.root.rglob("*"))]
+
+    def check(self, code, message, args=None, cold=True, timeout=10):
+        before = self.inventory()
+        wrapper = ["bwrap", "--bind", "/", "/", "--ro-bind", self.root, self.root] if cold else []
+        result = subprocess.run(wrapper + (args or self.args), capture_output=True, timeout=timeout)
+        self.assertEqual(before, self.inventory())
+        self.assertFalse((self.root.parent / "ran").exists())
+        output = (result.stdout + result.stderr).decode()
+        self.assertNotIn(str(self.root), output)
+        self.assertEqual(result.returncode, code, output)
+        self.assertIn(message, output)
+        return output
+
+    def test_doctor_valid_role(self):
+        subprocess.run([self.server, "init", "--database", self.db], check=True,
+                       input=secrets.token_hex().encode(), capture_output=True)
+        self.check(0, "数据库结构通过")
+
+    def database(self, version):
+        with sqlite3.connect(self.db) as db:
+            db.executescript(f"CREATE TABLE unrelated (id); PRAGMA user_version={version}")
+        self.db.chmod(0o600)
+
+    def test_doctor_rejects_old_schema(self):
+        self.database(7)
+        self.check(1, "版本不兼容")
+
+    def test_doctor_preserves_unknown_db(self):
+        self.database(90)
+        self.check(1, "版本不兼容")
+        self.db.write_bytes(b"unknown file" * 10)
+        self.check(1, "结构不兼容")
+
+    def test_same_version_invalid_structure(self):
+        self.database(8)
+        self.check(1, "结构不兼容")
+        self.db.unlink()
+        self.db = self.root / "chat.sqlite"
+        self.database(4)
+        self.check(1, "结构不兼容", [self.server.with_name("clowder-daemon"),
+                                    "check-db", "--snapshot", self.db])
+
+    def test_active_db_refused(self):
+        self.database(8)
+        self.check(1, "未检查", cold=False)
+
+    def test_sidecars_untouched(self):
+        self.database(8)
+        for suffix in ("-journal", "-wal", "-shm"):
+            sidecar = self.db.with_name(self.db.name + suffix)
+            sidecar.symlink_to("missing")
+            self.check(1, "未检查", [self.server, "check-db", "--snapshot", self.db])
+            sidecar.unlink()
+            sidecar.write_text("pending")
+            self.check(1, "未检查")
+            sidecar.unlink()
+
+    def test_permissions_and_missing_db(self):
+        self.check(1, "缺失")
+        self.database(8)
+        self.db.chmod(0)
+        self.check(1, "不可读")
+
+    def test_doctor_missing_tool(self):
+        self.server.with_name("clowder-cli").unlink()
+        self.check(1, "clowder-cli 缺失")
+
+    def test_ancestor_errors_identify_installation_and_snapshot(self):
+        parent = self.root.parent / "private-component"
+        child = parent / "nested" / "leaf"
+
+        def verify(category):
+            for index, item in ((4, "安装目录"), (6, "冷备目录")):
+                with self.subTest(item=item, category=category):
+                    args = self.args.copy()
+                    args[index] = child
+                    output = self.check(1, item, args)
+                    self.assertIn(category, output)
+                    self.assertIn("请", output)
+                    self.assertNotIn(parent.name, output)
+
+        verify("缺失")
+        parent.touch()
+        verify("类型错误")
+        parent.unlink()
+        parent.symlink_to(self.prefix)
+        verify("链接")
+        parent.unlink()
+        parent.mkdir(mode=0o600)
+        try:
+            verify("不可遍历")
+        finally:
+            parent.chmod(0o700)
+
+    def test_artifacts_only_and_malformed_manifest(self):
+        cmd = self.args[:5]
+        self.assertIn("安装产物通过", self.check(1, "未检查", cmd))
+        original = self.manifest.read_text()
+        for invalid in ('{"server_schema": 8,' + original[1:],
+                        original.replace(": 1", ": true"),
+                        original.replace(": 8", ": 7"),
+                        original.replace(": 4", ": 4.0"),
+                        original.replace("a" * 40, "A" * 40)):
+            self.manifest.write_text(invalid)
+            self.write_sums()
+            self.check(1, "版本清单", cmd)
+
+    def test_mixed_and_extra_artifacts(self):
+        cmd = self.args[:5]
+        index = self.prefix / "web/index.html"
+        index.write_text("modified")
+        self.check(1, "摘要", cmd)
+        self.write_sums()
+        sums = self.prefix / "SHA256SUMS"
+        clean = sums.read_bytes()
+        for content in (clean + clean, b"".join(reversed(clean.splitlines(True))),
+                        clean.replace(b"web/", b"../"), clean[:-1]):
+            sums.write_bytes(content)
+            self.check(1, "摘要", cmd)
+        sums.write_bytes(clean)
+        index.unlink()
+        self.check(1, "Web 缺失", cmd)
+        index.symlink_to(self.cert)
+        self.check(1, "链接", cmd)
+        index.unlink()
+        index.write_text("modified")
+        (self.prefix / "extra").touch()
+        self.write_sums()
+        self.check(1, "额外", cmd)
+
+    def test_usage(self):
+        for args in (["--role", "invalid"], self.args[1:] + ["--role", "server"],
+                     self.args[1:-2], self.args[1:] + ["--before-first-connect"],
+                     self.args[1:] + ["--state-dir", self.root]):
+            self.check(2, "用法", ["deploy/doctor.sh", *args])
+
+    def test_server_inputs(self):
+        self.database(8)
+        self.cert.write_text("bad")
+        self.check(1, "证书格式")
+        self.cert.unlink()
+        self.check(1, "证书缺失")
+        self.check(1, "路径", [*self.args[:8], self.key, *self.args[9:]])
+        self.cert.symlink_to(self.key)
+        self.check(1, "链接")
+        self.key.chmod(0o644)
+        self.check(1, "私钥权限")
+
+    def daemon(self):
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        self.db = self.state / "chat.sqlite"
+        self.identity = self.state / "identity.json"
+        self.identity.touch(mode=0o600)
+        self.instances = self.root / "instances.json"
+        self.tool = self.root / "tool"
+        self.tool.write_text(f"#!/bin/sh\ntouch {self.root.parent}/ran\nexit 10\n")
+        self.tool.chmod(0o700)
+        self.definition = dict(id="work", binary=str(self.tool), root=str(self.root))
+        self.instances.write_text(json.dumps(dict(instances=[self.definition])))
+        self.args = ["deploy/doctor.sh", "--role", "daemon", "--prefix", self.prefix,
+                     "--offline-snapshot", self.root, "--ca-cert", self.cert,
+                     "--instances", self.instances, "--state-dir", self.state]
+
+    def test_before_first_connect_no_create(self):
+        self.daemon()
+        self.check(1, "缺失")
+        self.args.append("--before-first-connect")
+        self.assertNotIn("结构通过", self.check(0, "未初始化"))
+        self.check(1, "未检查", cold=False)
+        self.db.with_name("chat.sqlite-shm").touch()
+        self.check(1, "未检查")
+        self.db.with_name("chat.sqlite-shm").unlink()
+        self.database(3)
+        self.check(1, "版本不兼容")
+        self.db.unlink()
+        self.identity.chmod(0o644)
+        self.check(1, "身份文件权限")
+        self.identity.unlink()
+        self.check(1, "身份文件缺失")
+
+    def test_snapshot_boundary(self):
+        self.daemon()
+        self.args.append("--before-first-connect")
+        self.check(1, "未检查", [*self.args[:8], self.manifest, *self.args[9:]])
+        self.check(1, "路径", [*self.args[:8], self.identity, *self.args[9:]])
+        self.state.chmod(0o755)
+        self.check(1, "状态目录权限")
+
+    def test_offline_instances(self):
+        self.daemon()
+        self.args.append("--before-first-connect")
+        for invalid in (dict(id=".."), dict(args=["--command"]), dict(tool="unknown"),
+                        dict(system_account="mismatched-account"), dict(binary="relative")):
+            self.instances.write_text(json.dumps(dict(instances=[self.definition | invalid])))
+            self.check(1, "实例配置")
+        self.instances.write_text(json.dumps(dict(instances=[self.definition])))
+        self.tool.unlink()
+        self.check(1, "实例程序")
+        self.instances.unlink()
+        self.check(1, "实例配置缺失")
+
+    def test_missing_instance_directory_and_permissions(self):
+        self.daemon()
+        self.args.append("--before-first-connect")
+        work = self.root / "workspace"
+        self.definition["allowed_directories"] = [str(work)]
+        self.instances.write_text(json.dumps(dict(instances=[self.definition])))
+        self.check(1, "实例配置目录")
+        work.mkdir(mode=0)
+        self.check(1, "实例配置目录")
+
+    def test_wrong_state_dir(self):
+        self.daemon()
+        self.args.append("--before-first-connect")
+        (self.root / "chat.sqlite").touch()
+        self.check(1, "未检查")
+
+    def test_help_and_subcommand_usage(self):
+        daemon = self.server.with_name("clowder-daemon")
+        for program, command in [(self.server, "check-db"), (daemon, "check-db"),
+                                 (daemon, "check-instances")]:
+            self.check(0, command, [program, command, "--help"])
+            self.check(2, "参数无效", [program, command, "--help", "--other"])
+            self.check(2, "参数无效", [program, command, "unexpected"])
+        self.check(0, "--role", ["deploy/doctor.sh", "--help"])
+
+    def test_unusable_program_and_mixed_protocol(self):
+        self.server.chmod(0o600)
+        self.check(1, "不可执行")
+        self.server.chmod(0o700)
+        self.server.write_text("#!/bin/sh\necho 'clowder-server 0.1.0 (protocol 2)'\n")
+        self.write_sums()
+        self.check(1, "协议不匹配")
+
+    def test_invalid_program_format_reports_program_without_path(self):
+        self.server.write_text("not an executable")
+        self.write_sums()
+        output = self.check(1, "clowder-server", self.args[:5])
+        self.assertIn("启动失败", output)
+        self.assertIn("请", output)
+        self.assertNotIn(str(self.prefix), output)
+
+    def test_version_timeout_reports_only_the_program(self):
+        daemon = self.server.with_name("clowder-daemon")
+        daemon.write_text('#!/bin/sh\necho "$0" >&2\nexec sleep 30\n')
+        self.write_sums()
+        output = self.check(1, "clowder-daemon", self.args[:5], timeout=15)
+        self.assertIn("超时", output)
+        self.assertIn("请", output)
+        self.assertNotIn(str(self.prefix), output)
+
+    def test_snapshot_aliases_and_wal_header(self):
+        self.database(8)
+        with self.db.open("r+b") as database:
+            database.seek(18)
+            database.write(bytes([2, 2]))
+        self.check(1, "未检查")
+        self.db.unlink()
+        self.db.symlink_to(self.key)
+        self.check(1, "未检查", [self.server, "check-db", "--snapshot", self.db])
+        self.db.unlink()
+        self.db.hardlink_to(self.key)
+        self.check(1, "未检查", [self.server, "check-db", "--snapshot", self.db])
+
+    def test_unconfirmed_database_result(self):
+        self.server.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = --version ]; then echo 'clowder-server 0.1.0 (protocol 1)'; "
+            "else echo \"$3\"; fi\n"
+        )
+        self.write_sums()
+        output = self.check(1, "未检查")
+        self.assertIn("clowder-server check-db", output)
+
+    def test_unconfirmed_instance_check_identifies_command(self):
+        self.daemon()
+        daemon = self.server.with_name("clowder-daemon")
+        daemon.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = --version ]; then echo "clowder-daemon 0.1.0 (protocol 1)"; '
+            'else echo "$0" >&2; exit 2; fi\n'
+        )
+        self.write_sums()
+        output = self.check(1, "未检查")
+        self.assertIn("clowder-daemon check-instances", output)
+        self.assertNotIn(str(self.prefix), output)
+
+    def test_first_connect_rejects_server_state(self):
+        self.daemon()
+        self.args.append("--before-first-connect")
+        (self.state / "clowder.db").touch()
+        self.check(1, "未检查")
+
+
+if __name__ == "__main__":
+    unittest.main()
