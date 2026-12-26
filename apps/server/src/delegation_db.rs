@@ -5257,17 +5257,22 @@ impl Store {
             let Some(reason) = status.reason else {
                 continue;
             };
+            let advances_generation = generation > delegation.target_connection_generation;
             if delegation.state == DelegationState::Uncertain {
                 // Preserve a more specific existing uncertain reason and never
                 // append a duplicate verification_required event; only advance
                 // the generation fence atomically when it is newer.
-                if generation > delegation.target_connection_generation {
+                if advances_generation {
                     tx.execute(
                         "UPDATE delegations
                          SET target_connection_generation = ?1, updated_at = ?2
                          WHERE id = ?3",
                         params![gen_i64, now, delegation.id],
                     )?;
+                    // Same-transaction seal: unsettled cancel targets originated
+                    // on the old generation must never be settled by a late ACK
+                    // issued by the new generation.
+                    converge_or_seal_unsettled_cancel_targets_tx(&tx, Some(&delegation.id), now)?;
                 }
                 continue;
             }
@@ -5309,6 +5314,12 @@ impl Store {
                 if changed != 1 {
                     return Err(DelegationDbError::InvalidStateTransition);
                 }
+            }
+            if advances_generation {
+                // New generation fence advances in the same IMMEDIATE transaction;
+                // seal every unsettled cancel target from the old generation so a
+                // late ACK from the new generation cannot settle it.
+                converge_or_seal_unsettled_cancel_targets_tx(&tx, Some(&delegation.id), now)?;
             }
             let payload = serde_json::json!({
                 "kind": "verification_required",
@@ -6736,11 +6747,38 @@ impl Store {
             return Ok(None);
         }
         let cancel_id = &cancel_ids[0];
+        let Some(child_session_id) = delegation.child_session_id.as_deref() else {
+            return Ok(None);
+        };
         let Some(binding) = lookup_current_turn_binding_tx(&tx, &delegation, cancel_id, false)?
         else {
             return Ok(None);
         };
         if binding.request_id != ack.request_id || !binding.is_marker_still_active {
+            return Ok(None);
+        }
+        // ABA guard: the chat_stop_ack wire has no cancel_id / attempt sequence.
+        // If an earlier current_turn cancel attempt bound this same (session,
+        // request), a late ACK cannot be attributed to the remaining candidate;
+        // refuse conservatively instead of guessing.
+        let ambiguous_same_turn_retry: i64 = tx.query_row(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM cancel_operation_targets prior
+                 JOIN cancel_operations prior_op ON prior_op.cancel_id = prior.cancel_id
+                 JOIN chat_events marker
+                   ON marker.session_id = ?1
+                  AND marker.request_id = ?2
+                  AND marker.kind = 'stop_requested'
+                  AND marker.event_id = 'cancel:' || prior.cancel_id || ':stop_requested'
+                 WHERE prior.delegation_id = ?3
+                   AND prior_op.scope = 'current_turn'
+                   AND prior.cancel_id <> ?4
+             )",
+            params![child_session_id, ack.request_id, delegation.id, cancel_id],
+            |row| row.get(0),
+        )?;
+        if ambiguous_same_turn_retry != 0 {
             return Ok(None);
         }
         let settled = Self::settle_cancel_operation_target_tx(
@@ -7814,6 +7852,7 @@ impl Store {
                    AND target_connection_generation < ?1",
                 params![gen_i64, now, delegation.id],
             )?;
+            converge_or_seal_unsettled_cancel_targets_tx(&tx, Some(&delegation.id), now)?;
         }
         tx.commit()?;
         Ok(Some(delegation.id))

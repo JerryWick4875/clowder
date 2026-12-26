@@ -13359,6 +13359,15 @@ mod daemon_connection_tests {
         (status, body)
     }
 
+    async fn reqwest_response_json(response: reqwest::Response) -> (u16, serde_json::Value) {
+        let status = response.status().as_u16();
+        let body = response
+            .json::<serde_json::Value>()
+            .await
+            .unwrap_or_else(|_| json!({}));
+        (status, body)
+    }
+
     async fn call_takeover_http(
         state: AppState,
         context: AuthContext,
@@ -14723,14 +14732,243 @@ mod daemon_connection_tests {
         assert_eq!(body["error"], "frame_too_large");
     }
 
-    fn seed_unconfirmed_current_turn_cancel(
+    #[tokio::test]
+    async fn cancel_http_real_route_capability_gate_and_error_precedence() {
+        use crate::token::Capability;
+
+        let fixture = connection_fixture();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_state = fixture.state.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                build_router(server_state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let delegation_id = "dlg_h199b_route_0123456789";
+        let base = format!("http://{addr}/api/delegations/{delegation_id}/cancel");
+
+        let missing_delegation = "clw_token_h199b_route_missing_del_0000000000";
+        let _ = bearer_context_with_scopes(
+            &fixture,
+            "tok_h199b_route_missing_del",
+            missing_delegation,
+            &[Capability::ControlStop],
+        );
+        let missing_control = "clw_token_h199b_route_missing_ctl_0000000000";
+        let _ = bearer_context_with_scopes(
+            &fixture,
+            "tok_h199b_route_missing_ctl",
+            missing_control,
+            &[Capability::Delegation],
+        );
+        let read_only = "clw_token_h199b_route_read_only_000000000000";
+        let _ = bearer_context_with_scopes(
+            &fixture,
+            "tok_h199b_route_read_only",
+            read_only,
+            &[Capability::ReadTargets],
+        );
+        let both = "clw_token_h199b_route_both_00000000000000000";
+        let _ = bearer_context_with_scopes(
+            &fixture,
+            "tok_h199b_route_both",
+            both,
+            &[Capability::Delegation, Capability::ControlStop],
+        );
+
+        let post = |url: String, secret: &'static str, key: Option<&'static str>, body: Vec<u8>| {
+            let client = client.clone();
+            async move {
+                let mut request = client.post(url).bearer_auth(secret).body(body);
+                if let Some(key) = key {
+                    request = request.header("idempotency-key", key);
+                }
+                request.send().await.unwrap()
+            }
+        };
+
+        // Outer api_guard Delegation capability gate runs before handler query/path,
+        // Idempotency-Key, body and JSON validation.
+        let resp = post(
+            format!("{base}?bad=1"),
+            missing_delegation,
+            None,
+            b"{not-json".to_vec(),
+        )
+        .await;
+        let (status, body) = reqwest_response_json(resp).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN.as_u16(),
+            "missing delegation + bad query"
+        );
+        assert_eq!(body["error"], "forbidden");
+
+        let resp = post(
+            format!("{base}?bad=1"),
+            read_only,
+            None,
+            b"{not-json".to_vec(),
+        )
+        .await;
+        let (status, body) = reqwest_response_json(resp).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN.as_u16(),
+            "missing both scopes + bad query"
+        );
+        assert_eq!(body["error"], "forbidden");
+
+        // Handler order: query before external Bearer ControlStop scope recheck.
+        let resp = post(
+            format!("{base}?bad=1"),
+            missing_control,
+            None,
+            b"{not-json".to_vec(),
+        )
+        .await;
+        let (status, body) = reqwest_response_json(resp).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST.as_u16(),
+            "has delegation + bad query"
+        );
+        assert_eq!(body["error"], "invalid_query");
+
+        // Handler order: query -> {id} format -> external Bearer dual scope.
+        let resp = post(
+            format!("http://{addr}/api/delegations/bad/cancel"),
+            missing_control,
+            Some("idem-h199b-route"),
+            vec![b'x'; 4097],
+        )
+        .await;
+        let (status, body) = reqwest_response_json(resp).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST.as_u16(),
+            "invalid id before scope"
+        );
+        assert_eq!(body["error"], "invalid_delegation");
+
+        let resp = post(base.clone(), missing_control, None, b"{not-json".to_vec()).await;
+        let (status, body) = reqwest_response_json(resp).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN.as_u16(),
+            "missing control_stop"
+        );
+        assert_eq!(body["error"], "forbidden");
+
+        // Missing control_stop + valid key + oversized body still 403 before body
+        // size check/read.
+        let resp = post(
+            base.clone(),
+            missing_control,
+            Some("idem-h199b-route"),
+            vec![b'x'; 4097],
+        )
+        .await;
+        let (status, body) = reqwest_response_json(resp).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN.as_u16(),
+            "missing control_stop + 4097 body"
+        );
+        assert_eq!(body["error"], "forbidden");
+
+        // Dual-scope positive order: query -> Idempotency-Key -> 4 KiB body ->
+        // JSON / expected_controller_epoch.
+        let resp = post(format!("{base}?bad=1"), both, None, b"{not-json".to_vec()).await;
+        let (status, body) = reqwest_response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST.as_u16());
+        assert_eq!(body["error"], "invalid_query");
+
+        let resp = post(base.clone(), both, None, b"{not-json".to_vec()).await;
+        let (status, body) = reqwest_response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST.as_u16());
+        assert_eq!(body["error"], "invalid_idempotency_key");
+
+        let resp = post(
+            base.clone(),
+            both,
+            Some("idem-h199b-route"),
+            b"{not-json".to_vec(),
+        )
+        .await;
+        let (status, body) = reqwest_response_json(resp).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST.as_u16());
+        assert_eq!(body["error"], "invalid_request");
+
+        let resp = post(base, both, Some("idem-h199b-route"), vec![b'x'; 4097]).await;
+        let (status, body) = reqwest_response_json(resp).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE.as_u16());
+        assert_eq!(body["error"], "frame_too_large");
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn cancel_http_capability_denial_precedes_oversized_body_read() {
+        use crate::token::Capability;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let fixture = connection_fixture();
+        let delegation_id = "dlg_h199b_body_0123456789abcd";
+        let uri: Uri = format!("https://test.local/api/delegations/{delegation_id}/cancel")
+            .parse()
+            .unwrap();
+        for (idx, scopes) in [vec![Capability::Delegation], vec![Capability::ControlStop]]
+            .into_iter()
+            .enumerate()
+        {
+            let token_id = format!("tok_h199b_body_{idx}");
+            let secret = format!("clw_token_h199b_body_{idx}_0000000000000000000000");
+            let context = bearer_context_with_scopes(&fixture, &token_id, &secret, &scopes);
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "idempotency-key",
+                HeaderValue::from_static("idem-h199b-body"),
+            );
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("4097"));
+            let polled = Arc::new(AtomicBool::new(false));
+            let polled_stream = Arc::clone(&polled);
+            let body_stream = futures_util::stream::once(async move {
+                polled_stream.store(true, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'x'; 4097]))
+            });
+            let response = crate::delegation::cancel_delegation_http(
+                State(fixture.state.clone()),
+                Extension(context),
+                AxumPath(delegation_id.to_owned()),
+                headers,
+                uri.clone(),
+                axum::body::Body::from_stream(body_stream),
+            )
+            .await;
+            let (status, body) = read_response_json(response).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "scopes={scopes:?}");
+            assert_eq!(body["error"], "forbidden", "scopes={scopes:?}");
+            assert!(
+                !polled.load(Ordering::SeqCst),
+                "denied Bearer must not poll/read the oversized body (scopes={scopes:?})"
+            );
+        }
+    }
+
+    fn seed_epoch2_current_turn_delegation(
         fixture: &ConnectionFixture,
         delegation_id: &str,
         parent_session_id: &str,
         child_session_id: &str,
         child_request_id: &str,
         request_key: &str,
-        cancel_id: &str,
     ) {
         seed_delegation_child_on_fixture(
             fixture,
@@ -14756,11 +14994,20 @@ mod daemon_connection_tests {
             )
             .unwrap();
         assert_eq!(takeover.controller_epoch, 2);
+    }
+
+    fn begin_current_turn_cancel(
+        fixture: &ConnectionFixture,
+        delegation_id: &str,
+        cancel_id: &str,
+        request_key: &str,
+        now: i64,
+    ) -> crate::delegation_db::BeginCancelResult {
         let mut live = crate::delegation_db::CancelLiveSnapshot::default();
         live.env_generations
             .insert(fixture.environment_id.clone(), fixture.generation);
         live.root_supports_interrupt = true;
-        let cancel = fixture
+        fixture
             .state
             .store
             .begin_cancel_operation(
@@ -14781,9 +15028,29 @@ mod daemon_connection_tests {
                     idempotency_key: request_key,
                 },
                 &live,
-                30,
+                now,
             )
-            .unwrap();
+            .unwrap()
+    }
+
+    fn seed_unconfirmed_current_turn_cancel(
+        fixture: &ConnectionFixture,
+        delegation_id: &str,
+        parent_session_id: &str,
+        child_session_id: &str,
+        child_request_id: &str,
+        request_key: &str,
+        cancel_id: &str,
+    ) {
+        seed_epoch2_current_turn_delegation(
+            fixture,
+            delegation_id,
+            parent_session_id,
+            child_session_id,
+            child_request_id,
+            request_key,
+        );
+        let cancel = begin_current_turn_cancel(fixture, delegation_id, cancel_id, request_key, 30);
         assert!(matches!(
             cancel,
             crate::delegation_db::BeginCancelResult::Created { .. }
@@ -14836,6 +15103,84 @@ mod daemon_connection_tests {
             expected_system_account: "alice".to_owned(),
             ok: matches!(outcome, StopOutcome::Accepted),
             outcome,
+        }
+    }
+
+    struct DaemonReaderHarness {
+        incoming_tx: mpsc::UnboundedSender<Result<Message, axum::Error>>,
+        control_rx: mpsc::UnboundedReceiver<DaemonSocketControl>,
+        _resolve_receiver: crate::delegation::ResolveOutboundReceiver,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    fn spawn_daemon_reader_harness(
+        fixture: &ConnectionFixture,
+        connection: &crate::targets::TargetConnection,
+        generation: u64,
+    ) -> DaemonReaderHarness {
+        let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+        let stream = TestStream { rx: incoming_rx };
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        let (resolve_outbound, resolve_receiver) =
+            crate::delegation::resolve_outbound_channel(control_tx.clone());
+        let pending = DaemonReaderPending {
+            target: connection.pending.clone(),
+            chat: connection.chat_pending.clone(),
+            interaction: connection.interaction_pending.clone(),
+            stop: connection.stop_pending.clone(),
+            file: connection.file_pending.clone(),
+            git: connection.git_pending.clone(),
+            delegation_submit: connection.delegation_submit_pending.clone(),
+            delegation_cancel: connection.delegation_cancel_pending.clone(),
+            delegation_sync_round: None,
+            resolve_outbound,
+        };
+        let task = tokio::spawn(run_daemon_reader(
+            stream,
+            fixture.state.clone(),
+            fixture.environment_id.clone(),
+            "alice".to_owned(),
+            generation,
+            pending,
+            control_tx,
+        ));
+        DaemonReaderHarness {
+            incoming_tx,
+            control_rx,
+            _resolve_receiver: resolve_receiver,
+            task,
+        }
+    }
+
+    async fn send_reader_frame_and_wait_pong(
+        harness: &mut DaemonReaderHarness,
+        frame: serde_json::Value,
+    ) {
+        harness
+            .incoming_tx
+            .send(Ok(Message::Text(frame.to_string().into())))
+            .unwrap();
+        harness
+            .incoming_tx
+            .send(Ok(Message::Text("ping".into())))
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "daemon reader did not reach the ping barrier"
+            );
+            match tokio::time::timeout(remaining, harness.control_rx.recv()).await {
+                Ok(Some(DaemonSocketControl::Send(Message::Text(text))))
+                    if text.as_str().contains("\"pong\"") =>
+                {
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("daemon reader control channel closed before pong"),
+                Err(_) => panic!("daemon reader pong barrier timed out"),
+            }
         }
     }
 
@@ -15000,6 +15345,10 @@ mod daemon_connection_tests {
                 delegation_id
             );
             assert!(
+                updates.try_recv().is_err(),
+                "late Accepted must broadcast exactly one delegation update"
+            );
+            assert!(
                 chats.try_recv().is_err(),
                 "late Accepted must not broadcast stop_failed"
             );
@@ -15052,7 +15401,7 @@ mod daemon_connection_tests {
             );
             assert_eq!(detail.status, CancelOperationStatus::Failed);
             assert_eq!(stop_failed_row_count(&fixture, child_id, cancel_id), 1);
-            let stop_failed_payload: String = fixture
+            let stop_failed_payload: serde_json::Value = fixture
                 .state
                 .store
                 .conn
@@ -15062,10 +15411,12 @@ mod daemon_connection_tests {
                     "SELECT payload FROM chat_events
                      WHERE session_id = ?1 AND event_id = ?2 AND kind = 'stop_failed'",
                     rusqlite::params![child_id, format!("cancel:{cancel_id}:stop_failed")],
-                    |row| row.get(0),
+                    |row| -> Result<String, rusqlite::Error> { row.get(0) },
                 )
+                .map(|payload| serde_json::from_str(&payload).unwrap())
                 .unwrap();
-            assert!(stop_failed_payload.contains("\"stop_failed\""));
+            assert_eq!(stop_failed_payload["kind"], "stop_failed");
+            assert_eq!(stop_failed_payload["error"], "stop_failed");
             let delegation = fixture
                 .state
                 .store
@@ -15083,6 +15434,10 @@ mod daemon_connection_tests {
                     .expect("delegation update broadcast on late Failed"),
                 delegation_id
             );
+            assert!(
+                updates.try_recv().is_err(),
+                "late Failed must broadcast exactly one delegation update"
+            );
             let broadcast = chats
                 .try_recv()
                 .expect("stop_failed chat event broadcast on late Failed");
@@ -15090,7 +15445,10 @@ mod daemon_connection_tests {
             assert_eq!(broadcast.session_id, child_id);
             assert_eq!(broadcast.request_id, child_req);
             assert_eq!(broadcast.kind, "stop_failed");
-            assert!(broadcast.payload.contains("\"stop_failed\""));
+            let broadcast_payload: serde_json::Value =
+                serde_json::from_str(&broadcast.payload).unwrap();
+            assert_eq!(broadcast_payload["kind"], "stop_failed");
+            assert_eq!(broadcast_payload["error"], "stop_failed");
             assert!(chats.try_recv().is_err());
         }
         {
@@ -15538,6 +15896,394 @@ mod daemon_connection_tests {
             assert!(updates.try_recv().is_err());
             assert!(chats.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn late_chat_stop_ack_rejects_old_generation_settlement_after_sync_done_generation_advance()
+     {
+        use crate::delegation_db::{CancelOperationStatus, CancelTargetOutcome};
+
+        let fixture = connection_fixture();
+        let g1 = fixture.generation;
+        let delegation_id = "dlg_h199b_b1_0123456789abcd";
+        let parent_id = "ses_h199b_pb1_0123456789abc";
+        let child_id = "ses_h199b_cb1_0123456789abc";
+        let child_req = "creq_h199b_b1_0123456789abcd";
+        let cancel_id = "can_h199b_b1_0123456789abcde";
+        seed_unconfirmed_current_turn_cancel(
+            &fixture,
+            delegation_id,
+            parent_id,
+            child_id,
+            child_req,
+            "rk-h199b-b1",
+            cancel_id,
+        );
+
+        // Reconnect to G2, then apply a real G2 sync-done transaction that advances
+        // the delegation generation fence while the G1 cancel target is unsettled.
+        let g2_connection = fixture
+            .targets
+            .connect(&fixture.environment_id)
+            .expect("reconnected G2 connection");
+        let g2 = g2_connection.generation;
+        assert_eq!(g2, g1 + 1);
+        let done = sync_done_for(
+            &fixture,
+            g2,
+            delegation_id,
+            clowder_protocol::DelegationSyncState::NeedsVerification,
+            Some(clowder_protocol::DelegationVerificationReason::DaemonRestarted),
+            true,
+        );
+        let capability_updates = fixture
+            .state
+            .store
+            .apply_delegation_sync_done(&fixture.environment_id, g2, &done, 32)
+            .unwrap();
+        assert_eq!(capability_updates.len(), 1);
+        let delegation = fixture
+            .state
+            .store
+            .find_delegation_for_account(delegation_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            delegation.state,
+            clowder_protocol::DelegationState::Uncertain
+        );
+        assert_eq!(delegation.target_connection_generation, g2);
+
+        // Delayed G1 teardown must stay fenced on G1 and cannot mutate the G2 row.
+        let converged = fixture
+            .state
+            .store
+            .converge_delegations_on_connection_teardown(&fixture.environment_id, g1, 33)
+            .unwrap();
+        assert_eq!(converged, 0);
+        let delegation_after_teardown = fixture
+            .state
+            .store
+            .find_delegation_for_account(delegation_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(delegation_after_teardown.target_connection_generation, g2);
+
+        let delegation_events_before_ack = delegation_event_count(&fixture, delegation_id);
+        let mut reader = spawn_daemon_reader_harness(&fixture, &g2_connection, g2);
+        let mut updates = fixture.state.delegation_updates.subscribe();
+        let mut chats = fixture.state.chat_events.subscribe();
+        // A G2 ACK with the identical session/request binding arrives late. It was
+        // never issued by G2, so it must not settle the sealed G1 cancel target.
+        let g2_ack = ChatStopAck {
+            message_type: clowder_protocol::CHAT_STOP_ACK_TYPE.to_owned(),
+            request_id: child_req.to_owned(),
+            session_id: child_id.to_owned(),
+            environment_id: fixture.environment_id.clone(),
+            connection_generation: g2,
+            expected_system_account: "alice".to_owned(),
+            ok: false,
+            outcome: StopOutcome::Failed,
+        };
+        send_reader_frame_and_wait_pong(&mut reader, serde_json::to_value(&g2_ack).unwrap()).await;
+
+        let detail = fixture
+            .state
+            .store
+            .read_cancel_operation_detail(cancel_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail.targets[0].outcome,
+            CancelTargetOutcome::Unconfirmed,
+            "G2 ACK must not settle a G1 cancel attempt"
+        );
+        assert_eq!(
+            detail.targets[0].error_code.as_deref(),
+            Some("delegation_uncertain"),
+            "generation advance must seal the old-generation unsettled target"
+        );
+        assert_eq!(detail.status, CancelOperationStatus::Unconfirmed);
+        assert_eq!(stop_failed_row_count(&fixture, child_id, cancel_id), 1);
+        let stop_failed_payload: serde_json::Value = fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload FROM chat_events
+                 WHERE session_id = ?1 AND event_id = ?2 AND kind = 'stop_failed'",
+                rusqlite::params![child_id, format!("cancel:{cancel_id}:stop_failed")],
+                |row| -> Result<String, rusqlite::Error> { row.get(0) },
+            )
+            .map(|payload| serde_json::from_str(&payload).unwrap())
+            .unwrap();
+        assert_eq!(stop_failed_payload["kind"], "stop_failed");
+        assert_eq!(stop_failed_payload["error"], "target_unavailable");
+        assert_eq!(
+            delegation_event_count(&fixture, delegation_id),
+            delegation_events_before_ack
+        );
+        assert!(updates.try_recv().is_err());
+        assert!(chats.try_recv().is_err());
+        reader.task.abort();
+        let _ = reader.task.await;
+    }
+
+    #[tokio::test]
+    async fn late_chat_stop_ack_rejects_ambiguous_same_turn_retry_after_previous_stop_failed() {
+        use crate::delegation_db::{CancelOperationStatus, CancelTargetOutcome};
+
+        let fixture = connection_fixture();
+        let delegation_id = "dlg_h199b_b3_0123456789abcd";
+        let parent_id = "ses_h199b_pb3_0123456789abc";
+        let child_id = "ses_h199b_cb3_0123456789abc";
+        let child_req = "creq_h199b_b3_0123456789abcd";
+        let cancel_a = "can_h199b_b3a_0123456789abcd";
+        let cancel_b = "can_h199b_b3b_0123456789abcd";
+        seed_epoch2_current_turn_delegation(
+            &fixture,
+            delegation_id,
+            parent_id,
+            child_id,
+            child_req,
+            "rk-h199b-b3",
+        );
+
+        // Attempt A: explicit stop failure writes cancel:A:stop_failed.
+        let begin_a =
+            begin_current_turn_cancel(&fixture, delegation_id, cancel_a, "rk-h199b-b3-a", 30);
+        assert!(matches!(
+            begin_a,
+            crate::delegation_db::BeginCancelResult::Created { .. }
+        ));
+        let settled_a = fixture
+            .state
+            .store
+            .settle_cancel_operation_target(
+                cancel_a,
+                delegation_id,
+                crate::delegation_db::CancelTargetSettlementInput::ChatStopAck(StopOutcome::Failed),
+                31,
+            )
+            .unwrap();
+        assert!(settled_a.updated);
+        assert!(settled_a.stop_failed_event.is_some());
+
+        // Attempt B with a new key still binds the same (child_session, request).
+        let begin_b =
+            begin_current_turn_cancel(&fixture, delegation_id, cancel_b, "rk-h199b-b3-b", 32);
+        assert!(matches!(
+            begin_b,
+            crate::delegation_db::BeginCancelResult::Created { .. }
+        ));
+        let settled_b = fixture
+            .state
+            .store
+            .settle_cancel_operation_target(
+                cancel_b,
+                delegation_id,
+                crate::delegation_db::CancelTargetSettlementInput::ChatStopTransportError(
+                    crate::delegation_db::CancelTransportFailure::Timeout,
+                ),
+                33,
+            )
+            .unwrap();
+        assert!(settled_b.updated);
+        let detail_b = fixture
+            .state
+            .store
+            .read_cancel_operation_detail(cancel_b)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail_b.targets[0].outcome,
+            CancelTargetOutcome::Unconfirmed
+        );
+        assert_eq!(
+            detail_b.targets[0].error_code.as_deref(),
+            Some("cancel_unconfirmed")
+        );
+
+        let chat_events_before_ack = session_chat_event_count(&fixture, child_id);
+        let delegation_events_before_ack = delegation_event_count(&fixture, delegation_id);
+        let mut reader =
+            spawn_daemon_reader_harness(&fixture, &fixture.connection, fixture.generation);
+        let mut updates = fixture.state.delegation_updates.subscribe();
+        let mut chats = fixture.state.chat_events.subscribe();
+        // Duplicate rejection ACK from attempt A has the exact same wire binding
+        // as attempt B; attribution is ambiguous and must be conservatively refused.
+        let replay_a = late_chat_stop_ack_for(&fixture, child_req, child_id, StopOutcome::Failed);
+        send_reader_frame_and_wait_pong(&mut reader, serde_json::to_value(&replay_a).unwrap())
+            .await;
+
+        let detail_b_after = fixture
+            .state
+            .store
+            .read_cancel_operation_detail(cancel_b)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail_b_after.targets[0].outcome,
+            CancelTargetOutcome::Unconfirmed,
+            "ambiguous same-turn replay ACK must not settle the retry attempt"
+        );
+        assert_eq!(
+            detail_b_after.targets[0].error_code.as_deref(),
+            Some("cancel_unconfirmed")
+        );
+        assert_eq!(detail_b_after.status, CancelOperationStatus::Unconfirmed);
+        assert_eq!(stop_failed_row_count(&fixture, child_id, cancel_b), 0);
+        let detail_a_after = fixture
+            .state
+            .store
+            .read_cancel_operation_detail(cancel_a)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            detail_a_after.targets[0].outcome,
+            CancelTargetOutcome::Failed
+        );
+        assert_eq!(
+            detail_a_after.targets[0].error_code.as_deref(),
+            Some("query_failed")
+        );
+        assert_eq!(stop_failed_row_count(&fixture, child_id, cancel_a), 1);
+        assert_eq!(
+            session_chat_event_count(&fixture, child_id),
+            chat_events_before_ack
+        );
+        assert_eq!(
+            delegation_event_count(&fixture, delegation_id),
+            delegation_events_before_ack
+        );
+        assert!(updates.try_recv().is_err());
+        assert!(chats.try_recv().is_err());
+        reader.task.abort();
+        let _ = reader.task.await;
+    }
+
+    #[tokio::test]
+    async fn daemon_reader_late_ack_after_real_chat_stop_timeout_converges_same_generation() {
+        use crate::delegation_db::CancelTargetOutcome;
+
+        let mut fixture = connection_fixture();
+        let targets = Arc::new(TargetBroker::with_interaction_timeout(
+            Duration::from_millis(60),
+            Arc::clone(&fixture.presence),
+        ));
+        let connection = targets
+            .connect(&fixture.environment_id)
+            .expect("short-timeout connection");
+        let generation = connection.generation;
+        fixture.state.targets = Arc::clone(&targets);
+        fixture.targets = Arc::clone(&targets);
+        fixture.generation = generation;
+        targets.set_interrupt_capability(
+            &fixture.environment_id,
+            generation,
+            "opencode-work",
+            true,
+        );
+        let delegation_id = "dlg_h199b_e2e_0123456789ab";
+        let parent_id = "ses_h199b_pe2e_0123456789abc";
+        let child_id = "ses_h199b_ce2e_0123456789abc";
+        let child_req = "creq_h199b_e2e_0123456789abc";
+        seed_epoch2_current_turn_delegation(
+            &fixture,
+            delegation_id,
+            parent_id,
+            child_id,
+            child_req,
+            "rk-h199b-e2e",
+        );
+        let mut reader = spawn_daemon_reader_harness(&fixture, &connection, generation);
+
+        // Real production cancel handler -> production stop_chat waiter -> real
+        // timeout settlement of unconfirmed(cancel_unconfirmed).
+        let response = call_cancel_http_raw(
+            fixture.state.clone(),
+            browser_context(),
+            delegation_id,
+            "idem-h199b-e2e",
+            "current_turn",
+            2,
+        )
+        .await;
+        let (status, body) = read_response_json(response).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["status"], "unconfirmed");
+        assert_eq!(body["targets"][0]["outcome"], "unconfirmed");
+        assert_eq!(body["targets"][0]["error_code"], "cancel_unconfirmed");
+        let cancel_id = body["cancel_id"].as_str().unwrap().to_owned();
+
+        let mut updates = fixture.state.delegation_updates.subscribe();
+        let mut chats = fixture.state.chat_events.subscribe();
+        let late_failed =
+            late_chat_stop_ack_for(&fixture, child_req, child_id, StopOutcome::Failed);
+        send_reader_frame_and_wait_pong(&mut reader, serde_json::to_value(&late_failed).unwrap())
+            .await;
+
+        let detail = fixture
+            .state
+            .store
+            .read_cancel_operation_detail(&cancel_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.targets[0].outcome, CancelTargetOutcome::Failed);
+        assert_eq!(
+            detail.targets[0].error_code.as_deref(),
+            Some("query_failed")
+        );
+        assert_eq!(
+            detail.status,
+            crate::delegation_db::CancelOperationStatus::Failed
+        );
+        assert_eq!(stop_failed_row_count(&fixture, child_id, &cancel_id), 1);
+        let stop_failed_payload: serde_json::Value = fixture
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload FROM chat_events
+                 WHERE session_id = ?1 AND event_id = ?2 AND kind = 'stop_failed'",
+                rusqlite::params![child_id, format!("cancel:{cancel_id}:stop_failed")],
+                |row| -> Result<String, rusqlite::Error> { row.get(0) },
+            )
+            .map(|payload| serde_json::from_str(&payload).unwrap())
+            .unwrap();
+        assert_eq!(stop_failed_payload["kind"], "stop_failed");
+        assert_eq!(stop_failed_payload["error"], "stop_failed");
+        let delegation = fixture
+            .state
+            .store
+            .find_delegation_for_account(delegation_id, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(delegation.state, clowder_protocol::DelegationState::Running);
+        assert_eq!(
+            updates
+                .try_recv()
+                .expect("delegation update broadcast on late Failed"),
+            delegation_id
+        );
+        assert!(updates.try_recv().is_err());
+        let broadcast = chats
+            .try_recv()
+            .expect("stop_failed chat event broadcast on late Failed");
+        assert_eq!(broadcast.session_id, child_id);
+        assert_eq!(broadcast.request_id, child_req);
+        assert_eq!(broadcast.kind, "stop_failed");
+        let broadcast_payload: serde_json::Value =
+            serde_json::from_str(&broadcast.payload).unwrap();
+        assert_eq!(broadcast_payload["kind"], "stop_failed");
+        assert_eq!(broadcast_payload["error"], "stop_failed");
+        assert!(chats.try_recv().is_err());
+        reader.task.abort();
+        let _ = reader.task.await;
     }
 
     #[tokio::test]
