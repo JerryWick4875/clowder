@@ -33,6 +33,7 @@ import {
   Wrench,
 } from 'lucide-react'
 import { DelegationTree } from './DelegationTree'
+import { DelegationPreview } from './DelegationPreview'
 import { SessionDiff } from './SessionDiff'
 import { SessionFiles } from './SessionFiles'
 import type { ChatTarget, TargetEnvironment } from './TargetSelection'
@@ -272,6 +273,7 @@ interface ChatHistoryEvent {
 type InterruptCapability = 'supported' | 'unsupported' | 'unknown'
 
 interface ChatDetail {
+  isRootSession: boolean
   session: ChatSession
   requests: ChatRequest[]
   events: ChatHistoryEvent[]
@@ -926,6 +928,7 @@ function parseDetail(value: unknown): ChatDetail | null {
     active_request_id:
       typeof value.active_request_id === 'string' ? value.active_request_id : null,
     stop_pending: value.stop_pending === true,
+    isRootSession: value.is_delegation_child === false,
     continuation_known: continuationKnown,
     continuation_available:
       continuationKnown && continuationReason === null
@@ -1052,6 +1055,7 @@ function mergeDetailSnapshot(
   return {
     ...current,
     session: fresh.session,
+    isRootSession: fresh.isRootSession,
     requests: mergeRequests(current.requests, fresh.requests),
     events: mergedEvents,
     interactions: mergeInteractionLists(current.interactions, fresh.interactions),
@@ -5859,6 +5863,15 @@ export function Chat({
                 调用树
               </Button>
             </>
+          )}
+          {visibleDetail?.isRootSession && connection === 'connected' && (
+            <DelegationPreview
+              parentSessionId={visibleDetail.session.id}
+              csrfToken={csrfToken}
+              environments={environments}
+              connection={connection}
+              onSessionExpired={expireSession}
+            />
           )}
           {activeEnvironment && (
             <span className={styles.presence} data-state={activeEnvironment.status}>

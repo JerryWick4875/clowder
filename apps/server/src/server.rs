@@ -3630,7 +3630,7 @@ async fn get_chat_session(
             )
         })
         .unwrap_or((Vec::new(), false, "unknown", None));
-    Json(json!({
+    let mut body = json!({
         "session": chat_session_json_for_context(&detail.session, &context),
         "requests": detail.requests.iter().map(|request| chat_request_json_for_context(request, &context)).collect::<Vec<_>>(),
         "events": events,
@@ -3654,8 +3654,11 @@ async fn get_chat_session(
             "interrupt_capability": interrupt_capability,
             "capabilities": projection,
         },
-    }))
-    .into_response()
+    });
+    if context.bearer().is_none() {
+        body["is_delegation_child"] = json!(detail.is_delegation_child);
+    }
+    Json(body).into_response()
 }
 
 /// Read-only authoritative request state used by recovery clients. This route
