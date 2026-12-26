@@ -5185,6 +5185,7 @@ static _Thread_local long long reader_jump_ns;
 static atomic_int unlink_delay_consumed;
 static atomic_int waitpid_hold_consumed;
 static _Thread_local int pthread_create_call_count;
+_Thread_local unsigned int clowder_test_pthread_fail_remaining;
 
 static void resolve_real(void) {
     real_clock_gettime = dlsym(RTLD_NEXT, "clock_gettime");
@@ -5414,7 +5415,14 @@ long syscall(long number, ...) {
 int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
                    void *(*start_routine)(void *), void *arg) {
     pthread_once(&resolve_once, resolve_real);
-    if (maybe_fail_pthread_rule("") || maybe_fail_pthread_rule("_2") ||
+    if (clowder_test_pthread_fail_remaining > 0) {
+        --clowder_test_pthread_fail_remaining;
+        errno = EAGAIN;
+        return EAGAIN;
+    }
+    const char *always_fail = "CLOWDER_TEST_PTHREAD_ALWAYS_FAIL_PREFIX";
+    if ((getenv(always_fail) && thread_matches_prefix(always_fail, NULL)) ||
+        maybe_fail_pthread_rule("") || maybe_fail_pthread_rule("_2") ||
         maybe_fail_pthread_rule("_3") || maybe_fail_pthread_rule("_4")) {
         errno = EAGAIN;
         return EAGAIN;
@@ -11281,27 +11289,52 @@ fn codex_transport_public_spawn_requires_orphan_recovery_without_runtime() {
     assert!(child_waitpid_reaped(pid));
 }
 
+fn thread_usage() -> (Duration, libc::c_long, libc::c_long) {
+    let mut usage = std::mem::MaybeUninit::uninit();
+    // SAFETY: getrusage initializes the entire output on success.
+    assert_eq!(
+        unsafe { libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) },
+        0
+    );
+    let usage = unsafe { usage.assume_init() };
+    let duration = |time: libc::timeval| {
+        Duration::from_secs(time.tv_sec as u64) + Duration::from_micros(time.tv_usec as u64)
+    };
+    (
+        duration(usage.ru_utime) + duration(usage.ru_stime),
+        usage.ru_nvcsw,
+        usage.ru_nivcsw,
+    )
+}
+
 #[test]
 fn codex_transport_standalone_no_runtime_last_drop_recovers_on_stop_and_recovery_thread_failure() {
     if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
         let evidence = TempDir::new().unwrap();
-        let drop_fail = evidence.path().join("fail-n1b-drop");
-        std::fs::write(&drop_fail, b"100000\n").unwrap();
+        // The orphan hook can race Drop for the queued stop slot. Deny its
+        // retry spawns too, so only direct handoff to an existing worker can reap.
         run_injected_child_test(
             "codex_transport_standalone_no_runtime_last_drop_recovers_on_stop_and_recovery_thread_failure",
             evidence.path(),
             &[
                 (
-                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
-                    drop_fail.to_string_lossy().to_string(),
+                    "CLOWDER_TEST_PTHREAD_ALWAYS_FAIL_PREFIX",
+                    "clowder-stdio-o".into(),
                 ),
-                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-n1b".to_owned()),
+                (
+                    "CLOWDER_TEST_WAITPID_HOLD_DIR",
+                    evidence.path().display().to_string(),
+                ),
+                ("CLOWDER_TEST_WAITPID_HOLD_PREFIX", "clowder-stdio-o".into()),
+                (
+                    "CLOWDER_TEST_WAITPID_HOLD_TARGET_FILE",
+                    evidence.path().join("pid").display().to_string(),
+                ),
             ],
         );
         return;
     }
-    let drop_fail =
-        PathBuf::from(std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("drop fail"));
+    let evidence = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").unwrap());
     let work = TempDir::new().unwrap();
     let script = write_hanging_stdio_script(work.path());
     let mut cmd = Command::new(&script);
@@ -11317,32 +11350,63 @@ fn codex_transport_standalone_no_runtime_last_drop_recovers_on_stop_and_recovery
     .expect("standalone StdioTransport::spawn must succeed");
     let pid = transport.pid().expect("spawned pid");
     let _kill_guard = KillPidOnDrop { pid };
-    let initial = fail_file_count(&drop_fail);
+    std::fs::write(evidence.join("pid"), pid.to_string()).unwrap();
 
     // Drop the standalone transport on a thread with NO Tokio runtime while
     // both `clowder-codex-stop` and `clw-recovery` thread creation fail.
     let drop_thread = std::thread::Builder::new()
         .name("clw-n1b".to_owned())
         .spawn(move || {
+            // Arm only this creator. Keep the injector's file I/O out of the
+            // measured path, even on a slow filesystem.
+            let remaining = unsafe {
+                libc::dlsym(
+                    libc::RTLD_DEFAULT,
+                    c"clowder_test_pthread_fail_remaining".as_ptr(),
+                )
+                .cast::<libc::c_uint>()
+            };
+            assert!(!remaining.is_null());
+            // SAFETY: the preloaded test library defines this unsigned int
+            // in the calling thread's TLS and stays loaded for its lifetime.
+            unsafe { remaining.write(100_000) };
+            let (cpu_start, waits, preemptions) = thread_usage();
             let started = Instant::now();
             drop(transport);
-            started.elapsed()
+            let elapsed = started.elapsed();
+            let (cpu_end, waits_end, preemptions_end) = thread_usage();
+            assert_eq!(
+                unsafe { remaining.read() },
+                99_998,
+                "both stop and recovery thread creation must fail exactly once"
+            );
+            let cpu = cpu_end - cpu_start;
+            let only_preempted = waits == waits_end && preemptions_end > preemptions;
+            let budget = Duration::from_millis(250);
+            // A runnable thread can be preempted for the entire budget. Keep
+            // the wall bound for any voluntary wait and the CPU bound for spins.
+            assert!(
+                cpu < budget && (elapsed < budget || only_preempted),
+                "standalone transport drop must stay bounded; elapsed={elapsed:?}, cpu={cpu:?}, \
+                 waits={waits}..{waits_end}, preemptions={preemptions}..{preemptions_end}"
+            );
         })
         .unwrap();
-    let drop_elapsed = drop_thread.join().expect("drop thread must not panic");
-    assert!(
-        drop_elapsed < Duration::from_millis(250),
-        "standalone transport drop must stay bounded; elapsed={drop_elapsed:?}"
-    );
-    assert!(
-        fail_file_count(&drop_fail) <= initial - 2,
-        "both stop thread and recovery thread creation must have failed on drop; remaining={}",
-        fail_file_count(&drop_fail)
-    );
+    drop_thread.join().expect("drop thread must not panic");
 
     // Even with NO runtime and NO new spawn, the pre-established orphan
     // recovery driver must reclaim the child.
     let deadline = Instant::now() + Duration::from_secs(4);
+    let entered = evidence.join("waitpid-hold-entered");
+    while !entered.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        entered.exists(),
+        "orphan worker must claim the dropped child"
+    );
+    assert!(pid_alive(pid), "Drop must return before the worker reaps");
+    std::fs::write(evidence.join("waitpid-hold-release"), b"go").unwrap();
     while (pid_alive(pid) || !child_waitpid_reaped(pid)) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
