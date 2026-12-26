@@ -7026,12 +7026,17 @@ export function Chat({
                 key={JSON.stringify([
                   node.delegation_id, node.parent_session_id, node.parent_delegation_id, node.child_session_id,
                   node.target_snapshot, node.controller_kind, node.controller_id, node.controller_epoch,
-                  environment.status, environment.connection_generation, connection,
+                  environment.device_name, environment.status, environment.connection_generation, connection,
+                  activeEnvironment?.status, activeEnvironment?.connection_generation,
                 ])}
                 node={node}
                 environment={environment}
                 status={status}
+                connection={connection}
                 refreshing={refreshing}
+                renderCopy={activeSession && activeEnvironment?.status === 'online' &&
+                  activeEnvironment.connection_generation && activeEnvironment.connection_generation > 0
+                  ? renderConfirmation : undefined}
                 readHistory={readChildHistory}
                 onSessionExpired={expireSession}
               />

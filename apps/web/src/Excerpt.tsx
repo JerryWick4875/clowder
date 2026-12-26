@@ -5,6 +5,7 @@ import { confirmContext, excerptLines, previewContext, type PreviewInput } from 
 import styles from './Excerpt.module.css'
 
 export type ExcerptSelection = NonNullable<PreviewInput['selection']>
+export type CopyExcerpt = (range: Omit<ExcerptSelection, 'device'>) => void
 export type RenderExcerpt = (
   range: Omit<ExcerptSelection, 'device'>,
   cancel: () => void,
@@ -27,28 +28,33 @@ export function PreviewContent({ label, numberedText, children }: {
   )
 }
 
-export function ExcerptRange({ source, reference, render }: {
+export function ExcerptRange({ source, reference, render, onCopy }: {
   source: ExcerptSelection['source']
   reference: ChatReference
-  render: RenderExcerpt
+  render?: RenderExcerpt
+  onCopy?: CopyExcerpt
 }) {
   const hint = useId()
   const count = useMemo(() => excerptLines(source.content ?? '').length, [source.content])
   const [start, setStart] = useState('1')
   const [end, setEnd] = useState('1')
   const [open, setOpen] = useState(false)
+  const range = { source, startLine: Number(start), endLine: Number(end) }
   return (
     <div className={styles.picker}>
       <small id={hint}>
-        加入草稿引用仅核对版本。按左侧预览行号选取原文，共 {count} 行。
+        {onCopy ? '仅带回文本副本，需在父会话确认发送。' : '加入草稿引用仅核对版本。'}
+        按左侧预览行号选取原文，共 {count} 行。
         {reference.kind === 'diff' && '请勿使用补丁中 @@ 标注的文件行号。'}
       </small>
       <div className={styles.row}>
         <Input label="起始行" aria-describedby={hint} type="number" min={1} max={count} value={start} onChange={event => setStart(event.target.value)} />
         <Input label="结束行" aria-describedby={hint} type="number" min={1} max={count} value={end} onChange={event => setEnd(event.target.value)} />
-        <Button onClick={() => setOpen(true)}>预览片段消息</Button>
+        <Button onClick={() => onCopy ? onCopy(range) : setOpen(true)}>
+          {onCopy ? '带回副本并预览' : '预览片段消息'}
+        </Button>
       </div>
-      {open && render({ source, startLine: Number(start), endLine: Number(end) }, () => setOpen(false), reference)}
+      {open && render?.(range, () => setOpen(false), reference)}
     </div>
   )
 }

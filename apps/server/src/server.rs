@@ -59,8 +59,8 @@ use crate::pairing;
 use crate::presence::{EnvironmentEvent, Presence};
 use crate::targets::{
     ChatOutbound, DelegationCancelOutbound, DelegationSubmitOutbound, FileOutbound, GitOutbound,
-    InteractionOutbound, SessionCapabilityUpdate, StopOutbound, TargetBroker, TargetError,
-    TargetOutbound, classify_target_error,
+    InteractionOutbound, SessionCapabilityUpdate, StopOutbound, TargetBroker, TargetCancelOutbound,
+    TargetError, TargetOutbound, classify_target_error,
 };
 use crate::tls;
 use crate::web::{self, WebState};
@@ -2086,6 +2086,9 @@ fn target_response_failure(response: &TargetResponse) -> TargetProbeFailure {
         "execution_account_mismatch" => (StatusCode::CONFLICT, "execution_account_mismatch"),
         "execution_account_unavailable" => (StatusCode::CONFLICT, "execution_account_unavailable"),
         "rate_limited" => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+        "concurrency_limit_exceeded" => {
+            (StatusCode::TOO_MANY_REQUESTS, "concurrency_limit_exceeded")
+        }
         _ => (StatusCode::BAD_GATEWAY, "query_failed"),
     };
     TargetProbeFailure {
@@ -2144,19 +2147,24 @@ async fn probe_target_common(
         Ok(result) => result,
         Err(error) => {
             // Probe timeout / transport mismatch / invalid response clears the
-            // Server-side instance and session cache fail-closed.
-            state.targets.clear_instance_capabilities(
-                &record.id,
-                input.connection_generation,
-                input.instance_id,
-            );
+            // Server-side instance and session cache fail-closed. Capacity
+            // rejection must not flush healthy confirmed capabilities.
+            if error != TargetError::ConcurrencyLimit {
+                state.targets.clear_instance_capabilities_keeping_blocked(
+                    &record.id,
+                    input.connection_generation,
+                    input.instance_id,
+                );
+            }
             return Err(target_error_failure(error));
         }
     };
     if let Err(error) = ensure_current_generation(&state.presence, &record.id, generation) {
-        state
-            .targets
-            .clear_instance_capabilities(&record.id, generation, input.instance_id);
+        state.targets.clear_instance_capabilities_keeping_blocked(
+            &record.id,
+            generation,
+            input.instance_id,
+        );
         tracing::info!(
             environment_id = %record.id,
             request_id = %response.request_id,
@@ -2178,11 +2186,16 @@ async fn probe_target_common(
         // about instance capabilities; every other probe failure clears the
         // cached capabilities fail-closed (unless already blocked above).
         if !capabilities_rejected
-            && classify_target_error(response.error.as_deref()) != "invalid_directory"
+            && !matches!(
+                classify_target_error(response.error.as_deref()),
+                "invalid_directory" | "concurrency_limit_exceeded"
+            )
         {
-            state
-                .targets
-                .clear_instance_capabilities(&record.id, generation, input.instance_id);
+            state.targets.clear_instance_capabilities_keeping_blocked(
+                &record.id,
+                generation,
+                input.instance_id,
+            );
         }
         let failure = target_response_failure(&response);
         tracing::info!(
@@ -2193,12 +2206,33 @@ async fn probe_target_common(
         );
         return Err(failure);
     }
+    // Once an anomalous capability projection was detected, later catalog or
+    // model errors must not clear the fail-closed `blocked` marker (which
+    // would let a subsequent compat-only update restore the rejected
+    // capabilities). Only a fresh, valid instance answer may unblock.
+    let clear_or_keep_blocked =
+        |record_id: &str, generation: u64, instance_id: &str, blocked: bool| {
+            if blocked {
+                state
+                    .targets
+                    .set_instance_capabilities_blocked(record_id, generation, instance_id);
+            } else {
+                state.targets.clear_instance_capabilities_keeping_blocked(
+                    record_id,
+                    generation,
+                    instance_id,
+                );
+            }
+        };
     let canonical_directory = match response.canonical_directory.clone() {
         Some(value) if valid_canonical_directory(&value) => value,
         Some(_) => {
-            state
-                .targets
-                .clear_instance_capabilities(&record.id, generation, input.instance_id);
+            clear_or_keep_blocked(
+                &record.id,
+                generation,
+                input.instance_id,
+                capabilities_rejected,
+            );
             tracing::warn!(
                 environment_id = %record.id,
                 request_id = %response.request_id,
@@ -2211,9 +2245,12 @@ async fn probe_target_common(
             });
         }
         None => {
-            state
-                .targets
-                .clear_instance_capabilities(&record.id, generation, input.instance_id);
+            clear_or_keep_blocked(
+                &record.id,
+                generation,
+                input.instance_id,
+                capabilities_rejected,
+            );
             return Err(TargetProbeFailure {
                 status: StatusCode::BAD_GATEWAY,
                 code: "target_mismatch",
@@ -2221,9 +2258,12 @@ async fn probe_target_common(
         }
     };
     if let Err(code) = validate_model_catalog(&response) {
-        state
-            .targets
-            .clear_instance_capabilities(&record.id, generation, input.instance_id);
+        clear_or_keep_blocked(
+            &record.id,
+            generation,
+            input.instance_id,
+            capabilities_rejected,
+        );
         tracing::warn!(
             environment_id = %record.id,
             request_id = %response.request_id,
@@ -2249,9 +2289,12 @@ async fn probe_target_common(
                             .any(|variant| variant == &model.variant)
             });
         if !available {
-            state
-                .targets
-                .clear_instance_capabilities(&record.id, generation, input.instance_id);
+            clear_or_keep_blocked(
+                &record.id,
+                generation,
+                input.instance_id,
+                capabilities_rejected,
+            );
             return Err(TargetProbeFailure {
                 status: StatusCode::UNPROCESSABLE_ENTITY,
                 code: "model_unavailable",
@@ -2440,6 +2483,9 @@ async fn list_environment_instances(
         match code {
             "execution_account_mismatch" | "execution_account_unavailable" => {
                 return error_response(StatusCode::CONFLICT, code);
+            }
+            "concurrency_limit_exceeded" => {
+                return error_response(StatusCode::TOO_MANY_REQUESTS, "concurrency_limit_exceeded");
             }
             _ => return error_response(StatusCode::BAD_GATEWAY, "target_query_failed"),
         }
@@ -6865,7 +6911,38 @@ where
         broker,
         Some(&mut cancelled),
         invalidated,
-        move |broker| broker.is_active_locked(environment_id, generation, &request_id),
+        move |broker| {
+            let active = broker.is_active_locked(environment_id, generation, &request_id);
+            if active {
+                broker.mark_target_dispatched_locked(environment_id, generation, &request_id);
+            }
+            active
+        },
+        send,
+    )
+    .await
+}
+
+async fn deliver_target_cancel_outbound<F, E>(
+    broker: &TargetBroker,
+    environment_id: &str,
+    generation: u64,
+    item: &TargetCancelOutbound,
+    invalidated: &mut tokio::sync::watch::Receiver<bool>,
+    send: F,
+) -> OutboundDelivery
+where
+    F: Future<Output = Result<(), E>>,
+{
+    let cancel_generation = item.generation;
+    deliver_shared_outbound(
+        broker,
+        None,
+        invalidated,
+        move |broker| {
+            cancel_generation == generation
+                && broker.is_generation_current_locked(environment_id, generation)
+        },
         send,
     )
     .await
@@ -8109,7 +8186,10 @@ async fn run_daemon_reader<St>(
                                 }
                                 DELEGATION_SUBMIT_ACK_TYPE => {
                                     if let Ok(ack) = serde_json::from_str::<DelegationSubmitAck>(text.as_str()) {
-                                        state.targets.complete_delegation_submit(&delegation_submit_pending, ack);
+                                        if let Some(settled) = state.targets.route_delegation_submit_ack(&delegation_submit_pending, ack) {
+                                            // Only wait for the synchronous database transition, never the child result.
+                                            let _ = settled.await;
+                                        }
                                     } else {
                                         tracing::warn!(
                                             environment_id = %environment_id,
@@ -8250,7 +8330,8 @@ struct DaemonConnectionWiring {
     environment_id: String,
     system_account: String,
     generation: u64,
-    target_outbound: tokio::sync::mpsc::UnboundedReceiver<TargetOutbound>,
+    target_outbound: tokio::sync::mpsc::Receiver<TargetOutbound>,
+    target_cancel_outbound: tokio::sync::mpsc::Receiver<TargetCancelOutbound>,
     target_pending: crate::targets::PendingResponses,
     chat_outbound: tokio::sync::mpsc::UnboundedReceiver<ChatOutbound>,
     chat_pending: crate::targets::ChatPendingResponses,
@@ -8272,6 +8353,49 @@ struct DaemonConnectionWiring {
     delegation_sync_round: Option<crate::delegation::DelegationSyncRound>,
 }
 
+enum TargetWriteItem {
+    Cancel(Option<TargetCancelOutbound>),
+    Request(Option<TargetOutbound>),
+    BothClosed,
+}
+
+/// Select the next target write with cancellation priority: ready cancel
+/// frames are always drained before target requests, and the biased inner
+/// select keeps that ordering even when both channels become ready together.
+async fn next_target_write(
+    cancel_rx: &mut tokio::sync::mpsc::Receiver<TargetCancelOutbound>,
+    cancel_closed: bool,
+    target_rx: &mut tokio::sync::mpsc::Receiver<TargetOutbound>,
+    target_closed: bool,
+) -> TargetWriteItem {
+    if !cancel_closed {
+        match cancel_rx.try_recv() {
+            Ok(item) => return TargetWriteItem::Cancel(Some(item)),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                return TargetWriteItem::Cancel(None);
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+        }
+    }
+    if !target_closed {
+        match target_rx.try_recv() {
+            Ok(item) => return TargetWriteItem::Request(Some(item)),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                return TargetWriteItem::Request(None);
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+        }
+    }
+    if cancel_closed && target_closed {
+        return TargetWriteItem::BothClosed;
+    }
+    tokio::select! {
+        biased;
+        item = cancel_rx.recv(), if !cancel_closed => TargetWriteItem::Cancel(item),
+        item = target_rx.recv(), if !target_closed => TargetWriteItem::Request(item),
+    }
+}
+
 async fn run_daemon_connection<S, St>(mut sink: S, stream: St, wiring: DaemonConnectionWiring)
 where
     S: Sink<Message> + Unpin,
@@ -8283,6 +8407,7 @@ where
         system_account,
         generation,
         mut target_outbound,
+        mut target_cancel_outbound,
         target_pending,
         mut chat_outbound,
         chat_pending,
@@ -8337,6 +8462,7 @@ where
     );
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut target_outbound_closed = false;
+    let mut target_cancel_outbound_closed = false;
     let mut chat_outbound_closed = false;
     let mut interaction_outbound_closed = false;
     let mut stop_outbound_closed = false;
@@ -8459,9 +8585,44 @@ where
                     None => resolve_outbound_closed = true,
                 }
             }
-            outgoing = target_outbound.recv(), if !target_outbound_closed => {
+            outgoing = next_target_write(
+                &mut target_cancel_outbound,
+                target_cancel_outbound_closed,
+                &mut target_outbound,
+                target_outbound_closed,
+            ), if !target_outbound_closed || !target_cancel_outbound_closed => {
                 match outgoing {
-                    Some(mut item) => {
+                    TargetWriteItem::Cancel(Some(item)) => {
+                        let payload = Message::Text(item.payload.clone().into());
+                        let delivery = deliver_outbound_with_timeout(
+                            write_timeout,
+                            deliver_target_cancel_outbound(
+                                &state.targets,
+                                &environment_id,
+                                generation,
+                                &item,
+                                &mut target_invalidated,
+                                sink.send(payload),
+                            ),
+                        )
+                        .await;
+                        match delivery {
+                            OutboundDelivery::Sent | OutboundDelivery::StaleRequest => {}
+                            OutboundDelivery::Invalidated => target_cancel_outbound_closed = true,
+                            OutboundDelivery::DeliveryTimedOut => {
+                                tracing::warn!(
+                                    request_id = %item.request_id,
+                                    environment_id,
+                                    connection_generation = generation,
+                                    "target cancel outbound delivery deadline exceeded; closing connection"
+                                );
+                                break;
+                            }
+                            OutboundDelivery::Aborted | OutboundDelivery::SendFailed => break,
+                        }
+                    }
+                    TargetWriteItem::Cancel(None) => target_cancel_outbound_closed = true,
+                    TargetWriteItem::Request(Some(mut item)) => {
                         let payload = Message::Text(item.payload.clone().into());
                         let delivery = deliver_outbound_with_timeout(
                             write_timeout,
@@ -8490,7 +8651,11 @@ where
                             OutboundDelivery::Aborted | OutboundDelivery::SendFailed => break,
                         }
                     }
-                    None => target_outbound_closed = true,
+                    TargetWriteItem::Request(None) => target_outbound_closed = true,
+                    TargetWriteItem::BothClosed => {
+                        target_outbound_closed = true;
+                        target_cancel_outbound_closed = true;
+                    }
                 }
             }
             outgoing = chat_outbound.recv(), if !chat_outbound_closed => {
@@ -8795,6 +8960,7 @@ async fn handle_daemon_socket(
     };
     let generation = connection.generation;
     let target_outbound = connection.outbound;
+    let target_cancel_outbound = connection.target_cancel_outbound;
     let target_pending = connection.pending;
     let chat_outbound = connection.chat_outbound;
     let chat_pending = connection.chat_pending;
@@ -8952,6 +9118,7 @@ async fn handle_daemon_socket(
             system_account,
             generation,
             target_outbound,
+            target_cancel_outbound,
             target_pending,
             chat_outbound,
             chat_pending,
@@ -12207,6 +12374,7 @@ mod daemon_connection_tests {
                 system_account: "alice".into(),
                 generation,
                 target_outbound: connection.outbound,
+                target_cancel_outbound: connection.target_cancel_outbound,
                 target_pending: connection.pending,
                 chat_outbound: connection.chat_outbound,
                 chat_pending: connection.chat_pending,
@@ -12379,6 +12547,7 @@ mod daemon_connection_tests {
                 system_account: "alice".into(),
                 generation,
                 target_outbound: connection.outbound,
+                target_cancel_outbound: connection.target_cancel_outbound,
                 target_pending: connection.pending,
                 chat_outbound: connection.chat_outbound,
                 chat_pending: connection.chat_pending,
@@ -13575,6 +13744,7 @@ mod daemon_connection_tests {
                 system_account: "alice".into(),
                 generation,
                 target_outbound: connection.outbound,
+                target_cancel_outbound: connection.target_cancel_outbound,
                 target_pending: connection.pending,
                 chat_outbound: connection.chat_outbound,
                 chat_pending: connection.chat_pending,
@@ -13891,7 +14061,7 @@ mod daemon_connection_tests {
     fn spawn_target_check_responder(
         targets: Arc<TargetBroker>,
         pending: crate::targets::PendingResponses,
-        mut outbound: mpsc::UnboundedReceiver<crate::targets::TargetOutbound>,
+        mut outbound: mpsc::Receiver<crate::targets::TargetOutbound>,
         environment_id: String,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
@@ -19940,6 +20110,7 @@ mod daemon_connection_tests {
                     system_account: "alice".into(),
                     generation,
                     target_outbound: connection.outbound,
+                    target_cancel_outbound: connection.target_cancel_outbound,
                     target_pending: connection.pending,
                     chat_outbound: connection.chat_outbound,
                     chat_pending: connection.chat_pending,
@@ -20056,6 +20227,7 @@ mod daemon_connection_tests {
                     system_account: "alice".into(),
                     generation,
                     target_outbound: connection.outbound,
+                    target_cancel_outbound: connection.target_cancel_outbound,
                     target_pending: connection.pending,
                     chat_outbound: connection.chat_outbound,
                     chat_pending: connection.chat_pending,
@@ -20174,7 +20346,7 @@ mod daemon_connection_tests {
         generation: u64,
         stream: FakeDaemonStream,
         control_rx: mpsc::UnboundedReceiver<DaemonSocketControl>,
-        target_outbound: mpsc::UnboundedReceiver<TargetOutbound>,
+        target_outbound: mpsc::Receiver<TargetOutbound>,
         reader: Pin<Box<dyn Future<Output = ()>>>,
     }
 
@@ -20504,6 +20676,205 @@ mod daemon_connection_tests {
                 Err(mpsc::error::TryRecvError::Empty)
             ),
             "liveness timeout must not emit extra control frames"
+        );
+    }
+}
+
+#[cfg(test)]
+mod target_cancel_delivery_tests {
+    use super::*;
+    use crate::presence::Presence;
+    use crate::targets::{TargetBroker, TargetConnection};
+    use clowder_protocol::{
+        TARGET_ACTION_LIST_INSTANCES, TARGET_CANCEL_TYPE, TARGET_RESPONSE_TYPE, TargetCancel,
+        TargetResponse,
+    };
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+
+    fn list_response(request_id: &str, environment_id: &str) -> TargetResponse {
+        TargetResponse {
+            message_type: TARGET_RESPONSE_TYPE.to_owned(),
+            request_id: request_id.to_owned(),
+            environment_id: environment_id.to_owned(),
+            action: TARGET_ACTION_LIST_INSTANCES.to_owned(),
+            ok: true,
+            instances: Vec::new(),
+            instance_id: None,
+            directory: None,
+            canonical_directory: None,
+            models: Vec::new(),
+            interactions: Vec::new(),
+            supports_interrupt: false,
+            supports_delegation: false,
+            capabilities: None,
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn server_cancel_emits_target_cancel_only_after_first_send_poll() {
+        let presence = Arc::new(Presence::new());
+        let broker = Arc::new(TargetBroker::new(Arc::clone(&presence)));
+
+        // (a) Cancellation before the first send poll: StaleRequest, no send poll,
+        // no target_cancel frame.
+        let conn = broker.connect("env_cancel_a").expect("connect a");
+        let generation = conn.generation;
+        let TargetConnection {
+            mut outbound,
+            mut target_cancel_outbound,
+            mut invalidated,
+            ..
+        } = conn;
+        let b = Arc::clone(&broker);
+        let waiter =
+            tokio::spawn(async move { b.request_instances("env_cancel_a", "alice").await });
+        let mut item = timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .expect("queued item")
+            .expect("channel open");
+        waiter.abort();
+        let _ = waiter.await;
+        let delivery = deliver_target_outbound(
+            &broker,
+            "env_cancel_a",
+            generation,
+            &mut item,
+            &mut invalidated,
+            async move {
+                if true {
+                    panic!("send must not be polled for a stale request");
+                }
+                Ok::<(), axum::Error>(())
+            },
+        )
+        .await;
+        assert!(matches!(delivery, OutboundDelivery::StaleRequest));
+        assert!(target_cancel_outbound.try_recv().is_err());
+
+        // (b) Cancel after the first send poll: target_cancel is queued with the
+        // exact request/environment/generation binding.
+        let conn = broker.connect("env_cancel_b").expect("connect b");
+        let generation = conn.generation;
+        let TargetConnection {
+            mut outbound,
+            mut target_cancel_outbound,
+            mut invalidated,
+            ..
+        } = conn;
+        let b = Arc::clone(&broker);
+        let waiter =
+            tokio::spawn(async move { b.request_instances("env_cancel_b", "alice").await });
+        let mut item = timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .expect("queued item")
+            .expect("channel open");
+        let request_id = item.request_id.clone();
+        let (polled_tx, polled_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let deliver_broker = Arc::clone(&broker);
+        let send_task = tokio::spawn(async move {
+            deliver_target_outbound(
+                &deliver_broker,
+                "env_cancel_b",
+                generation,
+                &mut item,
+                &mut invalidated,
+                async move {
+                    let _ = polled_tx.send(());
+                    let _ = release_rx.await;
+                    Ok::<(), axum::Error>(())
+                },
+            )
+            .await
+        });
+        polled_rx.await.expect("send first poll");
+        waiter.abort();
+        let _ = waiter.await;
+        let cancel_item = timeout(Duration::from_secs(1), target_cancel_outbound.recv())
+            .await
+            .expect("cancel frame timeout")
+            .expect("cancel channel open");
+        let cancel: TargetCancel = serde_json::from_str(&cancel_item.payload).unwrap();
+        assert_eq!(cancel.message_type, TARGET_CANCEL_TYPE);
+        assert_eq!(cancel.request_id, request_id);
+        assert_eq!(cancel.environment_id, "env_cancel_b");
+        assert_eq!(cancel.connection_generation, Some(generation));
+        assert_eq!(cancel_item.request_id, request_id);
+        assert_eq!(cancel_item.generation, generation);
+        release_tx.send(()).unwrap();
+        let delivery = timeout(Duration::from_secs(1), send_task)
+            .await
+            .expect("send task")
+            .unwrap();
+        assert!(matches!(delivery, OutboundDelivery::Sent));
+        assert!(target_cancel_outbound.try_recv().is_err());
+
+        // (c) Normal completion and connection replacement emit no cancel.
+        let conn = broker.connect("env_cancel_c").expect("connect c");
+        let generation = conn.generation;
+        let TargetConnection {
+            mut outbound,
+            mut target_cancel_outbound,
+            pending,
+            mut invalidated,
+            ..
+        } = conn;
+        let b = Arc::clone(&broker);
+        let waiter =
+            tokio::spawn(async move { b.request_instances("env_cancel_c", "alice").await });
+        let mut item = timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .expect("queued item")
+            .expect("channel open");
+        let request_id = item.request_id.clone();
+        let delivery = deliver_target_outbound(
+            &broker,
+            "env_cancel_c",
+            generation,
+            &mut item,
+            &mut invalidated,
+            async { Ok::<(), axum::Error>(()) },
+        )
+        .await;
+        assert!(matches!(delivery, OutboundDelivery::Sent));
+        assert!(broker.complete(&pending, list_response(&request_id, "env_cancel_c")));
+        timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("normal waiter")
+            .unwrap()
+            .expect("normal ok");
+        assert!(target_cancel_outbound.try_recv().is_err());
+        assert!(
+            pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+
+        let b = Arc::clone(&broker);
+        let waiter =
+            tokio::spawn(async move { b.request_instances("env_cancel_c", "alice").await });
+        let _queued = timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .expect("replacement queued item")
+            .expect("channel open");
+        let replacement = broker.connect("env_cancel_c").expect("replacement");
+        assert!(replacement.generation > generation);
+        assert_eq!(
+            timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("replaced waiter")
+                .unwrap(),
+            Err(TargetError::Unavailable)
+        );
+        assert!(target_cancel_outbound.try_recv().is_err());
+        assert!(
+            pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
         );
     }
 }
