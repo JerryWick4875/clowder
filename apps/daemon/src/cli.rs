@@ -11,6 +11,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum Command {
     Help(HelpTopic),
     Version,
+    CheckDb(PathBuf),
+    CheckInstances,
     Pair(PairArgs),
     Connect(ConnectArgs),
     McpBridge(McpBridgeArgs),
@@ -19,6 +21,8 @@ pub enum Command {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum HelpTopic {
     Main,
+    CheckDb,
+    CheckInstances,
     Pair,
     Connect,
     McpBridge,
@@ -55,6 +59,12 @@ impl Command {
     pub fn help_text(topic: HelpTopic) -> String {
         match topic {
             HelpTopic::Main => main_help(),
+            HelpTopic::CheckDb => format!(
+                "用法：{NAME} check-db --snapshot <绝对路径>\n仅核对停写后独立复制并只读挂载的 chat.sqlite。通过退出 0，未检查或不兼容退出 1，参数错误退出 2。"
+            ),
+            HelpTopic::CheckInstances => format!(
+                "用法：{NAME} check-instances < instances.json\n只从标准输入读取公开实例配置，不启动工具。通过退出 0，不通过退出 1，参数错误退出 2。"
+            ),
             HelpTopic::Pair => pair_help(),
             HelpTopic::Connect => connect_help(),
             HelpTopic::McpBridge => mcp_bridge_help(),
@@ -68,6 +78,8 @@ fn main_help() -> String {
 用法：{NAME} [--help | --version | pair [选项] | connect [选项]]\n\
 \n\
 子命令：\n\
+  check-instances  离线检查标准输入中的实例配置及路径权限\n\
+  check-db --snapshot <绝对路径>  仅检查停写后独立复制并只读挂载的数据库\n\
   pair     从标准输入读取一次性配对邀请，等待已登录用户核对确认后保存运行环境身份\n\
   connect  使用已保存的运行环境身份主动通过 WSS 连接中心服务\n\
   mcp-bridge  由守护进程拥有的内部 MCP bridge（固定 FD 3/4）\n\
@@ -137,6 +149,7 @@ where
         return Ok(Command::Help(HelpTopic::Main));
     };
     let first = to_str(first)?;
+    let mut args = args.peekable();
     match first.as_str() {
         "--help" => {
             if args.next().is_some() {
@@ -144,6 +157,23 @@ where
             }
             Ok(Command::Help(HelpTopic::Main))
         }
+        "check-instances" => match args.next() {
+            None => Ok(Command::CheckInstances),
+            Some(arg) if arg == "--help" && args.next().is_none() => {
+                Ok(Command::Help(HelpTopic::CheckInstances))
+            }
+            _ => Err(ParseError),
+        },
+        "check-db" if args.peek().is_some_and(|arg| arg == "--help") => {
+            if args.count() == 1 {
+                Ok(Command::Help(HelpTopic::CheckDb))
+            } else {
+                Err(ParseError)
+            }
+        }
+        "check-db" => clowder_offline::snapshot_arg(args)
+            .map(Command::CheckDb)
+            .ok_or(ParseError),
         "--version" => {
             if args.next().is_some() {
                 return Err(ParseError);

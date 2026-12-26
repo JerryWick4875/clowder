@@ -13,6 +13,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum Command {
     Help(HelpTopic),
     Version,
+    CheckDb(PathBuf),
     Init(InitArgs),
     Serve(ServeArgs),
 }
@@ -20,6 +21,7 @@ pub enum Command {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum HelpTopic {
     Main,
+    CheckDb,
     Init,
     Serve,
 }
@@ -32,6 +34,9 @@ impl Command {
     pub fn help_text(topic: HelpTopic) -> String {
         match topic {
             HelpTopic::Main => main_help(),
+            HelpTopic::CheckDb => format!(
+                "用法：{NAME} check-db --snapshot <绝对路径>\n仅核对停写后独立复制并只读挂载的 clowder.db。通过退出 0，未检查或不兼容退出 1，参数错误退出 2。"
+            ),
             HelpTopic::Init => init_help(),
             HelpTopic::Serve => serve_help(),
         }
@@ -44,6 +49,7 @@ fn main_help() -> String {
 用法：{NAME} [--help | --version | init [选项] | serve [选项]]\n\
 \n\
 子命令：\n\
+  check-db --snapshot <绝对路径>  仅检查停写后独立复制并只读挂载的数据库\n\
   init   在本机初始化登录账号和 SQLite 数据库（只接受本机操作）\n\
   serve  启动 HTTPS 服务，同源提供 Web 与 API\n\
 \n\
@@ -101,6 +107,7 @@ where
         return Ok(Command::Help(HelpTopic::Main));
     };
     let first = to_str(first)?;
+    let mut args = args.peekable();
     match first.as_str() {
         "--help" => {
             if args.next().is_some() {
@@ -108,6 +115,16 @@ where
             }
             Ok(Command::Help(HelpTopic::Main))
         }
+        "check-db" if args.peek().is_some_and(|arg| arg == "--help") => {
+            if args.count() == 1 {
+                Ok(Command::Help(HelpTopic::CheckDb))
+            } else {
+                Err(ParseError)
+            }
+        }
+        "check-db" => clowder_offline::snapshot_arg(args)
+            .map(Command::CheckDb)
+            .ok_or(ParseError),
         "--version" => {
             if args.next().is_some() {
                 return Err(ParseError);

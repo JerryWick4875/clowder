@@ -4,18 +4,29 @@
 
 ## 前置
 
-- Linux 本机，Rust 稳定版、Node.js 24.x、npm 11 与 OpenSSL 3.x；`opencode` v2.5.x 已安装且当前账号可执行（`opencode --version` 核对）。
-- OpenCode 使用真实模型 provider（本说明按 Clowder 的 LiteLLM 适配路径，Daemon 进程环境提供 `LITELLM_API_KEY` 与 `LITELLM_BASE_URL`，例如从自己的受限环境文件在启动 shell 中加载；不要写入仓库、实例配置或命令行参数）。
+- Linux 普通用户，Git、Bash、GNU coreutils、findutils、diffutils、tar、flock、C 编译工具链、Rust 稳定版、Node.js 24.15+（24.x）、npm 11 与 OpenSSL 3.x。安装、登录、首次配对都不需要模型或 Agent 工具。
+- 要接入实例并聊天时，另备当前账号可执行的 `opencode` v2.5.x（`opencode --version` 核对）。OpenCode 使用真实模型 provider（本说明按 Clowder 的 LiteLLM 适配路径，Daemon 进程环境提供 `LITELLM_API_KEY` 与 `LITELLM_BASE_URL`，例如从自己的受限环境文件在启动 shell 中加载；不要写入仓库、实例配置或命令行参数）。
 - 浏览器要信任本机 Server 的 HTTPS 证书。下面用 `openssl` 生成一个临时 CA 与 `127.0.0.1` 服务器证书，并把 `ca.pem` 导入你的浏览器/系统信任库；也可以用已经受信的 `mkcert` 证书替换。
 
-## 构建、证书与启动 Server
+## 从源码安装
+
+在干净的 Git 检出中执行。选择已存在、可信且可写的本地父目录，安装目录名可含空格。
 
 ```bash
 cd /path/to/clowder
-npm ci
-npm run build -w @clowder/web
-cargo build --locked -p clowder-server -p clowder-daemon
+CLOWDER="$HOME/clowder-$(git rev-parse HEAD)"
+deploy/install.sh --prefix "$CLOWDER"
+cat "$CLOWDER/manifest.json"
+(cd "$CLOWDER" && sha256sum --strict --check SHA256SUMS)
 ```
+
+安装器只构建当前 Git 提交，未提交的改动不参与。它在临时目录解包源码，用 `Cargo.lock` 和 `package-lock.json` 构建，Rust release 缓存留在源码树的 `target/install-<提交号>/`。首次安装到空目录或新路径，先校验再整目录发布。重复执行会重新构建，内容完全一致时复用。构建失败、产物有差异、路径为符号链接或同一父目录正在安装时返回非零。保留原目录，排除原因后重试，或另选新路径。可用 `deploy/test-install.sh` 在隔离临时目录做安装冒烟测试。
+
+`bin/` 中是 `clowder-server`、`clowder-daemon` 和 `clowder-cli`，Web 入口是 `web/index.html`。`manifest.json` 记录完整提交号、协议版本（当前 1）、Server 数据库版本（8）和 Daemon 聊天库版本（4）。`SHA256SUMS` 覆盖清单、三个程序和所有 Web 文件，可检查损坏或混装，不能证明发布者身份。不要把配置、数据库、证书、私钥、身份或 CLI profile 放在安装目录内。
+
+**更换版本与回退**。先停写、退出 Server 和 Daemon，保存原程序与匹配的整套私有状态备份。新版本另选目录安装。回退时再次停机，将 `CLOWDER` 指回旧安装并在隔离目录恢复与它匹配的备份，不能同时运行两份相同身份。安装不迁移数据库，未知版本会被程序拒绝，切勿为继续启动而删除旧库。
+
+## 证书与启动 Server
 
 以下 Server 相关命令都在 `$HOME/clowder-self` 下执行。在仓库外的私有目录准备运行状态（示例路径 `$HOME/clowder-self`）：
 
@@ -43,14 +54,34 @@ openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key \
 初始化并启动 Server（数据库留在 `$HOME/clowder-self`，权限自动为 `0600`；密码只从标准输入或无回显终端读取）：
 
 ```bash
-CLOWDER=/path/to/clowder
-"$CLOWDER/target/debug/clowder-server" init --database ./clowder.db --username admin
-"$CLOWDER/target/debug/clowder-server" serve \
+"$CLOWDER/bin/clowder-server" init --database ./clowder.db --username admin
+"$CLOWDER/bin/clowder-server" serve \
   --database ./clowder.db --bind 127.0.0.1 --port 8443 \
-  --cert ./server.pem --key ./server.key --web-dir "$CLOWDER/apps/web/dist"
+  --cert ./server.pem --key ./server.key --web-dir "$CLOWDER/web"
 ```
 
-浏览器打开 `https://127.0.0.1:8443`，用刚初始化的账号登录。需要从可信局域网另一台电脑访问时，把 `--bind` 改为 `0.0.0.0`，并为证书补充实际访问 IP/主机名的 SAN，同时只放行可信网络；如果 Daemon 也运行在另一台电脑，在该机完成上面的目录准备与 `instances.json`，把 `pair`/`connect` 的 `--server` 改为 `https://服务器IP:8443`，并把 `ca.pem` 复制到该机。
+浏览器打开 `https://127.0.0.1:8443`，用刚初始化的账号登录。需要从可信局域网另一台电脑访问时，把 `--bind` 改为本机的局域网 IP，并为证书补充实际访问 IP/主机名的 SAN，同时只放行可信网络；如果 Daemon 也运行在另一台电脑，在该机完成上面的目录准备与 `instances.json`，把 `pair`/`connect` 的 `--server` 改为 `https://服务器IP:8443`，并把 `ca.pem` 复制到该机。
+
+## 首次配对
+
+在 Web 选择「环境与配对」→「创建接入邀请」。在目标系统账号下打开另一个 Bash 终端，填写刚才的安装目录。关闭命令跟踪，避免邀请进入日志。
+
+```bash
+CLOWDER="$HOME/clowder-<替换为完整提交号>"
+set +x
+printf '邀请代码: '; read -r -s INVITE; echo   # 从终端无回显读入一行邀请代码；或按 apps/daemon/README.md 用标准输入管道传入
+```
+
+实际配对与接入（`$INVITE` 只在内存中使用；`--ca-cert` 指向签发 `server.pem` 的 `ca.pem`）：
+
+```bash
+printf '%s\n' "$INVITE" | "$CLOWDER/bin/clowder-daemon" pair \
+  --server https://127.0.0.1:8443 --ca-cert "$HOME/clowder-self/ca.pem" \
+  --device "$(hostname)" --account "$USER" --state-dir "$HOME/clowder-self/daemon-state"
+unset INVITE
+```
+
+回到 Web 核对设备与系统账号，确认一致后点击「批准」。等待 `pair` 成功退出，此时运行环境已登记，但在启动 `connect` 前仍显示离线。保留私有的 `daemon-state/identity.json`，后续启动无需重新配对。
 
 ## 配置 Daemon 与真实 OpenCode 实例
 
@@ -71,31 +102,61 @@ cat > "$HOME/clowder-self/instances.json" <<JSON
 JSON
 ```
 
-在 Web 创建一次性配对邀请代码；在另一终端先定义 `CLOWDER`，提交邀请并完成配对（`pair` 不需要模型密钥）：
-
-```bash
-CLOWDER=/path/to/clowder
-printf '邀请代码: '; read -r -s INVITE; echo   # 从终端无回显读入一行邀请代码；或按 apps/daemon/README.md 用标准输入管道传入
-```
-
-实际配对与接入（`$INVITE` 只在内存中使用；`--ca-cert` 指向签发 `server.pem` 的 `ca.pem`）：
-
-```bash
-printf '%s\n' "$INVITE" | "$CLOWDER/target/debug/clowder-daemon" pair \
-  --server https://127.0.0.1:8443 --ca-cert "$HOME/clowder-self/ca.pem" \
-  --device "$(hostname)" --account "$USER" --state-dir "$HOME/clowder-self/daemon-state"
-unset INVITE
-```
-
-回到 Web 核对设备与系统账号并批准邀请，等待 `pair` 退出后启动 `connect`。`connect` 进程需要在当前 shell 加载模型环境变量，Daemon 会用隔离的 XDG 根启动真实 `opencode serve`：
+配对后启动 `connect`。`connect` 进程需要在当前 shell 加载模型环境变量，Daemon 会用隔离的 XDG 根启动真实 `opencode serve`：
 
 ```bash
 set -a; . "$HOME/.config/litellm/client.env"; set +a
-"$CLOWDER/target/debug/clowder-daemon" connect \
+"$CLOWDER/bin/clowder-daemon" connect \
   --server https://127.0.0.1:8443 --ca-cert "$HOME/clowder-self/ca.pem" \
   --state-dir "$HOME/clowder-self/daemon-state" \
   --instances "$HOME/clowder-self/instances.json"
 ```
+
+## systemd 用户服务
+
+如需关掉终端后继续运行，可用 systemd 用户管理器分别托管两个角色。每台机器都在原系统账号下操作，先完成相应的初始化或配对。等任务结束，停止这个角色的前台进程，确认没有其他进程使用同一数据库或身份。不要运行两份相同身份的 Daemon。
+
+从匹配安装版本的源码目录，用 Python 3.11+ 生成所需的单元。下面每次安装一个角色。脚本只输出文本，示例先验证再创建新文件。已有同名单元（含其他搜索路径中的单元）时先停止操作，用 `systemctl --user cat clowder-server.service` 或对应 Daemon 名称检查来源。
+
+```bash
+(
+  set -eu
+  umask 077
+  role=server  # 在运行环境所在账号下改为 daemon
+  CLOWDER="$HOME/clowder-$(git rev-parse HEAD)"
+  data="$HOME/clowder-self"
+  unit="clowder-$role.service"
+  dest="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  test "$(systemctl --user show "$unit" -p LoadState --value)" = not-found
+  test ! -e "$dest/$unit" && test ! -L "$dest/$unit" || exit 1
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  python3 deploy/render-service.py "$role" --prefix "$CLOWDER" --data-dir "$data" > "$tmp/$unit"
+  systemd-analyze --user verify "$tmp/$unit"
+  mkdir -p "$dest"
+  (set -C; cat "$tmp/$unit" > "$dest/$unit")
+  systemctl --user daemon-reload
+  systemctl --user enable --now "$unit"
+)
+```
+
+- 填写实际安装根和私有工作目录的绝对路径，允许空格。不要使用控制字符、双引号、反斜杠、末尾空格或 `..`。单元绑定生成时的 UID。程序在安装根的 `bin/`，其余路径沿用上面的目录布局。
+- Server 读取 `clowder.db`、`server.pem`、`server.key` 和安装根的 `web/`。Daemon 使用 `ca.pem`、`daemon-state/` 和 `instances.json`，仅验证连接时可将实例配置设为 `{"instances":[]}`。使用模型时，用户管理器通常不会加载终端中的环境变量。可在 Daemon 单元的 `[Service]` 下添加 `EnvironmentFile=%h/.config/litellm/client.env`，文件限本人读取，逐行写 `名称=值`，不要用 shell 命令。不要把密码、邀请、凭据或密钥写进单元、参数或日志。
+- 默认只用回环地址。在局域网中，验证前按证书和配对时的地址修改生成文件中的 `--bind`、`--port` 或 `--server`。修改后重验，再执行 `daemon-reload` 并单独重启对应服务。
+- `enable` 让服务随该账号的用户管理器启动。无人登录时开机启动和注销后常驻要求系统已允许该账号的用户管理器持续运行（例如已启用 linger），且启动时配置、证书和状态目录已经挂载可读。可用 `loginctl show-user "$USER" -p Linger` 查询。未满足时通常要先登录，最后一个会话退出后服务可能停止。模板不修改主机策略。
+
+### 检查和停用
+
+```bash
+unit=clowder-daemon.service  # 或 clowder-server.service
+systemctl --user status "$unit"
+journalctl --user-unit "$unit" -n 30 --no-pager
+systemctl --user restart "$unit"
+```
+
+重启后打开受信的 HTTPS 入口，检查原有环境恢复在线且没有新增设备。服务独立启停，Server 暂停时 Daemon 会等待重连。正常停止给进程 30 秒清理。Server 配置错误（退出 2）和 Daemon 明确报错（退出 1 或 2，包括身份被撤销）直接停止。其他异常失败间隔 10 秒重试，每 60 秒最多启动 3 次，手动启动也计入。若显示 `failed`，按日志中的参数名检查账号、目录、文件权限和证书。修复后运行 `systemctl --user reset-failed "$unit"` 和 `systemctl --user start "$unit"`，不要重新初始化或配对。
+
+临时停止可执行 `systemctl --user stop "$unit"`，取消自动启动并立即停用可执行 `systemctl --user disable --now "$unit"`。停用保留配置和状态。退回前台运行前确认服务已停止。
 
 ## 验收与日常使用
 

@@ -26403,13 +26403,17 @@ async fn resolve_delegation_e2e_races_capability_revoke_session_delete_and_pipel
     //    NOT leak sensitive data.
     let revoke_client = client.clone();
     let revoke_url = server.url(&format!("/api/environments/{parent_env}/revoke"));
+    // Resolve the origin before spawning: moving `server` into the task would drop
+    // (and kill) the TestServer as soon as the HTTP response arrives, possibly before
+    // the main test has read the real WSS Close(4403) frame.
+    let revoke_origin = server.origin();
     let revoke_cookie = cookie.clone();
     let revoke_csrf = csrf.clone();
     let revoke_task = tokio::spawn(async move {
         revoke_client
             .post(revoke_url)
             .header("Cookie", revoke_cookie)
-            .header("Origin", server.origin())
+            .header("Origin", revoke_origin)
             .header("X-CSRF-Token", revoke_csrf)
             .send()
             .await
@@ -26435,7 +26439,10 @@ async fn resolve_delegation_e2e_races_capability_revoke_session_delete_and_pipel
     let close_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut saw_4403 = false;
     while tokio::time::Instant::now() < close_deadline {
-        match tokio::time::timeout(Duration::from_millis(500), ws.next()).await {
+        // Each slice is bounded by the remaining budget: an empty slice only means
+        // "no frame yet" and must keep waiting until the deadline rather than fail.
+        let remaining = close_deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining.min(Duration::from_millis(500)), ws.next()).await {
             Ok(Some(Ok(WsMessage::Close(Some(cf))))) => {
                 assert_eq!(u16::from(cf.code), 4403);
                 saw_4403 = true;
@@ -26449,6 +26456,9 @@ async fn resolve_delegation_e2e_races_capability_revoke_session_delete_and_pipel
                 }
             }
             Ok(Some(Ok(WsMessage::Ping(_)))) | Ok(Some(Ok(WsMessage::Pong(_)))) => continue,
+            // Slice elapsed without any frame: keep waiting until the deadline.
+            Err(_) => continue,
+            // Stream ended, errored, or closed without a 4403 status: fail-closed below.
             _ => break,
         }
     }
@@ -26458,4 +26468,180 @@ async fn resolve_delegation_e2e_races_capability_revoke_session_delete_and_pipel
     );
 
     target_task.abort();
+}
+
+const LOOKUP_PARENT: &str = "ses_epoch_parent_0123456789ab";
+const LOOKUP_KEY: &str = "epoch-request-key";
+
+async fn assert_lookup_error(request: reqwest::RequestBuilder, status: u16, code: &str) {
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), status);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error": code})
+    );
+}
+
+#[tokio::test]
+async fn lookup_wrong_caller_hidden() {
+    let (fixture, server, client, cookie, csrf, id) = seeded_epoch_fixture().await;
+    let lookup = |parent: &str| {
+        client
+            .post(server.url("/api/delegations/lookup"))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .header("Idempotency-Key", LOOKUP_KEY)
+            .json(&json!({"parent_session_id":parent}))
+    };
+    let db = &fixture.db;
+    let other = "ses_other_parent_0123456789abcd";
+    seed_parent_session(db, other, 1, "env_epoch", "opencode-work", "/workspace");
+    assert_lookup_error(lookup(other), 404, "not_found").await;
+    let child = "ses_epoch_child_0123456789";
+    seed_delegation_fixture(
+        db,
+        "dlg_nested_0123456789abcd",
+        1,
+        child,
+        "creq_nested_0123456789abcd",
+        "ses_nested_0123456789abcd",
+        LOOKUP_KEY,
+        "env_epoch",
+        "alice_os",
+        "nested task",
+        "[]",
+        200,
+    );
+    assert_lookup_error(lookup(child), 404, "not_found").await;
+    seed_account_and_env(db, 2, "other", "env_other", "other_os");
+    let foreign = "ses_foreign_parent_0123456789abcd";
+    seed_parent_session(db, foreign, 2, "env_other", "opencode-work", "/workspace");
+    seed_delegation_fixture(
+        db,
+        "dlg_foreign_0123456789abcd",
+        2,
+        foreign,
+        "creq_foreign_0123456789abcd",
+        "ses_foreign_0123456789abcd",
+        LOOKUP_KEY,
+        "env_other",
+        "other_os",
+        "other task",
+        "[]",
+        200,
+    );
+    assert_lookup_error(lookup(foreign), 404, "not_found").await;
+    for assignments in [
+        "caller_kind='http_token', caller_id='token:tok_other'",
+        "caller_kind='parent_session', caller_id=parent_session_id, parent_environment_id='env_epoch'",
+    ] {
+        apply_delegation_update(db, &id, assignments);
+        assert_lookup_error(lookup(LOOKUP_PARENT), 404, "not_found").await;
+    }
+}
+
+#[tokio::test]
+async fn lookup_rejects_invalid_keys_and_non_object_or_ambiguous_requests() {
+    let (_fixture, server, client, cookie, csrf, _id) = seeded_epoch_fixture().await;
+    let post = || {
+        client
+            .post(server.url("/api/delegations/lookup"))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+    };
+    let valid = || post().json(&json!({"parent_session_id":LOOKUP_PARENT}));
+    for request in [
+        valid(),
+        valid().header("Idempotency-Key", ""),
+        valid().header("Idempotency-Key", "a".repeat(201)),
+        valid().header("Idempotency-Key", "a\tb"),
+        valid()
+            .header("Idempotency-Key", LOOKUP_KEY)
+            .header("Idempotency-Key", LOOKUP_KEY),
+    ] {
+        assert_lookup_error(request, 400, "invalid_idempotency_key").await;
+    }
+    for body in [
+        "{}".to_owned(),
+        json!({"parent_session_id":"!"}).to_string(),
+        format!(
+            r#"{{"parent_session_id":"{LOOKUP_PARENT}","parent_session_id":"{LOOKUP_PARENT}"}}"#
+        ),
+        json!({"parent_session_id":LOOKUP_PARENT,"task_text":"extra"}).to_string(),
+        json!({"parent_session_id":LOOKUP_PARENT,"caller_id":"account:1"}).to_string(),
+        json!([LOOKUP_PARENT]).to_string(),
+    ] {
+        assert_lookup_error(
+            post().header("Idempotency-Key", LOOKUP_KEY).body(body),
+            400,
+            "invalid_request",
+        )
+        .await;
+    }
+    for request in [
+        valid().query(&[("caller_id", "account:1")]),
+        valid().header("X-Controller-Epoch", "1"),
+    ] {
+        assert_lookup_error(
+            request.header("Idempotency-Key", LOOKUP_KEY),
+            400,
+            "invalid_request",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn lookup_requires_current_browser_and_delegation_permission() {
+    let (fixture, server, client, cookie, csrf, _) = seeded_epoch_fixture().await;
+    let post = || {
+        client
+            .post(server.url("/api/delegations/lookup"))
+            .header("Idempotency-Key", LOOKUP_KEY)
+            .json(&json!({"parent_session_id":LOOKUP_PARENT}))
+    };
+    let same_origin = || {
+        post()
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+    };
+    let browser = || same_origin().header("X-CSRF-Token", &csrf);
+    let (_, secret) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "lookup",
+        json!(["delegation", "read_targets", "write_sessions"]),
+    )
+    .await;
+    assert_lookup_error(post().bearer_auth(secret), 403, "forbidden").await;
+    assert_lookup_error(post(), 401, "unauthenticated").await;
+    assert_lookup_error(
+        same_origin().header("X-CSRF-Token", "wrong"),
+        403,
+        "invalid_csrf",
+    )
+    .await;
+    assert_lookup_error(
+        post()
+            .header("Cookie", &cookie)
+            .header("X-CSRF-Token", &csrf),
+        403,
+        "cross_origin",
+    )
+    .await;
+    assert_eq!(browser().send().await.unwrap().status(), 200);
+    set_owner_capabilities(&fixture.db, 1, &["read_targets"]);
+    assert_lookup_error(browser(), 403, "forbidden").await;
+    set_owner_capabilities(&fixture.db, 1, &full_owner_capabilities());
+    let db = Connection::open(&fixture.db).unwrap();
+    db.execute("ALTER TABLE delegations RENAME TO unavailable", [])
+        .unwrap();
+    assert_lookup_error(browser(), 500, "internal_error").await;
+    db.execute("DELETE FROM login_sessions", []).unwrap();
+    assert_lookup_error(browser(), 401, "unauthenticated").await;
 }

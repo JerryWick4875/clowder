@@ -1,0 +1,82 @@
+.picker {
+  color: var(--muted);
+  margin-block: var(--space-2);
+}
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: end;
+  margin-top: var(--space-2);
+}
+.row > div {
+  width: 5.5rem;
+}
+.dialog {
+  width: min(38rem, 94vw);
+  max-height: 85dvh;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-lg);
+  color: var(--text);
+  background: var(--surface);
+  font: var(--size-body) / 1.6 var(--font-ui);
+  box-shadow: var(--shadow);
+}
+.dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+.dialog h2 {
+  margin: 0;
+  font-size: var(--size-title);
+}
+.dialog p {
+  margin-block: var(--space-2);
+}
+.dialog pre {
+  max-height: 40dvh;
+  overflow: auto;
+  white-space: pre-wrap;
+  background: var(--canvas);
+  padding: var(--space-3);
+  font-family: var(--font-code);
+  border-radius: var(--radius);
+}
+.dialog .row {
+  justify-content: flex-end;
+}
+.content {
+  display: flex;
+  flex: 1 0 7rem;
+  min-width: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+  background: var(--canvas);
+  color: var(--text);
+  font: 13px/1.7 var(--font-code);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+}
+.content:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.content > pre {
+  overflow: visible;
+  white-space: pre;
+}
+.content > span {
+  position: sticky;
+  left: 0;
+  align-self: flex-start;
+  padding: var(--space-3) var(--space-2);
+  border-right: 1px solid var(--divider);
+  background: var(--canvas);
+  color: var(--muted);
+  white-space: pre;
+  text-align: right;
+  user-select: none;
+}
+.content > span::before {
+  content: attr(data-lines);
+}
