@@ -10,14 +10,15 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::adapter::{
     BoundedFrameReader, BoundedStdioProcess, MAX_STDIO_RPC_FRAME_BYTES, StdioShutdownPolicy,
+    StdioWriteErrorKind, StdioWritePolicy,
 };
 
 use super::types::{
@@ -27,13 +28,9 @@ use super::types::{
 
 const NOTIFICATION_CHANNEL_CAPACITY: usize = 256;
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
-/// Bounded wait for the real reap result of an in-flight background shutdown.
-/// `BoundedStdioProcess::shutdown()` is bounded by `eof_grace + term_grace`
-/// (~2.2s); this leaves margin without the old 5s/10s Drop stalls.
-const BLOCKING_STOP_WAIT: Duration = Duration::from_secs(3);
-
 #[derive(Debug)]
 struct PendingResponse {
+    deadline: Instant,
     tx: Mutex<Option<oneshot::Sender<Result<Value, CodexClientError>>>>,
 }
 
@@ -50,7 +47,56 @@ impl PendingResponse {
     }
 }
 
+/// Removes one in-flight RPC entry from the client pending table on every
+/// exit path, including cancellation/drop of the awaiting future. Without
+/// this guard a dropped `request()` future (e.g. a cancelled target probe)
+/// would leave a zombie pending entry until process shutdown.
+struct PendingRequestGuard {
+    state: Arc<ClientState>,
+    id: u64,
+    pending: Arc<PendingResponse>,
+    armed: bool,
+}
+
+impl PendingRequestGuard {
+    fn new(state: Arc<ClientState>, id: u64, pending: Arc<PendingResponse>) -> Self {
+        Self {
+            state,
+            id,
+            pending,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn remove_with(&mut self, error: CodexClientError) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let removed = self
+            .state
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
+        if removed.is_some() {
+            self.pending.complete(Err(error));
+        }
+    }
+}
+
+impl Drop for PendingRequestGuard {
+    fn drop(&mut self) {
+        self.remove_with(CodexClientError::Closed);
+    }
+}
+
 struct ClientState {
+    request_timeout: Duration,
     transport: Arc<dyn CodexTransport>,
     pending: Mutex<HashMap<u64, Arc<PendingResponse>>>,
     next_id: AtomicU64,
@@ -62,7 +108,9 @@ struct ClientState {
     ignored_responses: AtomicU64,
     server_requests_seen: AtomicU64,
     shutdown_done: AtomicBool,
+    shutdown_requested: AtomicBool,
     overflowed: AtomicBool,
+    probe_mode: AtomicBool,
 }
 
 /// Authenticated, id-bound Codex app-server client.
@@ -82,9 +130,25 @@ impl std::fmt::Debug for CodexClient {
 
 impl Drop for CodexClient {
     fn drop(&mut self) {
-        // Cancellation/drop path: stop and reap the child synchronously so no
-        // reader/dispatcher task can keep the process or directory alive.
-        self.shutdown_blocking();
+        // Direct Drop must never block the single-threaded Daemon runtime on
+        // an in-flight shutdown grace window. Any abandoned client (a
+        // cancelled launch or adapter drop) hands its bounded stop to a
+        // dedicated cleanup thread.
+        if self.state.shutdown_done.load(Ordering::SeqCst) {
+            return;
+        }
+        self.state.shutdown_requested.store(true, Ordering::SeqCst);
+        let state = Arc::clone(&self.state);
+        // The adapter retains the client through worker shutdown. Only
+        // standalone clients can reach this fallback. Stdio stop uses
+        // immediate termination, without the graceful wait.
+        if std::thread::Builder::new()
+            .name("clowder-codex-client-drop".to_owned())
+            .spawn(move || shutdown_state_blocking(&state))
+            .is_err()
+        {
+            shutdown_state_blocking(&self.state);
+        }
     }
 }
 
@@ -95,10 +159,20 @@ impl CodexClient {
         request_timeout: Duration,
         server_request_policy: ApprovalFailClosedPolicy,
     ) -> Self {
+        Self::new_with_probe_mode(transport, request_timeout, server_request_policy, false)
+    }
+
+    pub fn new_with_probe_mode(
+        transport: Arc<dyn CodexTransport>,
+        request_timeout: Duration,
+        server_request_policy: ApprovalFailClosedPolicy,
+        probe_mode: bool,
+    ) -> Self {
         let (notifications, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
         let (raw_tx, raw_rx) =
             mpsc::channel::<Result<Value, CodexClientError>>(MAX_INCOMING_FRAMES);
         let state = Arc::new(ClientState {
+            request_timeout,
             transport,
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -110,12 +184,17 @@ impl CodexClient {
             ignored_responses: AtomicU64::new(0),
             server_requests_seen: AtomicU64::new(0),
             shutdown_done: AtomicBool::new(false),
+            shutdown_requested: AtomicBool::new(false),
             overflowed: AtomicBool::new(false),
+            probe_mode: AtomicBool::new(probe_mode),
         });
 
         let reader_state = Arc::clone(&state);
         let reader = std::thread::Builder::new()
-            .name("clowder-codex-reader".to_owned())
+            .name(format!(
+                "clv-r-{}",
+                state.transport.pid().unwrap_or_default()
+            ))
             .spawn(move || {
                 loop {
                     match reader_state.transport.recv() {
@@ -165,7 +244,13 @@ impl CodexClient {
     }
 
     pub fn process_exited(&self) -> bool {
-        self.state.transport.is_exited()
+        self.state.shutdown_requested.load(Ordering::SeqCst)
+            || self.state.shutdown_done.load(Ordering::SeqCst)
+            || self.state.transport.is_exited()
+    }
+
+    pub(crate) fn mark_shutdown_requested(&self) {
+        self.state.shutdown_requested.store(true, Ordering::SeqCst);
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -193,6 +278,16 @@ impl CodexClient {
         self.state.ignored_responses.load(Ordering::SeqCst)
     }
 
+    /// Current number of pending RPC entries. Exposed for deterministic
+    /// cancellation cleanup tests; must return to zero after cancels.
+    pub fn pending_len(&self) -> usize {
+        self.state
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
     pub fn server_requests_seen(&self) -> u64 {
         self.state.server_requests_seen.load(Ordering::SeqCst)
     }
@@ -214,7 +309,19 @@ impl CodexClient {
         if let Some(params) = params {
             frame["params"] = params;
         }
-        self.state.transport.send(frame)
+        let deadline = Instant::now() + self.request_timeout;
+        self.state
+            .transport
+            .send_with_policy_deadline(frame, self.write_policy(), Some(deadline))
+            .await
+    }
+
+    fn write_policy(&self) -> StdioWritePolicy {
+        if self.state.probe_mode.load(Ordering::SeqCst) {
+            StdioWritePolicy::Probe
+        } else {
+            StdioWritePolicy::Chat
+        }
     }
 
     /// Send one request and return the raw response frame (with `result` or
@@ -225,9 +332,23 @@ impl CodexClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, CodexClientError> {
+        let deadline = Instant::now() + self.request_timeout;
+        self.request_until(method, params, deadline).await
+    }
+
+    /// Send one request with an absolute deadline covering queue wait, pipe
+    /// write and response wait.
+    pub(crate) async fn request_until(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        deadline: Instant,
+    ) -> Result<Value, CodexClientError> {
+        let deadline = deadline.min(Instant::now() + self.request_timeout);
         let id = self.state.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         let pending = Arc::new(PendingResponse {
+            deadline,
             tx: Mutex::new(Some(tx)),
         });
         {
@@ -251,29 +372,35 @@ impl CodexClient {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(id, Arc::clone(&pending));
         }
+        let mut guard = PendingRequestGuard::new(Arc::clone(&self.state), id, Arc::clone(&pending));
         let mut frame = json!({"jsonrpc": "2.0", "id": id, "method": method});
         if let Some(params) = params {
             frame["params"] = params;
         }
-        if let Err(error) = self.state.transport.send(frame) {
-            self.state
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&id);
-            pending.complete(Err(error));
+        if Instant::now() >= deadline {
+            guard.remove_with(CodexClientError::Timeout);
+            return Err(CodexClientError::Timeout);
+        }
+        let send_result = self
+            .state
+            .transport
+            .send_with_policy_deadline(frame, self.write_policy(), Some(deadline))
+            .await;
+        if let Err(error) = send_result {
+            guard.remove_with(error);
             return Err(error);
         }
-        match tokio::time::timeout(self.request_timeout, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(self.closed_reason()),
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), rx).await {
+            Ok(Ok(result)) => {
+                guard.disarm();
+                result
+            }
+            Ok(Err(_)) => {
+                guard.disarm();
+                Err(self.closed_reason())
+            }
             Err(_) => {
-                self.state
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&id);
-                pending.complete(Err(CodexClientError::Timeout));
+                guard.remove_with(CodexClientError::Timeout);
                 Err(CodexClientError::Timeout)
             }
         }
@@ -286,7 +413,17 @@ impl CodexClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, CodexClientError> {
-        let frame = self.request(method, params).await?;
+        let deadline = Instant::now() + self.request_timeout;
+        self.request_result_until(method, params, deadline).await
+    }
+
+    pub(crate) async fn request_result_until(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        deadline: Instant,
+    ) -> Result<Value, CodexClientError> {
+        let frame = self.request_until(method, params, deadline).await?;
         if frame.get("error").is_some() {
             return Err(CodexClientError::Protocol);
         }
@@ -309,6 +446,7 @@ impl CodexClient {
     /// set after transport shutdown, close_all and dispatcher abort complete,
     /// so a cancelled call is completed by the next caller.
     pub async fn shutdown(&self) {
+        self.state.shutdown_requested.store(true, Ordering::SeqCst);
         let _guard = self.state.shutdown_lock.lock().await;
         if self.state.shutdown_done.load(Ordering::SeqCst) {
             return;
@@ -332,10 +470,13 @@ impl CodexClient {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(reader) = reader {
-            let join = tokio::task::spawn_blocking(move || {
+            let until = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+            while !reader.is_finished() && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if reader.is_finished() {
                 let _ = reader.join();
-            });
-            let _ = tokio::time::timeout(SHUTDOWN_JOIN_TIMEOUT, join).await;
+            }
         }
         self.state.shutdown_done.store(true, Ordering::SeqCst);
     }
@@ -344,26 +485,29 @@ impl CodexClient {
     /// transport stops and reaps the process before `close_all` wakes pending
     /// requests and before callers remove the session directory.
     pub fn shutdown_blocking(&self) {
-        self.state.transport.stop_blocking();
-        close_all(&self.state, CodexClientError::Closed);
-        let dispatcher = self
-            .state
-            .dispatcher
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(dispatcher) = dispatcher {
-            dispatcher.abort();
-        }
-        let reader = self
-            .state
-            .reader_thread
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        drop(reader);
-        self.state.shutdown_done.store(true, Ordering::SeqCst);
+        shutdown_state_blocking(&self.state);
     }
+}
+
+fn shutdown_state_blocking(state: &Arc<ClientState>) {
+    state.shutdown_requested.store(true, Ordering::SeqCst);
+    state.transport.stop_blocking();
+    close_all(state, CodexClientError::Closed);
+    let dispatcher = state
+        .dispatcher
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(dispatcher) = dispatcher {
+        dispatcher.abort();
+    }
+    let reader = state
+        .reader_thread
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    drop(reader);
+    state.shutdown_done.store(true, Ordering::SeqCst);
 }
 
 fn close_all(state: &Arc<ClientState>, error: CodexClientError) {
@@ -419,6 +563,10 @@ fn fail_closed_server_request(frame: &Value, policy: ApprovalFailClosedPolicy) -
 
 async fn close_connection(state: &Arc<ClientState>, error: CodexClientError) {
     close_all(state, error);
+    // A reader stopped by shutdown is not a second termination request.
+    if state.shutdown_requested.load(Ordering::Acquire) {
+        return;
+    }
     let transport = Arc::clone(&state.transport);
     let _ = tokio::task::spawn_blocking(move || transport.stop_blocking()).await;
 }
@@ -449,7 +597,25 @@ async fn dispatcher_loop(
         if has_method && has_id {
             state.server_requests_seen.fetch_add(1, Ordering::SeqCst);
             let response = fail_closed_server_request(&frame, server_request_policy);
-            if state.transport.send(response).is_err() {
+            let policy = if state.probe_mode.load(Ordering::SeqCst) {
+                StdioWritePolicy::Probe
+            } else {
+                StdioWritePolicy::Chat
+            };
+            let deadline = state
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .map(|p| p.deadline)
+                .min()
+                .unwrap_or_else(|| Instant::now() + state.request_timeout);
+            if state
+                .transport
+                .send_with_policy_deadline(response, policy, Some(deadline))
+                .await
+                .is_err()
+            {
                 close_connection(&state, CodexClientError::WriteFailed).await;
                 return;
             }
@@ -491,24 +657,12 @@ async fn dispatcher_loop(
     close_connection(&state, error).await;
 }
 
-struct StdioProcessState {
-    process: Option<BoundedStdioProcess>,
-    started: bool,
-    stopped: bool,
-    shutdown_task: Option<std::thread::JoinHandle<()>>,
-    notify: Arc<Notify>,
-    wait_exhausted: bool,
-}
-
-struct StdioShared {
-    state: Mutex<StdioProcessState>,
-    ready: Condvar,
-}
-
 /// Real bounded stdio transport for `codex app-server --stdio`.
 pub struct StdioTransport {
-    shared: Arc<StdioShared>,
+    process: Arc<BoundedStdioProcess>,
+    stop_reader: Arc<AtomicBool>,
     reader: Mutex<BoundedFrameReader>,
+    probe_mode: AtomicBool,
 }
 
 impl std::fmt::Debug for StdioTransport {
@@ -533,24 +687,29 @@ impl StdioTransport {
         cmd: Command,
         policy: StdioShutdownPolicy,
     ) -> Result<Self, crate::opencode::AdapterError> {
-        let process = BoundedStdioProcess::spawn(cmd, policy)?;
+        let process = Arc::new(BoundedStdioProcess::spawn(cmd, policy)?);
         let stdout = process.take_stdout().ok_or_else(|| {
             crate::opencode::AdapterError::StartFailed("codex stdout pipe unavailable".into())
         })?;
+        let stop_reader = Arc::new(AtomicBool::new(false));
         Ok(Self {
-            shared: Arc::new(StdioShared {
-                state: Mutex::new(StdioProcessState {
-                    process: Some(process),
-                    started: false,
-                    stopped: false,
-                    shutdown_task: None,
-                    notify: Arc::new(Notify::new()),
-                    wait_exhausted: false,
-                }),
-                ready: Condvar::new(),
-            }),
-            reader: Mutex::new(BoundedFrameReader::new(stdout, MAX_STDIO_RPC_FRAME_BYTES)),
+            process,
+            reader: Mutex::new(
+                BoundedFrameReader::new(stdout, MAX_STDIO_RPC_FRAME_BYTES)
+                    .with_stop(stop_reader.clone()),
+            ),
+            stop_reader,
+            probe_mode: AtomicBool::new(false),
         })
+    }
+
+    pub(super) fn own_temporary_environment(&self, env: CodexSessionEnvironment) {
+        self.process
+            .before_reap(move || env.cleanup_after_shutdown());
+    }
+
+    pub fn set_probe_mode(&mut self, probe_mode: bool) {
+        self.probe_mode.store(probe_mode, Ordering::SeqCst);
     }
 
     pub fn command_for(
@@ -566,75 +725,97 @@ impl StdioTransport {
         cmd
     }
 
-    fn spawn_background_shutdown(&self, process: Option<BoundedStdioProcess>) {
-        let shared = Arc::clone(&self.shared);
-        // A persistent std thread (an equivalent non-cancellible boundary)
-        // performs the bounded shutdown with its own current-thread runtime.
-        // It keeps running even if the async caller is dropped, and it can
-        // finish while a synchronous stop_blocking/current-thread runtime
-        // waits for the real reap result.
-        let spawned = std::thread::Builder::new()
-            .name("clowder-codex-shutdown".to_owned())
-            .spawn(move || {
-                if let Some(process) = process {
-                    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        let _ = runtime.block_on(process.shutdown());
-                    }
-                    drop(process);
-                }
-                let notify = {
-                    let mut guard = shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.stopped = true;
-                    Arc::clone(&guard.notify)
-                };
-                shared.ready.notify_all();
-                notify.notify_waiters();
-            });
-        let mut guard = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match spawned {
-            Ok(handle) => guard.shutdown_task = Some(handle),
-            Err(_) => {
-                // Thread creation failed: the captured process was dropped
-                // synchronously by spawn, so mark the stop complete.
-                guard.stopped = true;
-                let notify = Arc::clone(&guard.notify);
-                drop(guard);
-                self.shared.ready.notify_all();
-                notify.notify_waiters();
-            }
-        }
-    }
-}
-
-impl CodexTransport for StdioTransport {
-    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+    fn frame_bytes(frame: Value) -> Result<Vec<u8>, CodexClientError> {
         let mut bytes = serde_json::to_vec(&frame).map_err(|_| CodexClientError::Malformed)?;
         bytes.push(b'\n');
         if bytes.len() > MAX_STDIO_RPC_FRAME_BYTES {
             return Err(CodexClientError::Malformed);
         }
-        let guard = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.stopped || guard.started {
-            return Err(CodexClientError::Closed);
+        Ok(bytes)
+    }
+
+    fn write_frame(
+        &self,
+        frame: Value,
+        cancelled: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), CodexClientError> {
+        let bytes = Self::frame_bytes(frame)?;
+        let process = &self.process;
+        if self.probe_mode.load(Ordering::SeqCst) {
+            process
+                .write_stdin_bounded(&bytes, Duration::from_millis(250), cancelled)
+                .map_err(|_| CodexClientError::WriteFailed)
+        } else {
+            process
+                .write_stdin(&bytes)
+                .map_err(|_| CodexClientError::WriteFailed)
         }
-        let process = guard.process.as_ref().ok_or(CodexClientError::Closed)?;
+    }
+
+    async fn write_frame_async(
+        &self,
+        frame: Value,
+        policy: StdioWritePolicy,
+        deadline: Option<Instant>,
+    ) -> Result<(), CodexClientError> {
+        let bytes = Self::frame_bytes(frame)?;
+        let process = &self.process;
         process
-            .write_stdin(&bytes)
+            .write_async_until(bytes, policy, deadline)
+            .await
+            .map_err(|error| match error.kind() {
+                StdioWriteErrorKind::Closed | StdioWriteErrorKind::CancelledBeforeWrite => {
+                    CodexClientError::Closed
+                }
+                StdioWriteErrorKind::TimedOut
+                | StdioWriteErrorKind::WriteFailed
+                | StdioWriteErrorKind::CancelledAfterPartial => CodexClientError::WriteFailed,
+            })
+    }
+}
+
+impl CodexTransport for StdioTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.write_frame(frame, &cancelled)
+    }
+
+    fn send_until(&self, frame: Value, deadline: Instant) -> Result<(), CodexClientError> {
+        if self.probe_mode.load(Ordering::SeqCst) {
+            return self.send(frame);
+        }
+        self.process
+            .write_stdin_until(&Self::frame_bytes(frame)?, deadline)
             .map_err(|_| CodexClientError::WriteFailed)
+    }
+
+    fn send_cancellable(
+        &self,
+        frame: Value,
+        cancelled: &Arc<AtomicBool>,
+    ) -> Result<(), CodexClientError> {
+        self.write_frame(frame, cancelled)
+    }
+
+    fn send_with_policy<'a>(
+        &'a self,
+        frame: Value,
+        policy: StdioWritePolicy,
+    ) -> crate::adapter::AdapterFuture<'a, Result<(), CodexClientError>> {
+        self.send_with_policy_deadline(
+            frame,
+            policy,
+            Some(Instant::now() + Duration::from_secs(30)),
+        )
+    }
+
+    fn send_with_policy_deadline<'a>(
+        &'a self,
+        frame: Value,
+        policy: StdioWritePolicy,
+        deadline: Option<Instant>,
+    ) -> crate::adapter::AdapterFuture<'a, Result<(), CodexClientError>> {
+        Box::pin(async move { self.write_frame_async(frame, policy, deadline).await })
     }
 
     fn recv(&self) -> Result<Option<Value>, CodexClientError> {
@@ -649,129 +830,24 @@ impl CodexTransport for StdioTransport {
     }
 
     fn is_exited(&self) -> bool {
-        let guard = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.stopped {
-            return true;
-        }
-        if guard.started {
-            return false;
-        }
-        guard
-            .process
-            .as_ref()
-            .is_none_or(|process| process.has_exited())
+        self.process.has_exited()
     }
 
     fn pid(&self) -> Option<u32> {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .process
-            .as_ref()
-            .and_then(|process| process.pid())
+        self.process.pid()
     }
 
     fn shutdown<'a>(&'a self) -> crate::adapter::AdapterFuture<'a, ()> {
         Box::pin(async move {
-            loop {
-                let notify = {
-                    let mut guard = self
-                        .shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if guard.stopped {
-                        return;
-                    }
-                    if !guard.started {
-                        guard.started = true;
-                        let process = guard.process.take();
-                        let notify = Arc::clone(&guard.notify);
-                        drop(guard);
-                        self.spawn_background_shutdown(process);
-                        notify
-                    } else {
-                        Arc::clone(&guard.notify)
-                    }
-                };
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                {
-                    let guard = self
-                        .shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if guard.stopped {
-                        return;
-                    }
-                }
-                notified.await;
-            }
+            self.stop_reader.store(true, Ordering::Release);
+            // The writer actor owns shutdown even if this await is dropped.
+            self.process.shutdown().await;
         })
     }
 
     fn stop_blocking(&self) {
-        let deadline = Instant::now() + BLOCKING_STOP_WAIT;
-        let mut guard = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        loop {
-            if guard.stopped {
-                return;
-            }
-            if !guard.started {
-                guard.started = true;
-                if let Some(process) = guard.process.take() {
-                    drop(guard);
-                    // Dropping BoundedStdioProcess closes stdio, SIGKILLs the
-                    // isolated process group and reaps the child synchronously.
-                    drop(process);
-                    let notify = {
-                        let mut guard = self
-                            .shared
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.stopped = true;
-                        Arc::clone(&guard.notify)
-                    };
-                    self.shared.ready.notify_all();
-                    notify.notify_waiters();
-                    return;
-                }
-                guard.stopped = true;
-                let notify = Arc::clone(&guard.notify);
-                drop(guard);
-                self.shared.ready.notify_all();
-                notify.notify_waiters();
-                return;
-            }
-            if guard.wait_exhausted {
-                // A prior blocking caller already hit the bound; never make
-                // repeated Drop/shutdown calls wait again indefinitely.
-                return;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                guard.wait_exhausted = true;
-                return;
-            }
-            let (next, _) = self
-                .shared
-                .ready
-                .wait_timeout(guard, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard = next;
-        }
+        self.stop_reader.store(true, Ordering::Release);
+        self.process.terminate_now();
     }
 }
 
@@ -810,5 +886,32 @@ pub fn configure_controlled_env(cmd: &mut Command, binary: &Path, env: &CodexSes
         if let Some(value) = std::env::var_os(name) {
             cmd.env(name, value);
         }
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    #[tokio::test]
+    async fn turn_start_keeps_short_request_timeout_under_long_turn_deadline() {
+        let (transport, handle) = crate::codex::fake_transport::FakeTransport::new();
+        let client = CodexClient::new(
+            transport,
+            Duration::from_millis(100),
+            ApprovalFailClosedPolicy::MethodNotFound,
+        );
+        let start = Instant::now();
+        let result = client
+            .request_result_until("turn/start", None, start + Duration::from_secs(2))
+            .await;
+        assert!(matches!(result, Err(CodexClientError::Timeout)));
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "request timeout lost: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(handle.sent_frames().len(), 1);
+        assert_eq!(client.pending_len(), 0);
+        client.shutdown().await;
     }
 }

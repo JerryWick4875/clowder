@@ -19,13 +19,15 @@ use clowder_protocol::{
     FileRequest, FileResponse, GIT_MAX_CONCURRENT_PER_SESSION, GIT_REQUEST_TIMEOUT_SECS,
     GIT_REQUEST_TYPE, GIT_RESPONSE_MAX_BYTES, GIT_RESPONSE_TYPE, GitRequest, GitResponse,
     ResolvedTargetCapabilities, ResolvedTargetToolSource, TARGET_ACTION_CHECK_DIRECTORY,
-    TARGET_ACTION_LIST_INSTANCES, TARGET_REQUEST_TYPE, TARGET_RESPONSE_TYPE,
-    TargetCapabilitiesWire, TargetCapabilityProjection, TargetRequest, TargetResponse,
-    TargetResponseWire, validate_chat_stop, validate_chat_stop_ack, validate_delegation_cancel,
-    validate_delegation_cancel_ack, validate_delegation_submit, validate_delegation_submit_ack,
-    validate_file_request, validate_file_response, validate_git_request, validate_git_response,
-    validate_interaction_ack, validate_interaction_reply, validate_target_capability_projection,
+    TARGET_ACTION_LIST_INSTANCES, TARGET_CANCEL_TYPE, TARGET_REQUEST_TYPE, TARGET_RESPONSE_TYPE,
+    TargetCancel, TargetCapabilitiesWire, TargetCapabilityProjection, TargetRequest,
+    TargetResponse, TargetResponseWire, validate_chat_stop, validate_chat_stop_ack,
+    validate_delegation_cancel, validate_delegation_cancel_ack, validate_delegation_submit,
+    validate_delegation_submit_ack, validate_file_request, validate_file_response,
+    validate_git_request, validate_git_response, validate_interaction_ack,
+    validate_interaction_reply, validate_target_capability_projection,
 };
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::auth;
@@ -40,7 +42,35 @@ pub const MAX_CATALOG_VARIANTS_PER_MODEL: usize = 32;
 pub const MAX_CATALOG_SNAPSHOT_BYTES: usize = 64 * 1024;
 pub const MAX_CATALOG_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CONCURRENT_DELEGATION_PROBES: usize = 64;
+pub const TARGET_MAX_IN_FLIGHT_GLOBAL: usize = 128;
+pub const TARGET_MAX_CHECK_IN_FLIGHT_PER_CONN: usize = 16;
+pub const TARGET_MAX_LIST_IN_FLIGHT_PER_CONN: usize = 4;
+pub const TARGET_OUTBOUND_QUEUE_CAPACITY: usize = 32;
+pub const TARGET_CANCEL_QUEUE_CAPACITY: usize = 32;
 static REGISTRATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Frozen target-probe capacity limits. Production uses the constants above;
+/// unit tests may inject smaller values with `with_target_limits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TargetBrokerLimits {
+    pub(crate) global_in_flight: usize,
+    pub(crate) check_in_flight_per_conn: usize,
+    pub(crate) list_in_flight_per_conn: usize,
+    pub(crate) outbound_capacity: usize,
+    pub(crate) cancel_capacity: usize,
+}
+
+impl Default for TargetBrokerLimits {
+    fn default() -> Self {
+        Self {
+            global_in_flight: TARGET_MAX_IN_FLIGHT_GLOBAL,
+            check_in_flight_per_conn: TARGET_MAX_CHECK_IN_FLIGHT_PER_CONN,
+            list_in_flight_per_conn: TARGET_MAX_LIST_IN_FLIGHT_PER_CONN,
+            outbound_capacity: TARGET_OUTBOUND_QUEUE_CAPACITY,
+            cancel_capacity: TARGET_CANCEL_QUEUE_CAPACITY,
+        }
+    }
+}
 
 /// Logical directory catalog key (v0.5 §5.2). Canonical directory is stored in
 /// the pointer/value, never in the key, so canonical changes overwrite the
@@ -309,6 +339,7 @@ pub fn classify_target_error(raw: Option<&str>) -> &'static str {
         Some("execution_account_unavailable") => "execution_account_unavailable",
         Some("login_unavailable") => "login_unavailable",
         Some("rate_limited") => "rate_limited",
+        Some("concurrency_limit_exceeded") => "concurrency_limit_exceeded",
         Some("query_failed") => "query_failed",
         _ => "query_failed",
     }
@@ -336,6 +367,7 @@ pub struct PendingRequest {
     registration_id: String,
     sender: oneshot::Sender<TargetResponseWire>,
     cancel: watch::Sender<bool>,
+    dispatched: bool,
 }
 
 pub type PendingResponses = Arc<Mutex<HashMap<String, PendingRequest>>>;
@@ -427,17 +459,25 @@ struct PendingRequestGuard {
     pending: PendingMap,
     request_id: String,
     registration_id: String,
+    environment_id: String,
+    action: String,
+    generation: u64,
+    cancel_outbound: mpsc::Sender<TargetCancelOutbound>,
+    _conn_permit: OwnedSemaphorePermit,
+    _global_permit: OwnedSemaphorePermit,
 }
 
 impl Drop for PendingRequestGuard {
     fn drop(&mut self) {
         // Cancellation cleanup shares the generation gate with send polling;
-        // lock order is always generation gate -> pending table.
-        let _gate = self
-            .gate
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // lock order here is generation gate -> pending table. Release both
+        // locks before attempting a non-blocking cancel enqueue and before
+        // dropping the concurrency permits.
         let removed = {
+            let _gate = self
+                .gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut waiters = self
                 .pending
                 .lock()
@@ -451,8 +491,44 @@ impl Drop for PendingRequestGuard {
                 None
             }
         };
-        if let Some(entry) = removed {
-            let _ = entry.cancel.send(true);
+        let Some(entry) = removed else {
+            return;
+        };
+        let _ = entry.cancel.send(true);
+        if !entry.dispatched {
+            return;
+        }
+        let cancel = TargetCancel {
+            message_type: TARGET_CANCEL_TYPE.to_owned(),
+            request_id: self.request_id.clone(),
+            environment_id: self.environment_id.clone(),
+            connection_generation: Some(self.generation),
+        };
+        let Ok(payload) = serde_json::to_string(&cancel) else {
+            return;
+        };
+        let item = TargetCancelOutbound {
+            request_id: self.request_id.clone(),
+            environment_id: self.environment_id.clone(),
+            generation: self.generation,
+            payload,
+        };
+        match self.cancel_outbound.try_send(item) {
+            Ok(()) => tracing::info!(
+                request_id = %self.request_id,
+                environment_id = %self.environment_id,
+                connection_generation = self.generation,
+                action = %self.action,
+                "target cancel queued"
+            ),
+            Err(TrySendError::Full(_)) => tracing::warn!(
+                request_id = %self.request_id,
+                environment_id = %self.environment_id,
+                connection_generation = self.generation,
+                action = %self.action,
+                "target cancel outbound queue full; relying on daemon deadline"
+            ),
+            Err(TrySendError::Closed(_)) => {}
         }
     }
 }
@@ -466,6 +542,15 @@ pub struct TargetOutbound {
     pub generation: u64,
     pub payload: String,
     pub cancelled: watch::Receiver<bool>,
+}
+
+/// One queued Server -> Daemon target cancellation frame on the independent
+/// high-priority bounded cancel channel.
+pub struct TargetCancelOutbound {
+    pub request_id: String,
+    pub environment_id: String,
+    pub generation: u64,
+    pub payload: String,
 }
 
 /// Per-connection handles owned by the Daemon WebSocket handler.
@@ -549,7 +634,8 @@ impl InteractionOutbound {
 }
 
 pub struct TargetConnection {
-    pub outbound: mpsc::UnboundedReceiver<TargetOutbound>,
+    pub outbound: mpsc::Receiver<TargetOutbound>,
+    pub target_cancel_outbound: mpsc::Receiver<TargetCancelOutbound>,
     pub pending: PendingResponses,
     pub chat_outbound: mpsc::UnboundedReceiver<ChatOutbound>,
     pub chat_pending: ChatPendingResponses,
@@ -863,7 +949,10 @@ fn validated_projection(
 struct ConnectionEntry {
     generation: u64,
     supports_chat_references: bool,
-    outbound: mpsc::UnboundedSender<TargetOutbound>,
+    outbound: mpsc::Sender<TargetOutbound>,
+    target_cancel_outbound: mpsc::Sender<TargetCancelOutbound>,
+    check_in_flight: Arc<Semaphore>,
+    list_in_flight: Arc<Semaphore>,
     pending: PendingMap,
     chat_outbound: mpsc::UnboundedSender<ChatOutbound>,
     chat_pending: ChatPendingMap,
@@ -908,6 +997,8 @@ pub struct TargetBroker {
     connections: Mutex<HashMap<String, ConnectionEntry>>,
     directory_catalog: Mutex<DirectoryCatalogStore>,
     delegation_probe_semaphore: Arc<Semaphore>,
+    global_in_flight: Arc<Semaphore>,
+    limits: TargetBrokerLimits,
     timeout: Duration,
     interaction_timeout: Duration,
     file_timeout: Duration,
@@ -927,10 +1018,13 @@ impl TargetBroker {
 
     /// Construct a broker with an explicit request timeout for deterministic tests.
     pub fn with_timeout(timeout: Duration, presence: Arc<Presence>) -> Self {
+        let limits = TargetBrokerLimits::default();
         Self {
             connections: Mutex::new(HashMap::new()),
             directory_catalog: Mutex::new(DirectoryCatalogStore::new(MAX_CATALOG_TOTAL_BYTES)),
             delegation_probe_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DELEGATION_PROBES)),
+            global_in_flight: Arc::new(Semaphore::new(limits.global_in_flight)),
+            limits,
             timeout,
             interaction_timeout: INTERACTION_ACK_TIMEOUT,
             file_timeout: FILE_REQUEST_TIMEOUT,
@@ -961,6 +1055,13 @@ impl TargetBroker {
         let mut broker = Self::with_timeout(timeout, presence);
         broker.interaction_timeout = timeout;
         broker
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_target_limits(mut self, limits: TargetBrokerLimits) -> Self {
+        self.global_in_flight = Arc::new(Semaphore::new(limits.global_in_flight));
+        self.limits = limits;
+        self
     }
 
     fn lock_gate(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -1090,7 +1191,12 @@ impl TargetBroker {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .purge_environment_generation(environment_id, previous.generation);
         }
-        let (outbound, receiver) = mpsc::unbounded_channel();
+        let limits = self.limits;
+        let (outbound, receiver) = mpsc::channel(limits.outbound_capacity);
+        let (target_cancel_outbound, target_cancel_receiver) =
+            mpsc::channel(limits.cancel_capacity);
+        let check_in_flight = Arc::new(Semaphore::new(limits.check_in_flight_per_conn));
+        let list_in_flight = Arc::new(Semaphore::new(limits.list_in_flight_per_conn));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (chat_outbound, chat_receiver) = mpsc::unbounded_channel();
         let chat_pending: ChatPendingMap = Arc::new(Mutex::new(HashMap::new()));
@@ -1115,6 +1221,9 @@ impl TargetBroker {
                 generation,
                 supports_chat_references,
                 outbound,
+                target_cancel_outbound,
+                check_in_flight,
+                list_in_flight,
                 pending: Arc::clone(&pending),
                 chat_outbound,
                 chat_pending: Arc::clone(&chat_pending),
@@ -1137,6 +1246,7 @@ impl TargetBroker {
         );
         Some(TargetConnection {
             outbound: receiver,
+            target_cancel_outbound: target_cancel_receiver,
             pending,
             chat_outbound: chat_receiver,
             chat_pending,
@@ -1334,6 +1444,41 @@ impl TargetBroker {
             .is_some_and(|pending| !pending.sender.is_closed())
     }
 
+    /// Mark a queued target request as dispatched once the connection write
+    /// loop is about to poll its first socket send. Callers must hold the
+    /// shared generation gate; lock order is generation gate -> connections ->
+    /// pending.
+    pub(crate) fn mark_target_dispatched_locked(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        request_id: &str,
+    ) -> bool {
+        if self.presence.current_generation(environment_id) != Some(generation) {
+            return false;
+        }
+        let guard = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = guard.get(environment_id) else {
+            return false;
+        };
+        if entry.generation != generation {
+            return false;
+        }
+        let mut waiters = entry
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pending) = waiters.get_mut(request_id) {
+            pending.dispatched = true;
+            true
+        } else {
+            false
+        }
+    }
+
     /// True only while Presence and Broker agree on this generation, the
     /// connection is current and the waiting request's receiver is still alive.
     pub fn is_active(&self, environment_id: &str, generation: u64, request_id: &str) -> bool {
@@ -1434,12 +1579,12 @@ impl TargetBroker {
             )
             .await?;
         let mut response = wire.response;
-        let valid_capabilities = valid_interaction_capabilities(&response.interactions);
+        // 1) Request/response identity binding is checked first: a frame for a
+        // different action/instance/directory is never allowed to mutate
+        // capability state.
         if response.action != TARGET_ACTION_CHECK_DIRECTORY
             || response.instance_id.as_deref() != Some(instance_id)
             || response.directory.as_deref() != Some(directory)
-            || (response.ok && response.canonical_directory.is_none())
-            || !valid_capabilities
         {
             tracing::warn!(
                 environment_id,
@@ -1449,10 +1594,21 @@ impl TargetBroker {
             );
             return Err(TargetError::Mismatch);
         }
+        // Content validity is evaluated together with anomalous capability
+        // projection so a malformed content field cannot hide a rejected
+        // projection and clear the fail-closed `blocked` marker.
+        let valid_capabilities = valid_interaction_capabilities(&response.interactions);
+        let missing_canonical = response.ok && response.canonical_directory.is_none();
         let mut capabilities_rejected = false;
         let capabilities_wire = match wire.capabilities_wire {
             TargetCapabilitiesWire::PresentValid(projection)
-                if validate_target_capability_projection(&projection, instance_id, generation) =>
+                if validate_target_capability_projection(&projection, instance_id, generation)
+                    && !self.instance_tool_mismatches_projection(
+                        environment_id,
+                        generation,
+                        instance_id,
+                        &projection.tool,
+                    ) =>
             {
                 response.capabilities = if response.ok {
                     Some(projection.clone())
@@ -1461,12 +1617,30 @@ impl TargetBroker {
                 };
                 TargetCapabilitiesWire::PresentValid(projection)
             }
-            TargetCapabilitiesWire::PresentValid(_) => {
+            TargetCapabilitiesWire::PresentValid(projection) => {
+                // Same-generation catalog-tool binding is checked before the
+                // raw wire is discarded, regardless of `response.ok`. A
+                // cross-tool projection therefore fails closed even when the
+                // frame is a 429/concurrency-limit rejection, aligning with
+                // the delegation resolve path.
+                let tool_mismatch =
+                    validate_target_capability_projection(&projection, instance_id, generation)
+                        && self.instance_tool_mismatches_projection(
+                            environment_id,
+                            generation,
+                            instance_id,
+                            &projection.tool,
+                        );
                 tracing::warn!(
                     environment_id,
                     request_id = %response.request_id,
                     instance_id,
-                    "target capability projection rejected: validation failed"
+                    reason = if tool_mismatch {
+                        "tool_mismatch"
+                    } else {
+                        "validation_failed"
+                    },
+                    "target capability projection rejected"
                 );
                 response.interactions.clear();
                 response.supports_interrupt = false;
@@ -1499,6 +1673,18 @@ impl TargetBroker {
                 TargetCapabilitiesWire::Absent
             }
         };
+        if missing_canonical || !valid_capabilities {
+            if capabilities_rejected {
+                self.set_instance_capabilities_blocked(environment_id, generation, instance_id);
+            }
+            tracing::warn!(
+                environment_id,
+                request_id = %response.request_id,
+                instance_id,
+                "target directory response content mismatch"
+            );
+            return Err(TargetError::Mismatch);
+        }
         Ok((
             generation,
             response,
@@ -2004,10 +2190,14 @@ impl TargetBroker {
                 entry.invalidate_pending_probes(instance_id);
                 if let Some(record) = entry.capabilities.get_mut(instance_id) {
                     record.interactions.clear();
-                    record.supports_interrupt = None;
-                    record.supports_delegation = None;
+                    if record.blocked {
+                        record.supports_interrupt = Some(false);
+                        record.supports_delegation = Some(false);
+                    } else {
+                        record.supports_interrupt = None;
+                        record.supports_delegation = None;
+                    }
                     record.projection = None;
-                    record.blocked = false;
                 }
                 entry
                     .session_capabilities
@@ -2399,6 +2589,40 @@ impl TargetBroker {
                 record.supports_delegation = None;
                 record.projection = None;
                 record.blocked = false;
+            }
+            entry
+                .session_capabilities
+                .retain(|(session_instance, _), _| session_instance != instance_id);
+        }
+    }
+
+    /// Ordinary probe-failure cleanup: reset the capability answer and session
+    /// records but never unblock an existing fail-closed `blocked` marker.
+    /// Only a fresh valid instance answer may unblock it.
+    pub fn clear_instance_capabilities_keeping_blocked(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+    ) {
+        let _gate = self.lock_gate();
+        let mut connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = connections.get_mut(environment_id)
+            && entry.generation == generation
+        {
+            if let Some(record) = entry.capabilities.get_mut(instance_id) {
+                record.interactions.clear();
+                if record.blocked {
+                    record.supports_interrupt = Some(false);
+                    record.supports_delegation = Some(false);
+                } else {
+                    record.supports_interrupt = None;
+                    record.supports_delegation = None;
+                }
+                record.projection = None;
             }
             entry
                 .session_capabilities
@@ -3380,10 +3604,11 @@ impl TargetBroker {
             serde_json::to_string(&request).map_err(|_| TargetError::InvalidResponse)?;
         let (sender, mut receiver) = oneshot::channel();
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let (pending, generation, registration_id) = {
+        let (pending, generation, registration_id, cancel_outbound, conn_permit, global_permit) = {
             // Registration of the waiter and enqueue happen under the shared
             // generation gate and connection-table lock. Presence and Broker
             // cannot disagree here, and replacement/unregister cannot interleave.
+            // Offline/generation checks always run before concurrency permits.
             let _gate = self.lock_gate();
             let presence_generation = self.presence.current_generation(environment_id);
             if let Some(expected) = expected_generation
@@ -3432,6 +3657,38 @@ impl TargetBroker {
             {
                 return Err(TargetError::Unavailable);
             }
+            let connection_generation = entry.generation;
+            let global_permit = match Arc::clone(&self.global_in_flight).try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    tracing::warn!(
+                        environment_id,
+                        action,
+                        connection_generation,
+                        reason = "global_concurrency_limit",
+                        "target request rejected by capacity limit"
+                    );
+                    return Err(TargetError::ConcurrencyLimit);
+                }
+            };
+            let lane_semaphore = if action == TARGET_ACTION_LIST_INSTANCES {
+                Arc::clone(&entry.list_in_flight)
+            } else {
+                Arc::clone(&entry.check_in_flight)
+            };
+            let conn_permit = match lane_semaphore.try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    tracing::warn!(
+                        environment_id,
+                        action,
+                        connection_generation,
+                        reason = "connection_concurrency_limit",
+                        "target request rejected by capacity limit"
+                    );
+                    return Err(TargetError::ConcurrencyLimit);
+                }
+            };
             let registration_id = next_registration_id();
             {
                 let mut waiters = entry
@@ -3447,6 +3704,7 @@ impl TargetBroker {
                         registration_id: registration_id.clone(),
                         sender,
                         cancel: cancel_tx,
+                        dispatched: false,
                     },
                 );
             }
@@ -3456,20 +3714,43 @@ impl TargetBroker {
                 payload: serialized,
                 cancelled: cancel_rx,
             };
-            if entry.outbound.send(queued).is_err() {
-                let mut waiters = entry
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(entry) = waiters.remove(&request_id) {
-                    let _ = entry.cancel.send(true);
+            match entry.outbound.try_send(queued) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    let mut waiters = entry
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(entry) = waiters.remove(&request_id) {
+                        let _ = entry.cancel.send(true);
+                    }
+                    tracing::warn!(
+                        environment_id,
+                        action,
+                        connection_generation,
+                        reason = "outbound_queue_full",
+                        "target request rejected by capacity limit"
+                    );
+                    return Err(TargetError::ConcurrencyLimit);
                 }
-                return Err(TargetError::Unavailable);
+                Err(TrySendError::Closed(_)) => {
+                    let mut waiters = entry
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(entry) = waiters.remove(&request_id) {
+                        let _ = entry.cancel.send(true);
+                    }
+                    return Err(TargetError::Unavailable);
+                }
             }
             (
                 Arc::clone(&entry.pending),
                 entry.generation,
                 registration_id,
+                entry.target_cancel_outbound.clone(),
+                conn_permit,
+                global_permit,
             )
         };
         let _pending_guard = PendingRequestGuard {
@@ -3477,6 +3758,12 @@ impl TargetBroker {
             pending: Arc::clone(&pending),
             request_id: request_id.clone(),
             registration_id,
+            environment_id: environment_id.to_owned(),
+            action: action.to_owned(),
+            generation,
+            cancel_outbound,
+            _conn_permit: conn_permit,
+            _global_permit: global_permit,
         };
         tracing::info!(
             request_id = %request_id,
@@ -3556,7 +3843,11 @@ impl TargetBroker {
         Ok((generation, wire))
     }
 
-    fn is_generation_current_locked(&self, environment_id: &str, generation: u64) -> bool {
+    pub(crate) fn is_generation_current_locked(
+        &self,
+        environment_id: &str,
+        generation: u64,
+    ) -> bool {
         if self.presence.current_generation(environment_id) != Some(generation) {
             return false;
         }
@@ -6304,5 +6595,512 @@ mod chat_reference_capability_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod target_capacity_tests {
+    use super::*;
+    use crate::presence::Presence;
+    use tokio::time::timeout;
+
+    fn test_limits() -> TargetBrokerLimits {
+        TargetBrokerLimits {
+            global_in_flight: 3,
+            check_in_flight_per_conn: 2,
+            list_in_flight_per_conn: 1,
+            outbound_capacity: 8,
+            cancel_capacity: 4,
+        }
+    }
+
+    fn list_response(request_id: &str, environment_id: &str) -> TargetResponse {
+        TargetResponse {
+            message_type: TARGET_RESPONSE_TYPE.to_owned(),
+            request_id: request_id.to_owned(),
+            environment_id: environment_id.to_owned(),
+            action: TARGET_ACTION_LIST_INSTANCES.to_owned(),
+            ok: true,
+            instances: Vec::new(),
+            instance_id: None,
+            directory: None,
+            canonical_directory: None,
+            models: Vec::new(),
+            interactions: Vec::new(),
+            supports_interrupt: false,
+            supports_delegation: false,
+            capabilities: None,
+            error: None,
+        }
+    }
+
+    fn request_id_from_item(item: &TargetOutbound) -> (String, serde_json::Value) {
+        let parsed: serde_json::Value = serde_json::from_str(&item.payload).unwrap();
+        (item.request_id.clone(), parsed)
+    }
+
+    #[tokio::test]
+    async fn target_broker_enforces_per_conn_lane_and_global_limits_without_starving_list() {
+        let presence = Arc::new(Presence::new());
+        let limits = test_limits();
+        let broker = Arc::new(
+            TargetBroker::with_timeout(Duration::from_secs(3), Arc::clone(&presence))
+                .with_target_limits(limits),
+        );
+        let conn = broker.connect("env_limits").expect("connect");
+        let generation = conn.generation;
+        let TargetConnection {
+            mut outbound,
+            pending,
+            ..
+        } = conn;
+
+        let mut checks = Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&broker);
+            checks.push(tokio::spawn(async move {
+                b.check_directory_wire("env_limits", "oc-1", "/work", generation, "alice")
+                    .await
+            }));
+        }
+        let item_a = timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .expect("check item")
+            .expect("channel open");
+        let item_b = timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .expect("check item")
+            .expect("channel open");
+        assert_ne!(
+            request_id_from_item(&item_a).0,
+            request_id_from_item(&item_b).0
+        );
+
+        assert_eq!(
+            broker
+                .check_directory_wire("env_limits", "oc-1", "/work", generation, "alice")
+                .await,
+            Err(TargetError::ConcurrencyLimit)
+        );
+
+        // list_instances uses its independent fast lane while check is full.
+        let b = Arc::clone(&broker);
+        let list_task =
+            tokio::spawn(async move { b.request_instances("env_limits", "alice").await });
+        let list_item = timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .expect("list item")
+            .expect("channel open");
+        let (list_request_id, _) = request_id_from_item(&list_item);
+        assert_eq!(
+            broker.request_instances("env_limits", "alice").await,
+            Err(TargetError::ConcurrencyLimit),
+            "list lane has its own per-connection cap"
+        );
+        assert!(broker.complete(&pending, list_response(&list_request_id, "env_limits")));
+        let (_, list_response) = timeout(Duration::from_secs(1), list_task)
+            .await
+            .expect("list task")
+            .unwrap()
+            .expect("list ok");
+        assert!(list_response.ok);
+
+        // Offline / stale generation still fail with their exact errors while full.
+        assert_eq!(
+            broker.request_instances("env_missing", "alice").await,
+            Err(TargetError::Unavailable)
+        );
+        assert_eq!(
+            broker
+                .check_directory_wire("env_limits", "oc-1", "/work", generation + 1, "alice",)
+                .await,
+            Err(TargetError::GenerationMismatch)
+        );
+
+        // Global limit: env_limits holds 2 global permits; env_global2 takes 1.
+        let conn2 = broker.connect("env_global2").expect("connect 2");
+        let generation2 = conn2.generation;
+        let TargetConnection {
+            outbound: mut outbound2,
+            pending: _pending2,
+            ..
+        } = conn2;
+        let b2 = Arc::clone(&broker);
+        let check2 = tokio::spawn(async move {
+            b2.check_directory_wire("env_global2", "oc-1", "/work", generation2, "alice")
+                .await
+        });
+        let _item2 = timeout(Duration::from_secs(1), outbound2.recv())
+            .await
+            .expect("global2 item")
+            .expect("channel open");
+
+        let conn3 = broker.connect("env_global3").expect("connect 3");
+        let generation3 = conn3.generation;
+        let TargetConnection {
+            outbound: mut outbound3,
+            ..
+        } = conn3;
+        assert_eq!(
+            broker.request_instances("env_global3", "alice").await,
+            Err(TargetError::ConcurrencyLimit),
+            "global cap rejects even on an empty connection lane"
+        );
+        assert_eq!(
+            broker.request_instances("env_missing", "alice").await,
+            Err(TargetError::Unavailable)
+        );
+        assert_eq!(
+            broker
+                .check_directory_wire("env_global3", "oc-1", "/work", generation3 + 1, "alice")
+                .await,
+            Err(TargetError::GenerationMismatch)
+        );
+        assert!(outbound3.try_recv().is_err());
+
+        for task in checks {
+            task.abort();
+            let _ = task.await;
+        }
+        check2.abort();
+        let _ = check2.await;
+        assert_eq!(
+            broker.global_in_flight.available_permits(),
+            limits.global_in_flight
+        );
+    }
+
+    #[tokio::test]
+    async fn target_broker_bounded_outbound_queue_rejects_when_full_and_recovers() {
+        let presence = Arc::new(Presence::new());
+        let limits = TargetBrokerLimits {
+            global_in_flight: 8,
+            check_in_flight_per_conn: 4,
+            list_in_flight_per_conn: 4,
+            outbound_capacity: 2,
+            cancel_capacity: 4,
+        };
+        let broker = Arc::new(
+            TargetBroker::with_timeout(Duration::from_secs(3), Arc::clone(&presence))
+                .with_target_limits(limits),
+        );
+        let conn = broker.connect("env_bounded").expect("connect");
+        let generation = conn.generation;
+        let TargetConnection {
+            mut outbound,
+            pending,
+            mut target_cancel_outbound,
+            ..
+        } = conn;
+
+        let mut waiters = Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&broker);
+            waiters.push(tokio::spawn(async move {
+                b.check_directory_wire("env_bounded", "oc-1", "/work", generation, "alice")
+                    .await
+            }));
+        }
+        // Wait until both dispatches are registered and queued without draining
+        // the bounded outbound channel.
+        {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            loop {
+                let queued = {
+                    let connections = broker
+                        .connections
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let entry = connections.get("env_bounded").expect("entry");
+                    entry
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .len()
+                };
+                if queued == 2 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "dispatches did not enqueue"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        // Detached dispatches leave two cancelled tombstones in the bounded queue.
+        for waiter in waiters {
+            waiter.abort();
+            let _ = waiter.await;
+        }
+        assert!(target_cancel_outbound.try_recv().is_err());
+        {
+            let connections = broker
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = connections.get("env_bounded").expect("entry");
+            assert_eq!(
+                entry
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                0
+            );
+            assert_eq!(
+                entry.check_in_flight.available_permits(),
+                limits.check_in_flight_per_conn
+            );
+            assert_eq!(
+                entry.list_in_flight.available_permits(),
+                limits.list_in_flight_per_conn
+            );
+        }
+        assert_eq!(
+            broker.global_in_flight.available_permits(),
+            limits.global_in_flight
+        );
+
+        // The queue is full of tombstones: admit fast-fails and rolls back.
+        assert_eq!(
+            broker
+                .check_directory_wire("env_bounded", "oc-1", "/work", generation, "alice")
+                .await,
+            Err(TargetError::ConcurrencyLimit)
+        );
+        {
+            let connections = broker
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = connections.get("env_bounded").expect("entry");
+            assert_eq!(
+                entry
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .len(),
+                0
+            );
+            assert_eq!(
+                entry.check_in_flight.available_permits(),
+                limits.check_in_flight_per_conn
+            );
+        }
+        assert_eq!(
+            broker.global_in_flight.available_permits(),
+            limits.global_in_flight
+        );
+
+        // Drain tombstones and confirm a new request is admitted normally.
+        for _ in 0..2 {
+            let tombstone = timeout(Duration::from_secs(1), outbound.recv())
+                .await
+                .expect("tombstone")
+                .expect("channel open");
+            assert!(*tombstone.cancelled.borrow());
+        }
+        let b = Arc::clone(&broker);
+        let recovered =
+            tokio::spawn(async move { b.request_instances("env_bounded", "alice").await });
+        let queued = timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .expect("recovered item")
+            .expect("channel open");
+        let (request_id, _) = request_id_from_item(&queued);
+        assert!(broker.complete(&pending, list_response(&request_id, "env_bounded")));
+        let (_, response) = timeout(Duration::from_secs(1), recovered)
+            .await
+            .expect("recovered task")
+            .unwrap()
+            .expect("recovered ok");
+        assert!(response.ok);
+        assert_eq!(
+            broker.global_in_flight.available_permits(),
+            limits.global_in_flight
+        );
+    }
+
+    #[tokio::test]
+    async fn burst_cancel_timeout_disconnect_leaves_zero_leaked_permits_and_entries() {
+        let presence = Arc::new(Presence::new());
+        let limits = TargetBrokerLimits {
+            global_in_flight: 4,
+            check_in_flight_per_conn: 2,
+            list_in_flight_per_conn: 2,
+            outbound_capacity: 4,
+            cancel_capacity: 4,
+        };
+        let broker = Arc::new(
+            TargetBroker::with_timeout(Duration::from_millis(120), Arc::clone(&presence))
+                .with_target_limits(limits),
+        );
+        let conn = broker.connect("env_burst").expect("connect");
+        let generation = conn.generation;
+        let TargetConnection {
+            mut outbound,
+            pending,
+            mut target_cancel_outbound,
+            ..
+        } = conn;
+
+        // 1. Success.
+        let b = Arc::clone(&broker);
+        let waiter = tokio::spawn(async move { b.request_instances("env_burst", "alice").await });
+        let item = timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .expect("success item")
+            .expect("channel open");
+        let (id, _) = request_id_from_item(&item);
+        assert!(broker.complete(&pending, list_response(&id, "env_burst")));
+        timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("success waiter")
+            .unwrap()
+            .expect("success ok");
+
+        // 2. Concurrency limit (two check slots occupied), then cancel both.
+        let mut checks = Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&broker);
+            checks.push(tokio::spawn(async move {
+                b.check_directory_wire("env_burst", "oc-1", "/work", generation, "alice")
+                    .await
+            }));
+        }
+        for _ in 0..2 {
+            let item = timeout(Duration::from_secs(1), outbound.recv())
+                .await
+                .expect("check item")
+                .expect("channel open");
+            let _ = request_id_from_item(&item);
+        }
+        assert_eq!(
+            broker
+                .check_directory_wire("env_burst", "oc-1", "/work", generation, "alice")
+                .await,
+            Err(TargetError::ConcurrencyLimit)
+        );
+        for task in checks {
+            task.abort();
+            let _ = task.await;
+        }
+
+        // 3. Timeout cleans pending and returns permits.
+        let b = Arc::clone(&broker);
+        let timeout_waiter = tokio::spawn(async move {
+            b.check_directory_wire("env_burst", "oc-1", "/work", generation, "alice")
+                .await
+        });
+        let _timed_item = timeout(Duration::from_secs(1), outbound.recv())
+            .await
+            .expect("timeout item")
+            .expect("channel open");
+        assert_eq!(
+            timeout(Duration::from_secs(2), timeout_waiter)
+                .await
+                .expect("timeout waiter")
+                .unwrap(),
+            Err(TargetError::Timeout)
+        );
+
+        // 4. Replacement cancels old waiters without emitting target_cancel.
+        let mut old_checks = Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&broker);
+            old_checks.push(tokio::spawn(async move {
+                b.check_directory_wire("env_burst", "oc-1", "/work", generation, "alice")
+                    .await
+            }));
+        }
+        for _ in 0..2 {
+            let _ = timeout(Duration::from_secs(1), outbound.recv())
+                .await
+                .expect("old item")
+                .expect("channel open");
+        }
+        let new_conn = broker.connect("env_burst").expect("replacement");
+        let new_generation = new_conn.generation;
+        assert!(new_generation > generation);
+        for task in old_checks {
+            assert_eq!(
+                timeout(Duration::from_secs(1), task)
+                    .await
+                    .expect("old waiter")
+                    .unwrap(),
+                Err(TargetError::Unavailable)
+            );
+        }
+        assert!(target_cancel_outbound.try_recv().is_err());
+        drop(outbound);
+
+        // 5. Dispatched cancellation emits exactly one bound target_cancel.
+        let TargetConnection {
+            outbound: mut new_outbound,
+            pending: new_pending,
+            target_cancel_outbound: mut new_cancel_outbound,
+            ..
+        } = new_conn;
+        let b = Arc::clone(&broker);
+        let cancel_waiter = tokio::spawn(async move {
+            b.check_directory_wire("env_burst", "oc-1", "/work", new_generation, "alice")
+                .await
+        });
+        let dispatched = timeout(Duration::from_secs(1), new_outbound.recv())
+            .await
+            .expect("dispatched item")
+            .expect("channel open");
+        let (cancel_request_id, _) = request_id_from_item(&dispatched);
+        assert!(broker.with_generation_gate(|| {
+            broker.mark_target_dispatched_locked("env_burst", new_generation, &cancel_request_id)
+        }));
+        cancel_waiter.abort();
+        let _ = cancel_waiter.await;
+        let cancel_item = timeout(Duration::from_secs(1), new_cancel_outbound.recv())
+            .await
+            .expect("target cancel item")
+            .expect("cancel channel open");
+        let cancel: TargetCancel = serde_json::from_str(&cancel_item.payload).unwrap();
+        assert_eq!(cancel.message_type, TARGET_CANCEL_TYPE);
+        assert_eq!(cancel.request_id, cancel_request_id);
+        assert_eq!(cancel.environment_id, "env_burst");
+        assert_eq!(cancel.connection_generation, Some(new_generation));
+        assert_eq!(cancel_item.generation, new_generation);
+
+        // All permits and pending entries are back to their starting state.
+        assert_eq!(
+            broker.global_in_flight.available_permits(),
+            limits.global_in_flight
+        );
+        let connections = broker
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = connections.get("env_burst").expect("new entry");
+        assert_eq!(
+            entry
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            0
+        );
+        assert_eq!(
+            entry.check_in_flight.available_permits(),
+            limits.check_in_flight_per_conn
+        );
+        assert_eq!(
+            entry.list_in_flight.available_permits(),
+            limits.list_in_flight_per_conn
+        );
+        drop(connections);
+        assert!(
+            new_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
     }
 }
