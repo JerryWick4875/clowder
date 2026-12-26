@@ -22,6 +22,24 @@ cargo run --locked -p clowder-cli -- stop --profile work --session SESSION_ID --
 cargo run --locked -p clowder-cli -- stop --profile work --session SESSION_ID --generation 7 --wait 15
 ```
 
+## 登录时选择权限
+
+默认登录只申请读取权限，适合只读脚本。要执行上面的聊天、回复和停止命令，先用相应的 `--access` 登录，再在浏览器中核对客户端和请求权限，确认后使用同一个 profile。例如，以下命令申请表中最后一行的全部四项权限。
+
+```bash
+cargo run --locked -p clowder-cli -- device login --server https://clowder.example --profile work --access chat,interactions,stop --ca-cert ./ca.pem
+```
+
+| `--access` | 请求权限 |
+|---|---|
+| 省略或 `read` | 读取目标与会话（`read_targets`）。省略时仍只发送 `client_name` |
+| `chat` | 读取，并可提交和续聊（`write_sessions`） |
+| `chat,interactions` | 在 `chat` 基础上回复提问与审批（`control_interactions`） |
+| `chat,stop` | 在 `chat` 基础上停止任务（`control_stop`） |
+| `chat,interactions,stop` 或 `chat,stop,interactions` | 读取、提交、回复和停止 |
+
+只接受表中的小写组合。空项、空格、重复项、重复参数或其他组合会在联网前返回 `invalid_arguments`，退出码为 `2`。浏览器拒绝或设备码过期时，CLI 不保存 profile。Server 按当前有效权限检查每次操作，缺少权限返回 `forbidden`（退出码 `5`），撤销或过期后返回 `unauthenticated`（退出码 `4`）。
+
 ## profile 与 HTTPS
 
 profile 默认在 `~/.config/clowder/profiles.json`，也可用 `CLOWDER_PROFILE_FILE` 或 `--profile-file` 指定。文件原子更新、父目录使用 0700、拒绝符号链接并保持 0600。profile 和命令行的 `--ca-cert` 都必须指向可信 CA PEM，query 的 `--ca-cert` 可覆盖 profile 配置。HTTP 客户端禁止重定向，连接超时 5 秒，请求超时 15 秒。
