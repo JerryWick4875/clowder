@@ -2916,6 +2916,12 @@ mod linux_impl {
     pub(super) const HANDOFF_STAGE_DRAIN_PROGRESS: u8 = 11;
     pub(super) const HANDOFF_STAGE_AFTER_RECLAIM_TRANSFER: u8 = 12;
     pub(super) const HANDOFF_STAGE_BEFORE_PEAK_UPDATE: u8 = 13;
+    #[cfg(test)]
+    pub(super) const HANDOFF_STAGE_BEFORE_PROBE_CAS: u8 = 14;
+    pub(super) const HANDOFF_STAGE_FIRST_FINAL_REVIEW_SLOT: u8 = 15;
+    pub(super) const HANDOFF_STAGE_SECOND_FINAL_REVIEW_SLOT: u8 = 16;
+    #[cfg(test)]
+    pub(super) const HANDOFF_STAGE_BEFORE_FINAL_ADMISSION: u8 = 17;
 
     #[cfg(test)]
     mod handoff_test_pause {
@@ -3347,6 +3353,8 @@ mod linux_impl {
             #[cfg(test)]
             let mut skipped = 0usize;
             for index in start..end {
+                #[cfg(test)]
+                self.maybe_pause_record_for_test(HANDOFF_STAGE_BEFORE_PROBE_CAS, index as u64);
                 if index == last_slot {
                     self.maybe_pause_record_for_test(
                         HANDOFF_STAGE_BEFORE_LAST_SLOT_CAS,
@@ -3557,6 +3565,20 @@ mod linux_impl {
             HandoffFullScan::FullDistinctWithCredit
         }
 
+        /// Follow duplicate removal toward lower slots. If a copy is cleared
+        /// before its load, its exact identity depended on a lower copy that
+        /// coexisted with it. That slot has yet to be read. Repeat down the
+        /// dependency chain until the review finds a copy or a drain has taken
+        /// one. Draining other keys does not affect this argument. A drain of
+        /// the target (even before the review, if a pending clear relied on
+        /// that copy) can end the chain in delivery instead of a table hit.
+        fn final_review_contains_key(&self, key: u64, stage: u8) -> bool {
+            (0..self.total_slots()).rev().any(|index| {
+                self.maybe_pause_record_for_test(stage, index as u64);
+                Self::key_of(self.slot(index).load(Ordering::SeqCst)) == key
+            })
+        }
+
         /// Fixed bounded final wrap-up after the eighth main loop attempt
         /// (never a ninth full reclaim/verify/retry round). Complete one
         /// cross-table same-key review, use at most one observed empty /
@@ -3572,7 +3594,7 @@ mod linux_impl {
             attempt: u8,
         ) {
             self.maybe_pause_record_for_test(HANDOFF_STAGE_BEFORE_FINAL_WRAPUP, attempt as u64);
-            if self.contains_key(key) {
+            if self.final_review_contains_key(key, HANDOFF_STAGE_FIRST_FINAL_REVIEW_SLOT) {
                 if credit_held {
                     self.release_credit();
                 }
@@ -3582,6 +3604,8 @@ mod linux_impl {
                 self.finish_record_failure(HandoffFailureKind::Contention, attempt, credit_held);
                 return;
             };
+            #[cfg(test)]
+            self.maybe_pause_record_for_test(HANDOFF_STAGE_BEFORE_FINAL_ADMISSION, index as u64);
             if !credit_held {
                 self.occupied_count.fetch_add(1, Ordering::SeqCst);
                 credit_held = true;
@@ -3600,7 +3624,7 @@ mod linux_impl {
                     }
                 }
                 Err(_) => {
-                    if self.contains_key(key) {
+                    if self.final_review_contains_key(key, HANDOFF_STAGE_SECOND_FINAL_REVIEW_SLOT) {
                         if credit_held {
                             self.release_credit();
                         }
@@ -20228,6 +20252,223 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn handoff_residuals_eighth_round_tracks_moving_key_without_candidate() {
+        check_eighth_round_moving_key(None, false);
+    }
+
+    #[test]
+    fn handoff_residuals_eighth_round_tracks_moving_key_with_low_verify_candidate() {
+        for after_failed_cas in [false, true] {
+            check_eighth_round_moving_key(
+                Some(HANDOFF_STAGE_AFTER_RECLAIM_LOW_SLOT),
+                after_failed_cas,
+            );
+        }
+    }
+
+    #[test]
+    fn handoff_residuals_eighth_round_tracks_moving_key_with_clear_cas_candidate() {
+        for after_failed_cas in [false, true] {
+            check_eighth_round_moving_key(
+                Some(HANDOFF_STAGE_AFTER_LOW_SLOT_VERIFY_BEFORE_CLEAR),
+                after_failed_cas,
+            );
+        }
+    }
+
+    fn check_eighth_round_moving_key(reclaim_stage: Option<u8>, after_failed_cas: bool) {
+        const TIMEOUT: Duration = Duration::from_secs(2);
+        const PID_BASE: u32 = 17_180_000;
+        const TAG_W: u32 = 271;
+        const TAG_K: u32 = 272;
+        const TAG_LOW: u32 = 273;
+        const TAG_HIGH: u32 = 274;
+
+        for overflow in [1, HANDOFF_OVERFLOW_SLOTS] {
+            let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(overflow));
+            let capacity = HANDOFF_FALLBACK_SLOTS + overflow;
+            let record = |item: &ResidualProcess| fb.record(item.pid, item.reason);
+            let fillers = |base, count| {
+                (0..count)
+                    .map(|i| handoff_test_item(base + i as u32, ResidualReason::SignalFailed))
+                    .collect::<Vec<_>>()
+            };
+            let assert_drained = |expected: &[ResidualProcess]| {
+                let mut out = Vec::new();
+                fb.drain_into(&mut out);
+                assert_eq!(out, expected);
+            };
+            let z = handoff_test_item(PID_BASE + 1_000_000, ResidualReason::WaitpidError);
+            let mut full = fillers(PID_BASE, capacity);
+            full.iter().for_each(record);
+            let passes: Vec<_> = (1..=8)
+                .map(|round| {
+                    fb.arm_record_pause_for_test(
+                        HANDOFF_STAGE_BETWEEN_PASS1_AND_PASS2,
+                        Some(round),
+                        Some(TAG_W),
+                    )
+                })
+                .collect();
+            let before_rescan = fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BETWEEN_PROBE_AND_RESCAN,
+                Some(8),
+                Some(TAG_W),
+            );
+            let final_review = fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BEFORE_FINAL_WRAPUP,
+                Some(8),
+                Some(TAG_W),
+            );
+            let w = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_W);
+            for (round, pass) in passes[..7].iter().enumerate() {
+                assert!(pass.wait_reached(TIMEOUT));
+                assert_drained(&full);
+                full = fillers(PID_BASE + (round as u32 + 1) * 10_000, capacity);
+                full.iter().for_each(record);
+                pass.release();
+            }
+            assert!(before_rescan.wait_reached(TIMEOUT));
+
+            let candidate = if let Some(stage) = reclaim_stage {
+                // Publish K at slot 4 after its probe missed K in slot 0.
+                let k = handoff_test_item(z.pid + 1, ResidualReason::EchildStillAlive);
+                let probe = fb.arm_record_pause_for_test(
+                    HANDOFF_STAGE_BEFORE_PROBE_CAS,
+                    Some(4),
+                    Some(TAG_K),
+                );
+                let confirm = fb.arm_record_pause_for_test(
+                    HANDOFF_STAGE_BEFORE_CONFIRM,
+                    Some(1),
+                    Some(TAG_K),
+                );
+                let a = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_K);
+                assert!(probe.wait_reached(TIMEOUT));
+                assert_drained(&full);
+                let mut distinct = fillers(PID_BASE + 200_000, capacity - 1);
+                distinct[0] = k.clone();
+                distinct[..4].iter().for_each(record);
+                probe.release();
+                assert!(confirm.wait_reached(TIMEOUT));
+                distinct[4..].iter().for_each(record);
+
+                let reclaim = fb.arm_record_pause_for_test(stage, Some(8), Some(TAG_W));
+                before_rescan.release();
+                assert!(reclaim.wait_reached(TIMEOUT));
+                if stage == HANDOFF_STAGE_AFTER_RECLAIM_LOW_SLOT {
+                    let pause = fb.arm_drain_pause_for_test(1);
+                    let drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+                    assert!(pause.wait_reached(TIMEOUT));
+                    reclaim.release();
+                    assert!(final_review.wait_reached(TIMEOUT));
+                    confirm.release();
+                    a.join();
+                    pause.release();
+                    assert_eq!(drain.join(), distinct);
+                    Some(0)
+                } else {
+                    confirm.release();
+                    a.join();
+                    reclaim.release();
+                    assert!(final_review.wait_reached(TIMEOUT));
+                    assert_drained(&distinct);
+                    Some(4)
+                }
+            } else {
+                // A changed nonzero in pass 2 produces no candidate.
+                before_rescan.release();
+                assert!(passes[7].wait_reached(TIMEOUT));
+                assert_drained(&full);
+                let replacement = handoff_test_item(z.pid + 2, ResidualReason::SignalFailed);
+                record(&replacement);
+                passes[7].release();
+                assert!(final_review.wait_reached(TIMEOUT));
+                assert_drained(&[replacement]);
+                None
+            };
+
+            let (low, high) = if candidate.is_some() { (1, 5) } else { (0, 1) };
+            let neighbours = fillers(PID_BASE + 300_000, high);
+            neighbours.iter().for_each(record);
+            let low_probe = fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BEFORE_PROBE_CAS,
+                Some(low as u64),
+                Some(TAG_LOW),
+            );
+            let high_probe = fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BEFORE_PROBE_CAS,
+                Some(high as u64),
+                Some(TAG_HIGH),
+            );
+            let low_writer =
+                RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_LOW);
+            let high_writer =
+                RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_HIGH);
+            assert!(low_probe.wait_reached(TIMEOUT));
+            assert!(high_probe.wait_reached(TIMEOUT));
+            let drain_pause = fb.arm_drain_pause_for_test(low + 1);
+            let drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+            assert!(drain_pause.wait_reached(TIMEOUT));
+            let replacement = handoff_test_item(z.pid + 3, ResidualReason::SignalFailed);
+            if candidate == Some(0) {
+                record(&replacement);
+            }
+
+            let review_stage = if after_failed_cas {
+                let admission = fb.arm_record_pause_for_test(
+                    HANDOFF_STAGE_BEFORE_FINAL_ADMISSION,
+                    candidate.map(|index| index as u64),
+                    Some(TAG_W),
+                );
+                final_review.release();
+                assert!(admission.wait_reached(TIMEOUT));
+                high_probe.release();
+                high_writer.join();
+                let review = fb.arm_record_pause_for_test(
+                    HANDOFF_STAGE_SECOND_FINAL_REVIEW_SLOT,
+                    Some(high as u64),
+                    Some(TAG_W),
+                );
+                admission.release();
+                review
+            } else {
+                high_probe.release();
+                high_writer.join();
+                let review = fb.arm_record_pause_for_test(
+                    HANDOFF_STAGE_FIRST_FINAL_REVIEW_SLOT,
+                    Some(high as u64),
+                    Some(TAG_W),
+                );
+                final_review.release();
+                review
+            };
+            assert!(review_stage.wait_reached(TIMEOUT));
+            // Ascending review has already read the lower hole. Confirming
+            // the lower publication clears the high copy before its load.
+            low_probe.release();
+            low_writer.join();
+            review_stage.release();
+            w.join();
+
+            let metrics = fb.metrics();
+            assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+            assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+            assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+            assert!(!metrics.overflow_active, "{metrics:?}");
+            drain_pause.release();
+            assert_eq!(drain.join(), neighbours);
+            let mut expected = vec![z];
+            if candidate == Some(0) {
+                expected.insert(0, replacement);
+            }
+            assert_drained(&expected);
+            assert!(!fb.has_any_nonblocking());
+            assert_eq!(fb.metrics().current_occupied, 0);
+        }
+    }
+
+    #[test]
     fn handoff_residuals_peak_sample_at_capacity_survives_competing_update() {
         const PID_BASE: u32 = 17_150_000;
         const TAG_A: u32 = 251;
@@ -20933,7 +21174,7 @@ pub(crate) mod tests {
             (HANDOFF_FALLBACK_SLOTS + HANDOFF_OVERFLOW_SLOTS) as u32,
             8,
             1,
-            1,
+            2,
         );
     }
 
@@ -21131,9 +21372,14 @@ pub(crate) mod tests {
             ResidualReason::AcquireRollbackFailed,
             ResidualReason::RuntimeCleanupFailed,
         ];
+        let marker_pid = std::process::id();
         'search: for pid_delta in 0..2_000_000u32 {
             let pid = 3_000_000u32.wrapping_add(pid_delta);
             for candidate_reason in reasons {
+                // Keep the real failure marker distinct from synthetic keys.
+                if pid == marker_pid && candidate_reason == ResidualReason::ReaperHandoffFailed {
+                    continue;
+                }
                 let key = ((candidate_reason.to_tag() as u64) << 32) | pid as u64;
                 if handoff_hash_bucket_for_key(key) == bucket {
                     colliding.push((pid, candidate_reason));
