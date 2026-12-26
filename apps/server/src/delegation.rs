@@ -2771,6 +2771,29 @@ struct ChatStopTimeoutHandoffSlot {
     retained_ack: Option<ChatStopAck>,
 }
 
+/// Result of retaining an ACK against an armed timeout handoff.
+pub(crate) enum RetainChatStopAckOutcome {
+    /// The first matching ACK was stored (or was already stored by this frame).
+    Retained,
+    /// A first ACK is already retained; later frames must not preempt it.
+    AlreadyRetained,
+    /// No active handoff for this key/account/generation.
+    NotRegistered,
+}
+
+enum HandoffSettlementRetained {
+    /// No retained ACK existed; the slot was removed atomically with this check.
+    None,
+    /// A first ACK is retained. The slot stays registered while the caller applies
+    /// it so later frames observe `AlreadyRetained` and cannot enter the direct
+    /// late path ahead of this frame.
+    Ack {
+        ack: ChatStopAck,
+        environment_id: String,
+        connection_generation: u64,
+    },
+}
+
 /// In-memory handoff between the `stop_chat` timeout waiter exit (which removes
 /// the Broker waiter before Stage-3 settlement starts) and the timeout
 /// settlement transaction. A same-generation ACK arriving in that window is
@@ -2825,7 +2848,7 @@ impl ChatStopTimeoutHandoffs {
         }
     }
 
-    fn retain_ack(&self, ack: &ChatStopAck) -> bool {
+    fn retain_ack(&self, ack: &ChatStopAck) -> RetainChatStopAckOutcome {
         let key = ChatStopTimeoutHandoffKey {
             environment_id: ack.environment_id.clone(),
             connection_generation: ack.connection_generation,
@@ -2837,20 +2860,52 @@ impl ChatStopTimeoutHandoffs {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(slot) = slots.get_mut(&key) else {
-            return false;
+            return RetainChatStopAckOutcome::NotRegistered;
         };
         if slot.expected_system_account != ack.expected_system_account {
-            return false;
+            return RetainChatStopAckOutcome::NotRegistered;
         }
         if slot.retained_ack.is_none() {
             slot.retained_ack = Some(ack.clone());
+            RetainChatStopAckOutcome::Retained
+        } else {
+            RetainChatStopAckOutcome::AlreadyRetained
         }
-        true
     }
 }
 
 impl ChatStopTimeoutHandoff {
-    pub(crate) fn finish(mut self) -> Option<(ChatStopAck, String, u64)> {
+    /// Atomically either release the slot (no ACK retained) or return the
+    /// first retained ACK while keeping the slot registered for the duration
+    /// of late convergence. A second frame arriving during convergence sees
+    /// `AlreadyRetained` and never reaches direct persistence ahead of it.
+    fn begin_settlement_consumption(&mut self) -> HandoffSettlementRetained {
+        let mut slots = self
+            .handoffs
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let owned = slots
+            .get(&self.key)
+            .is_some_and(|slot| slot.registration_id == self.registration_id);
+        if !owned {
+            return HandoffSettlementRetained::None;
+        }
+        if let Some(ack) = slots
+            .get(&self.key)
+            .and_then(|slot| slot.retained_ack.clone())
+        {
+            return HandoffSettlementRetained::Ack {
+                ack,
+                environment_id: self.key.environment_id.clone(),
+                connection_generation: self.key.connection_generation,
+            };
+        }
+        slots.remove(&self.key);
+        HandoffSettlementRetained::None
+    }
+
+    fn finish_consumption(&mut self) {
         self.finished = true;
         let mut slots = self
             .handoffs
@@ -2859,17 +2914,10 @@ impl ChatStopTimeoutHandoff {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if slots
             .get(&self.key)
-            .is_none_or(|slot| slot.registration_id != self.registration_id)
+            .is_some_and(|slot| slot.registration_id == self.registration_id)
         {
-            return None;
+            slots.remove(&self.key);
         }
-        let slot = slots.remove(&self.key)?;
-        let ack = slot.retained_ack?;
-        Some((
-            ack,
-            self.key.environment_id.clone(),
-            self.key.connection_generation,
-        ))
     }
 }
 
@@ -2976,25 +3024,448 @@ async fn maybe_pause_cancel_target_settlement(delegation_id: &str) {
     }
 }
 
-fn converge_late_chat_stop_ack_and_broadcast(
+#[cfg(test)]
+struct TestCompleteStopBackupHookEntry {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+fn test_complete_stop_backup_hooks()
+-> &'static Mutex<HashMap<String, TestCompleteStopBackupHookEntry>> {
+    static HOOKS: OnceLock<Mutex<HashMap<String, TestCompleteStopBackupHookEntry>>> =
+        OnceLock::new();
+    HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) struct TestCompleteStopBackupHookHandle {
+    key: String,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+impl TestCompleteStopBackupHookHandle {
+    pub(crate) fn install(request_id: &str) -> Self {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        test_complete_stop_backup_hooks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                request_id.to_owned(),
+                TestCompleteStopBackupHookEntry {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                },
+            );
+        Self {
+            key: request_id.to_owned(),
+            entered,
+            release,
+        }
+    }
+
+    pub(crate) async fn wait_entered(&self) {
+        self.entered.notified().await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestCompleteStopBackupHookHandle {
+    fn drop(&mut self) {
+        test_complete_stop_backup_hooks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.key);
+        self.release.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+async fn maybe_pause_complete_stop_backup(request_id: &str) {
+    let entry = test_complete_stop_backup_hooks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(request_id);
+    if let Some(entry) = entry {
+        let wait_release = entry.release.notified();
+        tokio::pin!(wait_release);
+        wait_release.as_mut().enable();
+        entry.entered.notify_one();
+        wait_release.await;
+    }
+}
+
+#[cfg(test)]
+struct TestCancelLateConvergenceHookEntry {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+fn test_cancel_late_convergence_hooks()
+-> &'static Mutex<HashMap<String, TestCancelLateConvergenceHookEntry>> {
+    static HOOKS: OnceLock<Mutex<HashMap<String, TestCancelLateConvergenceHookEntry>>> =
+        OnceLock::new();
+    HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(test)]
+pub(crate) struct TestCancelLateConvergenceHookHandle {
+    key: String,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(test)]
+impl TestCancelLateConvergenceHookHandle {
+    pub(crate) fn install(delegation_id: &str) -> Self {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        test_cancel_late_convergence_hooks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                delegation_id.to_owned(),
+                TestCancelLateConvergenceHookEntry {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                },
+            );
+        Self {
+            key: delegation_id.to_owned(),
+            entered,
+            release,
+        }
+    }
+
+    pub(crate) async fn wait_entered(&self) {
+        self.entered.notified().await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestCancelLateConvergenceHookHandle {
+    fn drop(&mut self) {
+        test_cancel_late_convergence_hooks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.key);
+        self.release.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+async fn maybe_pause_cancel_late_convergence(delegation_id: &str) {
+    let entry = test_cancel_late_convergence_hooks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(delegation_id);
+    if let Some(entry) = entry {
+        let wait_release = entry.release.notified();
+        tokio::pin!(wait_release);
+        wait_release.as_mut().enable();
+        entry.entered.notify_one();
+        wait_release.await;
+    }
+}
+
+enum LateChatStopAckPersistOutcome {
+    Applied {
+        delegation_id: String,
+        stop_failed_event: Option<(i64, crate::db::ChatEventRecord)>,
+    },
+    NoMatch,
+    GenerationStale,
+    PersistenceFailed,
+}
+
+fn persist_late_chat_stop_ack(
     state: &AppState,
     conn_environment_id: &str,
     conn_generation: u64,
     ack: &ChatStopAck,
     now: i64,
-) {
+) -> LateChatStopAckPersistOutcome {
     let applied =
         state
             .targets
             .with_generation_current(conn_environment_id, conn_generation, || {
                 state.store.apply_late_chat_stop_ack(ack, now)
             });
-    if let Some(Ok(Some((delegation_id, stop_failed_event)))) = applied {
-        if let Some((account_id, chat_event)) = stop_failed_event {
-            broadcast_chat_record(state, account_id, chat_event);
+    match applied {
+        None => LateChatStopAckPersistOutcome::GenerationStale,
+        Some(Err(_)) => LateChatStopAckPersistOutcome::PersistenceFailed,
+        Some(Ok(None)) => LateChatStopAckPersistOutcome::NoMatch,
+        Some(Ok(Some((delegation_id, stop_failed_event)))) => {
+            LateChatStopAckPersistOutcome::Applied {
+                delegation_id,
+                stop_failed_event,
+            }
         }
-        let _ = state.delegation_updates.send(delegation_id);
     }
+}
+
+fn apply_late_chat_stop_ack_side_effects(
+    state: &AppState,
+    outcome: &LateChatStopAckPersistOutcome,
+    log_context: &str,
+) -> bool {
+    match outcome {
+        LateChatStopAckPersistOutcome::Applied {
+            delegation_id,
+            stop_failed_event,
+        } => {
+            if let Some((account_id, chat_event)) = stop_failed_event {
+                broadcast_chat_record(state, *account_id, chat_event.clone());
+            }
+            let _ = state.delegation_updates.send(delegation_id.clone());
+            false
+        }
+        LateChatStopAckPersistOutcome::PersistenceFailed => {
+            tracing::error!(
+                error_category = "late_chat_stop_ack_persistence_failed",
+                entry = log_context,
+                "late chat stop ack persistence failed"
+            );
+            true
+        }
+        LateChatStopAckPersistOutcome::NoMatch | LateChatStopAckPersistOutcome::GenerationStale => {
+            false
+        }
+    }
+}
+
+/// Shared Stage-3 settlement for one target, including post-timeout handoff
+/// consumption. Returns the delegation IDs whose late ACK converged so the
+/// caller can emit exactly one `delegation_updates` notification per target.
+pub(crate) async fn settle_cancel_target_stage3(
+    state: &AppState,
+    cancel_id: &str,
+    target_delegation_id: &str,
+    input: CancelTargetSettlementInput,
+    mut chat_stop_handoff: Option<ChatStopTimeoutHandoff>,
+    now: i64,
+) -> Result<Vec<String>, ()> {
+    let settled = match state.store.settle_cancel_operation_target(
+        cancel_id,
+        target_delegation_id,
+        input,
+        now,
+    ) {
+        Ok(settled) => settled,
+        Err(_) => {
+            tracing::error!(
+                cancel_id = %cancel_id,
+                delegation_id = %target_delegation_id,
+                "cancel target settlement persistence failed"
+            );
+            return Err(());
+        }
+    };
+    if let Some((account_id, chat_event)) = settled.stop_failed_event {
+        broadcast_chat_record(state, account_id, chat_event);
+    }
+    let mut late_applied_ids = Vec::new();
+    if let Some(handoff) = chat_stop_handoff.as_mut() {
+        match handoff.begin_settlement_consumption() {
+            HandoffSettlementRetained::Ack {
+                ack,
+                environment_id,
+                connection_generation,
+            } => {
+                #[cfg(test)]
+                maybe_pause_cancel_late_convergence(target_delegation_id).await;
+                let outcome = persist_late_chat_stop_ack(
+                    state,
+                    &environment_id,
+                    connection_generation,
+                    &ack,
+                    now,
+                );
+                match outcome {
+                    LateChatStopAckPersistOutcome::Applied {
+                        ref delegation_id,
+                        ref stop_failed_event,
+                    } => {
+                        if let Some((account_id, chat_event)) = stop_failed_event {
+                            broadcast_chat_record(state, *account_id, chat_event.clone());
+                        }
+                        late_applied_ids.push(delegation_id.clone());
+                    }
+                    LateChatStopAckPersistOutcome::PersistenceFailed => {
+                        tracing::error!(
+                            cancel_id = %cancel_id,
+                            delegation_id = %target_delegation_id,
+                            error_category = "late_chat_stop_ack_persistence_failed",
+                            "late chat stop ack persistence failed during HTTP handoff"
+                        );
+                        return Err(());
+                    }
+                    LateChatStopAckPersistOutcome::NoMatch
+                    | LateChatStopAckPersistOutcome::GenerationStale => {}
+                }
+                handoff.finish_consumption();
+            }
+            HandoffSettlementRetained::None => {
+                if let Some(handoff) = chat_stop_handoff.as_mut() {
+                    handoff.finish_consumption();
+                }
+            }
+        }
+    }
+    Ok(late_applied_ids)
+}
+
+async fn run_cancel_dispatch_and_settlement(
+    state: AppState,
+    cancel_id: String,
+    requested_target_delegation_id: String,
+    dispatch_plan: Vec<CancelDispatchItem>,
+    chat_stop_handoffs: Arc<ChatStopTimeoutHandoffs>,
+) -> Result<(), ()> {
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, item) in dispatch_plan.into_iter().enumerate() {
+        let targets = Arc::clone(&state.targets);
+        let chat_stop_handoffs = Arc::clone(&chat_stop_handoffs);
+        let op_cancel_id = cancel_id.clone();
+        join_set.spawn(async move {
+            match item {
+                CancelDispatchItem::ChatStop {
+                    delegation_id: target_dlg_id,
+                    environment_id,
+                    connection_generation,
+                    expected_system_account,
+                    session_id,
+                    request_id,
+                } => {
+                    let stop = ChatStop {
+                        message_type: CHAT_STOP_TYPE.to_owned(),
+                        request_id,
+                        session_id,
+                        environment_id,
+                        connection_generation,
+                        expected_system_account: expected_system_account.clone(),
+                    };
+                    let chat_stop_handoff = chat_stop_handoffs.register(&stop);
+                    let input = match targets
+                        .stop_chat(connection_generation, &expected_system_account, stop)
+                        .await
+                    {
+                        Ok(ack) => CancelTargetSettlementInput::ChatStopAck(ack.outcome),
+                        Err(err) => CancelTargetSettlementInput::ChatStopTransportError(
+                            map_target_error_to_cancel_transport(err),
+                        ),
+                    };
+                    CancelDispatchOutcome {
+                        idx,
+                        target_delegation_id: target_dlg_id,
+                        input,
+                        chat_stop_handoff: Some(chat_stop_handoff),
+                    }
+                }
+                CancelDispatchItem::DelegationCancel {
+                    delegation_id: target_dlg_id,
+                    environment_id,
+                    connection_generation,
+                    expected_system_account,
+                    child_request_id,
+                    child_session_id,
+                    scope,
+                } => {
+                    let frame = DelegationCancel {
+                        message_type: clowder_protocol::DELEGATION_CANCEL_TYPE.to_owned(),
+                        cancel_id: op_cancel_id,
+                        delegation_id: target_dlg_id.clone(),
+                        child_request_id,
+                        child_session_id,
+                        environment_id,
+                        connection_generation,
+                        expected_system_account,
+                        scope,
+                    };
+                    let input = match targets.send_delegation_cancel(frame).await {
+                        Ok(ack) => CancelTargetSettlementInput::DelegationCancelAck {
+                            outcome: ack.outcome,
+                            error: ack.error,
+                        },
+                        Err(err) => CancelTargetSettlementInput::DelegationCancelTransportError(
+                            map_target_error_to_cancel_transport(err),
+                        ),
+                    };
+                    CancelDispatchOutcome {
+                        idx,
+                        target_delegation_id: target_dlg_id,
+                        input,
+                        chat_stop_handoff: None,
+                    }
+                }
+            }
+        });
+    }
+
+    let mut results = Vec::new();
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok(entry) => results.push(entry),
+            Err(_) => {
+                tracing::error!(
+                    cancel_id = %cancel_id,
+                    "cancel dispatch task aborted unexpectedly"
+                );
+                return Err(());
+            }
+        }
+    }
+    // Settle in deterministic plan order; each target runs in its own atomic
+    // IMMEDIATE transaction. Any write failure returns 500 (never stale Stage-2 snapshot).
+    results.sort_by_key(|entry| entry.idx);
+    let mut late_applied_ids = Vec::new();
+    for outcome in results {
+        let CancelDispatchOutcome {
+            target_delegation_id,
+            input,
+            chat_stop_handoff,
+            ..
+        } = outcome;
+        #[cfg(test)]
+        maybe_pause_cancel_target_settlement(&target_delegation_id).await;
+        let applied = settle_cancel_target_stage3(
+            &state,
+            &cancel_id,
+            &target_delegation_id,
+            input,
+            chat_stop_handoff,
+            auth::now_unix_secs(),
+        )
+        .await?;
+        late_applied_ids.extend(applied);
+    }
+
+    // Merge the per-request settlement notification and any late handoff
+    // convergence notification into exactly one send per delegation ID.
+    let mut notified = HashSet::new();
+    if notified.insert(requested_target_delegation_id.clone()) {
+        let _ = state
+            .delegation_updates
+            .send(requested_target_delegation_id);
+    }
+    for delegation_id in late_applied_ids {
+        if notified.insert(delegation_id.clone()) {
+            let _ = state.delegation_updates.send(delegation_id);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn cancel_delegation_http(
@@ -3149,151 +3620,42 @@ pub(crate) async fn cancel_delegation_http(
         broadcast_chat_record(&state, account_id, chat_event);
     }
 
-    if !dispatch_plan.is_empty() {
-        let mut join_set = tokio::task::JoinSet::new();
-        for (idx, item) in dispatch_plan.into_iter().enumerate() {
-            let targets = Arc::clone(&state.targets);
-            let chat_stop_handoffs = Arc::clone(&state.chat_stop_handoffs);
-            let op_cancel_id = created_detail.cancel_id.clone();
-            join_set.spawn(async move {
-                match item {
-                    CancelDispatchItem::ChatStop {
-                        delegation_id: target_dlg_id,
-                        environment_id,
-                        connection_generation,
-                        expected_system_account,
-                        session_id,
-                        request_id,
-                    } => {
-                        let stop = ChatStop {
-                            message_type: CHAT_STOP_TYPE.to_owned(),
-                            request_id,
-                            session_id,
-                            environment_id,
-                            connection_generation,
-                            expected_system_account: expected_system_account.clone(),
-                        };
-                        let chat_stop_handoff = chat_stop_handoffs.register(&stop);
-                        let input = match targets
-                            .stop_chat(connection_generation, &expected_system_account, stop)
-                            .await
-                        {
-                            Ok(ack) => CancelTargetSettlementInput::ChatStopAck(ack.outcome),
-                            Err(err) => CancelTargetSettlementInput::ChatStopTransportError(
-                                map_target_error_to_cancel_transport(err),
-                            ),
-                        };
-                        CancelDispatchOutcome {
-                            idx,
-                            target_delegation_id: target_dlg_id,
-                            input,
-                            chat_stop_handoff: Some(chat_stop_handoff),
-                        }
-                    }
-                    CancelDispatchItem::DelegationCancel {
-                        delegation_id: target_dlg_id,
-                        environment_id,
-                        connection_generation,
-                        expected_system_account,
-                        child_request_id,
-                        child_session_id,
-                        scope,
-                    } => {
-                        let frame = DelegationCancel {
-                            message_type: clowder_protocol::DELEGATION_CANCEL_TYPE.to_owned(),
-                            cancel_id: op_cancel_id,
-                            delegation_id: target_dlg_id.clone(),
-                            child_request_id,
-                            child_session_id,
-                            environment_id,
-                            connection_generation,
-                            expected_system_account,
-                            scope,
-                        };
-                        let input = match targets.send_delegation_cancel(frame).await {
-                            Ok(ack) => CancelTargetSettlementInput::DelegationCancelAck {
-                                outcome: ack.outcome,
-                                error: ack.error,
-                            },
-                            Err(err) => {
-                                CancelTargetSettlementInput::DelegationCancelTransportError(
-                                    map_target_error_to_cancel_transport(err),
-                                )
-                            }
-                        };
-                        CancelDispatchOutcome {
-                            idx,
-                            target_delegation_id: target_dlg_id,
-                            input,
-                            chat_stop_handoff: None,
-                        }
-                    }
-                }
-            });
-        }
-
-        let mut results = Vec::new();
-        while let Some(joined) = join_set.join_next().await {
-            match joined {
-                Ok(entry) => results.push(entry),
-                Err(_) => {
-                    tracing::error!(
-                        cancel_id = %created_detail.cancel_id,
-                        "cancel dispatch task aborted unexpectedly"
-                    );
-                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-                }
+    let settlement_result = if dispatch_plan.is_empty() {
+        let _ = state
+            .delegation_updates
+            .send(created_detail.target_delegation_id.clone());
+        Ok(())
+    } else {
+        let (settlement_tx, settlement_rx) = tokio::sync::oneshot::channel();
+        let driver_state = state.clone();
+        let cancel_id_for_driver = created_detail.cancel_id.clone();
+        let requested_target = created_detail.target_delegation_id.clone();
+        let driver_handoffs = Arc::clone(&state.chat_stop_handoffs);
+        tokio::spawn(async move {
+            let result = run_cancel_dispatch_and_settlement(
+                driver_state,
+                cancel_id_for_driver,
+                requested_target,
+                dispatch_plan,
+                driver_handoffs,
+            )
+            .await;
+            let _ = settlement_tx.send(result);
+        });
+        match settlement_rx.await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::error!(
+                    cancel_id = %created_detail.cancel_id,
+                    "cancel settlement driver terminated unexpectedly"
+                );
+                Err(())
             }
         }
-        // Settle in deterministic plan order; each target runs in its own atomic
-        // IMMEDIATE transaction. Any write failure returns 500 (never stale Stage-2 snapshot).
-        results.sort_by_key(|entry| entry.idx);
-        for outcome in results {
-            let CancelDispatchOutcome {
-                target_delegation_id,
-                input,
-                chat_stop_handoff,
-                ..
-            } = outcome;
-            #[cfg(test)]
-            maybe_pause_cancel_target_settlement(&target_delegation_id).await;
-            match state.store.settle_cancel_operation_target(
-                &created_detail.cancel_id,
-                &target_delegation_id,
-                input,
-                auth::now_unix_secs(),
-            ) {
-                Ok(settled) => {
-                    if let Some((account_id, chat_event)) = settled.stop_failed_event {
-                        broadcast_chat_record(&state, account_id, chat_event);
-                    }
-                    if let Some(handoff) = chat_stop_handoff
-                        && let Some((ack, environment_id, connection_generation)) = handoff.finish()
-                    {
-                        converge_late_chat_stop_ack_and_broadcast(
-                            &state,
-                            &environment_id,
-                            connection_generation,
-                            &ack,
-                            auth::now_unix_secs(),
-                        );
-                    }
-                }
-                Err(_) => {
-                    tracing::error!(
-                        cancel_id = %created_detail.cancel_id,
-                        delegation_id = %target_delegation_id,
-                        "cancel target settlement persistence failed"
-                    );
-                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-                }
-            }
-        }
+    };
+    if settlement_result.is_err() {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     }
-
-    let _ = state
-        .delegation_updates
-        .send(created_detail.target_delegation_id.clone());
 
     // Always re-read latest authoritative DB state after all settlements succeed.
     match state
@@ -3342,7 +3704,7 @@ pub(crate) fn handle_delegation_cancel_ack(
     false
 }
 
-pub(crate) fn handle_chat_stop_ack(
+pub(crate) async fn handle_chat_stop_ack(
     state: &AppState,
     conn_environment_id: &str,
     conn_system_account: &str,
@@ -3352,14 +3714,27 @@ pub(crate) fn handle_chat_stop_ack(
 ) -> bool {
     // In-flight waiter semantics are unchanged and take precedence.
     if state.targets.complete_stop(pending, ack.clone()) {
-        // Retaining a copy is a no-op when no cancellation dispatch is armed;
-        // it also covers a timeout that races a delivered ACK before the
-        // settlement task consumes the result.
-        let _ = state
-            .targets
-            .with_generation_current(conn_environment_id, conn_generation, || {
-                state.chat_stop_handoffs.retain_ack(&ack);
-            });
+        #[cfg(test)]
+        maybe_pause_complete_stop_backup(&ack.request_id).await;
+        // Delivery through the oneshot only proves the receiver was still
+        // alive when `send` ran, not that the timeout path polled it. Retain a
+        // backup while a handoff slot is armed; if timeout settlement already
+        // removed the slot, converge strictly against the committed
+        // `unconfirmed(cancel_unconfirmed)` target instead of silently dropping
+        // the ACK. Ordinary stops without a matching target remain a no-op.
+        let retained =
+            state
+                .targets
+                .with_generation_current(conn_environment_id, conn_generation, || {
+                    state.chat_stop_handoffs.retain_ack(&ack)
+                });
+        if matches!(retained, Some(RetainChatStopAckOutcome::NotRegistered)) {
+            let now = auth::now_unix_secs();
+            let outcome =
+                persist_late_chat_stop_ack(state, conn_environment_id, conn_generation, &ack, now);
+            let _ =
+                apply_late_chat_stop_ack_side_effects(state, &outcome, "complete_stop_backup_race");
+        }
         return true;
     }
     if !validate_chat_stop_ack(&ack)
@@ -3380,16 +3755,13 @@ pub(crate) fn handle_chat_stop_ack(
                 state.chat_stop_handoffs.retain_ack(&ack)
             });
     match retained {
-        Some(true) => return false,
-        Some(false) => {
+        Some(RetainChatStopAckOutcome::Retained)
+        | Some(RetainChatStopAckOutcome::AlreadyRetained) => return false,
+        Some(RetainChatStopAckOutcome::NotRegistered) => {
             let now = auth::now_unix_secs();
-            converge_late_chat_stop_ack_and_broadcast(
-                state,
-                conn_environment_id,
-                conn_generation,
-                &ack,
-                now,
-            );
+            let outcome =
+                persist_late_chat_stop_ack(state, conn_environment_id, conn_generation, &ack, now);
+            let _ = apply_late_chat_stop_ack_side_effects(state, &outcome, "late_entry");
         }
         None => {}
     }
