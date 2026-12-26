@@ -40,6 +40,7 @@ import {
   parseTargetCapabilities,
   type ParsedTargetCapabilities,
 } from './TargetCapabilityMatrix'
+import { BotSetup, useChatNavigation, type BotPanel } from './ChatNavigation'
 import styles from './App.module.css'
 
 const MAX_ACTIVE_PENDING_EVENTS = 100
@@ -3701,7 +3702,7 @@ export function Chat({
   /** Bot entry state; omitted entirely keeps the classic target-only composer. */
   botEntry?: BotChatEntry
   /** The Bot session picker mounted in place of `targetPanel` while the entry is active. */
-  botPanel?: ReactNode
+  botPanel?: BotPanel
   onBotEntryChange?: (next: BotChatEntry) => void
   chatEvents: ChatEventMessage[]
   chatResync: number
@@ -5708,19 +5709,21 @@ export function Chat({
     }
   }
 
+  const nav = useChatNavigation(viewport)
   const filesPanelOpen = showFiles && activeSessionId !== null
   const diffPanelOpen = showDiff && activeSessionId !== null
   const delegationsPanelOpen = showDelegations && activeSessionId !== null
 
-  return (
-    <section
-      className={`${styles.chatGrid} ${filesPanelOpen || diffPanelOpen || delegationsPanelOpen ? styles.chatGridWithFiles : ''}`}
-      aria-label="对话"
-    >
+  const sessionList = (
       <aside className={styles.sessionList} aria-label="会话导航">
         <div className={styles.statusRow}>
           <h2>会话列表</h2>
-          <Button onClick={startNewSession}>
+          <Button
+            onClick={() => {
+              nav.close()
+              startNewSession()
+            }}
+          >
             <Plus aria-hidden />
             新会话
           </Button>
@@ -5749,7 +5752,10 @@ export function Chat({
                   className={styles.sessionButton}
                   title={`${session.first_message ?? ''} · ${session.device_name} · ${session.system_account} · ${session.instance_id} · ${session.id}`}
                   aria-current={session.id === activeSessionId ? 'page' : undefined}
-                  onClick={() => selectSession(session.id)}
+                  onClick={() => {
+                    nav.close()
+                    selectSession(session.id)
+                  }}
                 >
                   {session.id === activeSessionId ? (
                     <Check aria-hidden />
@@ -5773,6 +5779,14 @@ export function Chat({
           </ul>
         )}
       </aside>
+  )
+
+  return (
+    <section
+      className={`${styles.chatGrid} ${filesPanelOpen || diffPanelOpen || delegationsPanelOpen ? styles.chatGridWithFiles : ''}`}
+      aria-label="对话"
+    >
+      {nav.navigation(sessionList, Boolean(botPanel && onBotEntryChange))}
       <div className={styles.conversation}>
         <TargetHeader
           pending={Boolean(activeSessionId)}
@@ -5865,7 +5879,7 @@ export function Chat({
               {ENVIRONMENT_STATUS_LABEL[activeEnvironment.status]}
             </span>
           )}
-          {!activeSessionId && !botMode && botPanel && onBotEntryChange && (
+          {!nav.narrow && !activeSessionId && !botMode && botPanel && onBotEntryChange && (
             <Button
               onClick={() => {
                 setNotice('')
@@ -6015,7 +6029,19 @@ export function Chat({
           tabIndex={0}
         >
           <div ref={thread} className={styles.thread}>
-            <div hidden={!showSetup}>{botMode ? botPanel : targetPanel}</div>
+            <div hidden={!showSetup}>{!botMode && targetPanel}</div>
+            <BotSetup
+              panel={botPanel}
+              active={botMode}
+              hidden={!showSetup}
+              picking={nav.picking}
+              close={nav.close}
+              cancel={nav.cancel}
+              confirm={(selection) => {
+                startNewSession()
+                onBotEntryChange?.({ mode: 'ready', selection })
+              }}
+            />
             {activeSessionId && detailLoading && !visibleDetail ? (
               <p role="status" className={styles.note}>
                 正在加载会话历史…

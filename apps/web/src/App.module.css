@@ -1098,6 +1098,8 @@ body:has(.workspace) [role='option'] small {
     overflow-y: auto;
     gap: var(--space-2);
   }
+}
+@media (52rem < width <= 64rem) {
   .chatGridWithFiles .sessionList {
     min-height: 8rem;
     max-height: 20vh;
@@ -1137,30 +1139,46 @@ body:has(.workspace) [role='option'] small {
   .chatGridWithFiles {
     grid-template-rows: auto 30rem 26rem;
   }
-  .sessionList {
-    padding: var(--space-2);
-    gap: var(--space-2);
-    max-height: 20vh;
-  }
-  .sessionList .statusRow {
-    padding: 0;
-    border: 0;
-  }
-  .sessionItems {
-    flex-shrink: 0;
+  .mobileNav {
     display: flex;
-    overflow-x: auto;
-    min-width: 0;
-    width: 100%;
+    gap: var(--space-2);
+  }
+  .mobileNav > button {
+    flex: 1;
+  }
+  .navigationDialog {
+    box-sizing: border-box;
+    width: min(100% - 2 * var(--space-4), 36rem);
+    max-height: calc(100dvh - 2 * var(--space-4));
+    padding: 0 var(--space-3) var(--space-3);
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--divider);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow);
+    overscroll-behavior: contain;
+    scroll-padding-top: calc(var(--control-height) + 2 * var(--space-3));
+  }
+  .navigationDialog::backdrop {
+    background: var(--scrim);
+  }
+  .navigationDialog > .statusRow {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    padding-block: var(--space-2);
+    background: var(--surface);
+    border-bottom: 1px solid var(--divider);
+  }
+  .navigationDialog .sessionList {
+    padding: var(--space-3) 0 0;
+    border: none;
+    box-shadow: none;
   }
   .sessionText strong {
     white-space: normal;
     overflow-wrap: anywhere;
     text-overflow: clip;
-  }
-  .sessionItems li {
-    width: min(16rem, 80%);
-    flex: none;
   }
   .conversation {
     --inset: var(--space-3);
