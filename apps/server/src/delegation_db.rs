@@ -3561,6 +3561,50 @@ impl Store {
         Ok(row)
     }
 
+    pub(crate) fn lookup_browser_delegation(
+        &self,
+        account_id: i64,
+        login_id: i64,
+        csrf_token: &str,
+        caller_id: &str,
+        parent_session_id: &str,
+        request_key: &str,
+    ) -> Result<(String, DelegationState), DelegationDbError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction()?;
+        // The login may have expired or been replaced while reading the request body.
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM login_sessions
+                WHERE id = ?1 AND account_id = ?2 AND csrf_token = ?3 AND expires_at > ?4)",
+            params![
+                login_id,
+                account_id,
+                csrf_token,
+                crate::auth::now_unix_secs()
+            ],
+            |row| row.get(0),
+        )?;
+        if !active {
+            return Err(DelegationDbError::Unauthenticated);
+        }
+        check_owner_has_capability_tx(&tx, account_id, Capability::Delegation)?;
+        let (id, state): (String, String) = tx.query_row(
+            "SELECT d.id, d.state FROM delegations d
+             JOIN chat_sessions p ON p.id = d.parent_session_id AND p.account_id = d.account_id
+             WHERE d.account_id = ?1 AND d.caller_kind = 'http_browser'
+               AND d.caller_id = ?2 AND d.parent_session_id = ?3 AND d.request_key = ?4
+               AND d.parent_delegation_id IS NULL AND d.depth = 1
+               AND NOT EXISTS (SELECT 1 FROM delegations outer_d WHERE outer_d.child_session_id = p.id)",
+            params![account_id, caller_id, parent_session_id, request_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?.ok_or(DelegationDbError::NotFound)?;
+        tx.commit()?;
+        Ok((
+            id,
+            DelegationState::from_db_str(&state).ok_or(StoreError::InvalidSchema)?,
+        ))
+    }
+
     /// Dedicated atomic, read-only authorization + lookup for parent Daemon WSS
     /// `resolve_delegation` (S5 #210).
     /// Runs inside a single database mutex acquisition and SQLite read transaction,

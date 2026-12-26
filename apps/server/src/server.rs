@@ -312,6 +312,10 @@ pub fn build_router(state: AppState) -> Router {
             ),
         )
         .route(
+            "/api/delegations/lookup",
+            post(crate::delegation::lookup_delegation_http),
+        )
+        .route(
             "/api/delegations/{id}/takeover",
             post(crate::delegation::takeover_delegation_http).layer(DefaultBodyLimit::max(4096)),
         )
