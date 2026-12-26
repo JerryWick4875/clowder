@@ -19,12 +19,12 @@ use std::time::{Duration, Instant};
 
 use crate::adapter::{
     AdapterCapabilities, AdapterDirectoryProbe, AdapterFactory, AdapterFuture,
-    AdapterLaunchRequest, AdapterPurpose, AdapterTurn, AgentAdapter, McpInjection,
-    McpInjectionError, McpInjectionStatus, McpInjectionSummary, McpLaunchContext,
-    McpLocalLaunchPlan, McpProcessCleanupReport, NativeTurnHandle, ProcessLifecyclePolicy,
-    SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest, TurnRequest,
-    cleanup_mcp_processes, configure_isolated_process_group, mcp_env_wrapper_path,
-    rejected_entry_path, spawn_bounded_stderr_drain, stop_managed_child,
+    AdapterLaunchRequest, AdapterPurpose, AdapterTurn, AgentAdapter, DelegationSessionRequest,
+    McpInjection, McpInjectionError, McpInjectionStatus, McpInjectionSummary, McpLaunchContext,
+    McpLocalLaunchPlan, McpProcessCleanupReport, NativeModelEntry, NativeTurnHandle,
+    ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest,
+    TurnRequest, cleanup_mcp_processes, configure_isolated_process_group, mcp_env_wrapper_path,
+    project_model_for_tool, rejected_entry_path, spawn_bounded_stderr_drain, stop_managed_child,
     validate_allowed_directory,
 };
 use crate::targets::{ConfigSource, ConfigSourceKind, opencode_static_config_allowed};
@@ -95,8 +95,8 @@ impl std::fmt::Display for AdapterError {
 
 impl std::error::Error for AdapterError {}
 
-/// Explicit model choice. `variant` is sent to upstream and verified in the created session;
-/// only the literal `default` is accepted when the catalog advertises no variants.
+/// Keep the delegation catalog's empty variant distinct from an explicit
+/// `default` through discovery, persistence and adapter reuse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSelection {
     pub provider_id: String,
@@ -116,6 +116,15 @@ impl ModelSelection {
             variant: variant.into(),
         }
     }
+
+    fn native_variant(&self) -> &str {
+        if self.variant.is_empty() {
+            "default"
+        } else {
+            &self.variant
+        }
+    }
+
     pub fn display(&self) -> String {
         format!("{}/{}/{}", self.provider_id, self.id, self.variant)
     }
@@ -1851,7 +1860,8 @@ impl OpenCodeAdapter {
     /// Fetch the live model catalog for a validated directory.
     pub async fn list_models(&self, directory: &Path) -> Result<Vec<ModelOption>, AdapterError> {
         let dir = self.validate_directory(directory)?;
-        self.list_models_in(&dir, self.cfg.http_timeout).await
+        self.list_models_in(&dir, self.cfg.http_timeout, false)
+            .await
     }
 
     /// Derive confirmed instance capabilities from the adapter's verified
@@ -1916,12 +1926,13 @@ impl OpenCodeAdapter {
         &mut self,
         directory: &Path,
     ) -> Result<DirectoryProbe, AdapterError> {
-        self.probe_directory_shared(directory).await
+        self.probe_directory_shared(directory, false).await
     }
 
     async fn probe_directory_shared(
         &self,
         directory: &Path,
+        exact: bool,
     ) -> Result<DirectoryProbe, AdapterError> {
         let dir = self.validate_directory(directory)?;
         let connected = self
@@ -1947,7 +1958,10 @@ impl OpenCodeAdapter {
                 found: report.version,
             });
         }
-        let models = match self.list_models_in(&dir, self.cfg.http_timeout).await {
+        let models = match self
+            .list_models_in(&dir, self.cfg.http_timeout, exact)
+            .await
+        {
             Ok(models) => models,
             Err(error) => {
                 self.runtime
@@ -1968,6 +1982,7 @@ impl OpenCodeAdapter {
         &self,
         dir: &Path,
         timeout: Duration,
+        exact: bool,
     ) -> Result<Vec<ModelOption>, AdapterError> {
         let encoded = url_encode(&dir.to_string_lossy());
         let value = self
@@ -1989,20 +2004,88 @@ impl OpenCodeAdapter {
                 ));
             }
         };
-        let mut options = Vec::new();
-        for item in list {
-            if let Some(option) = parse_model_option(&item) {
-                options.push(option);
-            }
+        let options: Vec<_> = list.iter().filter_map(parse_model_option).collect();
+        if exact
+            && !list.is_empty()
+            && options.iter().any(|m| {
+                m.provider_id == self.cfg.model.provider_id
+                    && (m.id == self.cfg.model.id || m.model_id == self.cfg.model.id)
+            })
+        {
+            self.require_catalog_member(&list, &options)?;
         }
         Ok(options)
+    }
+
+    fn require_catalog_member(
+        &self,
+        raw: &[Value],
+        models: &[ModelOption],
+    ) -> Result<(), AdapterError> {
+        let selected = &self.cfg.model;
+        let invalid = || AdapterError::InvalidModelSelection {
+            model: selected.display(),
+            detail: "expected one enabled catalog member with the selected id and variant".into(),
+        };
+        let mut matching = models
+            .iter()
+            .filter(|m| m.provider_id == selected.provider_id && m.id == selected.id);
+        let model = matching.next().ok_or_else(invalid)?;
+        if matching.next().is_some() || !model.enabled || model.status == "deprecated" {
+            return Err(invalid());
+        }
+        // The general parser skips malformed variant entries. Do not treat
+        // a partial or malformed list as a verified delegation target.
+        let item = raw
+            .iter()
+            .find(|value| value["providerID"] == model.provider_id && value["id"] == model.id)
+            .ok_or_else(invalid)?;
+        if item.get("variants").is_some_and(
+            |v| !matches!(v, Value::Array(items) if items.len() == model.variants.len()),
+        ) {
+            return Err(invalid());
+        }
+        let projected = project_model_for_tool(
+            TOOL_OPENCODE,
+            &NativeModelEntry {
+                provider_id: Some(&model.provider_id),
+                model_id: Some(&model.id),
+                name: Some(&model.name),
+                variants: Some(model.variants.clone()),
+                tools: model.tools,
+            },
+        )
+        .ok_or_else(invalid)?;
+        if projected.variants.is_empty() && !selected.variant.is_empty() {
+            return Err(AdapterError::ModelUnavailable {
+                model: selected.display(),
+                detail: "configured variants are not present in the catalog".into(),
+            });
+        }
+        if projected.variants.is_empty() || projected.variants.contains(&selected.variant) {
+            Ok(())
+        } else {
+            Err(invalid())
+        }
     }
 
     /// Discover and validate the configured model, waiting for cold plugin activation but never
     /// falling back to a different model. Classifies login vs model vs unverifiable states.
     pub async fn discover_model(&self, directory: &Path) -> Result<ModelOption, AdapterError> {
+        self.validate_session_model(&self.cfg.model, false)?;
+        self.discover_model_for(directory, false).await
+    }
+
+    async fn discover_model_for(
+        &self,
+        directory: &Path,
+        exact: bool,
+    ) -> Result<ModelOption, AdapterError> {
         let dir = self.validate_directory(directory)?;
         let deadline = Instant::now() + self.cfg.model_discovery_timeout;
+        // A cold plugin may publish a model before its configured variants.
+        // Wait only during discovery, never after creating or adopting a session.
+        let activation_deadline = deadline.min(Instant::now() + Duration::from_secs(2));
         let mut catalog_reachable_missing = false;
         let mut last_error: Option<AdapterError> = None;
         loop {
@@ -2025,11 +2108,12 @@ impl OpenCodeAdapter {
             let request_timeout = remaining
                 .max(Duration::from_millis(1))
                 .min(self.cfg.http_timeout);
-            match self.list_models_in(&dir, request_timeout).await {
+            match self.list_models_in(&dir, request_timeout, exact).await {
                 Ok(models) => {
                     if let Some(model) = models.iter().find(|m| {
                         m.provider_id == self.cfg.model.provider_id
-                            && (m.id == self.cfg.model.id || m.model_id == self.cfg.model.id)
+                            && (m.id == self.cfg.model.id
+                                || (!exact && m.model_id == self.cfg.model.id))
                     }) {
                         if !model.enabled || model.status == "deprecated" {
                             return Err(AdapterError::ModelUnavailable {
@@ -2037,7 +2121,8 @@ impl OpenCodeAdapter {
                                 detail: "model is disabled or deprecated in the catalog".into(),
                             });
                         }
-                        if !model.supports_variant(&self.cfg.model.variant) {
+                        let selected = &self.cfg.model;
+                        if !exact && !model.supports_variant(&selected.variant) {
                             return Err(AdapterError::InvalidModelSelection {
                                 model: self.cfg.model.display(),
                                 detail: "variant is not offered by the model catalog".into(),
@@ -2055,6 +2140,9 @@ impl OpenCodeAdapter {
                         });
                     }
                 }
+                Err(AdapterError::ModelUnavailable { .. })
+                    if exact && Instant::now() < activation_deadline => {}
+                Err(e) if exact => return Err(e),
                 Err(e @ AdapterError::LoginUnavailable(_))
                 | Err(e @ AdapterError::RateLimited)
                 | Err(e @ AdapterError::Protocol(_)) => return Err(e),
@@ -2133,20 +2221,19 @@ impl OpenCodeAdapter {
     /// Create a session bound to the validated directory and explicitly verified model.
     pub async fn create_session(&self, directory: &Path) -> Result<SessionInfo, AdapterError> {
         let dir = self.validate_directory(directory)?;
-        let model = self.discover_model(&dir).await?;
-        if !model.supports_variant(&self.cfg.model.variant) {
-            return Err(AdapterError::InvalidModelSelection {
-                model: self.cfg.model.display(),
-                detail: "variant is not offered by the model catalog".into(),
-            });
-        }
+        self.discover_model(&dir).await?;
+        self.create_verified_session(&dir).await
+    }
+
+    async fn create_verified_session(&self, dir: &Path) -> Result<SessionInfo, AdapterError> {
+        let variant = self.cfg.model.native_variant();
         let dir_text = dir.to_string_lossy().to_string();
         let body = json!({
             "location": {"directory": dir_text},
             "model": {
                 "providerID": self.cfg.model.provider_id,
                 "id": self.cfg.model.id,
-                "variant": self.cfg.model.variant,
+                "variant": variant,
             }
         });
         let value = self.post_json("/api/session", body).await?;
@@ -2166,16 +2253,9 @@ impl OpenCodeAdapter {
         let selected = info.model.as_ref().ok_or_else(|| {
             AdapterError::Protocol("created session did not report its model".into())
         })?;
-        let variant_ok = match selected.variant.as_deref() {
-            Some(v) => {
-                v == self.cfg.model.variant
-                    || (self.cfg.model.variant == "default" && v == "default")
-            }
-            None => self.cfg.model.variant == "default",
-        };
         if selected.provider_id != self.cfg.model.provider_id
             || selected.id != self.cfg.model.id
-            || !variant_ok
+            || selected.variant.as_deref().unwrap_or("default") != variant
         {
             return Err(AdapterError::InvalidModelSelection {
                 model: self.cfg.model.display(),
@@ -2243,7 +2323,7 @@ impl OpenCodeAdapter {
             .unwrap_or_else(|| "default".to_owned());
         if selected.provider_id != model.provider_id
             || selected.id != model.id
-            || actual_variant != model.variant
+            || actual_variant != model.native_variant()
         {
             return Err(AdapterError::SessionBindingChanged(session_id.to_string()));
         }
@@ -2738,6 +2818,99 @@ impl AdapterTurn for ActiveTurn {
     }
 }
 
+impl OpenCodeAdapter {
+    fn validate_session_model(
+        &self,
+        model: &ModelSelection,
+        delegated: bool,
+    ) -> Result<(), AdapterError> {
+        if model != &self.cfg.model {
+            return Err(AdapterError::InvalidModelSelection {
+                model: model.display(),
+                detail: "session selection differs from adapter configuration".into(),
+            });
+        }
+        if !delegated && model.variant.is_empty() {
+            return Err(AdapterError::InvalidModelSelection {
+                model: model.display(),
+                detail: "an explicit variant is required outside delegation".into(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn create_session_for(
+        &self,
+        request: SessionCreateRequest,
+        delegated: bool,
+    ) -> Result<SessionCreateOutcome, AdapterError> {
+        self.validate_session_model(&request.model, delegated)?;
+        // MCP injection is location-scoped: it is reconciled against the
+        // canonical session directory before any session is created there.
+        if let Some(injection) = request.mcp_injection.as_ref() {
+            self.ensure_mcp_injection(&request.directory, injection)
+                .await?;
+        }
+        let dir = self.validate_directory(&request.directory)?;
+        self.discover_model_for(&dir, delegated).await?;
+        let info = self.create_verified_session(&dir).await?;
+        let capabilities = self.session_capabilities(&dir, delegated).await?;
+        Ok(SessionCreateOutcome { info, capabilities })
+    }
+
+    async fn adopt_session_for(
+        &self,
+        request: SessionAdoptRequest,
+        delegated: bool,
+    ) -> Result<Option<AdapterCapabilities>, AdapterError> {
+        self.validate_session_model(&request.model, delegated)?;
+        if let Some(injection) = request.mcp_injection.as_ref() {
+            self.ensure_mcp_injection(&request.directory, injection)
+                .await?;
+        }
+        if delegated {
+            self.discover_model_for(&request.directory, true).await?;
+        }
+        OpenCodeAdapter::adopt_session(
+            self,
+            &request.native_session_id,
+            &request.directory,
+            &request.model,
+        )
+        .await?;
+        self.session_capabilities(&request.directory, delegated)
+            .await
+    }
+
+    async fn session_capabilities(
+        &self,
+        directory: &Path,
+        exact: bool,
+    ) -> Result<Option<AdapterCapabilities>, AdapterError> {
+        let probe = self.probe_directory_shared(directory, exact).await;
+        if !exact {
+            // Ordinary chat may still use its confirmed generation cache.
+            return Ok(probe.ok().and_then(|probe| probe.capabilities));
+        }
+        let probe = probe?;
+        if !probe
+            .models
+            .iter()
+            .any(|m| m.provider_id == self.cfg.model.provider_id && m.id == self.cfg.model.id)
+            || !probe
+                .capabilities
+                .as_ref()
+                .is_some_and(|caps| caps.supports_delegation)
+        {
+            return Err(AdapterError::InvalidModelSelection {
+                model: self.cfg.model.display(),
+                detail: "delegation target could not be confirmed".into(),
+            });
+        }
+        Ok(probe.capabilities)
+    }
+}
+
 impl AgentAdapter for OpenCodeAdapter {
     fn process_exited(&self) -> bool {
         self.process_exited_shared()
@@ -2747,58 +2920,35 @@ impl AgentAdapter for OpenCodeAdapter {
         &'a self,
         directory: &'a Path,
     ) -> AdapterFuture<'a, Result<AdapterDirectoryProbe, AdapterError>> {
-        Box::pin(self.probe_directory_shared(directory))
+        Box::pin(self.probe_directory_shared(directory, false))
     }
 
     fn create_session<'a>(
         &'a self,
         request: SessionCreateRequest,
     ) -> AdapterFuture<'a, Result<SessionCreateOutcome, AdapterError>> {
-        Box::pin(async move {
-            // MCP injection is location-scoped: it is reconciled against the
-            // canonical session directory before any session is created there.
-            if let Some(injection) = request.mcp_injection.as_ref() {
-                self.ensure_mcp_injection(&request.directory, injection)
-                    .await?;
-            }
-            let info = OpenCodeAdapter::create_session(self, &request.directory).await?;
-            // Re-confirm live capabilities after session creation; when the
-            // probe cannot confirm them, ChatService falls back to the already
-            // confirmed instance generation cache only.
-            let capabilities = self
-                .probe_directory_shared(&request.directory)
-                .await
-                .ok()
-                .and_then(|probe| probe.capabilities);
-            Ok(SessionCreateOutcome { info, capabilities })
-        })
+        Box::pin(self.create_session_for(request, false))
+    }
+
+    fn create_delegation_session<'a>(
+        &'a self,
+        request: DelegationSessionRequest<SessionCreateRequest>,
+    ) -> AdapterFuture<'a, Result<SessionCreateOutcome, AdapterError>> {
+        Box::pin(self.create_session_for(request.0, true))
     }
 
     fn adopt_session<'a>(
         &'a self,
         request: SessionAdoptRequest,
     ) -> AdapterFuture<'a, Result<Option<AdapterCapabilities>, AdapterError>> {
-        Box::pin(async move {
-            if let Some(injection) = request.mcp_injection.as_ref() {
-                self.ensure_mcp_injection(&request.directory, injection)
-                    .await?;
-            }
-            OpenCodeAdapter::adopt_session(
-                self,
-                &request.native_session_id,
-                &request.directory,
-                &request.model,
-            )
-            .await?;
-            // Re-confirm the live v2 instance and model catalog before
-            // advertising session capabilities. An unverified or unsupported
-            // instance remains fail-closed as `None`.
-            Ok(self
-                .probe_directory_shared(&request.directory)
-                .await
-                .ok()
-                .and_then(|probe| probe.capabilities))
-        })
+        Box::pin(self.adopt_session_for(request, false))
+    }
+
+    fn adopt_delegation_session<'a>(
+        &'a self,
+        request: DelegationSessionRequest<SessionAdoptRequest>,
+    ) -> AdapterFuture<'a, Result<Option<AdapterCapabilities>, AdapterError>> {
+        Box::pin(self.adopt_session_for(request.0, true))
     }
 
     fn open_turn<'a>(
@@ -2814,7 +2964,8 @@ impl AgentAdapter for OpenCodeAdapter {
                 });
             }
             if let Some(effort) = request.effort.as_deref()
-                && (self.cfg.model.variant == "default" || effort != self.cfg.model.variant)
+                && (self.cfg.model.native_variant() == "default"
+                    || effort != self.cfg.model.variant)
             {
                 return Err(AdapterError::Unsupported(
                     "OpenCode does not support this per-turn effort".into(),
@@ -3807,10 +3958,10 @@ fn parse_model_ref(value: &Value) -> Option<ModelRef> {
     Some(ModelRef {
         provider_id: obj.get("providerID")?.as_str()?.to_string(),
         id: obj.get("id")?.as_str()?.to_string(),
-        variant: obj
-            .get("variant")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        variant: match obj.get("variant") {
+            None => None,
+            Some(value) => Some(value.as_str()?.to_owned()),
+        },
     })
 }
 
