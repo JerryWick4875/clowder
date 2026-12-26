@@ -47,6 +47,20 @@ import {
   parseTargetCapabilities,
   type ParsedTargetCapabilities,
 } from './TargetCapabilityMatrix'
+import {
+  botChatErrorReason,
+  botSelectionBindingKey,
+  buildBotChatSubmitBody,
+  parseBotSnapshot,
+  type BotChatEntry,
+  type BotSessionSnapshot,
+} from './botChatContract'
+export type {
+  BotChatEntry,
+  BotChatSelection,
+  BotSessionChoice,
+  BotSessionSnapshot,
+} from './botChatContract'
 import { BotSetup, useChatNavigation, type BotPanel } from './ChatNavigation'
 import styles from './App.module.css'
 import { ChildSession } from './ChildSession'
@@ -84,44 +98,6 @@ export interface ChatEventMessage {
   nonce: number
   data: unknown
 }
-
-/**
- * Flat Bot session snapshot persisted by the Server when a Bot session is
- * created. It is deliberately not the Bot DTO: `bot_json` nests the model as
- * `{provider_id, id, variant}` while the snapshot stores `provider_id`,
- * `model_id` and `variant` at the top level, so the two need separate parsers.
- */
-export interface BotSessionSnapshot {
-  bot_id: string
-  version: number
-  environment_id: string
-  instance_id: string
-  directory: string
-  canonical_directory: string
-  connection_generation: number
-  provider_id: string
-  model_id: string
-  variant: string
-  prompt: string
-}
-
-export type BotSessionChoice = 'new_session' | 'recent_session'
-
-/** The explicit choice a Bot entry submits with the first message. */
-export type BotChatSelection =
-  | { botId: string; choice: 'new_session' }
-  | { botId: string; choice: 'recent_session'; sessionId: string }
-
-/**
- * Bot entry state owned by the App and mounted into the chat composer:
- * `normal` shows the regular target selection, `picking` shows the Bot
- * session picker without a complete choice yet, `ready` carries the explicit
- * choice the next first message is submitted with.
- */
-export type BotChatEntry =
-  | { mode: 'normal' }
-  | { mode: 'picking' }
-  | { mode: 'ready'; selection: BotChatSelection }
 
 export interface ChatSession {
   id: string
@@ -511,51 +487,6 @@ const ACTION_LABEL: Record<string, string> = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-}
-
-function parseBotSnapshot(value: unknown): BotSessionSnapshot | null {
-  if (!isRecord(value)) return null
-  // Only the flat persisted shape is accepted. A Bot DTO object (whose model
-  // lives under a nested `model` key) fails these checks and stays null.
-  const strings = [
-    'bot_id',
-    'environment_id',
-    'instance_id',
-    'directory',
-    'canonical_directory',
-    'provider_id',
-    'model_id',
-    'variant',
-    'prompt',
-  ]
-  if (strings.some((key) => typeof value[key] !== 'string')) return null
-  if (
-    typeof value.version !== 'number' ||
-    !Number.isSafeInteger(value.version) ||
-    value.version <= 0
-  ) {
-    return null
-  }
-  if (
-    typeof value.connection_generation !== 'number' ||
-    !Number.isSafeInteger(value.connection_generation) ||
-    value.connection_generation <= 0
-  ) {
-    return null
-  }
-  return {
-    bot_id: value.bot_id as string,
-    version: value.version,
-    environment_id: value.environment_id as string,
-    instance_id: value.instance_id as string,
-    directory: value.directory as string,
-    canonical_directory: value.canonical_directory as string,
-    connection_generation: value.connection_generation,
-    provider_id: value.provider_id as string,
-    model_id: value.model_id as string,
-    variant: value.variant as string,
-    prompt: value.prompt as string,
-  }
 }
 
 export function parseSession(value: unknown): ChatSession | null {
@@ -1716,27 +1647,8 @@ function chatErrorReason(code: string, withReferences = false): string {
       return '目标响应与当前发送绑定不一致。'
     case 'invalid_target':
       return '目标或目录校验信息无效。'
-    // Bot entry: the Server reports these with `state: "failed"`; the Web maps
-    // the error code, never the HTTP status (choice_required is 400 without a
-    // choice and 409 when recent_session cannot pick a session).
-    case 'choice_required':
-      return '请明确选择新建会话或继续最近的会话；有多个历史会话时不会自动选择。'
-    case 'invalid_choice':
-      return '会话选择无效，只能选择新建会话或继续最近会话。'
-    case 'choice_requires_bot':
-      return '会话选择需要同时指定 Bot。'
-    case 'no_session':
-      return '该 Bot 没有可继续的历史会话，请改为新建会话。'
-    case 'choice_conflict':
-      return '新建会话不能再指定历史会话，请重新选择。'
-    case 'bot_disabled':
-      return '该 Bot 已禁用，不能用于新会话；请先在 Bot 管理中启用。'
-    case 'bot_deleted':
-      return '该 Bot 已删除，不能用于新会话；历史会话仍可查看。'
-    case 'not_found':
-      return 'Bot 或会话不存在，或不属于当前账号。'
     default:
-      return '提交请求失败。'
+      return botChatErrorReason(code) ?? '提交请求失败。'
   }
 }
 
@@ -1764,17 +1676,6 @@ function targetBindingKey(target: ChatTarget | null): string {
     directory: target.directory,
     canonicalDirectory: target.canonicalDirectory,
     model: target.model,
-  })
-}
-
-// A Bot choice is its own composer binding: drafts survive switching between
-// Bots or choices, while submit feedback and retry records stay attached to
-// the exact Bot/choice/session they were produced for.
-function botSelectionBindingKey(selection: BotChatSelection): string {
-  return JSON.stringify({
-    botId: selection.botId,
-    choice: selection.choice,
-    sessionId: selection.choice === 'recent_session' ? selection.sessionId : null,
   })
 }
 
@@ -5383,15 +5284,7 @@ export function Chat({
         // Bot submissions carry only the explicit choice. The Server probes
         // the Bot's default target for new_session and the persisted snapshot
         // for recent_session; target/model overrides are rejected there.
-        body = {
-          request_id: requestId,
-          bot_id: botSelection.botId,
-          choice: botSelection.choice,
-          ...(botSelection.choice === 'recent_session'
-            ? { session_id: botSelection.sessionId }
-            : {}),
-          text,
-        }
+        body = buildBotChatSubmitBody(requestId, botSelection, text)
       } else {
         if (!target) {
           report('请先完成目标和目录校验，再发送消息。')
