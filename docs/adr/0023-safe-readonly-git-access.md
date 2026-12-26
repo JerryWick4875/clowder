@@ -67,11 +67,12 @@
   - 因此每次验证后由 Daemon 通过 `mkdtemp` 原子创建私有 `0700` shadow `GIT_DIR`（核验 `st_uid == geteuid()` 与精确 `0700` 模式，全部内容经 `openat`/`mkdirat` 相对 `shadow_fd` 创建，请求结束 `Drop` 自动清理），**不创建任何指向原仓库的符号链接或 `/proc/self/fd` 目录链接，也不使用硬链接（避免原地写穿透）**：
     - **源硬链接 fail-closed 拒绝（`st_nlink == 1`）**：所有进入配置扫描、worktree 指针校验与 shadow 快照的源常规文件（`config`、`config.worktree`、`HEAD`、`index`、`packed-refs`、`info/exclude`、`refs/**`、`reftable/**`、`objects/pack/*`、`objects/00..ff/*` 及 linked worktree `.git`/`commondir`/`gitdir`）均在 `O_NOFOLLOW` 打开前、打开后与读取/复制后核验 `st_nlink == 1`；任何 `st_nlink != 1` 的硬链接文件一律 fail-closed 返回 `403 git_metadata_outside_root`（绝不静默跳过或复制进 shadow），杜绝攻击者在允许目录内通过硬链接将根外对象或元数据带入私有快照。安全取舍：Linux 下无法在不遍历整盘的前提下可靠枚举某一 inode 的全部硬链接路径，因此对本地硬链接克隆（如未加 `--no-hardlinks` 的 `git clone /local/path`）同样 fail-closed 拒绝；此类本地克隆需使用 `git clone --no-hardlinks` 或 `git repack -a -d` 解除对象硬链接。
     - `config`（`0400` 私有文件）：严格由上述 8 个白名单格式键 + 固定禁用项合成，彻底隔绝原始 `commondir/config` 与 `config.worktree`；
-    - `HEAD`、`index`、`packed-refs` 与可选 `info/exclude`（均 `0400` 私有副本，永不复制 `info/attributes`）：经 `openat(O_NOFOLLOW)` + `fstat(S_IFREG && st_dev == expected_dev && st_nlink == 1)` 校验后，优先以 Linux `FICLONE`（写时复制 reflink，调用前后均检查超时/取消，成功后对目标 FD 执行 `fstat` 按实际 `st_size` 扣减预算并复核 `st_nlink == 1`）否则回退到有界流式复制（同样核对目标实际大小），并通过 `futimens` 保留原始 `mtime`（失败即 fail-closed 返回 `git_failed`，保证 Git 对 `index` 的 racy-git 检测语义一致）；
+    - `HEAD` 与可选 `info/exclude` 经校验后按有界读取所得的字节重写为 `0400` 私有文件，使用新文件的 `mtime`。`info/attributes` 保持排除。
+    - `index` 与可选 `packed-refs` 经 `openat(O_NOFOLLOW)` + `fstat(S_IFREG && st_dev == expected_dev && st_nlink == 1)` 校验后，采用与对象和引用叶子相同的复制路径，优先尝试 Linux `FICLONE`（写时复制 reflink），失败时回退到有界流式复制。两条路径均核对目标 FD 的实际 `st_size` 并复核源 FD 的 `st_nlink == 1`。reflink 按目标实际大小计费，流式复制逐块计费，并补计目标超出已计费的字节。复制路径通过 `futimens` 保留源时间戳，设置失败返回 `git_failed`。其中 `index` 的源 `mtime` 用于保持 Git 的 racy-git 检测语义。
     - `objects/`：私有 `0700` 目录，内含**空只读 `0500` `objects/info/`**（结构性阻断 `alternates` 与 `http-alternates`）；对 `objects/pack/` 与 `objects/00..ff/` 逐项 `O_NOFOLLOW` + 同 `st_dev` + `st_nlink == 1` 遍历，遇任意符号链接拒绝 `symlink_not_allowed`，遇硬链接拒绝 `git_metadata_outside_root`，将合法 pack/idx/rev/bitmap/mtimes/`multi-pack-index` 与松散对象叶子文件全部私有快照复制（`0400`）到 shadow 内；
     - `refs/` 与 `reftable/`：逐层 `O_DIRECTORY | O_NOFOLLOW` + 同 `st_dev` + `st_nlink == 1` 递归遍历（最大深度 32），遇任意符号链接、硬链接或非常规文件直接拒绝，将全部叶子文件私有快照复制（`0400`）到 shadow 内；若 linked worktree 使用 `reftable` refStorage，则在私有 shadow 根下镜像 `common/` 与 `wt/`（`wt/commondir` 仅写 `../common`，整个 shadow 内仍零符号链接、零原仓库路径）；
     - `hooks/`：空只读 `0500` 目录；
-    - **全快照资源上限与取消**：单次快照总上限 `256 MiB`、文件数上限 `20,000`（精确计入包括合成 `config`、`HEAD`、`commondir`、`info/exclude` 在内的全部 shadow 文件）、ref 深度上限 `32`，且每个目录/文件/分块循环及 `FICLONE` 前后均检查请求 5 秒期限与取消标志，超限或超时 fail-closed 并立即清理残留 shadow 目录；
+    - 单次快照的字节预算为 `256 MiB`，文件数预算为 `20,000`（精确计入包括合成 `config`、`HEAD`、`commondir`、`info/exclude` 在内的全部 shadow 文件），ref 深度上限为 `32`。在目录、文件及分块循环和 `FICLONE` 调用前后检查请求期限与取消标志。`FICLONE` 在阻塞任务中同步执行，内核调用挂起时工作线程要等待返回。请求的异步等待仍可到期并返回 `timeout`。阻塞任务持续占用并发槽，直到调用返回、发现超时或取消、丢弃私有快照并退出。此路径在启动 Git 子进程前结束。该取舍允许慢文件系统暂时占用现有工作槽，也将未完成的快照、文件描述符及其清理保留在同一个任务中。
     - **零原仓库路径/FD 暴露**：除使用 `reftable` 的 linked worktree 在 shadow 内部使用 `../common` 外不写入 `commondir` 文件；全场景不设置 `GIT_COMMON_DIR` 环境变量；子进程仅继承单一 `shadow_fd`（`>= 3`），对原仓库 `.git/`、`commondir/` 及任何内部叶子无任何路径或 FD 引用。
 - **安全边界（明确硬链接取舍与同 UID 限制）**：
   - Shadow `GIT_DIR` 的 `0700`/`0400` 权限提供跨系统账号访问控制，并在全叶子 `O_NOFOLLOW` + 同 `st_dev` + `st_nlink == 1` 私有快照后**防御通过仓库或工作区可变路径发起的并发替换、符号链接/硬链接根外逃逸与短暂注入 TOCTOU**。
@@ -94,7 +95,7 @@
 | `git_status` 最大条目数 | `GIT_STATUS_MAX_ENTRIES` | `1000` | 停止收集并返回前 1000 条（`complete: false, truncated: true, truncation_reason: "max_entries"`） |
 | `git_diff` 最大输出字节 | `GIT_DIFF_MAX_BYTES` | `512 KiB`（524,288 字节） | 读满 512 KiB + 1 即终止进程组并返回有效 UTF-8 前缀（`complete: false, truncated: true, truncation_reason: "max_bytes", digest: null`）；`size_bytes` 记录捕获字节数 |
 | 单次序列化响应上限 | `GIT_RESPONSE_MAX_BYTES` | `DAEMON_WS_MAX_MESSAGE_BYTES`（3 MiB + 4 KiB） | Daemon 发送前校验，超限改回 `413 response_too_large` |
-| 单请求超时 | `GIT_REQUEST_TIMEOUT_SECS` | `5 秒` | Server 与 Daemon 双重限时；Daemon 强杀整个进程组并回收，返回 `504 timeout`，迟到响应丢弃 |
+| 单请求超时 | `GIT_REQUEST_TIMEOUT_SECS` | `5 秒` | Server 与 Daemon 限时，迟到响应丢弃。Daemon 阻塞任务在检查点处理超时，已启动 Git 时强杀并回收整个进程组。Daemon 等待任务最多额外留 `250 ms`，到期返回 `timeout`，由 Server 映射为 `504` |
 | 单会话 / 全局并发上限 | `GIT_MAX_CONCURRENT_PER_SESSION` / `GIT_MAX_CONCURRENT_GLOBAL` | `4` / `16` | 超限返回 `429 concurrency_limit_exceeded`；Daemon permit 在阻塞任务与子进程完全退出前持续占槽 |
 | 配置文件预扫描上限 | `GIT_CONFIG_SCAN_MAX_BYTES` | `256 KiB` | 超限 fail-closed 返回 `403 git_config_forbidden` |
 
@@ -111,6 +112,7 @@
 
 ## 备选方案
 
+- **把 `FICLONE` 移到单独线程或用流式复制替代**。异步请求层已经可以独立返回超时。再拆一层线程仍需等待内核调用返回，且增加快照和并发槽的交接。流式复制增加读写量，其中单次文件系统调用也可能阻塞。因此保留同步 reflink 和阻塞任务内的资源回收。
 - **仅靠 Git CLI 参数而不做配置预扫描**：V03 实机探针证明 `.git/config` 内的 `[include]` 与 `[filter.*]` 仍会在 `git diff`/`git status` 中执行任意外部命令；未采用。
 - **使用 `git rev-parse --show-toplevel` 自动发现仓库**：会沿父目录向上发现工作区外的 `.git` 仓库并跟随符号链接，违反绑定边界；未采用。
 - **直接依赖 `libgit2` 替代受限 `git` 子进程**：需要引入大型 C 传递依赖且与系统 Git worktree/extensions 行为存在差异，同时父 spec 明确规定受限 Git 进程环境与 argv 契约；未采用。
