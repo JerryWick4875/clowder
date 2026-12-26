@@ -492,7 +492,10 @@ test('切换会话与卸载取消旧请求，迟到响应和迟到 401 不覆盖
     pendingB.resolve(
       json(
         200,
-        page([node('dlg_root_b_0123456789abcd', 1)], { session_id: 'clw_ses_b' }),
+        page(
+          [node('dlg_root_b_0123456789abcd', 1, { parent_session_id: 'clw_ses_b' })],
+          { session_id: 'clw_ses_b' },
+        ),
       ),
     )
   })

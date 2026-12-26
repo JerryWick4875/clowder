@@ -16,6 +16,13 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
+import {
+  DelegationProgress,
+  parseResultSummary,
+  TERMINAL_LABEL,
+  type DelegationResultSummary,
+  type ParentResult,
+} from './DelegationProgress'
 import styles from './DelegationTree.module.css'
 import { DelegationTakeover } from './DelegationTakeover'
 import { DelegationCancel, type ChildSnapshot } from './DelegationCancel'
@@ -45,11 +52,7 @@ const RESULT_DELIVERY_STATES = [
 
 export type DelegationResultDeliveryState = (typeof RESULT_DELIVERY_STATES)[number]
 
-export interface DelegationResultSummary {
-  text: string
-  truncated: boolean
-  error_code: string | null
-}
+export type { DelegationResultSummary } from './DelegationProgress'
 
 export interface DelegationTargetSnapshot {
   environment_id: string
@@ -133,6 +136,7 @@ export interface DelegationTreeProps {
   environmentStatus?: 'online' | 'offline' | 'revoked' | null
   environmentStatuses?: Record<string, 'online' | 'offline' | 'revoked'>
   csrfToken?: string
+  parentResults?: ParentResult[]
   refreshNonce?: number
   suspended?: boolean
   onSnapshotUpdate?: (update: {
@@ -153,10 +157,7 @@ const LIFECYCLE_LABEL: Record<DelegationLifecycleState, string> = {
   running: '运行中',
   waiting: '等待中',
   uncertain: '不确定',
-  succeeded: '已完成',
-  failed: '失败',
-  cancelled: '已取消',
-  incomplete: '未确认完成',
+  ...TERMINAL_LABEL,
 }
 
 const RESULT_DELIVERY_LABEL: Record<DelegationResultDeliveryState, string> = {
@@ -250,23 +251,6 @@ function isAbortError(error: unknown): boolean {
     'name' in error &&
     (error as { name?: unknown }).name === 'AbortError'
   )
-}
-
-function parseResultSummary(value: unknown): DelegationResultSummary | null | undefined {
-  if (value === null) return null
-  if (!isRecord(value)) return undefined
-  if (
-    typeof value.text !== 'string' ||
-    typeof value.truncated !== 'boolean' ||
-    !isNullableString(value.error_code)
-  ) {
-    return undefined
-  }
-  return {
-    text: value.text,
-    truncated: value.truncated,
-    error_code: value.error_code,
-  }
 }
 
 function parseTargetSnapshot(value: unknown): DelegationTargetSnapshot | null {
@@ -492,7 +476,7 @@ export function parseDelegationPage(
   const roots: DelegationNode[] = []
   for (const root of data.roots) {
     const parsed = parseDelegationNode(root, 1)
-    if (!parsed) return null
+    if (!parsed || parsed.parent_session_id !== data.session_id) return null
     roots.push(parsed)
   }
   return {
@@ -752,6 +736,7 @@ export function DelegationTree({
   csrfToken = '',
   onSnapshotUpdate,
   onTakeoverRefresh,
+  parentResults = [],
   refreshNonce = 0,
   suspended,
   controllerSnapshots = {},
@@ -769,7 +754,10 @@ export function DelegationTree({
   const [nextCursor, setNextCursor] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
-  const [loadNonce, setLoadNonce] = useState(0)
+  const [refreshCount, setRefreshCount] = useState(0)
+  const [verifiedResults, setVerifiedResults] = useState<Set<number>>(() => new Set())
+  // A replay of the same result sequences must not reset pagination.
+  const loadNonce = [refreshCount, ...parentResults.map((result) => result.seq)].join(',')
   const refreshQueuedRef = useRef(false)
   const refreshWaitersRef = useRef<Array<(ok: boolean) => void>>([])
   const [activeKey, setActiveKey] = useState<string | null>(null)
@@ -849,7 +837,7 @@ export function DelegationTree({
     refreshQueuedRef.current = true
     queueMicrotask(() => {
       refreshQueuedRef.current = false
-      setLoadNonce((value) => value + 1)
+      setRefreshCount((value) => value + 1)
     })
   }, [])
 
@@ -971,6 +959,7 @@ export function DelegationTree({
       }
       setAwaitingSnapshot(false)
       setRoots(outcome.page.roots)
+      setVerifiedResults(new Set(parentResults.map((result) => result.seq)))
       setHasMore(outcome.page.has_more)
       setNextCursor(outcome.page.next_cursor)
       setLoading(false)
@@ -1044,6 +1033,12 @@ export function DelegationTree({
 
   const rows = useMemo(() => buildTreeRows(roots, collapsed), [roots, collapsed])
   const nodeIndex = useMemo(() => buildNodeIndex(roots), [roots])
+  // An older tree can survive a failed refresh. Keep its controls separate
+  // from the new parent projection until a successful read catches up.
+  const pendingResults = new Map(
+    parentResults.filter((result) => !verifiedResults.has(result.seq)).map((result) => [result.id, result]),
+  )
+  const selectedResult = selectedId ? pendingResults.get(selectedId) : undefined
   const selectedNode = selectedId ? (nodeIndex.get(selectedId) ?? null) : null
   const selectedChildSessionIds = useMemo(() => {
     if (!selectedNode) return []
@@ -1185,7 +1180,7 @@ export function DelegationTree({
               {error.retryable && (
                 <Button
                   busy={loading}
-                  onClick={() => setLoadNonce((value) => value + 1)}
+                  onClick={() => setRefreshCount((value) => value + 1)}
                 >
                   <RefreshCw aria-hidden />
                   重试加载调用树
@@ -1193,7 +1188,7 @@ export function DelegationTree({
               )}
             </div>
           )}
-          {!loading && !error && roots.length === 0 && (
+          {!loading && !error && roots.length === 0 && parentResults.length === 0 && (
             <Empty title="暂无调用">
               <span>当前会话还没有调用树记录。</span>
             </Empty>
@@ -1209,6 +1204,9 @@ export function DelegationTree({
               {rows.map((row) => {
                 const { node } = row
                 const selected = node.delegation_id === selectedId
+                const pending = pendingResults.get(node.delegation_id)
+                const state = pending?.state ?? node.state
+                const summary = pending ? pending.summary : node.result_summary
                 return (
                   <li key={node.delegation_id} role="none">
                     <div
@@ -1249,17 +1247,25 @@ export function DelegationTree({
                       >
                         <span className={styles.nodeMain}>
                           <span className={styles.nodeId}>{node.delegation_id}</span>
-                          <Badge tone={lifecycleTone(node.state)}>
-                            {LIFECYCLE_LABEL[node.state]}
+                          <Badge tone={lifecycleTone(state)}>
+                            {LIFECYCLE_LABEL[state]}
                           </Badge>
+                          {pending && <Badge tone="warning">快照待核对</Badge>}
+                          <span className={styles.hint}>
+                            {pending ? '已回传到父会话' : node.result_delivery_state === 'none'
+                              ? '结果尚未回传'
+                              : '结果' + RESULT_DELIVERY_LABEL[node.result_delivery_state]}
+                          </span>
                           {selected && <Check aria-hidden className={styles.selectedMark} />}
                         </span>
+                        {!selected && (
+                          <span className={styles.summaryText}>
+                            <span>{summary?.text || '暂无结果摘要。'}</span>
+                            {summary?.truncated && <Badge tone="warning">摘要已截断</Badge>}
+                          </span>
+                        )}
                         <span className={styles.nodeMeta}>
                           <span>深度 {node.depth}</span>
-                          <span>
-                            投递 {RESULT_DELIVERY_LABEL[node.result_delivery_state]}（
-                            {node.result_delivery_state}）
-                          </span>
                           {node.needs_verification && (
                             <Badge tone="warning">待核对</Badge>
                           )}
@@ -1281,6 +1287,7 @@ export function DelegationTree({
               })}
             </ul>
           )}
+          <DelegationProgress results={parentResults.filter((result) => !nodeIndex.has(result.id))} />
           {loadMoreError && (
             <div className={styles.stateBox}>
               <p role="alert" className={styles.errorText}>
@@ -1317,6 +1324,8 @@ export function DelegationTree({
           <h3 className={styles.detailTitle}>子会话详情与控制权接管</h3>
           {!selectedNode ? (
             <p className={styles.hint}>从调用树选择一个节点查看只读详情。</p>
+          ) : selectedResult ? (
+            <DelegationProgress results={[selectedResult]} />
           ) : (
             <div className={styles.detailContent}>
               <dl className={styles.detailList}>

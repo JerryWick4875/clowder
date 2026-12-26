@@ -1,4 +1,5 @@
 .panel {
+  container-type: inline-size;
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -377,7 +378,7 @@
   }
 }
 
-@media (min-width: 64.01rem) {
+@container (min-width: 44rem) {
   .body {
     grid-template-columns: minmax(18rem, 42%) minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
@@ -389,7 +390,7 @@
   }
 }
 
-@media (max-width: 40rem) {
+@container (max-width: 40rem) {
   .detailList {
     grid-template-columns: 1fr;
     gap: var(--space-1);
