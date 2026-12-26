@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 use clowder_daemon::mcp_bridge::{
     BRIDGE_IPC_PROTOCOL_VERSION, BridgeError, BridgeFuture, BridgeGrantRequest,
     BridgeHandshakeErrorCode, BridgeHostConfig, BridgeIpcRequest, BridgeIpcResponse, BridgeLedger,
-    BridgeRequestHandler, BridgeSessionContext, BridgeShutdownReport, BridgeToolErrorCode,
-    BridgeToolOutcome, BridgeToolSpec, FailClosedBridgeHandler, LockedBinary, McpBridgeHost,
-    OwnerLedger, PinnedRuntimeDir, ProcessIdentity, SafeUnlinkOutcome, StaleSweepReport,
+    BridgeRequestHandler, BridgeRuntimeCleanupGuard, BridgeSessionContext, BridgeShutdownReport,
+    BridgeToolErrorCode, BridgeToolOutcome, BridgeToolSpec, FailClosedBridgeHandler,
+    HandoffResidualMetrics, LockedBinary, McpBridgeHost, OwnerLedger, PinnedRuntimeDir,
+    ProcessIdentity, RuntimeCleanupExitReport, SafeUnlinkOutcome, StaleSweepReport,
     sanitize_tool_payload, sweep_stale_bridge_runtimes, validate_strict_absolute_path,
 };
 use serde_json::{Value, json};
@@ -2284,4 +2285,86 @@ async fn mcp_bridge_nested_sensitive_keys_never_leak_via_stdio_response_or_reque
         json!(legit_e2e.to_string()),
         "{resp}"
     );
+}
+
+// ===========================================================================
+// T14 (#204): Bounded handoff residual table metrics on shutdown reports
+// ===========================================================================
+
+/// #204: `BridgeShutdownReport` / `RuntimeCleanupExitReport` export the
+/// bounded lock-free handoff table's `HandoffResidualMetrics` (production
+/// hard cap `64 + 1024`), `McpBridgeHost` exposes them live through
+/// `handoff_residual_metrics()`, a clean shutdown keeps every counter at
+/// zero, and no `Debug` output of the metrics or the reports carries a `/`,
+/// path or credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bridge_shutdown_report_exposes_handoff_metrics_without_sensitive_paths() {
+    // 1. Default report: production capacities, zeroed counters, no '/'.
+    let default_report = BridgeShutdownReport::default();
+    assert_eq!(
+        default_report.handoff_metrics,
+        HandoffResidualMetrics::default()
+    );
+    assert_eq!(default_report.handoff_metrics.fast_capacity, 64);
+    assert_eq!(default_report.handoff_metrics.overflow_capacity, 1024);
+    assert_eq!(default_report.handoff_metrics.current_occupied, 0);
+    assert_eq!(default_report.handoff_metrics.peak_occupied, 0);
+    assert_eq!(default_report.handoff_metrics.overflow_entries_recorded, 0);
+    assert_eq!(default_report.handoff_metrics.overflow_saturated_events, 0);
+    assert_eq!(
+        default_report.handoff_metrics.overflow_contention_bailouts,
+        0
+    );
+    assert_eq!(
+        default_report
+            .handoff_metrics
+            .overflow_token_exhausted_events,
+        0
+    );
+    assert!(!default_report.handoff_metrics.overflow_active);
+    assert!(!default_report.handoff_metrics.overflow_observed());
+    let default_dbg = format!("{default_report:?}");
+    assert!(!default_dbg.contains('/'), "{default_dbg}");
+    assert!(default_dbg.contains("handoff_metrics"));
+
+    // 2. Real host: live metrics before shutdown and the metrics exported by
+    //    a clean shutdown are both the default all-zero snapshot.
+    let tmp = make_secure_tempdir();
+    let rt_dir = make_0700_dir(tmp.path(), "runtime");
+    let mut cfg = BridgeHostConfig::new("env_t204", "master", 1, daemon_bin());
+    cfg.runtime_dir = Some(rt_dir);
+    let host = McpBridgeHost::new(cfg, Arc::new(FailClosedBridgeHandler)).unwrap();
+    assert_eq!(
+        host.handoff_residual_metrics(),
+        HandoffResidualMetrics::default()
+    );
+    let report = host.shutdown().await;
+    // The reaper thread has exited (joined) before asserting idle state:
+    // checking right after construction can conservatively observe
+    // WouldBlock while the live reaper briefly holds `reaper_residuals`.
+    assert!(!host.has_pending_work_or_residuals_nonblocking());
+    assert!(report.residual_pids.is_empty());
+    assert!(!report.runtime_cleanup_inconsistent);
+    assert_eq!(report.handoff_metrics, HandoffResidualMetrics::default());
+    let report_dbg = format!("{report:?}");
+    assert!(!report_dbg.contains('/'), "{report_dbg}");
+    // Idempotent second shutdown still exports the unchanged metrics.
+    let again = host.shutdown().await;
+    assert_eq!(again.handoff_metrics, HandoffResidualMetrics::default());
+    drop(host);
+
+    // 3. Dedicated runtime-cleanup exit report without a runtime instance:
+    //    default metrics are exported and the report stays sanitized.
+    let mut guard = BridgeRuntimeCleanupGuard::new(None, Arc::new(AtomicBool::new(false)));
+    let exit_report: RuntimeCleanupExitReport = guard.shutdown_now();
+    assert!(exit_report.reaper_stopped);
+    assert!(!exit_report.ledger_retained);
+    assert!(exit_report.residuals.is_empty());
+    assert_eq!(
+        exit_report.handoff_metrics,
+        HandoffResidualMetrics::default()
+    );
+    let exit_dbg = format!("{exit_report:?}");
+    assert!(!exit_dbg.contains('/'), "{exit_dbg}");
+    assert!(exit_dbg.contains("handoff_metrics"));
 }

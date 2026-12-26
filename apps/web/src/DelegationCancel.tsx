@@ -12,6 +12,7 @@ export interface DelegationCancelProps {
   node: DelegationCancelNode
   isRoot: boolean
   targetStatus: 'online' | 'offline' | 'revoked' | null
+  checking?: boolean
   connection: 'connecting' | 'connected' | 'reconnecting'
   csrfToken: string
   childSnapshot?: ChildSnapshot | null
@@ -83,7 +84,7 @@ function operationMessage(status: number, code: string): string {
   return ''
 }
 
-export function DelegationCancel({ node, isRoot, targetStatus, connection, csrfToken, childSnapshot = null, snapshotBlockedReason, unsettledScopes, onRefresh, onSessionExpired, onControllerConflict, broadcastSource }: DelegationCancelProps) {
+export function DelegationCancel({ node, isRoot, targetStatus, checking, connection, csrfToken, childSnapshot = null, snapshotBlockedReason, unsettledScopes, onRefresh, onSessionExpired, onControllerConflict, broadcastSource }: DelegationCancelProps) {
   const [scope, setScope] = useState<CancelScope>(isRoot ? 'tree' : 'child')
   const [phase, setPhase] = useState<CancelPhase>('ready')
   const [message, setMessage] = useState('')
@@ -133,6 +134,7 @@ export function DelegationCancel({ node, isRoot, targetStatus, connection, csrfT
     if (candidate === 'current_turn' && (node.state === 'running' || node.state === 'waiting') && (!node.child_session_id || !node.child_request_id)) return '当前轮次绑定尚未确认，请刷新调用树。'
     if (!validEpoch(node.controller_epoch)) return '调用树中的控制权代次无效，请刷新调用树。'
     if (targetStatus !== 'online') return targetStatus === 'revoked' ? '目标运行环境已撤销，无法取消。' : '目标运行环境当前不可用，无法取消。'
+    if (checking) return '请等调用树核对完成后再取消。'
     if (connection !== 'connected') return '实时连接未就绪，暂时无法取消。'
     if (candidate === 'current_turn' && unsettledScopes.current_turn) return '当前状态不允许此范围的取消。'
     if (candidate !== 'current_turn' && unsettledScopes[candidate]) return '该范围已有未决取消操作。'

@@ -1043,6 +1043,7 @@ fn adopt_request(
 
 fn turn_request(fixture: &Fixture, text: &str) -> TurnRequest {
     TurnRequest {
+        bot_prompt: None,
         text: text.to_owned(),
         model: fixture.model.clone(),
         effort: None,

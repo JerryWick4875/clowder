@@ -18,7 +18,7 @@ use rcgen::{
     KeyUsagePurpose,
 };
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 // Shared fake-server helper exposes more methods than this test binary uses.
 #[allow(dead_code)]
@@ -26,7 +26,7 @@ mod support;
 
 const BIN: &str = env!("CARGO_BIN_EXE_clowder-daemon");
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum WsControl {
     Drop,
     Close(u16, &'static str),
@@ -61,15 +61,25 @@ struct StubState {
     auth_headers: Mutex<Vec<Option<String>>>,
     ws_connections: AtomicUsize,
     ws_subscribed: AtomicUsize,
+    ws_pongs: AtomicUsize,
     ws_unavailable: AtomicUsize,
     ws_rejections: AtomicUsize,
     target_responses: Mutex<Vec<Value>>,
     chat_frames: Mutex<Vec<Value>>,
     control: broadcast::Sender<WsControl>,
+    state_changed: Notify,
+    ready_send_gate: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 impl StubState {
     fn new(invite: &str) -> Arc<Self> {
+        Self::new_with_ready_send_gate(invite, None)
+    }
+
+    fn new_with_ready_send_gate(
+        invite: &str,
+        ready_send_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    ) -> Arc<Self> {
         let (control, _) = broadcast::channel(16);
         Arc::new(Self {
             invite: Mutex::new(invite.to_owned()),
@@ -86,11 +96,14 @@ impl StubState {
             auth_headers: Mutex::new(Vec::new()),
             ws_connections: AtomicUsize::new(0),
             ws_subscribed: AtomicUsize::new(0),
+            ws_pongs: AtomicUsize::new(0),
             ws_unavailable: AtomicUsize::new(0),
             ws_rejections: AtomicUsize::new(0),
             target_responses: Mutex::new(Vec::new()),
             chat_frames: Mutex::new(Vec::new()),
             control,
+            state_changed: Notify::new(),
+            ready_send_gate,
         })
     }
 
@@ -100,6 +113,7 @@ impl StubState {
 
     fn set_status(&self, value: &str) {
         *self.status.lock().unwrap() = value.to_owned();
+        self.state_changed.notify_waiters();
     }
 
     fn status(&self) -> String {
@@ -108,6 +122,21 @@ impl StubState {
 
     fn record_path(&self, path: &str) {
         self.request_paths.lock().unwrap().push(path.to_owned());
+    }
+
+    fn diagnostics(&self) -> String {
+        format!(
+            "ws_connections={} ws_subscribed={} ws_pongs={} ws_unavailable={} ws_rejections={} request_paths={} target_responses={} chat_frames={} status={}",
+            self.ws_connections.load(Ordering::SeqCst),
+            self.ws_subscribed.load(Ordering::SeqCst),
+            self.ws_pongs.load(Ordering::SeqCst),
+            self.ws_unavailable.load(Ordering::SeqCst),
+            self.ws_rejections.load(Ordering::SeqCst),
+            self.request_paths.lock().unwrap().len(),
+            self.target_responses.lock().unwrap().len(),
+            self.chat_frames.lock().unwrap().len(),
+            self.status(),
+        )
     }
 }
 
@@ -124,7 +153,27 @@ impl StubServer {
     }
 
     async fn start_with_names(dir: &Path, invite: &str, names: &[&str]) -> Self {
-        let state = StubState::new(invite);
+        Self::start_with_options(dir, invite, names, None).await
+    }
+
+    async fn start_with_ready_send_gate(
+        dir: &Path,
+        invite: &str,
+        gate: (Arc<Notify>, Arc<Notify>),
+    ) -> Self {
+        Self::start_with_options(dir, invite, &["127.0.0.1"], Some(gate)).await
+    }
+
+    async fn start_with_options(
+        dir: &Path,
+        invite: &str,
+        names: &[&str],
+        ready_send_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    ) -> Self {
+        let state = match ready_send_gate {
+            None => StubState::new(invite),
+            Some(gate) => StubState::new_with_ready_send_gate(invite, Some(gate)),
+        };
         let (ca_pem, cert_pem, key_pem) = generate_server_cert(names);
         let suffix = random_token("");
         let cert_path = dir.join(format!("stub-server-{suffix}.pem"));
@@ -164,6 +213,15 @@ impl StubServer {
 
     fn url(&self) -> String {
         format!("https://{}", self.addr)
+    }
+
+    fn send_control(&self, event: WsControl) {
+        let receivers = self
+            .state
+            .control
+            .send(event)
+            .expect("active websocket subscriber must exist before sending control event");
+        assert!(receivers >= 1);
     }
 }
 
@@ -215,6 +273,8 @@ async fn claim(
     *state.account.lock().unwrap() = payload["system_account"].as_str().map(ToOwned::to_owned);
     let claim_credential = random_token("claim-");
     *state.claim_credential.lock().unwrap() = Some(claim_credential.clone());
+    drop(current);
+    state.state_changed.notify_waiters();
     Json(json!({ "status": "claimed", "claim_credential": claim_credential })).into_response()
 }
 
@@ -285,14 +345,23 @@ async fn ws(
     }
     if state.ws_unavailable.load(Ordering::SeqCst) != 0 {
         state.ws_rejections.fetch_add(1, Ordering::SeqCst);
+        state.state_changed.notify_waiters();
         return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
     }
     upgrade.on_upgrade(move |socket| ws_handler(socket, state))
 }
 
 async fn ws_handler(mut socket: WebSocket, state: Arc<StubState>) {
+    // Subscribe before exposing the connection so a control event sent as soon as
+    // ws_connections is observed is buffered instead of dropped with zero receivers.
+    let mut control = state.control.subscribe();
     state.ws_connections.fetch_add(1, Ordering::SeqCst);
-    let _ = socket
+    state.state_changed.notify_waiters();
+    if let Some((entered, release)) = state.ready_send_gate.as_ref() {
+        entered.notify_one();
+        release.notified().await;
+    }
+    if socket
         .send(Message::Text(
             json!({
                 "type": "daemon_ready",
@@ -302,9 +371,13 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<StubState>) {
             .to_string()
             .into(),
         ))
-        .await;
-    let mut control = state.control.subscribe();
+        .await
+        .is_err()
+    {
+        return;
+    }
     state.ws_subscribed.fetch_add(1, Ordering::SeqCst);
+    state.state_changed.notify_waiters();
     loop {
         tokio::select! {
             event = control.recv() => {
@@ -317,6 +390,21 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<StubState>) {
                                 reason: reason.into(),
                             })))
                             .await;
+                        // Drain briefly until the peer acknowledges the close or disconnects.
+                        // Dropping the socket while unread ping bytes sit in SO_RCVBUF can emit
+                        // a TCP RST and discard the Close(4403) frame before the daemon reads it.
+                        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                        loop {
+                            let now = tokio::time::Instant::now();
+                            if now >= drain_deadline {
+                                break;
+                            }
+                            match tokio::time::timeout(drain_deadline - now, socket.recv()).await {
+                                Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => break,
+                                Ok(Some(Ok(_))) => continue,
+                                Err(_) => break,
+                            }
+                        }
                         return;
                     }
                     Ok(WsControl::Text(text)) => {
@@ -341,13 +429,17 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<StubState>) {
                             if socket.send(Message::Text(json!({ "type": "pong" }).to_string().into())).await.is_err() {
                                 return;
                             }
+                            state.ws_pongs.fetch_add(1, Ordering::SeqCst);
+                            state.state_changed.notify_waiters();
                         } else if let Ok(value) = serde_json::from_str::<Value>(&text) {
                             match value.get("type").and_then(Value::as_str) {
                                 Some("target_response") => {
                                     state.target_responses.lock().unwrap().push(value);
+                                    state.state_changed.notify_waiters();
                                 }
                                 Some("chat_ack" | "chat_event" | "chat_interaction_ack") => {
                                     state.chat_frames.lock().unwrap().push(value);
+                                    state.state_changed.notify_waiters();
                                 }
                                 _ => {}
                             }
@@ -370,6 +462,7 @@ fn record_request(state: &StubState, path: &str, headers: &HeaderMap) {
             .map(ToOwned::to_owned);
         state.auth_headers.lock().unwrap().push(authorization);
     }
+    state.state_changed.notify_waiters();
 }
 
 fn error(status: StatusCode, code: &'static str) -> Response {
@@ -401,12 +494,12 @@ fn spawn_daemon(args: &[String], envs: &[(&str, &str)]) -> (Child, std::process:
     (child, stdin)
 }
 
-fn wait_child(mut child: Child, timeout: Duration) -> std::process::Output {
-    let deadline = Instant::now() + timeout;
+async fn wait_child(mut child: Child, timeout: Duration) -> std::process::Output {
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         match child.try_wait().unwrap() {
             Some(_) => return child.wait_with_output().unwrap(),
-            None if Instant::now() >= deadline => {
+            None if tokio::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let output = child.wait_with_output().unwrap();
                 panic!(
@@ -415,21 +508,52 @@ fn wait_child(mut child: Child, timeout: Duration) -> std::process::Output {
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
-            None => std::thread::sleep(Duration::from_millis(25)),
+            None => tokio::time::sleep(Duration::from_millis(25)).await,
         }
     }
 }
 
-fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool, what: &str) {
-    let deadline = Instant::now() + timeout;
+async fn wait_until(
+    stub: &StubServer,
+    timeout: Duration,
+    predicate: impl FnMut() -> bool,
+    what: &str,
+) {
+    wait_until_with_child(stub, None, timeout, predicate, what).await;
+}
+
+async fn wait_until_with_child(
+    stub: &StubServer,
+    mut child: Option<&mut Child>,
+    timeout: Duration,
+    mut predicate: impl FnMut() -> bool,
+    what: &str,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if predicate() {
             return;
         }
-        if Instant::now() >= deadline {
-            panic!("timed out waiting for {what}");
+        if let Some(process) = child.as_deref_mut()
+            && let Some(status) = process.try_wait().unwrap()
+        {
+            panic!(
+                "timed out waiting for {what}: daemon exited early with {status}; {}",
+                stub.state.diagnostics()
+            );
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            panic!(
+                "timed out waiting for {what} after {timeout:?}: {}",
+                stub.state.diagnostics()
+            );
+        }
+        let wait = (deadline - now).min(Duration::from_millis(10));
+        tokio::select! {
+            _ = stub.state.state_changed.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
     }
 }
 
@@ -499,7 +623,7 @@ async fn pair_rejects_untrusted_ca_and_wrong_hostname_without_saving_identity() 
     let (child, mut stdin) = spawn_daemon(&pair_args(&stub.url(), &wrong_ca, &state_dir), &[]);
     stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
     drop(stdin);
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -518,7 +642,7 @@ async fn pair_rejects_untrusted_ca_and_wrong_hostname_without_saving_identity() 
         spawn_daemon(&pair_args(&localhost_url, &stub.ca_path, &state_dir), &[]);
     stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
     drop(stdin);
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains(&invite));
@@ -549,10 +673,12 @@ async fn pair_waits_for_user_approval_and_saves_restricted_identity_without_leak
     drop(stdin);
 
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.status() == "claimed",
         "candidate claim",
-    );
+    )
+    .await;
     let device = stub.state.device.lock().unwrap().clone().unwrap();
     let account = stub.state.account.lock().unwrap().clone().unwrap();
     assert_eq!(device, "test-laptop");
@@ -561,7 +687,7 @@ async fn pair_waits_for_user_approval_and_saves_restricted_identity_without_leak
     assert!(!xdg.join("clowder/daemon/identity.json").exists());
     stub.state.set_status("approved");
 
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -651,12 +777,14 @@ async fn pair_exits_nonzero_for_rejected_and_expired_invitations_without_identit
         stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
         drop(stdin);
         wait_until(
+            &stub,
             Duration::from_secs(10),
             || stub.state.status() == "claimed",
             "candidate claim",
-        );
+        )
+        .await;
         stub.state.set_status(outcome);
-        let output = wait_child(child, Duration::from_secs(10));
+        let output = wait_child(child, Duration::from_secs(10)).await;
         assert_ne!(output.status.code(), Some(0), "outcome={outcome}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -702,12 +830,16 @@ async fn connect_uses_stored_credential_reconnects_and_stops_after_revocation() 
     let state_dir = dir.path().join("connect-state");
     write_identity(&state_dir, &stub.url(), &stub.state.credential);
 
-    let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
-    wait_until(
+    let (mut child, _stdin) =
+        spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
+    wait_until_with_child(
+        &stub,
+        Some(&mut child),
         Duration::from_secs(10),
-        || stub.state.ws_connections.load(Ordering::SeqCst) >= 1,
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "first websocket connection",
-    );
+    )
+    .await;
     // The credential travels in the Authorization header, never in the URL or browser cookies.
     {
         let paths = stub.state.request_paths.lock().unwrap().clone();
@@ -733,20 +865,21 @@ async fn connect_uses_stored_credential_reconnects_and_stops_after_revocation() 
     }
 
     // Simulate a dropped connection/network cut: daemon reconnects with the same stored credential.
-    let _ = stub.state.control.send(WsControl::Drop);
-    wait_until(
+    stub.send_control(WsControl::Drop);
+    wait_until_with_child(
+        &stub,
+        Some(&mut child),
         Duration::from_secs(10),
-        || stub.state.ws_connections.load(Ordering::SeqCst) >= 2,
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
         "reconnect after drop",
-    );
+    )
+    .await;
+    assert_eq!(stub.state.ws_connections.load(Ordering::SeqCst), 2);
     assert_eq!(stub.state.status(), "pending");
 
     // Revocation closes the active socket with 4403 and the daemon exits without reconnecting.
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let output = wait_child(child, Duration::from_secs(10));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -756,6 +889,10 @@ async fn connect_uses_stored_credential_reconnects_and_stops_after_revocation() 
     }
     assert!(stderr.contains("撤销"), "stderr: {stderr}");
     let connections_after = stub.state.ws_connections.load(Ordering::SeqCst);
+    assert_eq!(
+        connections_after, 2,
+        "revoked daemon must have exactly the initial and reconnected sockets"
+    );
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         stub.state.ws_connections.load(Ordering::SeqCst),
@@ -775,7 +912,7 @@ async fn connect_rejects_invalid_credentials_and_insecure_identity_files() {
     let wrong_credential = random_token("wrong-credential-");
     write_identity(&state_dir, &stub.url(), &wrong_credential);
     let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains(&wrong_credential));
@@ -802,7 +939,7 @@ async fn connect_rejects_invalid_credentials_and_insecure_identity_files() {
         .unwrap();
         let (child, _stdin) =
             spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &loose_dir), &[]);
-        let output = wait_child(child, Duration::from_secs(10));
+        let output = wait_child(child, Duration::from_secs(10)).await;
         assert_ne!(output.status.code(), Some(0));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!stderr.contains(&stub.state.credential));
@@ -812,7 +949,7 @@ async fn connect_rejects_invalid_credentials_and_insecure_identity_files() {
     // Missing identity file is a clear failure.
     let empty_dir = dir.path().join("state-empty");
     let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &empty_dir), &[]);
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
 
     // Wrong CA for connect is also rejected with a valid identity file.
@@ -824,7 +961,7 @@ async fn connect_rejects_invalid_credentials_and_insecure_identity_files() {
     write_identity(&wrong_ca_state, &stub.url(), &stub.state.credential);
     let requests_before_wrong_ca = stub.state.request_paths.lock().unwrap().len();
     let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &wrong_ca, &wrong_ca_state), &[]);
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains(&stub.state.credential));
@@ -857,7 +994,7 @@ async fn connect_rejects_invalid_credentials_and_insecure_identity_files() {
         ),
         &[],
     );
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains(&host_mismatch_stub.state.credential));
@@ -891,15 +1028,27 @@ async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connectio
     let state_dir = dir.path().join("connect-liveness");
     write_identity(&state_dir, &stub.url(), &stub.state.credential);
 
-    let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
-    wait_until(
+    let (mut child, _stdin) =
+        spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
+    wait_until_with_child(
+        &stub,
+        Some(&mut child),
         Duration::from_secs(10),
-        || stub.state.ws_connections.load(Ordering::SeqCst) >= 1,
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "first websocket connection",
-    );
+    )
+    .await;
 
-    // Normal ping/pong keeps the same connection alive past a heartbeat interval.
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+    // Normal ping/pong keeps the same connection alive for at least two real
+    // heartbeat round trips before the server goes silent.
+    wait_until_with_child(
+        &stub,
+        Some(&mut child),
+        Duration::from_secs(10),
+        || stub.state.ws_pongs.load(Ordering::SeqCst) >= 2,
+        "two pong heartbeat round trips",
+    )
+    .await;
     assert_eq!(
         stub.state.ws_connections.load(Ordering::SeqCst),
         1,
@@ -909,11 +1058,15 @@ async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connectio
     // Silent peer: stop answering daemon pings. The daemon must reconnect within
     // its bounded liveness window without re-pairing or losing its credential.
     stub.state.mute.store(1, Ordering::SeqCst);
-    wait_until(
+    wait_until_with_child(
+        &stub,
+        Some(&mut child),
         Duration::from_secs(8),
-        || stub.state.ws_connections.load(Ordering::SeqCst) >= 2,
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
         "daemon reconnect after silent server timeout",
-    );
+    )
+    .await;
+    assert_eq!(stub.state.ws_connections.load(Ordering::SeqCst), 2);
     stub.state.mute.store(0, Ordering::SeqCst);
 
     // The credential is still the stored one after reconnecting.
@@ -927,11 +1080,8 @@ async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connectio
         );
     }
 
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let output = wait_child(child, Duration::from_secs(10));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -939,6 +1089,81 @@ async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connectio
         assert!(!stdout.contains(secret));
         assert!(!stderr.contains(secret));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stub_control_drop_delivered_without_loss_when_ready_send_is_delayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let stub = StubServer::start_with_ready_send_gate(
+        dir.path(),
+        &invite,
+        (entered.clone(), release.clone()),
+    )
+    .await;
+    let state_dir = dir.path().join("barrier-state");
+    write_identity(&state_dir, &stub.url(), &stub.state.credential);
+    let (mut child, _stdin) =
+        spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
+    let kill_guard = ProcessKillGuard::new();
+    kill_guard.set(vec![child.id() as i32]);
+
+    // Freeze ws_handler after the connection is exposed but before daemon_ready is sent.
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for first ready-send gate: {}",
+                stub.state.diagnostics()
+            )
+        });
+    assert_eq!(stub.state.ws_connections.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        stub.state.ws_subscribed.load(Ordering::SeqCst),
+        0,
+        "ws_handler must still be frozen before daemon_ready is sent"
+    );
+
+    // Control is sent during the exact race window: the subscription must already exist
+    // so the Drop event is buffered and consumed after daemon_ready is flushed.
+    stub.send_control(WsControl::Drop);
+    release.notify_one();
+
+    // The replacement connection hits the same gate before its daemon_ready.
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for reconnect ready-send gate: {} child={:?}",
+                stub.state.diagnostics(),
+                child.try_wait()
+            )
+        });
+    assert_eq!(stub.state.ws_connections.load(Ordering::SeqCst), 2);
+    assert_eq!(stub.state.ws_subscribed.load(Ordering::SeqCst), 1);
+    release.notify_one();
+    wait_until(
+        &stub,
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
+        "subscribed reconnect after buffered drop",
+    )
+    .await;
+    assert_eq!(stub.state.ws_connections.load(Ordering::SeqCst), 2);
+
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let output = wait_child(child, Duration::from_secs(10)).await;
+    kill_guard.set(Vec::new());
+    assert_ne!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for secret in [invite.as_str(), stub.state.credential.as_str()] {
+        assert!(!stdout.contains(secret));
+        assert!(!stderr.contains(secret));
+    }
+    assert!(stderr.contains("撤销"), "stderr: {stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -960,12 +1185,14 @@ async fn pair_refuses_unsafe_existing_state_dir_and_symlink_without_chmod() {
     stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
     drop(stdin);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.status() == "claimed",
         "candidate claim",
-    );
+    )
+    .await;
     stub.state.set_status("approved");
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -992,12 +1219,14 @@ async fn pair_refuses_unsafe_existing_state_dir_and_symlink_without_chmod() {
     stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
     drop(stdin);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.status() == "claimed",
         "candidate claim",
-    );
+    )
+    .await;
     stub.state.set_status("approved");
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("符号链接"), "stderr: {stderr}");
@@ -1025,7 +1254,7 @@ async fn pair_refuses_unsafe_existing_state_dir_and_symlink_without_chmod() {
     let (child, mut stdin) = spawn_daemon(&pair_args(&stub.url(), &stub.ca_path, &secure), &[]);
     stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
     drop(stdin);
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("不会覆盖"), "stderr: {stderr}");
@@ -1059,14 +1288,16 @@ async fn concurrent_pair_publishes_exactly_one_identity_without_leaking_temps() 
     drop(stdin_a);
     drop(stdin_b);
     wait_until(
+        &stub_a,
         Duration::from_secs(10),
         || stub_a.state.status() == "claimed" && stub_b.state.status() == "claimed",
         "both candidates claimed",
-    );
+    )
+    .await;
     stub_a.state.set_status("approved");
     stub_b.state.set_status("approved");
-    let output_a = wait_child(child_a, Duration::from_secs(10));
-    let output_b = wait_child(child_b, Duration::from_secs(10));
+    let output_a = wait_child(child_a, Duration::from_secs(10)).await;
+    let output_b = wait_child(child_b, Duration::from_secs(10)).await;
     let codes = [output_a.status.code(), output_b.status.code()];
     assert_eq!(
         codes.iter().filter(|code| **code == Some(0)).count(),
@@ -1191,7 +1422,7 @@ async fn connect_exits_on_single_sigterm_during_reconnect_wait() {
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }
-    let output = wait_child(child, Duration::from_secs(2));
+    let output = wait_child(child, Duration::from_secs(2)).await;
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -1211,16 +1442,35 @@ async fn disconnect_cancels_queued_target_probe_before_it_starts() {
     write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
-    let slow_marker = dir.path().join("slow-started");
-    let slow_script = dir.path().join("slow-probe.sh");
-    std::fs::write(
-        &slow_script,
-        format!(
-            "#!/bin/sh\necho started > '{}'\nsleep 0.8\nexit 1\n",
-            slow_marker.display()
-        ),
-    )
-    .unwrap();
+
+    let mut slow_markers = Vec::new();
+    let mut instances = Vec::new();
+    for index in 0..4 {
+        let marker = dir.path().join(format!("slow-{index}-started"));
+        let script = dir.path().join(format!("slow-{index}-probe.sh"));
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho started > '{}'\nsleep 1.0\nexit 1\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        slow_markers.push(marker);
+        instances.push(json!({
+            "id": format!("slow{index}"),
+            "tool": "opencode",
+            "binary": script,
+            "root": dir.path().join(format!("root-slow-{index}")),
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }));
+    }
     let marker_started = dir.path().join("second-started");
     let marker_script = dir.path().join("second-probe.sh");
     std::fs::write(
@@ -1234,30 +1484,19 @@ async fn disconnect_cancels_queued_target_probe_before_it_starts() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for script in [&slow_script, &marker_script] {
-            std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::fs::set_permissions(&marker_script, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    instances.push(json!({
+        "id": "second",
+        "tool": "opencode",
+        "binary": marker_script,
+        "root": dir.path().join("root-second"),
+        "allowed_directories": [work],
+        "system_account": account.clone(),
+    }));
+
     let config = dir.path().join("instances.json");
-    std::fs::write(
-        &config,
-        json!({"instances": [
-            {
-                "id": "slow", "tool": "opencode", "binary": slow_script,
-                "root": dir.path().join("root-slow"),
-                "allowed_directories": [work],
-                "system_account": account.clone(),
-            },
-            {
-                "id": "second", "tool": "opencode", "binary": marker_script,
-                "root": dir.path().join("root-second"),
-                "allowed_directories": [work],
-                "system_account": account.clone(),
-            },
-        ]})
-        .to_string(),
-    )
-    .unwrap();
+    std::fs::write(&config, json!({"instances": instances}).to_string()).unwrap();
     let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
     args.push("--instances".into());
     args.push(config.display().to_string());
@@ -1274,29 +1513,32 @@ async fn disconnect_cancels_queued_target_probe_before_it_starts() {
         .spawn()
         .unwrap();
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "first websocket subscription",
-    );
+    )
+    .await;
     let directory = work.display().to_string();
-    let slow_request = json!({
-        "type": "target_request",
-        "request_id": "tgt_slow",
-        "environment_id": "env-randomized",
-        "action": "check_directory",
-        "instance_id": "slow",
-        "directory": directory,
-        "expected_system_account": account.clone(),
-    });
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Text(slow_request.to_string()));
+    for index in 0..4 {
+        let slow_request = json!({
+            "type": "target_request",
+            "request_id": format!("tgt_slow_{index}"),
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": format!("slow{index}"),
+            "directory": directory,
+            "expected_system_account": account.clone(),
+        });
+        stub.send_control(WsControl::Text(slow_request.to_string()));
+    }
     wait_until(
+        &stub,
         Duration::from_secs(5),
-        || slow_marker.exists(),
-        "first probe acquired the registry lock and started",
-    );
+        || slow_markers.iter().all(|marker| marker.exists()),
+        "four slow probes occupy all DAEMON_MAX_CONCURRENT_CHECKS execution slots",
+    )
+    .await;
     let second_request = json!({
         "type": "target_request",
         "request_id": "tgt_second",
@@ -1306,25 +1548,23 @@ async fn disconnect_cancels_queued_target_probe_before_it_starts() {
         "directory": directory,
         "expected_system_account": account.clone(),
     });
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Text(second_request.to_string()));
-    // The second request has no response when correctly queued behind the registry lock;
+    stub.send_control(WsControl::Text(second_request.to_string()));
+    // The second request is queued behind the saturated execution semaphore;
     // give the daemon task a bounded scheduling slice before disconnecting.
-    std::thread::sleep(Duration::from_millis(50));
-    // Disconnect while the first probe holds the registry lock and the second is queued.
-    let _ = stub.state.control.send(WsControl::Drop);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stub.send_control(WsControl::Drop);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
         "reconnect after dropping the connection",
-    );
-    // Negative observation window: a buggy queued probe would launch after the first
-    // script's 0.8s delay and create the marker. Explicitly poll with a bounded deadline.
-    let deadline = Instant::now() + Duration::from_millis(900);
+    )
+    .await;
+    // Negative observation window: a buggy queued probe would launch after one
+    // of the slow scripts finishes (~1.0s) and create the marker.
+    let deadline = Instant::now() + Duration::from_millis(1400);
     while !marker_started.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
         !marker_started.exists(),
@@ -1333,11 +1573,8 @@ async fn disconnect_cancels_queued_target_probe_before_it_starts() {
         dir.path().display(),
         String::from_utf8_lossy(&std::fs::read(&daemon_log).unwrap_or_default())
     );
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5)).await;
 }
 
 fn process_alive(pid: i32) -> bool {
@@ -1397,8 +1634,8 @@ impl Drop for ProcessKillGuard {
     }
 }
 
-fn wait_target_response(stub: &StubServer, request_id: &str, timeout: Duration) -> Value {
-    let deadline = Instant::now() + timeout;
+async fn wait_target_response(stub: &StubServer, request_id: &str, timeout: Duration) -> Value {
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if let Some(found) = stub
             .state
@@ -1411,18 +1648,26 @@ fn wait_target_response(stub: &StubServer, request_id: &str, timeout: Duration) 
         {
             return found;
         }
-        if Instant::now() >= deadline {
-            panic!("timed out waiting for target response {request_id}");
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            panic!(
+                "timed out waiting for target response {request_id}: {}",
+                stub.state.diagnostics()
+            );
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let wait = (deadline - now).min(Duration::from_millis(10));
+        tokio::select! {
+            _ = stub.state.state_changed.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
     }
 }
 
-fn wait_chat_frame<F>(stub: &StubServer, description: &str, predicate: F) -> Value
+async fn wait_chat_frame<F>(stub: &StubServer, description: &str, predicate: F) -> Value
 where
     F: Fn(&Value) -> bool,
 {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(found) = stub
             .state
@@ -1435,10 +1680,18 @@ where
         {
             return found;
         }
-        if Instant::now() >= deadline {
-            panic!("timed out waiting for {description}");
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            panic!(
+                "timed out waiting for {description}: {}",
+                stub.state.diagnostics()
+            );
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let wait = (deadline - now).min(Duration::from_millis(10));
+        tokio::select! {
+            _ = stub.state.state_changed.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
     }
 }
 
@@ -1488,12 +1741,14 @@ async fn disconnect_stops_launched_tool_and_reconnect_revalidates() {
     args.push(config.display().to_string());
     let (child, _stdin) = spawn_daemon(&args, &[]);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "first websocket subscription",
-    );
+    )
+    .await;
     let directory = work.display().to_string();
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_first",
@@ -1505,7 +1760,7 @@ async fn disconnect_stops_launched_tool_and_reconnect_revalidates() {
         })
         .to_string(),
     ));
-    let first = wait_target_response(&stub, "tgt_first", Duration::from_secs(15));
+    let first = wait_target_response(&stub, "tgt_first", Duration::from_secs(15)).await;
     assert_eq!(first["ok"], json!(true), "{first}");
     let old_pid: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
@@ -1518,18 +1773,22 @@ async fn disconnect_stops_launched_tool_and_reconnect_revalidates() {
     );
 
     // Drop the WSS connection while keeping the Daemon alive; it reconnects automatically.
-    let _ = stub.state.control.send(WsControl::Drop);
+    stub.send_control(WsControl::Drop);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
         "daemon reconnect after disconnect",
-    );
+    )
+    .await;
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(old_pid),
         "launched tool instance stops after connection teardown",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_after",
@@ -1541,7 +1800,7 @@ async fn disconnect_stops_launched_tool_and_reconnect_revalidates() {
         })
         .to_string(),
     ));
-    let after = wait_target_response(&stub, "tgt_after", Duration::from_secs(15));
+    let after = wait_target_response(&stub, "tgt_after", Duration::from_secs(15)).await;
     assert_eq!(after["ok"], json!(true), "{after}");
     let new_pid: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
@@ -1557,16 +1816,15 @@ async fn disconnect_stops_launched_tool_and_reconnect_revalidates() {
         "fresh tool instance should be running"
     );
 
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5)).await;
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(new_pid),
         "fresh tool instance stops when daemon exits",
-    );
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1592,26 +1850,62 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let config = dir.path().join("chat-instances.json");
+    let mut probe_instances = Vec::new();
+    let mut slow_markers = Vec::new();
+    for index in 0..4 {
+        let marker = dir.path().join(format!("chat-target-slow-{index}-started"));
+        let slow_script = dir.path().join(format!("chat-target-slow-{index}.sh"));
+        std::fs::write(
+            &slow_script,
+            format!(
+                "#!/bin/sh\necho started > '{}'\nexec sleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        slow_markers.push(marker);
+        probe_instances.push(json!({
+            "id": format!("chat-slow-{index}"), "tool": "opencode",
+            "binary": slow_script, "root": dir.path().join(format!("chat-slow-root-{index}")),
+            "allowed_directories": [work], "system_account": account.clone()
+        }));
+    }
+    let queued_marker = dir.path().join("chat-target-queued-started");
+    let queued_script = dir.path().join("chat-target-queued.sh");
     std::fs::write(
-        &config,
-        json!({"instances":[{
-            "id":"opencode-work","tool":"opencode","binary":script,
-            "root":dir.path().join("chat-root"),"allowed_directories":[work],
-            "system_account":account.clone()
-        }]})
-        .to_string(),
+        &queued_script,
+        format!(
+            "#!/bin/sh\necho started > '{}'\nexec sleep 30\n",
+            queued_marker.display()
+        ),
     )
     .unwrap();
+    std::fs::set_permissions(&queued_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    probe_instances.push(json!({
+        "id": "chat-queued", "tool": "opencode", "binary": queued_script,
+        "root": dir.path().join("chat-queued-root"),
+        "allowed_directories": [work], "system_account": account.clone()
+    }));
+    let config = dir.path().join("chat-instances.json");
+    let mut all_instances = vec![json!({
+        "id":"opencode-work","tool":"opencode","binary":script,
+        "root":dir.path().join("chat-root"),"allowed_directories":[work],
+        "system_account":account.clone()
+    })];
+    all_instances.extend(probe_instances);
+    std::fs::write(&config, json!({"instances": all_instances}).to_string()).unwrap();
     let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
     args.push("--instances".into());
     args.push(config.display().to_string());
     let (child, _stdin) = spawn_daemon(&args, &[]);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "initial chat websocket",
-    );
+    )
+    .await;
     let submit = |request_id: &str, allow_create: bool| {
         json!({
             "type":"chat_submit","request_id":request_id,"session_id":"clw_real_wss",
@@ -1621,12 +1915,13 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
             "model_id":"glm--glm-5.4","variant":"default","text":"controlled execution"
         })
     };
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         submit("req_real_wss_turn_001", true).to_string(),
     ));
     let ack = wait_chat_frame(&stub, "first chat ack", |frame| {
         frame["type"] == "chat_ack" && frame["request_id"] == "req_real_wss_turn_001"
-    });
+    })
+    .await;
     assert_eq!(ack["ok"], true);
     assert!(
         fake.wait_for(|state| state.session_prompts.len() == 1)
@@ -1640,16 +1935,60 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     }));
     wait_chat_frame(&stub, "first running status", |frame| {
         frame["request_id"] == "req_real_wss_turn_001" && frame["event"]["kind"] == "status"
-    });
+    })
+    .await;
     let original_pid: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
         .trim()
         .parse()
         .unwrap();
 
+    // Occupy all four target execution permits with slow launches and queue
+    // one marker probe behind them on the same connection; the WSS disconnect
+    // must cancel that queued probe (marker never appears) while the existing
+    // chat turn and its adapter continue undisturbed.
+    for index in 0..4 {
+        stub.send_control(WsControl::Text(
+            json!({
+                "type": "target_request",
+                "request_id": format!("req_chat_target_slow_{index}"),
+                "environment_id": "env-randomized",
+                "action": "check_directory",
+                "instance_id": format!("chat-slow-{index}"),
+                "directory": work,
+                "expected_system_account": account.clone(),
+            })
+            .to_string(),
+        ));
+    }
+    for marker in &slow_markers {
+        wait_until(
+            &stub,
+            Duration::from_secs(5),
+            || marker.exists(),
+            "chat disconnect slow target probe started",
+        )
+        .await;
+    }
+    stub.send_control(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "req_chat_target_queued",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "chat-queued",
+            "directory": work,
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!queued_marker.exists());
+
     stub.state.ws_unavailable.store(1, Ordering::SeqCst);
-    let _ = stub.state.control.send(WsControl::Drop);
+    stub.send_control(WsControl::Drop);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || {
             stub.state
@@ -1662,7 +2001,8 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
                 >= 2
         },
         "rejected reconnect while Server is temporarily unavailable",
-    );
+    )
+    .await;
     fake.send_event(json!({
         "type":"session.text.delta","id":"evt_real_wss_offline_delta",
         "data":{"sessionID":native,"assistantMessageID":"msg_real_wss","ordinal":0,"delta":"offline execution continued"}
@@ -1672,6 +2012,7 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
         "data":{"sessionID":native}
     }));
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || {
             rusqlite::Connection::open(state_dir.join("chat.sqlite"))
@@ -1686,6 +2027,11 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
                 == 1
         },
         "first terminal persisted across WSS disconnect",
+    )
+    .await;
+    assert!(
+        !queued_marker.exists(),
+        "disconnect must cancel the queued target probe before it launches"
     );
     assert!(
         process_alive(original_pid),
@@ -1698,17 +2044,20 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     );
     stub.state.ws_unavailable.store(0, Ordering::SeqCst);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
         "second websocket after execution disconnect and transient 503",
-    );
+    )
+    .await;
 
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         submit("req_real_wss_turn_002", false).to_string(),
     ));
     let second_ack = wait_chat_frame(&stub, "second chat ack", |frame| {
         frame["type"] == "chat_ack" && frame["request_id"] == "req_real_wss_turn_002"
-    });
+    })
+    .await;
     assert_eq!(second_ack["ok"], true);
     assert!(
         fake.wait_for(|state| state.session_prompts.len() == 2)
@@ -1721,7 +2070,8 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     }));
     wait_chat_frame(&stub, "second running status", |frame| {
         frame["request_id"] == "req_real_wss_turn_002" && frame["event"]["kind"] == "status"
-    });
+    })
+    .await;
     let permission = json!({
         "id":"per_real_wss_offline","sessionID":native,"action":"write",
         "resources":["allowed.txt"],"save":["*"],"message":"explicit approval required",
@@ -1730,16 +2080,19 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     fake.state.lock().unwrap().permission_detail = json!({"data":permission});
     let rejected_before = stub.state.ws_rejections.load(Ordering::SeqCst);
     stub.state.ws_unavailable.store(1, Ordering::SeqCst);
-    let _ = stub.state.control.send(WsControl::Drop);
+    stub.send_control(WsControl::Drop);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_rejections.load(Ordering::SeqCst) > rejected_before,
         "permission turn enters a newly confirmed 503 rejection window",
-    );
+    )
+    .await;
     fake.send_event(json!({
         "type":"permission.asked","id":"evt_real_wss_permission","data":permission
     }));
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || {
             rusqlite::Connection::open(state_dir.join("chat.sqlite"))
@@ -1751,7 +2104,7 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
             ).unwrap() == 1
         },
         "offline permission persisted",
-    );
+    ).await;
     assert!(
         fake.requests()
             .iter()
@@ -1761,11 +2114,13 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     assert!(process_alive(original_pid));
     stub.state.ws_unavailable.store(0, Ordering::SeqCst);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 3,
         "third websocket after permission disconnect",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type":"chat_interaction_reply","interaction_id":"permission:per_real_wss_offline",
             "request_id":"req_real_wss_turn_002","session_id":"clw_real_wss",
@@ -1777,7 +2132,8 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     let interaction = wait_chat_frame(&stub, "explicit post-reconnect approval", |frame| {
         frame["type"] == "chat_interaction_ack"
             && frame["interaction_id"] == "permission:per_real_wss_offline"
-    });
+    })
+    .await;
     assert_eq!(interaction["outcome"], "applied");
     assert_eq!(
         fake.requests()
@@ -1796,16 +2152,15 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
         "native session ID must stay local"
     );
 
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let output = wait_child(child, Duration::from_secs(5)).await;
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(original_pid),
         "fatal environment revocation stops the active adapter child",
-    );
+    )
+    .await;
     let logs = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -1862,11 +2217,13 @@ async fn sigterm_after_successful_tool_query_exits_zero_and_stops_tool() {
     let (child, _stdin) = spawn_daemon(&args, &[]);
     let daemon_pid = child.id() as i32;
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_sigterm",
@@ -1878,7 +2235,7 @@ async fn sigterm_after_successful_tool_query_exits_zero_and_stops_tool() {
         })
         .to_string(),
     ));
-    let response = wait_target_response(&stub, "tgt_sigterm", Duration::from_secs(15));
+    let response = wait_target_response(&stub, "tgt_sigterm", Duration::from_secs(15)).await;
     assert_eq!(response["ok"], json!(true), "{response}");
     let tool_pid: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
@@ -1890,7 +2247,7 @@ async fn sigterm_after_successful_tool_query_exits_zero_and_stops_tool() {
     unsafe {
         libc::kill(daemon_pid, libc::SIGTERM);
     }
-    let output = wait_child(child, Duration::from_secs(5));
+    let output = wait_child(child, Duration::from_secs(5)).await;
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -1899,10 +2256,12 @@ async fn sigterm_after_successful_tool_query_exits_zero_and_stops_tool() {
         String::from_utf8_lossy(&output.stderr)
     );
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(tool_pid),
         "tool instance stops after SIGTERM",
-    );
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2053,11 +2412,13 @@ for line in sys.stdin:
     let daemon_pid = child.id() as i32;
     let kill_guard = ProcessKillGuard::new();
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_sigterm_hermes",
@@ -2069,7 +2430,7 @@ for line in sys.stdin:
         })
         .to_string(),
     ));
-    let response = wait_target_response(&stub, "tgt_sigterm_hermes", Duration::from_secs(15));
+    let response = wait_target_response(&stub, "tgt_sigterm_hermes", Duration::from_secs(15)).await;
     assert_eq!(response["ok"], json!(true), "{response}");
     let pids: Vec<i32> =
         serde_json::from_str(&std::fs::read_to_string(&pids_file).unwrap()).unwrap();
@@ -2098,7 +2459,7 @@ for line in sys.stdin:
     unsafe {
         libc::kill(daemon_pid, libc::SIGTERM);
     }
-    let output = wait_child(child, Duration::from_secs(12));
+    let output = wait_child(child, Duration::from_secs(12)).await;
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -2164,11 +2525,13 @@ async fn target_probe_verifies_effective_os_account_and_tool_uid() {
     args.push(config.display().to_string());
     let (child, _stdin) = spawn_daemon(&args, &[]);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_list_uid",
@@ -2178,10 +2541,10 @@ async fn target_probe_verifies_effective_os_account_and_tool_uid() {
         })
         .to_string(),
     ));
-    let listed = wait_target_response(&stub, "tgt_list_uid", Duration::from_secs(5));
+    let listed = wait_target_response(&stub, "tgt_list_uid", Duration::from_secs(5)).await;
     assert_eq!(listed["ok"], json!(true), "{listed}");
     assert_eq!(listed["instances"][0]["system_account"], json!(account));
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_check_uid",
@@ -2193,7 +2556,7 @@ async fn target_probe_verifies_effective_os_account_and_tool_uid() {
         })
         .to_string(),
     ));
-    let checked = wait_target_response(&stub, "tgt_check_uid", Duration::from_secs(15));
+    let checked = wait_target_response(&stub, "tgt_check_uid", Duration::from_secs(15)).await;
     assert_eq!(checked["ok"], json!(true), "{checked}");
     let actual_uid: u32 = std::fs::read_to_string(&uid_file)
         .unwrap()
@@ -2201,11 +2564,8 @@ async fn target_probe_verifies_effective_os_account_and_tool_uid() {
         .parse()
         .unwrap();
     assert_eq!(actual_uid, unsafe { libc::geteuid() });
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2261,11 +2621,13 @@ async fn target_probe_rejects_paired_account_mismatch_without_running_tool_or_mo
     args.push(config.display().to_string());
     let (child, _stdin) = spawn_daemon(&args, &[]);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_list_mismatch",
@@ -2275,10 +2637,10 @@ async fn target_probe_rejects_paired_account_mismatch_without_running_tool_or_mo
         })
         .to_string(),
     ));
-    let listed = wait_target_response(&stub, "tgt_list_mismatch", Duration::from_secs(5));
+    let listed = wait_target_response(&stub, "tgt_list_mismatch", Duration::from_secs(5)).await;
     assert_eq!(listed["ok"], json!(false), "{listed}");
     assert_eq!(listed["error"], json!("execution_account_mismatch"));
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_check_mismatch",
@@ -2290,7 +2652,7 @@ async fn target_probe_rejects_paired_account_mismatch_without_running_tool_or_mo
         })
         .to_string(),
     ));
-    let checked = wait_target_response(&stub, "tgt_check_mismatch", Duration::from_secs(5));
+    let checked = wait_target_response(&stub, "tgt_check_mismatch", Duration::from_secs(5)).await;
     assert_eq!(checked["ok"], json!(false), "{checked}");
     assert_eq!(checked["error"], json!("execution_account_mismatch"));
     std::thread::sleep(Duration::from_millis(100));
@@ -2302,11 +2664,8 @@ async fn target_probe_rejects_paired_account_mismatch_without_running_tool_or_mo
         fake.requests().is_empty(),
         "mismatched execution account must not query model catalog"
     );
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let output = wait_child(child, Duration::from_secs(5)).await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let warning = stderr
         .lines()
@@ -2375,11 +2734,13 @@ async fn directory_check_rejects_server_expected_account_mismatch_before_tool_la
     args.push(config.display().to_string());
     let (child, _stdin) = spawn_daemon(&args, &[]);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_b24_check",
@@ -2391,10 +2752,10 @@ async fn directory_check_rejects_server_expected_account_mismatch_before_tool_la
         })
         .to_string(),
     ));
-    let checked = wait_target_response(&stub, "tgt_b24_check", Duration::from_secs(5));
+    let checked = wait_target_response(&stub, "tgt_b24_check", Duration::from_secs(5)).await;
     assert_eq!(checked["ok"], json!(false), "{checked}");
     assert_eq!(checked["error"], json!("execution_account_mismatch"));
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_b24_list",
@@ -2404,12 +2765,12 @@ async fn directory_check_rejects_server_expected_account_mismatch_before_tool_la
         })
         .to_string(),
     ));
-    let listed = wait_target_response(&stub, "tgt_b24_list", Duration::from_secs(5));
+    let listed = wait_target_response(&stub, "tgt_b24_list", Duration::from_secs(5)).await;
     assert_eq!(listed["ok"], json!(false), "{listed}");
     assert_eq!(listed["error"], json!("execution_account_mismatch"));
 
     // S36: omitted expected_system_account must also fail closed on real WSS requests.
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_missing_list",
@@ -2418,10 +2779,11 @@ async fn directory_check_rejects_server_expected_account_mismatch_before_tool_la
         })
         .to_string(),
     ));
-    let missing_list = wait_target_response(&stub, "tgt_missing_list", Duration::from_secs(5));
+    let missing_list =
+        wait_target_response(&stub, "tgt_missing_list", Duration::from_secs(5)).await;
     assert_eq!(missing_list["ok"], json!(false), "{missing_list}");
     assert_eq!(missing_list["error"], json!("execution_account_mismatch"));
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_missing_check",
@@ -2432,7 +2794,8 @@ async fn directory_check_rejects_server_expected_account_mismatch_before_tool_la
         })
         .to_string(),
     ));
-    let missing_check = wait_target_response(&stub, "tgt_missing_check", Duration::from_secs(5));
+    let missing_check =
+        wait_target_response(&stub, "tgt_missing_check", Duration::from_secs(5)).await;
     assert_eq!(missing_check["ok"], json!(false), "{missing_check}");
     assert_eq!(missing_check["error"], json!("execution_account_mismatch"));
 
@@ -2442,11 +2805,8 @@ async fn directory_check_rejects_server_expected_account_mismatch_before_tool_la
         "expected-account mismatch/missing must not launch tool"
     );
     assert!(fake.requests().is_empty());
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2500,12 +2860,14 @@ async fn hanging_model_query_times_out_clears_adapter_and_retry_recovers() {
     args.push(config.display().to_string());
     let (child, _stdin) = spawn_daemon(&args, &[("CLOWDER_DAEMON_PROBE_TIMEOUT_SECS", "1")]);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
+    )
+    .await;
     let directory = work.display().to_string();
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_hang",
@@ -2517,7 +2879,7 @@ async fn hanging_model_query_times_out_clears_adapter_and_retry_recovers() {
         })
         .to_string(),
     ));
-    let hung = wait_target_response(&stub, "tgt_hang", Duration::from_secs(10));
+    let hung = wait_target_response(&stub, "tgt_hang", Duration::from_secs(10)).await;
     assert_eq!(hung["ok"], json!(false), "{hung}");
     assert_eq!(hung["error"], json!("query_failed"));
     let first_pid: i32 = std::fs::read_to_string(&pid_file)
@@ -2526,12 +2888,14 @@ async fn hanging_model_query_times_out_clears_adapter_and_retry_recovers() {
         .parse()
         .unwrap();
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(first_pid),
         "timed out adapter process cleared",
-    );
+    )
+    .await;
     fake.state.lock().unwrap().stall_prefixes.clear();
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_retry",
@@ -2543,7 +2907,7 @@ async fn hanging_model_query_times_out_clears_adapter_and_retry_recovers() {
         })
         .to_string(),
     ));
-    let retried = wait_target_response(&stub, "tgt_retry", Duration::from_secs(10));
+    let retried = wait_target_response(&stub, "tgt_retry", Duration::from_secs(10)).await;
     assert_eq!(retried["ok"], json!(true), "{retried}");
     let second_pid: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
@@ -2552,16 +2916,15 @@ async fn hanging_model_query_times_out_clears_adapter_and_retry_recovers() {
         .unwrap();
     assert_ne!(second_pid, first_pid);
     assert!(process_alive(second_pid));
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5)).await;
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(second_pid),
         "retried tool stops on daemon exit",
-    );
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2582,11 +2945,13 @@ async fn extreme_probe_timeout_configuration_does_not_panic() {
         &[("CLOWDER_DAEMON_PROBE_TIMEOUT_SECS", &u64::MAX.to_string())],
     );
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_extreme",
@@ -2596,13 +2961,10 @@ async fn extreme_probe_timeout_configuration_does_not_panic() {
         })
         .to_string(),
     ));
-    let response = wait_target_response(&stub, "tgt_extreme", Duration::from_secs(5));
+    let response = wait_target_response(&stub, "tgt_extreme", Duration::from_secs(5)).await;
     assert_eq!(response["ok"], json!(true), "{response}");
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2627,7 +2989,7 @@ async fn connect_reports_independent_safe_local_state_error_without_connecting()
     .unwrap();
     let before = std::fs::read(state_dir.join("chat.sqlite")).unwrap();
     let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -2643,4 +3005,1527 @@ async fn connect_reports_independent_safe_local_state_error_without_connecting()
         before
     );
     assert_eq!(stub.state.request_paths.lock().unwrap().len(), 0);
+}
+
+fn unix_script(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_wss_slow_probe_does_not_block_list_or_other_instance_and_target_cancel_stops_queued_probe()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("slow-state");
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fake = support::start_fake().await;
+
+    let mut slow_markers = Vec::new();
+    let mut slow_pids = Vec::new();
+    let mut instances = Vec::new();
+    for index in 0..4 {
+        let pid_file = dir.path().join(format!("slow-{index}.pid"));
+        let marker = dir.path().join(format!("slow-{index}-started"));
+        let script = dir.path().join(format!("slow-{index}.sh"));
+        unix_script(
+            &script,
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\necho started > '{}'\nexec sleep 30\n",
+                pid_file.display(),
+                marker.display()
+            ),
+        );
+        slow_markers.push(marker);
+        slow_pids.push(pid_file);
+        instances.push(json!({
+            "id": format!("slow{index}"),
+            "tool": "opencode",
+            "binary": script,
+            "root": dir.path().join(format!("root-slow-{index}")),
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }));
+    }
+    let fast_pid = dir.path().join("fast.pid");
+    let fast_script = dir.path().join("fast-opencode.sh");
+    unix_script(
+        &fast_script,
+        &format!(
+            "#!/bin/sh\necho $$ > '{}'\nprintf 'server listening on %s\\n' '{}'\nexec sleep 30\n",
+            fast_pid.display(),
+            fake.base_url()
+        ),
+    );
+    instances.push(json!({
+        "id": "fast",
+        "tool": "opencode",
+        "binary": fast_script,
+        "root": dir.path().join("root-fast"),
+        "allowed_directories": [work],
+        "system_account": account.clone(),
+    }));
+    let queued_marker = dir.path().join("queued-started");
+    let queued_script = dir.path().join("queued-opencode.sh");
+    unix_script(
+        &queued_script,
+        &format!(
+            "#!/bin/sh\necho started > '{}'\nexec sleep 30\n",
+            queued_marker.display()
+        ),
+    );
+    instances.push(json!({
+        "id": "queued-fast",
+        "tool": "opencode",
+        "binary": queued_script,
+        "root": dir.path().join("root-queued"),
+        "allowed_directories": [work],
+        "system_account": account.clone(),
+    }));
+    let config = dir.path().join("instances.json");
+    std::fs::write(&config, json!({"instances": instances}).to_string()).unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let (child, _stdin) = spawn_daemon(&args, &[]);
+    wait_until(
+        &stub,
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "websocket subscription",
+    )
+    .await;
+    let directory = work.display().to_string();
+
+    let send_request = |request_id: &str, instance: &str| {
+        stub.send_control(WsControl::Text(
+            json!({
+                "type": "target_request",
+                "request_id": request_id,
+                "environment_id": "env-randomized",
+                "action": "check_directory",
+                "instance_id": instance,
+                "directory": directory,
+                "expected_system_account": account.clone(),
+            })
+            .to_string(),
+        ));
+    };
+    let send_cancel = |request_id: &str| {
+        stub.send_control(WsControl::Text(
+            json!({
+                "type": "target_cancel",
+                "request_id": request_id,
+                "environment_id": "env-randomized",
+            })
+            .to_string(),
+        ));
+    };
+
+    // Phase 1: one slow launch must not block list_instances or another instance.
+    send_request("req_slow0", "slow0");
+    wait_until(
+        &stub,
+        Duration::from_secs(5),
+        || slow_markers[0].exists(),
+        "slow0 launch started",
+    )
+    .await;
+    stub.send_control(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "req_list1",
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed = wait_target_response(&stub, "req_list1", Duration::from_secs(5)).await;
+    assert_eq!(listed["ok"], json!(true), "{listed}");
+    send_request("req_fast", "fast");
+    let fast = wait_target_response(&stub, "req_fast", Duration::from_secs(10)).await;
+    assert_eq!(fast["ok"], json!(true), "{fast}");
+
+    // Phase 2: occupy all four execution permits, queue a marker probe, cancel
+    // it and then free one execution permit so a missed cancellation would start it.
+    for index in 1..4 {
+        send_request(&format!("req_slow{index}"), &format!("slow{index}"));
+    }
+    for marker in slow_markers.iter().skip(1) {
+        wait_until(
+            &stub,
+            Duration::from_secs(5),
+            || marker.exists(),
+            "slow probe launch started",
+        )
+        .await;
+    }
+    send_request("req_queued", "queued-fast");
+    send_cancel("req_queued");
+    send_cancel("req_slow0");
+    let slow0_pid: i32 = std::fs::read_to_string(&slow_pids[0])
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    wait_until(
+        &stub,
+        Duration::from_secs(5),
+        || !process_alive(slow0_pid),
+        "cancelled running launch child process stopped",
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_millis(600);
+    while !queued_marker.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !queued_marker.exists(),
+        "target_cancel must stop the queued probe before launch"
+    );
+    assert!(
+        !stub
+            .state
+            .target_responses
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|value| value["request_id"] == json!("req_queued")),
+        "cancelled request must not emit a response"
+    );
+
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5)).await;
+    for pid_file in slow_pids.iter().skip(1) {
+        let pid: i32 = std::fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_until(
+            &stub,
+            Duration::from_secs(5),
+            || !process_alive(pid),
+            "slow probe child stopped on daemon exit",
+        )
+        .await;
+    }
+    let fast_pid_value: i32 = std::fs::read_to_string(&fast_pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    wait_until(
+        &stub,
+        Duration::from_secs(5),
+        || !process_alive(fast_pid_value),
+        "fast probe child stopped on daemon exit",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_wss_probe_queue_overflow_and_reconnect_reset_without_orphan_processes() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("overflow-state");
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fake = support::start_fake().await;
+
+    let mut slow_markers = Vec::new();
+    let mut slow_pid_files = Vec::new();
+    let mut instances = Vec::new();
+    for index in 0..5 {
+        let pid_file = dir.path().join(format!("overflow-slow-{index}.pid"));
+        let marker = dir.path().join(format!("overflow-slow-{index}-started"));
+        let script = dir.path().join(format!("overflow-slow-{index}.sh"));
+        unix_script(
+            &script,
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\necho started > '{}'\nexec sleep 30\n",
+                pid_file.display(),
+                marker.display()
+            ),
+        );
+        slow_markers.push(marker);
+        slow_pid_files.push(pid_file);
+        instances.push(json!({
+            "id": format!("slow{index}"),
+            "tool": "opencode",
+            "binary": script,
+            "root": dir.path().join(format!("root-overflow-{index}")),
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }));
+    }
+    let fast_pid = dir.path().join("overflow-fast.pid");
+    let fast_script = dir.path().join("overflow-fast.sh");
+    unix_script(
+        &fast_script,
+        &format!(
+            "#!/bin/sh\necho $$ > '{}'\nprintf 'server listening on %s\\n' '{}'\nexec sleep 30\n",
+            fast_pid.display(),
+            fake.base_url()
+        ),
+    );
+    instances.push(json!({
+        "id": "fast",
+        "tool": "opencode",
+        "binary": fast_script,
+        "root": dir.path().join("root-overflow-fast"),
+        "allowed_directories": [work],
+        "system_account": account.clone(),
+    }));
+    let config = dir.path().join("instances.json");
+    std::fs::write(&config, json!({"instances": instances}).to_string()).unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let (child, _stdin) = spawn_daemon(&args, &[]);
+    let daemon_pid = child.id() as i32;
+    wait_until(
+        &stub,
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "first websocket subscription",
+    )
+    .await;
+    let directory = work.display().to_string();
+
+    // 4 instances * 4 admitted requests each = 16 check_admit slots (one running
+    // launch per instance, three queued per instance).
+    for index in 0..4 {
+        for slot in 0..4 {
+            stub.send_control(WsControl::Text(
+                json!({
+                    "type": "target_request",
+                    "request_id": format!("req_admit_{index}_{slot}"),
+                    "environment_id": "env-randomized",
+                    "action": "check_directory",
+                    "instance_id": format!("slow{index}"),
+                    "directory": directory,
+                    "expected_system_account": account.clone(),
+                })
+                .to_string(),
+            ));
+        }
+    }
+    for marker in slow_markers.iter().take(4) {
+        wait_until(
+            &stub,
+            Duration::from_secs(5),
+            || marker.exists(),
+            "running slow probe launch started",
+        )
+        .await;
+    }
+    stub.send_control(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "req_overflow",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "slow4",
+            "directory": directory,
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let overflow = wait_target_response(&stub, "req_overflow", Duration::from_secs(5)).await;
+    assert_eq!(overflow["ok"], json!(false), "{overflow}");
+    assert_eq!(
+        overflow["error"],
+        json!("concurrency_limit_exceeded"),
+        "{overflow}"
+    );
+    assert!(
+        !slow_markers[4].exists(),
+        "overflow request must not launch a tool"
+    );
+    let old_pids: Vec<i32> = slow_pid_files[..4]
+        .iter()
+        .map(|pid_file| {
+            std::fs::read_to_string(pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    for pid in &old_pids {
+        assert!(
+            process_alive(*pid),
+            "slow probe child {pid} must be running"
+        );
+    }
+
+    stub.send_control(WsControl::Drop);
+    wait_until(
+        &stub,
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
+        "reconnect after drop",
+    )
+    .await;
+    for (index, pid) in old_pids.iter().enumerate() {
+        wait_until(
+            &stub,
+            Duration::from_secs(5),
+            || !process_alive(*pid),
+            "old probe child must be reaped after disconnect",
+        )
+        .await;
+        let _ = index;
+    }
+
+    // Reconnected connection starts with full quota and can list/check again.
+    stub.send_control(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "req_after_list",
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed = wait_target_response(&stub, "req_after_list", Duration::from_secs(5)).await;
+    assert_eq!(listed["ok"], json!(true), "{listed}");
+    stub.send_control(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "req_after_fast",
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "fast",
+            "directory": directory,
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let after_fast = wait_target_response(&stub, "req_after_fast", Duration::from_secs(10)).await;
+    assert_eq!(after_fast["ok"], json!(true), "{after_fast}");
+    let fresh_fast_pid: i32 = std::fs::read_to_string(&fast_pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(process_alive(fresh_fast_pid));
+
+    unsafe {
+        libc::kill(daemon_pid, libc::SIGTERM);
+    }
+    let output = wait_child(child, Duration::from_secs(5)).await;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "daemon exit code must be 0: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    wait_until(
+        &stub,
+        Duration::from_secs(5),
+        || !process_alive(fresh_fast_pid),
+        "fresh fast probe child stopped on daemon exit",
+    )
+    .await;
+    let _ = fake;
+}
+
+async fn run_blocking_hermes_initialize_case(scenario: &str, probe_timeout: Option<&str>) {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("hermes-blocked-state");
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = std::fs::canonicalize(&work).unwrap();
+    let config_source_dir = dir.path().join("config-source");
+    std::fs::create_dir_all(&config_source_dir).unwrap();
+    let config_source = config_source_dir.join("config.yaml");
+    std::fs::write(
+        &config_source,
+        "model:\n  provider: custom\n  base_url: http://127.0.0.1:9\n  api_key: test-placeholder\n  default: fake-model\n",
+    )
+    .unwrap();
+    let config_source = std::fs::canonicalize(&config_source).unwrap();
+    let installs_source_dir = dir.path().join("installs-source");
+    let installs_source = installs_source_dir.join("installs");
+    std::fs::create_dir_all(&installs_source).unwrap();
+    let installs_source = std::fs::canonicalize(&installs_source).unwrap();
+    let root = dir.path().join("instance-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+
+    let pids_file = dir.path().join("hermes-blocked-children.json");
+    let agent_pid_file = dir.path().join("hermes-blocked-agent.pid");
+    let handler_script = dir.path().join("fake-hermes-blocking.py");
+    let body = r#"#!/usr/bin/python3
+import json, os, subprocess, sys, time
+
+PIDS_PATH = sys.argv[1]
+AGENT_PID_PATH = sys.argv[2]
+with open(AGENT_PID_PATH, "w", encoding="utf-8") as handle:
+    handle.write(str(os.getpid()))
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+def spawn_children():
+    children = []
+    ordinary = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        env=os.environ.copy(),
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    children.append(ordinary.pid)
+    stubborn = subprocess.Popen(
+        [sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"],
+        env=os.environ.copy(),
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    children.append(stubborn.pid)
+    tmp = PIDS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(children))
+    os.replace(tmp, PIDS_PATH)
+
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    if message.get("method") == "initialize":
+        spawn_children()
+        # Block the initialize handshake indefinitely without replying.
+        time.sleep(120)
+"#;
+    std::fs::write(&handler_script, body).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&handler_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let config = dir.path().join("instances.json");
+    std::fs::write(
+        &config,
+        json!({"instances": [{
+            "id": "hermes-work",
+            "tool": "hermes",
+            "binary": handler_script,
+            "args": [pids_file.display().to_string(), agent_pid_file.display().to_string()],
+            "config_sources": [
+                {"kind": "hermes_config_read_only", "path": config_source},
+                {"kind": "hermes_installs_read_only_link", "path": installs_source},
+                {"kind": "credential_broker_loopback", "endpoint": "http://127.0.0.1:9"}
+            ],
+            "root": root,
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let envs: Vec<(&str, &str)> = probe_timeout
+        .map(|value| vec![("CLOWDER_DAEMON_PROBE_TIMEOUT_SECS", value)])
+        .unwrap_or_default();
+    let (child, _stdin) = spawn_daemon(&args, &envs);
+    let kill_guard = ProcessKillGuard::new();
+    wait_until(
+        &stub,
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "hermes blocked websocket subscription",
+    )
+    .await;
+    let request_id = format!("hermes_blocked_{scenario}");
+    stub.send_control(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": request_id,
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "hermes-work",
+            "directory": work.display().to_string(),
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    wait_until(
+        &stub,
+        Duration::from_secs(10),
+        || {
+            agent_pid_file.exists()
+                && pids_file.exists()
+                && std::fs::read_to_string(&pids_file)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Vec<i32>>(&text).ok())
+                    .is_some_and(|pids| pids.len() == 2)
+        },
+        "blocking initialize children spawned",
+    )
+    .await;
+    let agent_pid: i32 = std::fs::read_to_string(&agent_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let child_pids: Vec<i32> =
+        serde_json::from_str(&std::fs::read_to_string(&pids_file).unwrap()).unwrap();
+    let mut all_pids = vec![agent_pid];
+    all_pids.extend(child_pids.iter().copied());
+    kill_guard.set(all_pids.clone());
+    for pid in &all_pids {
+        assert!(
+            process_running(*pid),
+            "{scenario}: pid {pid} should be running"
+        );
+    }
+    let sessions = root.join(clowder_daemon::acp::HERMES_SESSIONS_DIR);
+    let entries: Vec<_> = std::fs::read_dir(&sessions)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "{scenario}: expected one isolated hermes session"
+    );
+    let hermes_home = entries[0].path().join("home").join(".hermes");
+
+    match scenario {
+        "cancel" => {
+            stub.send_control(WsControl::Text(
+                json!({
+                    "type": "target_cancel",
+                    "request_id": request_id,
+                    "environment_id": "env-randomized",
+                })
+                .to_string(),
+            ));
+            wait_until(
+                &stub,
+                Duration::from_secs(8),
+                || all_pids.iter().all(|pid| !process_running(*pid)),
+                "target_cancel cleans blocked Hermes gateway children and agent",
+            )
+            .await;
+            assert!(
+                stub.state
+                    .target_responses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|value| value["request_id"] != json!(request_id)),
+                "cancelled blocked initialize must not emit a response"
+            );
+        }
+        "disconnect" => {
+            stub.send_control(WsControl::Drop);
+            wait_until(
+                &stub,
+                Duration::from_secs(10),
+                || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
+                "reconnect after disconnect during blocked Hermes initialize",
+            )
+            .await;
+            wait_until(
+                &stub,
+                Duration::from_secs(8),
+                || all_pids.iter().all(|pid| !process_running(*pid)),
+                "disconnect cleans blocked Hermes gateway children and agent",
+            )
+            .await;
+            assert!(
+                stub.state
+                    .target_responses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|value| value["request_id"] != json!(request_id)),
+                "disconnected blocked initialize must not emit a response"
+            );
+        }
+        "timeout" => {
+            let response = wait_target_response(&stub, &request_id, Duration::from_secs(8)).await;
+            assert_eq!(response["ok"], json!(false), "{response}");
+            assert_eq!(response["error"], json!("query_failed"), "{response}");
+            wait_until(
+                &stub,
+                Duration::from_secs(8),
+                || all_pids.iter().all(|pid| !process_running(*pid)),
+                "timeout cleans blocked Hermes gateway children and agent",
+            )
+            .await;
+        }
+        other => panic!("unknown scenario {other}"),
+    }
+    assert!(
+        clowder_daemon::acp::find_hermes_home_processes(&hermes_home).is_empty(),
+        "{scenario}: no isolated HERMES_HOME process may remain"
+    );
+    // Daemon remains healthy and capacity is restored after the cancelled or
+    // timed-out launch: a fresh list request succeeds.
+    let list_id = format!("hermes_blocked_list_{scenario}");
+    stub.send_control(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": list_id,
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed = wait_target_response(&stub, &list_id, Duration::from_secs(5)).await;
+    assert_eq!(listed["ok"], json!(true), "{listed}");
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(8)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_blocked_initialize_cancel_reaps_gateway_processes() {
+    run_blocking_hermes_initialize_case("cancel", None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_blocked_initialize_disconnect_reaps_gateway_processes() {
+    run_blocking_hermes_initialize_case("disconnect", None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_blocked_initialize_timeout_reaps_gateway_processes() {
+    run_blocking_hermes_initialize_case("timeout", Some("1")).await;
+}
+
+async fn run_post_init_hermes_shutdown_case(scenario: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("hermes-post-init-state");
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = std::fs::canonicalize(&work).unwrap();
+    let config_source_dir = dir.path().join("post-init-config");
+    std::fs::create_dir_all(&config_source_dir).unwrap();
+    let config_source = config_source_dir.join("config.yaml");
+    std::fs::write(
+        &config_source,
+        "model:\n  provider: custom\n  base_url: http://127.0.0.1:9\n  api_key: test-placeholder\n  default: fake-model\n",
+    )
+    .unwrap();
+    let config_source = std::fs::canonicalize(&config_source).unwrap();
+    let installs_source_dir = dir.path().join("post-init-installs");
+    let installs_source = installs_source_dir.join("installs");
+    std::fs::create_dir_all(&installs_source).unwrap();
+    let installs_source = std::fs::canonicalize(&installs_source).unwrap();
+    let root = dir.path().join("post-init-root");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+
+    let pids_file = dir.path().join("post-init-pids.json");
+    let agent_pid_file = dir.path().join("post-init-agent.pid");
+    let session_new_marker = dir.path().join("post-init-session-new");
+    let eof_marker = dir.path().join("post-init-eof");
+    let mode = match scenario {
+        "timeout_disconnect" => "block",
+        _ => "error",
+    };
+    let handler_script = dir.path().join("fake-hermes-post-init.py");
+    std::fs::write(
+        &handler_script,
+        r#"#!/usr/bin/python3
+import json, os, signal, subprocess, sys, time
+
+PIDS_PATH = sys.argv[1]
+AGENT_PID_PATH = sys.argv[2]
+SESSION_NEW_PATH = sys.argv[3]
+EOF_PATH = sys.argv[4]
+MODE = sys.argv[5]
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(AGENT_PID_PATH, "w", encoding="utf-8") as handle:
+    handle.write(str(os.getpid()))
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+def spawn_children():
+    children = []
+    ordinary = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        env=os.environ.copy(),
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    children.append(ordinary.pid)
+    stubborn = subprocess.Popen(
+        [sys.executable, "-c", "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"],
+        env=os.environ.copy(),
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    children.append(stubborn.pid)
+    tmp = PIDS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(children))
+    os.replace(tmp, PIDS_PATH)
+
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    method = message.get("method")
+    request_id = message.get("id")
+    if method == "initialize":
+        spawn_children()
+        send({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "fake-hermes", "version": "1.0.0"},
+                "agentCapabilities": {"loadSession": True},
+                "authMethods": [],
+            },
+        })
+    elif method == "initialized":
+        continue
+    elif method == "session/new":
+        with open(SESSION_NEW_PATH, "w", encoding="utf-8") as handle:
+            handle.write("seen")
+        if MODE == "error":
+            send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "blocked"}})
+    elif method == "session/cancel":
+        continue
+    elif request_id is not None:
+        send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "unknown"}})
+with open(EOF_PATH, "w", encoding="utf-8") as handle:
+    handle.write("eof")
+time.sleep(10)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&handler_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config = dir.path().join("instances.json");
+    std::fs::write(
+        &config,
+        json!({"instances": [{
+            "id": "hermes-work",
+            "tool": "hermes",
+            "binary": handler_script,
+            "args": [
+                pids_file.display().to_string(),
+                agent_pid_file.display().to_string(),
+                session_new_marker.display().to_string(),
+                eof_marker.display().to_string(),
+                mode,
+            ],
+            "config_sources": [
+                {"kind": "hermes_config_read_only", "path": config_source},
+                {"kind": "hermes_installs_read_only_link", "path": installs_source},
+                {"kind": "credential_broker_loopback", "endpoint": "http://127.0.0.1:9"}
+            ],
+            "root": root,
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let envs: Vec<(&str, &str)> = if scenario == "timeout_disconnect" {
+        vec![("CLOWDER_DAEMON_PROBE_TIMEOUT_SECS", "1")]
+    } else {
+        Vec::new()
+    };
+    let (mut child, _stdin) = spawn_daemon(&args, &envs);
+    let kill_guard = ProcessKillGuard::new();
+    wait_until(
+        &stub,
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "post-init hermes websocket subscription",
+    )
+    .await;
+    let request_id = format!("hermes_post_init_{scenario}");
+    stub.send_control(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": request_id,
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "hermes-work",
+            "directory": work.display().to_string(),
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    wait_until(
+        &stub,
+        Duration::from_secs(10),
+        || {
+            agent_pid_file.exists()
+                && pids_file.exists()
+                && session_new_marker.exists()
+                && std::fs::read_to_string(&pids_file)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Vec<i32>>(&text).ok())
+                    .is_some_and(|pids| pids.len() == 2)
+        },
+        "initialized Hermes reached blocked session/new",
+    )
+    .await;
+    let agent_pid: i32 = std::fs::read_to_string(&agent_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let child_pids: Vec<i32> =
+        serde_json::from_str(&std::fs::read_to_string(&pids_file).unwrap()).unwrap();
+    let mut all_pids = vec![agent_pid];
+    all_pids.extend(child_pids.iter().copied());
+    kill_guard.set(all_pids.clone());
+    for pid in &all_pids {
+        assert!(
+            process_running(*pid),
+            "{scenario}: pid {pid} should be running after successful initialize"
+        );
+    }
+    let sessions = root.join(clowder_daemon::acp::HERMES_SESSIONS_DIR);
+    let entries: Vec<_> = std::fs::read_dir(&sessions)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "{scenario}: expected one isolated hermes session"
+    );
+    let hermes_home = entries[0].path().join("home").join(".hermes");
+
+    // `client.shutdown()` closes stdin before its term grace; the EOF marker
+    // proves the coordinator is inside the asynchronous adapter shutdown.
+    wait_until(
+        &stub,
+        Duration::from_secs(8),
+        || eof_marker.exists(),
+        "Hermes teardown started and closed stdin",
+    )
+    .await;
+    let mut terminal_exit = false;
+    match scenario {
+        "error_cancel" => {
+            stub.send_control(WsControl::Text(
+                json!({
+                    "type": "target_cancel",
+                    "request_id": request_id,
+                    "environment_id": "env-randomized",
+                })
+                .to_string(),
+            ));
+            // A new probe queued behind the cancelled request must not run or
+            // answer while the old process is still being torn down.
+            let second_id = format!("hermes_post_init_reuse_{scenario}");
+            stub.send_control(WsControl::Text(
+                json!({
+                    "type": "target_request",
+                    "request_id": second_id,
+                    "environment_id": "env-randomized",
+                    "action": "check_directory",
+                    "instance_id": "hermes-work",
+                    "directory": work.display().to_string(),
+                    "expected_system_account": account.clone(),
+                })
+                .to_string(),
+            ));
+            let deadline = Instant::now() + Duration::from_secs(25);
+            loop {
+                let old_alive = all_pids.iter().any(|pid| process_running(*pid));
+                let responded = stub
+                    .state
+                    .target_responses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|value| value["request_id"] == json!(second_id));
+                if responded {
+                    assert!(
+                        !old_alive,
+                        "next probe completed before old process was reaped"
+                    );
+                    break;
+                }
+                if old_alive {
+                    assert!(
+                        Instant::now() < deadline,
+                        "old process did not converge after cancel"
+                    );
+                } else {
+                    assert!(
+                        Instant::now() < deadline,
+                        "queued next probe never answered after old process reaped"
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let second = stub
+                .state
+                .target_responses
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|value| value["request_id"] == json!(second_id))
+                .cloned()
+                .expect("second probe response");
+            assert_eq!(second["ok"], json!(false), "{second}");
+            assert_eq!(second["error"], json!("query_failed"), "{second}");
+            let mut refreshed = all_pids.clone();
+            if let Ok(agent_text) = std::fs::read_to_string(&agent_pid_file)
+                && let Ok(pid) = agent_text.trim().parse::<i32>()
+            {
+                refreshed.push(pid);
+            }
+            if let Ok(pids_text) = std::fs::read_to_string(&pids_file)
+                && let Ok(pids) = serde_json::from_str::<Vec<i32>>(&pids_text)
+            {
+                refreshed.extend(pids);
+            }
+            kill_guard.set(refreshed.clone());
+            wait_until(
+                &stub,
+                Duration::from_secs(8),
+                || refreshed.iter().all(|pid| !process_running(*pid)),
+                "post-init Hermes shutdown converges after cancel",
+            )
+            .await;
+        }
+        "timeout_disconnect" => {
+            stub.send_control(WsControl::Drop);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(
+                stub.state.ws_subscribed.load(Ordering::SeqCst),
+                1,
+                "reconnect completed while old Hermes teardown process was alive"
+            );
+            assert!(
+                all_pids.iter().any(|pid| process_running(*pid)),
+                "teardown should still be inside its grace window before reconnect"
+            );
+            wait_until(
+                &stub,
+                Duration::from_secs(15),
+                || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
+                "reconnect after disconnect during post-init Hermes shutdown",
+            )
+            .await;
+            assert!(
+                all_pids.iter().all(|pid| !process_running(*pid)),
+                "reconnect completed before old Hermes process was reaped"
+            );
+        }
+        "error_4403" | "error_4409" => {
+            let code = if scenario == "error_4403" { 4403 } else { 4409 };
+            let reason = if scenario == "error_4403" {
+                "environment_revoked"
+            } else {
+                "replaced"
+            };
+            stub.send_control(WsControl::Close(code, reason));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{scenario}: daemon exited before old process was reaped"
+            );
+            assert!(
+                all_pids.iter().any(|pid| process_running(*pid)),
+                "{scenario}: teardown grace window not exercised"
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(
+                        all_pids.iter().all(|pid| !process_running(*pid)),
+                        "{scenario}: daemon exited with live Hermes process"
+                    );
+                    assert_ne!(
+                        status.code(),
+                        Some(0),
+                        "{scenario}: revoked/replaced daemon should exit nonzero"
+                    );
+                    let _ = child.wait().unwrap();
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{scenario}: daemon did not exit after close"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            terminal_exit = true;
+        }
+        "error_sigterm" => {
+            unsafe {
+                libc::kill(child.id() as i32, libc::SIGTERM);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "SIGTERM exited daemon before old Hermes process was reaped"
+            );
+            assert!(
+                all_pids.iter().any(|pid| process_running(*pid)),
+                "SIGTERM teardown grace window not exercised"
+            );
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(
+                        all_pids.iter().all(|pid| !process_running(*pid)),
+                        "SIGTERM daemon exited with live Hermes process"
+                    );
+                    assert_eq!(status.code(), Some(0), "SIGTERM exit status");
+                    let _ = child.wait().unwrap();
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "daemon did not exit after SIGTERM"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            terminal_exit = true;
+        }
+        other => panic!("unknown scenario {other}"),
+    }
+    if !terminal_exit {
+        wait_until(
+            &stub,
+            Duration::from_secs(15),
+            || all_pids.iter().all(|pid| !process_running(*pid)),
+            "post-init Hermes shutdown converges after abort/disconnect",
+        )
+        .await;
+    }
+    assert!(
+        clowder_daemon::acp::find_hermes_home_processes(&hermes_home).is_empty(),
+        "{scenario}: no isolated HERMES_HOME process may remain"
+    );
+    assert!(
+        stub.state
+            .target_responses
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|value| value["request_id"] != json!(request_id)),
+        "{scenario}: aborted/timed-out shutdown must not emit a stale response"
+    );
+    if terminal_exit {
+        return;
+    }
+    let list_id = format!("hermes_post_init_list_{scenario}");
+    stub.send_control(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": list_id,
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed = wait_target_response(&stub, &list_id, Duration::from_secs(5)).await;
+    assert_eq!(listed["ok"], json!(true), "{listed}");
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(8)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_initialized_session_new_error_cancel_drains_teardown_and_gateway() {
+    run_post_init_hermes_shutdown_case("error_cancel").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_initialized_session_new_timeout_disconnect_drains_teardown_and_gateway() {
+    run_post_init_hermes_shutdown_case("timeout_disconnect").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_initialized_session_new_error_4403_waits_teardown_and_leaves_no_residual() {
+    run_post_init_hermes_shutdown_case("error_4403").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_initialized_session_new_error_4409_waits_teardown_and_leaves_no_residual() {
+    run_post_init_hermes_shutdown_case("error_4409").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_initialized_session_new_error_sigterm_waits_teardown_and_leaves_no_residual() {
+    run_post_init_hermes_shutdown_case("error_sigterm").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hermes_concurrent_cancel_cleanup_keeps_list_and_cross_instance_responsive_and_reports_residuals()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let stub = StubServer::start(dir.path(), &invite).await;
+    let state_dir = dir.path().join("hermes-concurrent-cancel-state");
+    let account = clowder_daemon::targets::current_system_account().expect("effective account");
+    write_identity_with_account(&state_dir, &stub.url(), &stub.state.credential, &account);
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = std::fs::canonicalize(&work).unwrap();
+    let fake = support::start_fake().await;
+    let fast_pid_file = dir.path().join("hermes-fast.pid");
+    let fast_script = dir.path().join("hermes-fast.sh");
+    unix_script(
+        &fast_script,
+        &format!(
+            "#!/bin/sh\necho $$ > '{}'\nprintf 'server listening on %s\\n' '{}'\nexec sleep 30\n",
+            fast_pid_file.display(),
+            fake.base_url()
+        ),
+    );
+
+    let config_source_dir = dir.path().join("concurrent-config");
+    std::fs::create_dir_all(&config_source_dir).unwrap();
+    let config_source = config_source_dir.join("config.yaml");
+    std::fs::write(
+        &config_source,
+        "model:\n  provider: custom\n  base_url: http://127.0.0.1:9\n  api_key: test-placeholder\n  default: fake-model\n",
+    )
+    .unwrap();
+    let config_source = std::fs::canonicalize(&config_source).unwrap();
+    let installs_source_dir = dir.path().join("concurrent-installs");
+    let installs_source = installs_source_dir.join("installs");
+    std::fs::create_dir_all(&installs_source).unwrap();
+    let installs_source = std::fs::canonicalize(&installs_source).unwrap();
+
+    let mut instances = Vec::new();
+    let mut hermes_pids_files = Vec::new();
+    let mut sigterm_markers = Vec::new();
+    let mut roots = Vec::new();
+    for index in 0..2 {
+        let root = dir.path().join(format!("concurrent-hermes-root-{index}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let pids_file = dir.path().join(format!("concurrent-pids-{index}.json"));
+        let agent_pid_file = dir.path().join(format!("concurrent-agent-{index}.pid"));
+        let sigterm_marker = dir
+            .path()
+            .join(format!("concurrent-sigterm-{index}.marker"));
+        let script = dir
+            .path()
+            .join(format!("fake-hermes-concurrent-{index}.py"));
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/python3
+import json, os, signal, subprocess, sys, time
+PIDS_PATH = sys.argv[1]
+AGENT_PID_PATH = sys.argv[2]
+SIGTERM_MARKER = sys.argv[3]
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open(AGENT_PID_PATH, "w", encoding="utf-8") as handle:
+    handle.write(str(os.getpid()))
+def spawn_children():
+    ordinary = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        env=os.environ.copy(), start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    stubborn = subprocess.Popen(
+        [sys.executable, "-c",
+         "import signal,sys,time\n"
+         "marker=sys.argv[1]\n"
+         "def handler(*args):\n"
+         "    open(marker,'w').write('sigterm')\n"
+         "    time.sleep(120)\n"
+         "signal.signal(signal.SIGTERM, handler)\n"
+         "while True: time.sleep(1)\n",
+         SIGTERM_MARKER],
+        env=os.environ.copy(), start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    children = [ordinary.pid, stubborn.pid]
+    tmp = PIDS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(children))
+    os.replace(tmp, PIDS_PATH)
+def send(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    if message.get("method") == "initialize":
+        spawn_children()
+        time.sleep(120)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        instances.push(json!({
+            "id": format!("hermes-{index}"),
+            "tool": "hermes",
+            "binary": script,
+            "args": [
+                pids_file.display().to_string(),
+                agent_pid_file.display().to_string(),
+                sigterm_marker.display().to_string(),
+            ],
+            "config_sources": [
+                {"kind": "hermes_config_read_only", "path": config_source},
+                {"kind": "hermes_installs_read_only_link", "path": installs_source},
+                {"kind": "credential_broker_loopback", "endpoint": "http://127.0.0.1:9"}
+            ],
+            "root": root,
+            "allowed_directories": [work],
+            "system_account": account.clone(),
+        }));
+        hermes_pids_files.push(pids_file);
+        sigterm_markers.push(sigterm_marker);
+        roots.push(root);
+    }
+    instances.push(json!({
+        "id": "fast",
+        "tool": "opencode",
+        "binary": fast_script,
+        "root": dir.path().join("concurrent-fast-root"),
+        "allowed_directories": [work],
+        "system_account": account.clone(),
+    }));
+    let config = dir.path().join("instances.json");
+    std::fs::write(&config, json!({"instances": instances}).to_string()).unwrap();
+    let mut args = connect_args(&stub.url(), &stub.ca_path, &state_dir);
+    args.push("--instances".into());
+    args.push(config.display().to_string());
+    let (child, _stdin) = spawn_daemon(&args, &[]);
+    let kill_guard = ProcessKillGuard::new();
+    wait_until(
+        &stub,
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
+        "concurrent hermes websocket subscription",
+    )
+    .await;
+    for index in 0..2 {
+        stub.send_control(WsControl::Text(
+            json!({
+                "type": "target_request",
+                "request_id": format!("concurrent_hermes_{index}"),
+                "environment_id": "env-randomized",
+                "action": "check_directory",
+                "instance_id": format!("hermes-{index}"),
+                "directory": work.display().to_string(),
+                "expected_system_account": account.clone(),
+            })
+            .to_string(),
+        ));
+    }
+    wait_until(
+        &stub,
+        Duration::from_secs(10),
+        || {
+            hermes_pids_files.iter().all(|path| {
+                std::fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Vec<i32>>(&text).ok())
+                    .is_some_and(|pids| pids.len() == 2)
+            })
+        },
+        "both concurrent Hermes fixtures spawned gateway children",
+    )
+    .await;
+    let mut all_pids = Vec::new();
+    for path in &hermes_pids_files {
+        let pids: Vec<i32> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        all_pids.extend(pids);
+    }
+    let agent_pid_paths: Vec<_> = (0..2)
+        .map(|index| dir.path().join(format!("concurrent-agent-{index}.pid")))
+        .collect();
+    for path in &agent_pid_paths {
+        let pid: i32 = std::fs::read_to_string(path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        all_pids.push(pid);
+    }
+    kill_guard.set(all_pids.clone());
+    for pid in &all_pids {
+        assert!(process_running(*pid), "fixture pid {pid} should be running");
+    }
+    // Cancel both blocked launches concurrently.
+    for index in 0..2 {
+        stub.send_control(WsControl::Text(
+            json!({
+                "type": "target_cancel",
+                "request_id": format!("concurrent_hermes_{index}"),
+                "environment_id": "env-randomized",
+            })
+            .to_string(),
+        ));
+    }
+    wait_until(
+        &stub,
+        Duration::from_secs(8),
+        || sigterm_markers.iter().all(|path| path.exists()),
+        "background Hermes cleanup sent SIGTERM to both stubborn gateways",
+    )
+    .await;
+    // Both background cleanups are now inside their bounded grace window
+    // (stubborn gateways ignore SIGTERM and stay alive). The single-threaded
+    // daemon runtime must still answer list_instances and another instance.
+    let stubborn_pids: Vec<i32> = hermes_pids_files
+        .iter()
+        .map(|path| {
+            let pids: Vec<i32> =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            pids[1]
+        })
+        .collect();
+    for pid in &stubborn_pids {
+        assert!(
+            process_running(*pid),
+            "stubborn gateway {pid} should still be in cleanup grace"
+        );
+    }
+    let list_id = "concurrent_cleanup_list";
+    let list_started = Instant::now();
+    stub.send_control(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": list_id,
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed = wait_target_response(&stub, list_id, Duration::from_secs(2)).await;
+    assert_eq!(listed["ok"], json!(true), "{listed}");
+    let list_elapsed = list_started.elapsed();
+    let check_id = "concurrent_cleanup_fast";
+    let check_started = Instant::now();
+    stub.send_control(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": check_id,
+            "environment_id": "env-randomized",
+            "action": "check_directory",
+            "instance_id": "fast",
+            "directory": work.display().to_string(),
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let checked = wait_target_response(&stub, check_id, Duration::from_secs(5)).await;
+    assert_eq!(checked["ok"], json!(true), "{checked}");
+    let check_elapsed = check_started.elapsed();
+    assert!(
+        list_elapsed < Duration::from_millis(450),
+        "list response waited for blocking cleanup: {list_elapsed:?}"
+    );
+    assert!(
+        check_elapsed < Duration::from_millis(1500),
+        "cross-instance check waited for blocking cleanup: {check_elapsed:?}"
+    );
+    for pid in &stubborn_pids {
+        assert!(
+            process_running(*pid),
+            "runtime responses must arrive while cleanup is still converging (pid {pid})"
+        );
+    }
+    wait_until(
+        &stub,
+        Duration::from_secs(8),
+        || all_pids.iter().all(|pid| !process_running(*pid)),
+        "concurrent Hermes launch cleanup converged with no residual processes",
+    )
+    .await;
+    for root in &roots {
+        let sessions = root.join(clowder_daemon::acp::HERMES_SESSIONS_DIR);
+        let entries: Vec<_> = std::fs::read_dir(&sessions)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let home = entries[0].path().join("home").join(".hermes");
+        assert!(
+            clowder_daemon::acp::find_hermes_home_processes(&home).is_empty(),
+            "no residual process may remain for {home:?}"
+        );
+    }
+    // Daemon stays healthy and its capacity is restored after both cancels.
+    stub.send_control(WsControl::Text(
+        json!({
+            "type": "target_request",
+            "request_id": "concurrent_cleanup_list_after",
+            "environment_id": "env-randomized",
+            "action": "list_instances",
+            "expected_system_account": account.clone(),
+        })
+        .to_string(),
+    ));
+    let listed_after = wait_target_response(
+        &stub,
+        "concurrent_cleanup_list_after",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(listed_after["ok"], json!(true), "{listed_after}");
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(8)).await;
+    let fast_pid: i32 = std::fs::read_to_string(&fast_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    wait_until(
+        &stub,
+        Duration::from_secs(5),
+        || !process_running(fast_pid),
+        "fast instance stops on daemon exit",
+    )
+    .await;
+    let _ = fake;
 }

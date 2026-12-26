@@ -1,0 +1,87 @@
+.dialog {
+  width: min(38rem, 94vw);
+  max-height: 85dvh;
+  padding: 0;
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+
+.dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+.dialog > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface);
+  border-bottom: 1px solid var(--divider);
+  padding: var(--space-3) var(--space-4);
+}
+
+.dialog h2 {
+  margin: 0;
+  font-size: var(--size-title);
+}
+
+.dialog > section,
+.dialog article {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+  padding: var(--space-4);
+}
+
+.dialog article {
+  justify-self: stretch;
+  border-radius: var(--radius);
+  background: var(--canvas);
+}
+
+.dialog p {
+  white-space: pre-wrap;
+}
+
+.dialog code,
+.dialog small {
+  color: var(--muted);
+  font-size: var(--size-caption);
+}
+
+.dialog > section {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.dialog details {
+  justify-self: stretch;
+  min-width: 0;
+}
+
+.dialog summary {
+  cursor: pointer;
+  padding: var(--space-2);
+  color: var(--accent);
+  background: var(--canvas);
+  border-radius: var(--radius);
+  font-weight: 600;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-block: var(--space-2);
+}
+
+.dialog aside {
+  height: max(36rem, 62dvh);
+}

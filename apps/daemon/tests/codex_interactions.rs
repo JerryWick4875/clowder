@@ -602,6 +602,7 @@ async fn open_turn(adapter: &CodexAdapter, session_id: &str, text: &str) -> Box<
         .open_turn(
             session_id,
             TurnRequest {
+                bot_prompt: None,
                 text: text.to_owned(),
                 model: ModelSelection::new("codex", "gpt-6.3-astra", "low"),
                 effort: Some("low".to_owned()),
@@ -2077,6 +2078,7 @@ async fn setup_chat(work: &TempDir, adapter: Arc<CodexAdapter>, project: &Path) 
     let (tx, rx) = mpsc::unbounded_channel();
     chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
     let submit = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_codex_interaction_105".into(),
         session_id: "clw_codex_interaction_105".into(),

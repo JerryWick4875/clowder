@@ -114,6 +114,27 @@ fn pid_alive(pid: u32) -> bool {
     err.raw_os_error() != Some(libc::ESRCH)
 }
 
+#[cfg(unix)]
+fn child_waitpid_reaped(pid: u32) -> bool {
+    let mut status = 0;
+    let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+    rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+}
+
+struct KillPidOnDrop {
+    pid: u32,
+}
+
+impl Drop for KillPidOnDrop {
+    fn drop(&mut self) {
+        if pid_alive(self.pid) {
+            unsafe {
+                let _ = libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RecordedTurnOpen {
     native_session_id: String,
@@ -593,6 +614,10 @@ impl AdapterFactory for FakeAdapterFactory {
         &self.tool_label
     }
 
+    fn supports_bot_prompt(&self, def: &InstanceDef) -> bool {
+        def.tool == "fake-codex"
+    }
+
     fn process_policy(&self) -> ProcessLifecyclePolicy {
         self.policy
     }
@@ -696,6 +721,7 @@ async fn fake_adapter_seam_drives_target_registry_and_chat_service_without_openc
     assert_eq!(listed.instances[0].tool, "fake-codex");
     assert_eq!(listed.instances[0].tool_label, "Fake Tool");
     assert_eq!(listed.instances[0].status, "available");
+    assert!(listed.instances[0].supports_bot_prompt);
 
     // 2. TargetRegistry probes the fake adapter and populates all capability bits.
     let checked = target_registry
@@ -713,6 +739,7 @@ async fn fake_adapter_seam_drives_target_registry_and_chat_service_without_openc
     assert_eq!(checked.models.len(), 1);
     assert_eq!(checked.interactions, vec!["permission", "question"]);
     assert!(checked.supports_interrupt);
+    assert!(checked.instances.is_empty() && checked.supports_bot_prompt);
     let cached = target_registry.probed_capabilities("codex-work").unwrap();
     assert!(cached.supports_config_options);
     assert_eq!(cached.config_options.len(), 1);
@@ -724,6 +751,7 @@ async fn fake_adapter_seam_drives_target_registry_and_chat_service_without_openc
 
     // 3. ChatService executes a turn through the fake adapter without OpenCode.
     let submit = ChatSubmit {
+        bot_prompt: Some("职责\n test".into()),
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_fake_chat_00001".into(),
         session_id: "clw_fake_session_1".into(),
@@ -739,7 +767,7 @@ async fn fake_adapter_seam_drives_target_registry_and_chat_service_without_openc
 
         references: Vec::new(),
     };
-    let task = tokio::spawn(Arc::clone(&chat).handle_submit(submit, tx.clone()));
+    let task = tokio::spawn(Arc::clone(&chat).handle_submit(submit.clone(), tx.clone()));
     let ack = recv_type(&mut rx, "chat_ack").await;
     assert_eq!(ack["ok"], json!(true));
     assert_eq!(ack["interactions"], json!(["permission", "question"]));
@@ -774,6 +802,17 @@ async fn fake_adapter_seam_drives_target_registry_and_chat_service_without_openc
     assert_eq!(terminal["event"]["status"], json!("succeeded"));
     task.await.unwrap();
 
+    Arc::clone(&chat).handle_submit(submit, tx).await;
+    assert_eq!(recv_type(&mut rx, "chat_ack").await["ok"], true);
+    {
+        let st = fake_state.lock().unwrap();
+        assert_eq!(st.created_sessions.len(), 1);
+        assert_eq!(st.opened_turns.len(), 1);
+        let turn = &st.opened_turns[0].request;
+        assert_eq!(turn.text, "hello fake adapter");
+        assert_eq!(turn.bot_prompt.as_deref(), Some("职责\n test"));
+        assert!(!format!("{turn:?}").contains("职责"));
+    }
     target_registry.shutdown().await;
     chat.shutdown().await;
     assert_eq!(fake_state.lock().unwrap().shutdown_count, 2);
@@ -813,6 +852,7 @@ async fn opaque_handle_reaches_interrupt() {
     chat.attach_outbound_with_server_generation(tx.clone(), Some(3));
 
     let submit = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_opaque_stop_001".into(),
         session_id: "clw_ses_opaque_stop".into(),
@@ -977,6 +1017,7 @@ async fn per_turn_model_effort_config_options_survive_chat_service() {
         mcp_injection: Some(mcp_slot.clone()),
     };
     let submit1 = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_opts_turn_00001".into(),
         session_id: "clw_ses_opts".into(),
@@ -1024,6 +1065,7 @@ async fn per_turn_model_effort_config_options_survive_chat_service() {
         mcp_injection: None,
     };
     let submit2 = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_opts_turn_00002".into(),
         session_id: "clw_ses_opts".into(),
@@ -1154,6 +1196,7 @@ async fn approval_question_round_trip_through_chat_service() {
     );
 
     let submit = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_roundtrip_int_01".into(),
         session_id: "clw_ses_roundtrip".into(),
@@ -1557,6 +1600,133 @@ async fn approval_question_round_trip_through_chat_service() {
     chat.shutdown().await;
 }
 
+fn wait_for_marker(path: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "synchronization marker {} was not published",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn write_controlled_stdio_script(dir: &Path) -> PathBuf {
+    let path = dir.join(format!("controlled-stdio-{}.py", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"#!/usr/bin/python3
+import array
+import fcntl
+import os
+import sys
+import time
+
+mode = sys.argv[1]
+if mode == "read-one-then-stop":
+    os.read(0, 1)
+    with open(sys.argv[2], "w") as handle:
+        handle.write("locked")
+        handle.flush()
+    time.sleep(30)
+elif mode == "full-pipe-then-stop":
+    try:
+        pipe_size = fcntl.fcntl(0, 1032)
+    except Exception:
+        pipe_size = 65536
+    if pipe_size <= 0:
+        pipe_size = 65536
+    last = -1
+    stable = 0
+    while True:
+        pending = 0
+        try:
+            probe = array.array("i", [0])
+            fcntl.ioctl(0, 0x541B, probe)
+            pending = probe[0]
+        except Exception:
+            pending = 0
+        if pending >= pipe_size:
+            if pending == last:
+                stable += 1
+            else:
+                stable = 0
+            last = pending
+            if stable >= 2:
+                with open(sys.argv[2], "w") as handle:
+                    handle.write(str(pending))
+                    handle.flush()
+                break
+        else:
+            last = -1
+            stable = 0
+        time.sleep(0.005)
+    time.sleep(30)
+elif mode == "slow-reader":
+    if len(sys.argv) > 3:
+        with open(sys.argv[3], "w") as handle:
+            handle.write("ready")
+            handle.flush()
+    with open(sys.argv[2], "wb") as handle:
+        while True:
+            chunk = os.read(0, 4096)
+            if not chunk:
+                break
+            handle.write(chunk)
+            handle.flush()
+            time.sleep(0.01)
+elif mode == "cancel-full-pipe":
+    with open(sys.argv[4], "wb") as handle:
+        first = os.read(0, 1)
+        handle.write(first)
+        handle.flush()
+        try:
+            pipe_size = fcntl.fcntl(0, 1032)
+        except Exception:
+            pipe_size = 65536
+        if pipe_size <= 0:
+            pipe_size = 65536
+        last = -1
+        stable = 0
+        while True:
+            pending = 0
+            try:
+                probe = array.array("i", [0])
+                fcntl.ioctl(0, 0x541B, probe)
+                pending = probe[0]
+            except Exception:
+                pending = 0
+            if pending >= pipe_size - 1:
+                if pending == last:
+                    stable += 1
+                else:
+                    stable = 0
+                last = pending
+                if stable >= 2:
+                    with open(sys.argv[2], "w") as marker:
+                        marker.write(str(pending))
+                        marker.flush()
+                    break
+            else:
+                last = -1
+                stable = 0
+            time.sleep(0.005)
+        while not os.path.exists(sys.argv[3]):
+            time.sleep(0.005)
+        while True:
+            chunk = os.read(0, 4096)
+            if not chunk:
+                break
+            handle.write(chunk)
+            handle.flush()
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
 #[tokio::test]
 async fn stdio_process_shutdown_is_bounded() {
     let work = TempDir::new().unwrap();
@@ -1673,6 +1843,462 @@ async fn stdio_process_shutdown_is_bounded() {
 }
 
 #[tokio::test]
+async fn bounded_stdio_process_write_stdin_timeout_on_non_reading_child_and_poisons_pipe() {
+    let work = TempDir::new().unwrap();
+    let script = work.path().join("non-reading-stdio.sh");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let process = BoundedStdioProcess::spawn(Command::new(&script), policy).unwrap();
+    let child_pid = process.pid().expect("spawned pid");
+
+    // 512 KiB exceeds the Linux pipe buffer; a child that never reads stdin
+    // must not block the caller past the explicit write timeout.
+    let payload = vec![b'a'; 512 * 1024];
+    let started = Instant::now();
+    let error = process
+        .write_stdin_timeout(&payload, Duration::from_millis(150))
+        .expect_err("writing to a non-reading child must time out");
+    let elapsed = started.elapsed();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "write_stdin_timeout must obey its timeout; elapsed={elapsed:?}"
+    );
+
+    // A timed-out partial frame poisons the pipe: later writes fail closed
+    // instead of appending to a half-written JSON-RPC frame.
+    let poisoned = process
+        .write_stdin(b"partial")
+        .expect_err("timed-out stdin pipe must fail closed");
+    assert_eq!(poisoned.kind(), std::io::ErrorKind::BrokenPipe);
+
+    let started = Instant::now();
+    let report = process.shutdown().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shutdown after timed-out write must stay bounded"
+    );
+    assert!(!report.exited_cleanly_after_eof);
+    assert!(report.escalated_to_sigterm);
+    assert_eq!(
+        process.pid(),
+        None,
+        "pid becomes unavailable after shutdown"
+    );
+    assert!(process.has_exited());
+    assert!(
+        !pid_alive(child_pid),
+        "shutdown must SIGTERM/SIGKILL and reap the non-reading child"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bounded_stdio_process_cancellation_predicate_preempts_full_pipe_writer() {
+    let work = TempDir::new().unwrap();
+    let started = work.path().join("cancel-full-pipe.started");
+    let release = work.path().join("cancel-full-pipe.release");
+    let received = work.path().join("cancel-full-pipe.bin");
+    let script = write_controlled_stdio_script(work.path());
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let mut cmd = Command::new(&script);
+    cmd.arg("cancel-full-pipe")
+        .arg(&started)
+        .arg(&release)
+        .arg(&received);
+    let process = Arc::new(BoundedStdioProcess::spawn(cmd, policy).unwrap());
+    let payload = vec![b'a'; 512 * 1024];
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let writer_process = Arc::clone(&process);
+    let writer_payload = payload.clone();
+    let writer_cancelled = Arc::clone(&cancelled);
+    let writer = std::thread::spawn(move || {
+        writer_process.write_stdin_until(
+            &writer_payload,
+            Instant::now() + Duration::from_secs(10),
+            || writer_cancelled.load(Ordering::Acquire),
+        )
+    });
+    wait_for_marker(&started, Duration::from_secs(2));
+    // Let the writer fill the pipe completely while the child stops reading.
+    std::thread::sleep(Duration::from_millis(100));
+    let cancel_started = Instant::now();
+    cancelled.store(true, Ordering::Release);
+    let writer_result = writer.join().expect("cancelled writer thread must finish");
+    assert_eq!(
+        writer_result
+            .expect_err("cancellation predicate must preempt the full-pipe writer")
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(
+        cancel_started.elapsed() < Duration::from_millis(500),
+        "cancellation predicate must preempt a full-pipe writer promptly; elapsed={:?}",
+        cancel_started.elapsed()
+    );
+    let poisoned = process
+        .write_stdin(b"later")
+        .expect_err("cancelled full-pipe write must stay poison-closed");
+    assert_eq!(poisoned.kind(), std::io::ErrorKind::BrokenPipe);
+
+    std::fs::write(&release, "go").unwrap();
+    process.shutdown().await;
+    let bytes = std::fs::read(&received).expect("child-recorded stdin must be readable");
+    assert!(
+        !bytes.is_empty(),
+        "full-pipe writer must have written bytes"
+    );
+    assert!(
+        payload.starts_with(&bytes),
+        "cancelled writer must not have written extra bytes beyond the payload prefix"
+    );
+    assert!(
+        bytes.len() < payload.len(),
+        "cancellation must preempt before the entire payload (including the first recorded byte) is written; got {} bytes",
+        bytes.len()
+    );
+}
+
+#[tokio::test]
+async fn bounded_stdio_process_abnormal_shutdown_task_falls_back_and_confirms_reap() {
+    let work = TempDir::new().unwrap();
+    let script = work.path().join("abnormal-reap-stdio.sh");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::MAX,
+        term_grace: Duration::from_millis(100),
+        poll_interval: Duration::from_millis(10),
+    };
+    let process = BoundedStdioProcess::spawn(Command::new(&script), policy).unwrap();
+    let child_pid = process.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid: child_pid };
+    assert!(pid_alive(child_pid));
+
+    let report = process.shutdown().await;
+
+    assert_eq!(
+        report.pid,
+        Some(child_pid),
+        "abnormal reclamation must not return an empty success report"
+    );
+    assert!(!report.exited_cleanly_after_eof);
+    assert!(
+        report.escalated_to_sigkill,
+        "join-error fallback must clearly report the force-kill path"
+    );
+    assert!(
+        !pid_alive(child_pid),
+        "abnormal graceful task must fall back and reap the real child pid"
+    );
+    assert!(
+        child_waitpid_reaped(child_pid),
+        "waitpid must confirm ECHILD after fallback reclamation, not leave a live child"
+    );
+    assert!(
+        process.has_exited(),
+        "confirmed fallback reclamation must publish exited state"
+    );
+    assert_eq!(
+        process.pid(),
+        None,
+        "reclaimed process must no longer advertise a pid"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bounded_stdio_process_shutdown_and_force_kill_preempt_blocked_write_stdin() {
+    let work = TempDir::new().unwrap();
+    let started = work.path().join("blocked-writer.marker");
+    let script = write_controlled_stdio_script(work.path());
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let payload = vec![b'a'; 512 * 1024];
+
+    // Scenario A: async bounded shutdown preempts a writer blocked on a full pipe.
+    let mut cmd = Command::new(&script);
+    cmd.arg("full-pipe-then-stop").arg(&started);
+    let process = Arc::new(BoundedStdioProcess::spawn(cmd, policy).unwrap());
+    let child_pid = process.pid().expect("spawned pid");
+    let writer_process = Arc::clone(&process);
+    let writer_payload = payload.clone();
+    let writer = std::thread::spawn(move || {
+        writer_process.write_stdin_timeout(&writer_payload, Duration::from_secs(10))
+    });
+    wait_for_marker(&started, Duration::from_secs(2));
+    let probe_started = Instant::now();
+    assert_eq!(process.pid(), Some(child_pid));
+    assert!(!process.has_exited());
+    assert!(
+        probe_started.elapsed() < Duration::from_millis(200),
+        "pid()/has_exited() must not block behind a blocked stdin write"
+    );
+    let shutdown_started = Instant::now();
+    process.shutdown().await;
+    let writer_result = writer.join().expect("writer thread must finish");
+    assert_eq!(
+        writer_result
+            .expect_err("shutdown must preempt blocked write")
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(
+        shutdown_started.elapsed() < Duration::from_millis(300),
+        "shutdown must preempt the blocked write promptly; elapsed={:?}",
+        shutdown_started.elapsed()
+    );
+    assert!(!pid_alive(child_pid), "shutdown must reap the child");
+
+    // Scenario B: synchronous force_kill_blocking preempts a blocked writer and reaps.
+    let started_b = work.path().join("force-kill-writer.marker");
+    let mut cmd = Command::new(&script);
+    cmd.arg("full-pipe-then-stop").arg(&started_b);
+    let process = Arc::new(BoundedStdioProcess::spawn(cmd, policy).unwrap());
+    let child_pid = process.pid().expect("spawned pid");
+    let writer_process = Arc::clone(&process);
+    let writer_payload = payload.clone();
+    let writer = std::thread::spawn(move || {
+        writer_process.write_stdin_timeout(&writer_payload, Duration::from_secs(10))
+    });
+    wait_for_marker(&started_b, Duration::from_secs(2));
+    let probe_started = Instant::now();
+    assert_eq!(process.pid(), Some(child_pid));
+    assert!(!process.has_exited());
+    assert!(
+        probe_started.elapsed() < Duration::from_millis(200),
+        "pid()/has_exited() must not block behind a blocked stdin write"
+    );
+    let force_started = Instant::now();
+    process.force_kill_blocking();
+    let writer_result = writer.join().expect("writer thread must finish");
+    assert_eq!(
+        writer_result
+            .expect_err("force_kill_blocking must preempt blocked write")
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(
+        force_started.elapsed() < Duration::from_millis(300),
+        "force_kill_blocking must preempt the blocked write promptly; elapsed={:?}",
+        force_started.elapsed()
+    );
+    assert!(
+        !pid_alive(child_pid),
+        "force_kill_blocking must reap the child"
+    );
+    assert_eq!(process.pid(), None);
+    assert!(process.has_exited());
+}
+
+#[tokio::test]
+async fn bounded_stdio_process_expired_write_timeout_poisons_with_zero_bytes_written() {
+    let work = TempDir::new().unwrap();
+    let received = work.path().join("received-expired.bin");
+    let script = work.path().join("record-stdin.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nexec cat > '{}'\n", received.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let process = BoundedStdioProcess::spawn(Command::new(&script), policy).unwrap();
+
+    let error = process
+        .write_stdin_timeout(b"expired-frame-must-not-be-written\n", Duration::ZERO)
+        .expect_err("an already-expired deadline must not write any bytes");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    let poisoned = process
+        .write_stdin(b"later")
+        .expect_err("expired write must poison stdin");
+    assert_eq!(poisoned.kind(), std::io::ErrorKind::BrokenPipe);
+
+    process.shutdown().await;
+    let content = std::fs::read(&received).expect("recorded stdin file must be readable");
+    assert!(
+        content.is_empty(),
+        "expired writer must write zero bytes, got {} bytes",
+        content.len()
+    );
+}
+
+#[tokio::test]
+async fn bounded_stdio_process_concurrent_writers_share_absolute_deadlines() {
+    let work = TempDir::new().unwrap();
+    let ready = work.path().join("first-writer-locked.marker");
+    let script = write_controlled_stdio_script(work.path());
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let mut cmd = Command::new(&script);
+    cmd.arg("read-one-then-stop").arg(&ready);
+    let process = Arc::new(BoundedStdioProcess::spawn(cmd, policy).unwrap());
+    let child_pid = process.pid().expect("spawned pid");
+
+    let first_process = Arc::clone(&process);
+    let first_payload = vec![b'a'; 512 * 1024];
+    let first_started = Instant::now();
+    let first = std::thread::spawn(move || {
+        first_process.write_stdin_timeout(&first_payload, Duration::from_secs(2))
+    });
+    wait_for_marker(&ready, Duration::from_secs(2));
+
+    let second_started = Instant::now();
+    let second_error = process
+        .write_stdin_timeout(b"second-frame\n", Duration::from_millis(150))
+        .expect_err("queued writer must observe its own short deadline");
+    let second_elapsed = second_started.elapsed();
+    assert_eq!(second_error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        second_elapsed < Duration::from_millis(600),
+        "queued writer must not inherit the first writer's deadline; elapsed={second_elapsed:?}"
+    );
+
+    let first_error = first.join().expect("first writer thread must finish");
+    assert_eq!(
+        first_error
+            .expect_err("queued timeout must wake and close the active writer")
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(
+        first_started.elapsed() < Duration::from_secs(1),
+        "active writer must be preempted with the queued writer's timeout; elapsed={:?}",
+        first_started.elapsed()
+    );
+    let poisoned = process
+        .write_stdin(b"later")
+        .expect_err("timed-out shared stdin must stay poison-closed");
+    assert_eq!(poisoned.kind(), std::io::ErrorKind::BrokenPipe);
+    process.shutdown().await;
+    assert!(!pid_alive(child_pid));
+}
+
+#[tokio::test]
+async fn bounded_stdio_process_short_writer_deadline_holds_across_partial_writes() {
+    let work = TempDir::new().unwrap();
+    let received = work.path().join("slow-reader.bin");
+    let reader_ready = work.path().join("slow-reader.ready");
+    let script = write_controlled_stdio_script(work.path());
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let mut cmd = Command::new(&script);
+    cmd.arg("slow-reader").arg(&received).arg(&reader_ready);
+    let process = BoundedStdioProcess::spawn(cmd, policy).unwrap();
+    wait_for_marker(&reader_ready, Duration::from_secs(2));
+    let payload = vec![b'a'; 1024 * 1024];
+    let started = Instant::now();
+    let error = process
+        .write_stdin_timeout(&payload, Duration::from_millis(150))
+        .expect_err("partial writes must still stop at the absolute deadline");
+    let elapsed = started.elapsed();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "partial-write loop must not continue past its deadline; elapsed={elapsed:?}"
+    );
+    let poisoned = process
+        .write_stdin(b"later")
+        .expect_err("partial timed-out frame must poison stdin");
+    assert_eq!(poisoned.kind(), std::io::ErrorKind::BrokenPipe);
+    let report = process.shutdown().await;
+    assert!(report.elapsed < Duration::from_secs(2));
+    let received = std::fs::read(&received).expect("slow-reader record file must be readable");
+    assert!(
+        !received.is_empty(),
+        "partial write test must observe progress before the deadline"
+    );
+    assert!(
+        received.len() < payload.len(),
+        "timed-out writer must stop before sending the full payload: {} bytes",
+        received.len()
+    );
+}
+
+#[tokio::test]
+async fn bounded_stdio_process_close_stdin_preempts_active_and_queued_writers() {
+    let work = TempDir::new().unwrap();
+    let ready = work.path().join("close-preempt-locked.marker");
+    let script = write_controlled_stdio_script(work.path());
+    let policy = StdioShutdownPolicy {
+        eof_grace: Duration::from_millis(40),
+        term_grace: Duration::from_millis(120),
+        poll_interval: Duration::from_millis(10),
+    };
+    let mut cmd = Command::new(&script);
+    cmd.arg("read-one-then-stop").arg(&ready);
+    let process = Arc::new(BoundedStdioProcess::spawn(cmd, policy).unwrap());
+    let child_pid = process.pid().expect("spawned pid");
+
+    let active_process = Arc::clone(&process);
+    let active_payload = vec![b'a'; 512 * 1024];
+    let active = std::thread::spawn(move || {
+        active_process.write_stdin_timeout(&active_payload, Duration::from_secs(10))
+    });
+    wait_for_marker(&ready, Duration::from_secs(2));
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let queued_process = Arc::clone(&process);
+    let queued = std::thread::spawn(move || {
+        let _ = started_tx.send(());
+        queued_process.write_stdin_timeout(b"queued-frame\n", Duration::from_secs(10))
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("queued writer must start");
+
+    let close_started = Instant::now();
+    process.close_stdin();
+    let active_error = active.join().expect("active writer thread must finish");
+    let queued_error = queued.join().expect("queued writer thread must finish");
+    assert_eq!(
+        active_error
+            .expect_err("close_stdin must preempt active writer")
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(
+        queued_error
+            .expect_err("close_stdin must preempt queued writer")
+            .kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(
+        close_started.elapsed() < Duration::from_millis(500),
+        "close_stdin must wake all stdin writers promptly; elapsed={:?}",
+        close_started.elapsed()
+    );
+    let after_close = process
+        .write_stdin(b"later")
+        .expect_err("closed stdin must reject later writes");
+    assert_eq!(after_close.kind(), std::io::ErrorKind::BrokenPipe);
+    process.shutdown().await;
+    assert!(!pid_alive(child_pid));
+}
+
+#[tokio::test]
 async fn non_opencode_process_lifecycle_policies_shutdown_and_reconnect_isolation() {
     let work = TempDir::new().unwrap();
     let project = make_project_dir(&work, "project");
@@ -1702,6 +2328,7 @@ async fn non_opencode_process_lifecycle_policies_shutdown_and_reconnect_isolatio
         let (tx, mut rx) = mpsc::unbounded_channel();
         chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
         let submit = ChatSubmit {
+            bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: "req_per_turn_000001".into(),
             session_id: "clw_ses_pt_1".into(),
@@ -1790,6 +2417,7 @@ async fn non_opencode_process_lifecycle_policies_shutdown_and_reconnect_isolatio
 
         // Start two distinct sessions on ChatService (each gets its own process).
         let make_submit = |req_id: &str, ses_id: &str| ChatSubmit {
+            bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: req_id.into(),
             session_id: ses_id.into(),
@@ -2095,6 +2723,7 @@ async fn recovery_id_mismatch_and_unsupported_history_replay_enter_needs_verific
         chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
         chat.spawn_submit(
             ChatSubmit {
+                bot_prompt: None,
                 message_type: CHAT_SUBMIT_TYPE.into(),
                 request_id: "req_recovery_fake_01".into(),
                 session_id: "clw_ses_rec_fake".into(),
@@ -2608,6 +3237,7 @@ async fn unknown_capability_clears_generation_cache_and_projects_blocked() {
 
     // 2. ChatAck projects only the bound instance/session.
     let submit = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_cap_chat_000001".into(),
         session_id: "clw_cap_session_1".into(),
@@ -2699,6 +3329,7 @@ async fn unknown_capability_clears_generation_cache_and_projects_blocked() {
 
     // 4. After the switch an acknowledgement omits capabilities and fails closed.
     let submit2 = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_cap_chat_000002".into(),
         session_id: "clw_cap_session_1".into(),
