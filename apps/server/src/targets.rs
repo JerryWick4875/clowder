@@ -675,6 +675,7 @@ fn interrupt_capability_label(supports_interrupt: Option<bool>) -> &'static str 
 /// mismatch).
 #[derive(Clone, Default)]
 struct InstanceCapabilities {
+    recovery_superseded: bool,
     interactions: Vec<String>,
     supports_interrupt: Option<bool>,
     supports_delegation: Option<bool>,
@@ -688,6 +689,21 @@ struct InstanceCapabilities {
 }
 
 impl InstanceCapabilities {
+    fn interaction_source<'a>(&'a self, session: Option<&'a SessionCapabilities>) -> &'a Self {
+        if !self.blocked
+            && self.projection.is_none()
+            && self.interactions.is_empty()
+            && let Some(probe) = session
+                .and_then(|session| session.pending_probe.as_deref())
+                .map(|slot| &slot.capabilities)
+            && probe.projection.is_some()
+            && (self.tool.is_none() || self.tool == probe.tool)
+        {
+            return probe;
+        }
+        self
+    }
+
     fn is_confirmed(&self) -> bool {
         self.blocked || self.supports_interrupt.is_some() || self.projection.is_some()
     }
@@ -707,11 +723,12 @@ impl InstanceCapabilities {
         if self.blocked {
             return (Vec::new(), None);
         }
-        let instance_kinds = self
+        let source = self.interaction_source(session);
+        let instance_kinds = source
             .projection
             .as_ref()
             .map(|projection| projection.interactions.supported_kinds());
-        let mut interactions: Vec<String> = self
+        let mut interactions: Vec<String> = source
             .interactions
             .iter()
             .filter(|kind| {
@@ -737,16 +754,7 @@ impl InstanceCapabilities {
         if session.blocked {
             return (Vec::new(), None);
         }
-        if let Some(session_kinds) = session
-            .projection
-            .as_ref()
-            .map(|projection| projection.interactions.supported_kinds())
-        {
-            interactions.retain(|kind| session_kinds.iter().any(|item| item == kind));
-        }
-        if let Some(session_interactions) = &session.interactions {
-            interactions.retain(|kind| session_interactions.iter().any(|item| item == kind));
-        }
+        session.narrow_interactions(&mut interactions);
         let session_state = session
             .projection
             .as_ref()
@@ -781,7 +789,7 @@ impl InstanceCapabilities {
         if self.blocked {
             return TargetCapabilityProjection::blocked(tool, instance_id, generation);
         }
-        let Some(instance) = &self.projection else {
+        let Some(instance) = &self.interaction_source(session).projection else {
             return TargetCapabilityProjection::blocked(tool, instance_id, generation);
         };
         if session.is_some_and(|session| session.blocked) {
@@ -834,10 +842,61 @@ impl InstanceCapabilities {
 /// or an explicit fail-closed `blocked` marker.
 #[derive(Clone, Default)]
 struct SessionCapabilities {
+    // A live instance probe for this session's bound directory only. Kept
+    // separate from the session projection, which can only narrow it.
+    pending_probe: Option<Box<PendingProbeSlot>>,
     interactions: Option<Vec<String>>,
     supports_interrupt: Option<bool>,
     projection: Option<TargetCapabilityProjection>,
     blocked: bool,
+}
+
+impl SessionCapabilities {
+    fn allows_pending(&self, turn: &PendingTurn) -> bool {
+        let mut kinds = turn.kinds.clone();
+        self.narrow_interactions(&mut kinds);
+        !self.blocked && !kinds.is_empty()
+    }
+
+    fn narrow_interactions(&self, interactions: &mut Vec<String>) {
+        if let Some(session_kinds) = self
+            .projection
+            .as_ref()
+            .map(|projection| projection.interactions.supported_kinds())
+        {
+            interactions.retain(|kind| session_kinds.iter().any(|item| item == kind));
+        }
+        if let Some(session_interactions) = &self.interactions {
+            interactions.retain(|kind| session_interactions.iter().any(|item| item == kind));
+        }
+    }
+}
+
+// Identity shared by all chunks of one target in the initial sync round.
+#[derive(Default)]
+pub(crate) struct PendingProbeGroup;
+
+pub(crate) struct PendingTurn {
+    pub request_id: String,
+    pub kinds: Vec<String>,
+}
+
+#[derive(Clone)]
+struct PendingProbeSlot {
+    group: Arc<PendingProbeGroup>,
+    request_id: String,
+    capabilities: InstanceCapabilities,
+}
+
+pub(crate) struct PendingProbeCheck<'a> {
+    pub group: &'a Arc<PendingProbeGroup>,
+    pub active_requests: &'a (dyn Fn() -> Option<HashMap<String, PendingTurn>> + Sync),
+}
+
+pub(crate) enum PendingProbeUpdate<'a> {
+    Reserve(&'a Arc<PendingProbeGroup>, &'a PendingTurn),
+    Invalidate,
+    Confirm(&'a TargetResponse),
 }
 
 /// Session-level capability update from a `chat_ack` or `chat_sync_done`.
@@ -907,6 +966,24 @@ struct ConnectionEntry {
     /// only narrow the instance-level record of the same generation.
     session_capabilities: HashMap<(String, String), SessionCapabilities>,
     invalidated: watch::Sender<bool>,
+}
+
+impl ConnectionEntry {
+    // A full instance answer supersedes both completed and in-flight
+    // recovery checks, even if the new answer has no capability projection.
+    fn invalidate_pending_probes(&mut self, instance_id: &str) {
+        // This connection only recovers its initial sync round. A fresh
+        // instance check takes precedence even before a later chunk arrives.
+        self.capabilities
+            .entry(instance_id.to_owned())
+            .or_default()
+            .recovery_superseded = true;
+        for ((instance, _), session) in &mut self.session_capabilities {
+            if instance == instance_id {
+                session.pending_probe = None;
+            }
+        }
+    }
 }
 
 pub struct TargetBroker {
@@ -1434,8 +1511,8 @@ impl TargetBroker {
                 TARGET_ACTION_LIST_INSTANCES,
                 None,
                 None,
-                None,
                 expected_system_account.to_owned(),
+                None,
             )
             .await?;
         let response = wire.response;
@@ -1464,14 +1541,34 @@ impl TargetBroker {
         expected_generation: u64,
         expected_system_account: &str,
     ) -> Result<(u64, TargetResponse, TargetCapabilitiesWire, bool), TargetError> {
+        self.check_directory_wire_if_pending(
+            environment_id,
+            instance_id,
+            directory,
+            expected_generation,
+            expected_system_account,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn check_directory_wire_if_pending(
+        &self,
+        environment_id: &str,
+        instance_id: &str,
+        directory: &str,
+        expected_generation: u64,
+        expected_system_account: &str,
+        pending: Option<PendingProbeCheck<'_>>,
+    ) -> Result<(u64, TargetResponse, TargetCapabilitiesWire, bool), TargetError> {
         let (generation, wire) = self
             .request_wire(
                 environment_id,
                 TARGET_ACTION_CHECK_DIRECTORY,
-                Some(instance_id.to_owned()),
-                Some(directory.to_owned()),
+                Some((instance_id, directory)),
                 Some(expected_generation),
                 expected_system_account.to_owned(),
+                pending,
             )
             .await?;
         let mut response = wire.response;
@@ -2083,6 +2180,7 @@ impl TargetBroker {
             if let Some(entry) = connections.get_mut(environment_id)
                 && entry.generation == generation
             {
+                entry.invalidate_pending_probes(instance_id);
                 if let Some(record) = entry.capabilities.get_mut(instance_id) {
                     record.interactions.clear();
                     if record.blocked {
@@ -2378,6 +2476,7 @@ impl TargetBroker {
         if let Some(entry) = connections.get_mut(environment_id)
             && entry.generation == generation
         {
+            entry.invalidate_pending_probes(instance_id);
             let record = entry
                 .capabilities
                 .entry(instance_id.to_owned())
@@ -2445,6 +2544,7 @@ impl TargetBroker {
         if let Some(entry) = connections.get_mut(environment_id)
             && entry.generation == generation
         {
+            entry.invalidate_pending_probes(instance_id);
             let record = entry
                 .capabilities
                 .entry(instance_id.to_owned())
@@ -2473,6 +2573,7 @@ impl TargetBroker {
         if let Some(entry) = connections.get_mut(environment_id)
             && entry.generation == generation
         {
+            entry.invalidate_pending_probes(instance_id);
             // Reset the capability answer but keep the catalog-registered tool
             // so a later cross-tool projection check still fails closed.
             if let Some(record) = entry.capabilities.get_mut(instance_id) {
@@ -2551,6 +2652,7 @@ impl TargetBroker {
                     entry.session_capabilities.insert(
                         key,
                         SessionCapabilities {
+                            pending_probe: None,
                             interactions: None,
                             supports_interrupt: Some(false),
                             projection: None,
@@ -2617,6 +2719,7 @@ impl TargetBroker {
                     entry.session_capabilities.insert(
                         key,
                         SessionCapabilities {
+                            pending_probe: None,
                             interactions: Some(interactions),
                             supports_interrupt: Some(supports_interrupt),
                             projection: validated,
@@ -2626,6 +2729,78 @@ impl TargetBroker {
                 }
             }
         }
+    }
+
+    // Reserve before sending. A later sync, failed target check, new session
+    // projection or disconnect invalidates the slot even during a slow probe.
+    pub(crate) fn update_pending_probe(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        session_id: &str,
+        update: PendingProbeUpdate<'_>,
+    ) -> bool {
+        let _gate = self.lock_gate();
+        let mut connections = self.connections.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = connections
+            .get_mut(environment_id)
+            .filter(|e| e.generation == generation)
+        else {
+            return false;
+        };
+        let key = (instance_id.to_owned(), session_id.to_owned());
+        let session = entry.session_capabilities.entry(key).or_default();
+        match update {
+            PendingProbeUpdate::Reserve(group, turn) => {
+                let record = entry
+                    .capabilities
+                    .entry(instance_id.to_owned())
+                    .or_default();
+                if !record.recovery_superseded
+                    && !record.blocked
+                    && record.projection.is_none()
+                    && record.interactions.is_empty()
+                    && session.allows_pending(turn)
+                {
+                    session.pending_probe = Some(Box::new(PendingProbeSlot {
+                        group: group.clone(),
+                        request_id: turn.request_id.clone(),
+                        capabilities: InstanceCapabilities::default(),
+                    }));
+                } else {
+                    return false;
+                }
+            }
+            PendingProbeUpdate::Invalidate => session.pending_probe = None,
+            PendingProbeUpdate::Confirm(response) => {
+                let Some(slot) = session.pending_probe.as_deref_mut() else {
+                    return false;
+                };
+                let record = &mut slot.capabilities;
+                let Some(projection) = response.capabilities.as_ref() else {
+                    return false;
+                };
+                if session
+                    .projection
+                    .as_ref()
+                    .is_some_and(|scope| scope.tool != projection.tool)
+                {
+                    return false;
+                }
+                // Only a checked target may supply interaction evidence. Never
+                // publish stop or delegation capabilities from this path.
+                let mut scoped =
+                    TargetCapabilityProjection::blocked(&projection.tool, instance_id, generation);
+                scoped.interactions = projection.interactions.clone();
+                scoped.supports_permission_reject_message =
+                    projection.supports_permission_reject_message;
+                record.interactions = response.interactions.clone();
+                record.tool = Some(projection.tool.clone());
+                record.projection = Some(scoped);
+            }
+        }
+        true
     }
 
     /// Drop every session-level record of one instance.
@@ -2643,6 +2818,7 @@ impl TargetBroker {
         if let Some(entry) = connections.get_mut(environment_id)
             && entry.generation == generation
         {
+            entry.invalidate_pending_probes(instance_id);
             entry
                 .session_capabilities
                 .retain(|(session_instance, _), _| session_instance != instance_id);
@@ -3374,10 +3550,10 @@ impl TargetBroker {
         &self,
         environment_id: &str,
         action: &str,
-        instance_id: Option<String>,
-        directory: Option<String>,
+        target: Option<(&str, &str)>,
         expected_generation: Option<u64>,
         expected_system_account: String,
+        pending_probe: Option<PendingProbeCheck<'_>>,
     ) -> Result<(u64, TargetResponseWire), TargetError> {
         let request_id = format!("tgt_{}", &auth::generate_token()[..20]);
         let request = TargetRequest {
@@ -3385,8 +3561,8 @@ impl TargetBroker {
             request_id: request_id.clone(),
             environment_id: environment_id.to_owned(),
             action: action.to_owned(),
-            instance_id,
-            directory,
+            instance_id: target.map(|(instance, _)| instance.to_owned()),
+            directory: target.map(|(_, directory)| directory.to_owned()),
             expected_system_account: Some(expected_system_account),
         };
         let serialized =
@@ -3405,6 +3581,16 @@ impl TargetBroker {
             {
                 return Err(TargetError::GenerationMismatch);
             }
+            // Refresh the inbox under the same generation gate as enqueue.
+            // Release the database before locking the connection table.
+            let active = if let Some(check) = pending_probe {
+                Some((
+                    check.group,
+                    (check.active_requests)().ok_or(TargetError::Unavailable)?,
+                ))
+            } else {
+                None
+            };
             let guard = self
                 .connections
                 .lock()
@@ -3423,6 +3609,18 @@ impl TargetBroker {
                 && entry.generation != expected
             {
                 return Err(TargetError::GenerationMismatch);
+            }
+            if let Some((group, requests)) = active
+                && !entry.session_capabilities.iter().any(|((_, id), session)| {
+                    session.pending_probe.as_ref().is_some_and(|slot| {
+                        Arc::ptr_eq(&slot.group, group)
+                            && requests.get(id).is_some_and(|turn| {
+                                turn.request_id == slot.request_id && session.allows_pending(turn)
+                            })
+                    })
+                })
+            {
+                return Err(TargetError::Unavailable);
             }
             let connection_generation = entry.generation;
             let global_permit = match Arc::clone(&self.global_in_flight).try_acquire_owned() {

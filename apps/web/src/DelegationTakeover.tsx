@@ -17,6 +17,7 @@ export interface DelegationTakeoverProps {
   node: TakeoverNode
   childSessionId?: string | null
   csrfToken: string
+  checking?: boolean
   connection: 'connecting' | 'connected' | 'reconnecting'
   targetStatus: TargetStatus
   unsupported?: boolean
@@ -62,6 +63,7 @@ async function readBody(response: Response): Promise<unknown> {
 export function DelegationTakeover({
   node,
   csrfToken,
+  checking,
   connection,
   targetStatus,
   unsupported = false,
@@ -103,9 +105,10 @@ export function DelegationTakeover({
   else if (targetStatus === 'offline') reason = '目标运行环境当前离线，恢复在线后才能从 Web 接管。'
   else if (targetStatus === 'revoked') reason = '目标运行环境已撤销，无法从 Web 接管。'
   else if (targetStatus !== 'online') reason = '目标运行环境未在当前环境目录中确认，无法接管。'
+  else if (checking) reason = '请等调用树核对完成后再接管。'
   else if (connection !== 'connected') reason = '实时连接未就绪，暂时无法接管。'
 
-  const canTakeover = eligible && !pageDisabled && targetStatus === 'online' && connection === 'connected' && phase === 'ready' && !busyRef.current
+  const canTakeover = !checking && eligible && !pageDisabled && targetStatus === 'online' && connection === 'connected' && phase === 'ready' && !busyRef.current
 
   async function takeover() {
     if (!canTakeover || busyRef.current) return

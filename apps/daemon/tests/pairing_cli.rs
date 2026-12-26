@@ -18,7 +18,7 @@ use rcgen::{
     KeyUsagePurpose,
 };
 use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 // Shared fake-server helper exposes more methods than this test binary uses.
 #[allow(dead_code)]
@@ -26,7 +26,7 @@ mod support;
 
 const BIN: &str = env!("CARGO_BIN_EXE_clowder-daemon");
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum WsControl {
     Drop,
     Close(u16, &'static str),
@@ -61,15 +61,25 @@ struct StubState {
     auth_headers: Mutex<Vec<Option<String>>>,
     ws_connections: AtomicUsize,
     ws_subscribed: AtomicUsize,
+    ws_pongs: AtomicUsize,
     ws_unavailable: AtomicUsize,
     ws_rejections: AtomicUsize,
     target_responses: Mutex<Vec<Value>>,
     chat_frames: Mutex<Vec<Value>>,
     control: broadcast::Sender<WsControl>,
+    state_changed: Notify,
+    ready_send_gate: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 impl StubState {
     fn new(invite: &str) -> Arc<Self> {
+        Self::new_with_ready_send_gate(invite, None)
+    }
+
+    fn new_with_ready_send_gate(
+        invite: &str,
+        ready_send_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    ) -> Arc<Self> {
         let (control, _) = broadcast::channel(16);
         Arc::new(Self {
             invite: Mutex::new(invite.to_owned()),
@@ -86,11 +96,14 @@ impl StubState {
             auth_headers: Mutex::new(Vec::new()),
             ws_connections: AtomicUsize::new(0),
             ws_subscribed: AtomicUsize::new(0),
+            ws_pongs: AtomicUsize::new(0),
             ws_unavailable: AtomicUsize::new(0),
             ws_rejections: AtomicUsize::new(0),
             target_responses: Mutex::new(Vec::new()),
             chat_frames: Mutex::new(Vec::new()),
             control,
+            state_changed: Notify::new(),
+            ready_send_gate,
         })
     }
 
@@ -100,6 +113,7 @@ impl StubState {
 
     fn set_status(&self, value: &str) {
         *self.status.lock().unwrap() = value.to_owned();
+        self.state_changed.notify_waiters();
     }
 
     fn status(&self) -> String {
@@ -108,6 +122,21 @@ impl StubState {
 
     fn record_path(&self, path: &str) {
         self.request_paths.lock().unwrap().push(path.to_owned());
+    }
+
+    fn diagnostics(&self) -> String {
+        format!(
+            "ws_connections={} ws_subscribed={} ws_pongs={} ws_unavailable={} ws_rejections={} request_paths={} target_responses={} chat_frames={} status={}",
+            self.ws_connections.load(Ordering::SeqCst),
+            self.ws_subscribed.load(Ordering::SeqCst),
+            self.ws_pongs.load(Ordering::SeqCst),
+            self.ws_unavailable.load(Ordering::SeqCst),
+            self.ws_rejections.load(Ordering::SeqCst),
+            self.request_paths.lock().unwrap().len(),
+            self.target_responses.lock().unwrap().len(),
+            self.chat_frames.lock().unwrap().len(),
+            self.status(),
+        )
     }
 }
 
@@ -124,7 +153,27 @@ impl StubServer {
     }
 
     async fn start_with_names(dir: &Path, invite: &str, names: &[&str]) -> Self {
-        let state = StubState::new(invite);
+        Self::start_with_options(dir, invite, names, None).await
+    }
+
+    async fn start_with_ready_send_gate(
+        dir: &Path,
+        invite: &str,
+        gate: (Arc<Notify>, Arc<Notify>),
+    ) -> Self {
+        Self::start_with_options(dir, invite, &["127.0.0.1"], Some(gate)).await
+    }
+
+    async fn start_with_options(
+        dir: &Path,
+        invite: &str,
+        names: &[&str],
+        ready_send_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    ) -> Self {
+        let state = match ready_send_gate {
+            None => StubState::new(invite),
+            Some(gate) => StubState::new_with_ready_send_gate(invite, Some(gate)),
+        };
         let (ca_pem, cert_pem, key_pem) = generate_server_cert(names);
         let suffix = random_token("");
         let cert_path = dir.join(format!("stub-server-{suffix}.pem"));
@@ -164,6 +213,15 @@ impl StubServer {
 
     fn url(&self) -> String {
         format!("https://{}", self.addr)
+    }
+
+    fn send_control(&self, event: WsControl) {
+        let receivers = self
+            .state
+            .control
+            .send(event)
+            .expect("active websocket subscriber must exist before sending control event");
+        assert!(receivers >= 1);
     }
 }
 
@@ -215,6 +273,8 @@ async fn claim(
     *state.account.lock().unwrap() = payload["system_account"].as_str().map(ToOwned::to_owned);
     let claim_credential = random_token("claim-");
     *state.claim_credential.lock().unwrap() = Some(claim_credential.clone());
+    drop(current);
+    state.state_changed.notify_waiters();
     Json(json!({ "status": "claimed", "claim_credential": claim_credential })).into_response()
 }
 
@@ -285,14 +345,23 @@ async fn ws(
     }
     if state.ws_unavailable.load(Ordering::SeqCst) != 0 {
         state.ws_rejections.fetch_add(1, Ordering::SeqCst);
+        state.state_changed.notify_waiters();
         return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
     }
     upgrade.on_upgrade(move |socket| ws_handler(socket, state))
 }
 
 async fn ws_handler(mut socket: WebSocket, state: Arc<StubState>) {
+    // Subscribe before exposing the connection so a control event sent as soon as
+    // ws_connections is observed is buffered instead of dropped with zero receivers.
+    let mut control = state.control.subscribe();
     state.ws_connections.fetch_add(1, Ordering::SeqCst);
-    let _ = socket
+    state.state_changed.notify_waiters();
+    if let Some((entered, release)) = state.ready_send_gate.as_ref() {
+        entered.notify_one();
+        release.notified().await;
+    }
+    if socket
         .send(Message::Text(
             json!({
                 "type": "daemon_ready",
@@ -302,9 +371,13 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<StubState>) {
             .to_string()
             .into(),
         ))
-        .await;
-    let mut control = state.control.subscribe();
+        .await
+        .is_err()
+    {
+        return;
+    }
     state.ws_subscribed.fetch_add(1, Ordering::SeqCst);
+    state.state_changed.notify_waiters();
     loop {
         tokio::select! {
             event = control.recv() => {
@@ -317,6 +390,21 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<StubState>) {
                                 reason: reason.into(),
                             })))
                             .await;
+                        // Drain briefly until the peer acknowledges the close or disconnects.
+                        // Dropping the socket while unread ping bytes sit in SO_RCVBUF can emit
+                        // a TCP RST and discard the Close(4403) frame before the daemon reads it.
+                        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                        loop {
+                            let now = tokio::time::Instant::now();
+                            if now >= drain_deadline {
+                                break;
+                            }
+                            match tokio::time::timeout(drain_deadline - now, socket.recv()).await {
+                                Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => break,
+                                Ok(Some(Ok(_))) => continue,
+                                Err(_) => break,
+                            }
+                        }
                         return;
                     }
                     Ok(WsControl::Text(text)) => {
@@ -341,13 +429,17 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<StubState>) {
                             if socket.send(Message::Text(json!({ "type": "pong" }).to_string().into())).await.is_err() {
                                 return;
                             }
+                            state.ws_pongs.fetch_add(1, Ordering::SeqCst);
+                            state.state_changed.notify_waiters();
                         } else if let Ok(value) = serde_json::from_str::<Value>(&text) {
                             match value.get("type").and_then(Value::as_str) {
                                 Some("target_response") => {
                                     state.target_responses.lock().unwrap().push(value);
+                                    state.state_changed.notify_waiters();
                                 }
                                 Some("chat_ack" | "chat_event" | "chat_interaction_ack") => {
                                     state.chat_frames.lock().unwrap().push(value);
+                                    state.state_changed.notify_waiters();
                                 }
                                 _ => {}
                             }
@@ -370,6 +462,7 @@ fn record_request(state: &StubState, path: &str, headers: &HeaderMap) {
             .map(ToOwned::to_owned);
         state.auth_headers.lock().unwrap().push(authorization);
     }
+    state.state_changed.notify_waiters();
 }
 
 fn error(status: StatusCode, code: &'static str) -> Response {
@@ -401,12 +494,12 @@ fn spawn_daemon(args: &[String], envs: &[(&str, &str)]) -> (Child, std::process:
     (child, stdin)
 }
 
-fn wait_child(mut child: Child, timeout: Duration) -> std::process::Output {
-    let deadline = Instant::now() + timeout;
+async fn wait_child(mut child: Child, timeout: Duration) -> std::process::Output {
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         match child.try_wait().unwrap() {
             Some(_) => return child.wait_with_output().unwrap(),
-            None if Instant::now() >= deadline => {
+            None if tokio::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let output = child.wait_with_output().unwrap();
                 panic!(
@@ -415,21 +508,52 @@ fn wait_child(mut child: Child, timeout: Duration) -> std::process::Output {
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
-            None => std::thread::sleep(Duration::from_millis(25)),
+            None => tokio::time::sleep(Duration::from_millis(25)).await,
         }
     }
 }
 
-fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool, what: &str) {
-    let deadline = Instant::now() + timeout;
+async fn wait_until(
+    stub: &StubServer,
+    timeout: Duration,
+    predicate: impl FnMut() -> bool,
+    what: &str,
+) {
+    wait_until_with_child(stub, None, timeout, predicate, what).await;
+}
+
+async fn wait_until_with_child(
+    stub: &StubServer,
+    mut child: Option<&mut Child>,
+    timeout: Duration,
+    mut predicate: impl FnMut() -> bool,
+    what: &str,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if predicate() {
             return;
         }
-        if Instant::now() >= deadline {
-            panic!("timed out waiting for {what}");
+        if let Some(process) = child.as_deref_mut()
+            && let Some(status) = process.try_wait().unwrap()
+        {
+            panic!(
+                "timed out waiting for {what}: daemon exited early with {status}; {}",
+                stub.state.diagnostics()
+            );
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            panic!(
+                "timed out waiting for {what} after {timeout:?}: {}",
+                stub.state.diagnostics()
+            );
+        }
+        let wait = (deadline - now).min(Duration::from_millis(10));
+        tokio::select! {
+            _ = stub.state.state_changed.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
     }
 }
 
@@ -499,7 +623,7 @@ async fn pair_rejects_untrusted_ca_and_wrong_hostname_without_saving_identity() 
     let (child, mut stdin) = spawn_daemon(&pair_args(&stub.url(), &wrong_ca, &state_dir), &[]);
     stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
     drop(stdin);
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -518,7 +642,7 @@ async fn pair_rejects_untrusted_ca_and_wrong_hostname_without_saving_identity() 
         spawn_daemon(&pair_args(&localhost_url, &stub.ca_path, &state_dir), &[]);
     stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
     drop(stdin);
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains(&invite));
@@ -549,10 +673,12 @@ async fn pair_waits_for_user_approval_and_saves_restricted_identity_without_leak
     drop(stdin);
 
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.status() == "claimed",
         "candidate claim",
-    );
+    )
+    .await;
     let device = stub.state.device.lock().unwrap().clone().unwrap();
     let account = stub.state.account.lock().unwrap().clone().unwrap();
     assert_eq!(device, "test-laptop");
@@ -561,7 +687,7 @@ async fn pair_waits_for_user_approval_and_saves_restricted_identity_without_leak
     assert!(!xdg.join("clowder/daemon/identity.json").exists());
     stub.state.set_status("approved");
 
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -651,12 +777,14 @@ async fn pair_exits_nonzero_for_rejected_and_expired_invitations_without_identit
         stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
         drop(stdin);
         wait_until(
+            &stub,
             Duration::from_secs(10),
             || stub.state.status() == "claimed",
             "candidate claim",
-        );
+        )
+        .await;
         stub.state.set_status(outcome);
-        let output = wait_child(child, Duration::from_secs(10));
+        let output = wait_child(child, Duration::from_secs(10)).await;
         assert_ne!(output.status.code(), Some(0), "outcome={outcome}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -702,12 +830,16 @@ async fn connect_uses_stored_credential_reconnects_and_stops_after_revocation() 
     let state_dir = dir.path().join("connect-state");
     write_identity(&state_dir, &stub.url(), &stub.state.credential);
 
-    let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
-    wait_until(
+    let (mut child, _stdin) =
+        spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
+    wait_until_with_child(
+        &stub,
+        Some(&mut child),
         Duration::from_secs(10),
-        || stub.state.ws_connections.load(Ordering::SeqCst) >= 1,
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "first websocket connection",
-    );
+    )
+    .await;
     // The credential travels in the Authorization header, never in the URL or browser cookies.
     {
         let paths = stub.state.request_paths.lock().unwrap().clone();
@@ -733,20 +865,21 @@ async fn connect_uses_stored_credential_reconnects_and_stops_after_revocation() 
     }
 
     // Simulate a dropped connection/network cut: daemon reconnects with the same stored credential.
-    let _ = stub.state.control.send(WsControl::Drop);
-    wait_until(
+    stub.send_control(WsControl::Drop);
+    wait_until_with_child(
+        &stub,
+        Some(&mut child),
         Duration::from_secs(10),
-        || stub.state.ws_connections.load(Ordering::SeqCst) >= 2,
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
         "reconnect after drop",
-    );
+    )
+    .await;
+    assert_eq!(stub.state.ws_connections.load(Ordering::SeqCst), 2);
     assert_eq!(stub.state.status(), "pending");
 
     // Revocation closes the active socket with 4403 and the daemon exits without reconnecting.
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let output = wait_child(child, Duration::from_secs(10));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -756,6 +889,10 @@ async fn connect_uses_stored_credential_reconnects_and_stops_after_revocation() 
     }
     assert!(stderr.contains("撤销"), "stderr: {stderr}");
     let connections_after = stub.state.ws_connections.load(Ordering::SeqCst);
+    assert_eq!(
+        connections_after, 2,
+        "revoked daemon must have exactly the initial and reconnected sockets"
+    );
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(
         stub.state.ws_connections.load(Ordering::SeqCst),
@@ -775,7 +912,7 @@ async fn connect_rejects_invalid_credentials_and_insecure_identity_files() {
     let wrong_credential = random_token("wrong-credential-");
     write_identity(&state_dir, &stub.url(), &wrong_credential);
     let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains(&wrong_credential));
@@ -802,7 +939,7 @@ async fn connect_rejects_invalid_credentials_and_insecure_identity_files() {
         .unwrap();
         let (child, _stdin) =
             spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &loose_dir), &[]);
-        let output = wait_child(child, Duration::from_secs(10));
+        let output = wait_child(child, Duration::from_secs(10)).await;
         assert_ne!(output.status.code(), Some(0));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!stderr.contains(&stub.state.credential));
@@ -812,7 +949,7 @@ async fn connect_rejects_invalid_credentials_and_insecure_identity_files() {
     // Missing identity file is a clear failure.
     let empty_dir = dir.path().join("state-empty");
     let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &empty_dir), &[]);
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
 
     // Wrong CA for connect is also rejected with a valid identity file.
@@ -824,7 +961,7 @@ async fn connect_rejects_invalid_credentials_and_insecure_identity_files() {
     write_identity(&wrong_ca_state, &stub.url(), &stub.state.credential);
     let requests_before_wrong_ca = stub.state.request_paths.lock().unwrap().len();
     let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &wrong_ca, &wrong_ca_state), &[]);
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains(&stub.state.credential));
@@ -857,7 +994,7 @@ async fn connect_rejects_invalid_credentials_and_insecure_identity_files() {
         ),
         &[],
     );
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains(&host_mismatch_stub.state.credential));
@@ -891,15 +1028,27 @@ async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connectio
     let state_dir = dir.path().join("connect-liveness");
     write_identity(&state_dir, &stub.url(), &stub.state.credential);
 
-    let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
-    wait_until(
+    let (mut child, _stdin) =
+        spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
+    wait_until_with_child(
+        &stub,
+        Some(&mut child),
         Duration::from_secs(10),
-        || stub.state.ws_connections.load(Ordering::SeqCst) >= 1,
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "first websocket connection",
-    );
+    )
+    .await;
 
-    // Normal ping/pong keeps the same connection alive past a heartbeat interval.
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+    // Normal ping/pong keeps the same connection alive for at least two real
+    // heartbeat round trips before the server goes silent.
+    wait_until_with_child(
+        &stub,
+        Some(&mut child),
+        Duration::from_secs(10),
+        || stub.state.ws_pongs.load(Ordering::SeqCst) >= 2,
+        "two pong heartbeat round trips",
+    )
+    .await;
     assert_eq!(
         stub.state.ws_connections.load(Ordering::SeqCst),
         1,
@@ -909,11 +1058,15 @@ async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connectio
     // Silent peer: stop answering daemon pings. The daemon must reconnect within
     // its bounded liveness window without re-pairing or losing its credential.
     stub.state.mute.store(1, Ordering::SeqCst);
-    wait_until(
+    wait_until_with_child(
+        &stub,
+        Some(&mut child),
         Duration::from_secs(8),
-        || stub.state.ws_connections.load(Ordering::SeqCst) >= 2,
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
         "daemon reconnect after silent server timeout",
-    );
+    )
+    .await;
+    assert_eq!(stub.state.ws_connections.load(Ordering::SeqCst), 2);
     stub.state.mute.store(0, Ordering::SeqCst);
 
     // The credential is still the stored one after reconnecting.
@@ -927,11 +1080,8 @@ async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connectio
         );
     }
 
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let output = wait_child(child, Duration::from_secs(10));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -939,6 +1089,81 @@ async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connectio
         assert!(!stdout.contains(secret));
         assert!(!stderr.contains(secret));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stub_control_drop_delivered_without_loss_when_ready_send_is_delayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let invite = random_token("inv-");
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let stub = StubServer::start_with_ready_send_gate(
+        dir.path(),
+        &invite,
+        (entered.clone(), release.clone()),
+    )
+    .await;
+    let state_dir = dir.path().join("barrier-state");
+    write_identity(&state_dir, &stub.url(), &stub.state.credential);
+    let (mut child, _stdin) =
+        spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
+    let kill_guard = ProcessKillGuard::new();
+    kill_guard.set(vec![child.id() as i32]);
+
+    // Freeze ws_handler after the connection is exposed but before daemon_ready is sent.
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for first ready-send gate: {}",
+                stub.state.diagnostics()
+            )
+        });
+    assert_eq!(stub.state.ws_connections.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        stub.state.ws_subscribed.load(Ordering::SeqCst),
+        0,
+        "ws_handler must still be frozen before daemon_ready is sent"
+    );
+
+    // Control is sent during the exact race window: the subscription must already exist
+    // so the Drop event is buffered and consumed after daemon_ready is flushed.
+    stub.send_control(WsControl::Drop);
+    release.notify_one();
+
+    // The replacement connection hits the same gate before its daemon_ready.
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for reconnect ready-send gate: {} child={:?}",
+                stub.state.diagnostics(),
+                child.try_wait()
+            )
+        });
+    assert_eq!(stub.state.ws_connections.load(Ordering::SeqCst), 2);
+    assert_eq!(stub.state.ws_subscribed.load(Ordering::SeqCst), 1);
+    release.notify_one();
+    wait_until(
+        &stub,
+        Duration::from_secs(10),
+        || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
+        "subscribed reconnect after buffered drop",
+    )
+    .await;
+    assert_eq!(stub.state.ws_connections.load(Ordering::SeqCst), 2);
+
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let output = wait_child(child, Duration::from_secs(10)).await;
+    kill_guard.set(Vec::new());
+    assert_ne!(output.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for secret in [invite.as_str(), stub.state.credential.as_str()] {
+        assert!(!stdout.contains(secret));
+        assert!(!stderr.contains(secret));
+    }
+    assert!(stderr.contains("撤销"), "stderr: {stderr}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -960,12 +1185,14 @@ async fn pair_refuses_unsafe_existing_state_dir_and_symlink_without_chmod() {
     stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
     drop(stdin);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.status() == "claimed",
         "candidate claim",
-    );
+    )
+    .await;
     stub.state.set_status("approved");
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -992,12 +1219,14 @@ async fn pair_refuses_unsafe_existing_state_dir_and_symlink_without_chmod() {
     stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
     drop(stdin);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.status() == "claimed",
         "candidate claim",
-    );
+    )
+    .await;
     stub.state.set_status("approved");
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("符号链接"), "stderr: {stderr}");
@@ -1025,7 +1254,7 @@ async fn pair_refuses_unsafe_existing_state_dir_and_symlink_without_chmod() {
     let (child, mut stdin) = spawn_daemon(&pair_args(&stub.url(), &stub.ca_path, &secure), &[]);
     stdin.write_all(format!("{invite}\n").as_bytes()).unwrap();
     drop(stdin);
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("不会覆盖"), "stderr: {stderr}");
@@ -1059,14 +1288,16 @@ async fn concurrent_pair_publishes_exactly_one_identity_without_leaking_temps() 
     drop(stdin_a);
     drop(stdin_b);
     wait_until(
+        &stub_a,
         Duration::from_secs(10),
         || stub_a.state.status() == "claimed" && stub_b.state.status() == "claimed",
         "both candidates claimed",
-    );
+    )
+    .await;
     stub_a.state.set_status("approved");
     stub_b.state.set_status("approved");
-    let output_a = wait_child(child_a, Duration::from_secs(10));
-    let output_b = wait_child(child_b, Duration::from_secs(10));
+    let output_a = wait_child(child_a, Duration::from_secs(10)).await;
+    let output_b = wait_child(child_b, Duration::from_secs(10)).await;
     let codes = [output_a.status.code(), output_b.status.code()];
     assert_eq!(
         codes.iter().filter(|code| **code == Some(0)).count(),
@@ -1191,7 +1422,7 @@ async fn connect_exits_on_single_sigterm_during_reconnect_wait() {
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }
-    let output = wait_child(child, Duration::from_secs(2));
+    let output = wait_child(child, Duration::from_secs(2)).await;
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -1282,10 +1513,12 @@ async fn disconnect_cancels_queued_target_probe_before_it_starts() {
         .spawn()
         .unwrap();
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "first websocket subscription",
-    );
+    )
+    .await;
     let directory = work.display().to_string();
     for index in 0..4 {
         let slow_request = json!({
@@ -1297,16 +1530,15 @@ async fn disconnect_cancels_queued_target_probe_before_it_starts() {
             "directory": directory,
             "expected_system_account": account.clone(),
         });
-        let _ = stub
-            .state
-            .control
-            .send(WsControl::Text(slow_request.to_string()));
+        stub.send_control(WsControl::Text(slow_request.to_string()));
     }
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || slow_markers.iter().all(|marker| marker.exists()),
         "four slow probes occupy all DAEMON_MAX_CONCURRENT_CHECKS execution slots",
-    );
+    )
+    .await;
     let second_request = json!({
         "type": "target_request",
         "request_id": "tgt_second",
@@ -1316,24 +1548,23 @@ async fn disconnect_cancels_queued_target_probe_before_it_starts() {
         "directory": directory,
         "expected_system_account": account.clone(),
     });
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Text(second_request.to_string()));
+    stub.send_control(WsControl::Text(second_request.to_string()));
     // The second request is queued behind the saturated execution semaphore;
     // give the daemon task a bounded scheduling slice before disconnecting.
-    std::thread::sleep(Duration::from_millis(50));
-    let _ = stub.state.control.send(WsControl::Drop);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stub.send_control(WsControl::Drop);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
         "reconnect after dropping the connection",
-    );
+    )
+    .await;
     // Negative observation window: a buggy queued probe would launch after one
     // of the slow scripts finishes (~1.0s) and create the marker.
     let deadline = Instant::now() + Duration::from_millis(1400);
     while !marker_started.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
         !marker_started.exists(),
@@ -1342,11 +1573,8 @@ async fn disconnect_cancels_queued_target_probe_before_it_starts() {
         dir.path().display(),
         String::from_utf8_lossy(&std::fs::read(&daemon_log).unwrap_or_default())
     );
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5)).await;
 }
 
 fn process_alive(pid: i32) -> bool {
@@ -1406,8 +1634,8 @@ impl Drop for ProcessKillGuard {
     }
 }
 
-fn wait_target_response(stub: &StubServer, request_id: &str, timeout: Duration) -> Value {
-    let deadline = Instant::now() + timeout;
+async fn wait_target_response(stub: &StubServer, request_id: &str, timeout: Duration) -> Value {
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if let Some(found) = stub
             .state
@@ -1420,18 +1648,26 @@ fn wait_target_response(stub: &StubServer, request_id: &str, timeout: Duration) 
         {
             return found;
         }
-        if Instant::now() >= deadline {
-            panic!("timed out waiting for target response {request_id}");
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            panic!(
+                "timed out waiting for target response {request_id}: {}",
+                stub.state.diagnostics()
+            );
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let wait = (deadline - now).min(Duration::from_millis(10));
+        tokio::select! {
+            _ = stub.state.state_changed.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
     }
 }
 
-fn wait_chat_frame<F>(stub: &StubServer, description: &str, predicate: F) -> Value
+async fn wait_chat_frame<F>(stub: &StubServer, description: &str, predicate: F) -> Value
 where
     F: Fn(&Value) -> bool,
 {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(found) = stub
             .state
@@ -1444,10 +1680,18 @@ where
         {
             return found;
         }
-        if Instant::now() >= deadline {
-            panic!("timed out waiting for {description}");
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            panic!(
+                "timed out waiting for {description}: {}",
+                stub.state.diagnostics()
+            );
         }
-        std::thread::sleep(Duration::from_millis(25));
+        let wait = (deadline - now).min(Duration::from_millis(10));
+        tokio::select! {
+            _ = stub.state.state_changed.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
     }
 }
 
@@ -1497,12 +1741,14 @@ async fn disconnect_stops_launched_tool_and_reconnect_revalidates() {
     args.push(config.display().to_string());
     let (child, _stdin) = spawn_daemon(&args, &[]);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "first websocket subscription",
-    );
+    )
+    .await;
     let directory = work.display().to_string();
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_first",
@@ -1514,7 +1760,7 @@ async fn disconnect_stops_launched_tool_and_reconnect_revalidates() {
         })
         .to_string(),
     ));
-    let first = wait_target_response(&stub, "tgt_first", Duration::from_secs(15));
+    let first = wait_target_response(&stub, "tgt_first", Duration::from_secs(15)).await;
     assert_eq!(first["ok"], json!(true), "{first}");
     let old_pid: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
@@ -1527,18 +1773,22 @@ async fn disconnect_stops_launched_tool_and_reconnect_revalidates() {
     );
 
     // Drop the WSS connection while keeping the Daemon alive; it reconnects automatically.
-    let _ = stub.state.control.send(WsControl::Drop);
+    stub.send_control(WsControl::Drop);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
         "daemon reconnect after disconnect",
-    );
+    )
+    .await;
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(old_pid),
         "launched tool instance stops after connection teardown",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_after",
@@ -1550,7 +1800,7 @@ async fn disconnect_stops_launched_tool_and_reconnect_revalidates() {
         })
         .to_string(),
     ));
-    let after = wait_target_response(&stub, "tgt_after", Duration::from_secs(15));
+    let after = wait_target_response(&stub, "tgt_after", Duration::from_secs(15)).await;
     assert_eq!(after["ok"], json!(true), "{after}");
     let new_pid: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
@@ -1566,16 +1816,15 @@ async fn disconnect_stops_launched_tool_and_reconnect_revalidates() {
         "fresh tool instance should be running"
     );
 
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5)).await;
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(new_pid),
         "fresh tool instance stops when daemon exits",
-    );
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1651,10 +1900,12 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     args.push(config.display().to_string());
     let (child, _stdin) = spawn_daemon(&args, &[]);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "initial chat websocket",
-    );
+    )
+    .await;
     let submit = |request_id: &str, allow_create: bool| {
         json!({
             "type":"chat_submit","request_id":request_id,"session_id":"clw_real_wss",
@@ -1664,12 +1915,13 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
             "model_id":"glm--glm-5.4","variant":"default","text":"controlled execution"
         })
     };
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         submit("req_real_wss_turn_001", true).to_string(),
     ));
     let ack = wait_chat_frame(&stub, "first chat ack", |frame| {
         frame["type"] == "chat_ack" && frame["request_id"] == "req_real_wss_turn_001"
-    });
+    })
+    .await;
     assert_eq!(ack["ok"], true);
     assert!(
         fake.wait_for(|state| state.session_prompts.len() == 1)
@@ -1683,7 +1935,8 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     }));
     wait_chat_frame(&stub, "first running status", |frame| {
         frame["request_id"] == "req_real_wss_turn_001" && frame["event"]["kind"] == "status"
-    });
+    })
+    .await;
     let original_pid: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
         .trim()
@@ -1695,7 +1948,7 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     // must cancel that queued probe (marker never appears) while the existing
     // chat turn and its adapter continue undisturbed.
     for index in 0..4 {
-        let _ = stub.state.control.send(WsControl::Text(
+        stub.send_control(WsControl::Text(
             json!({
                 "type": "target_request",
                 "request_id": format!("req_chat_target_slow_{index}"),
@@ -1710,12 +1963,14 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     }
     for marker in &slow_markers {
         wait_until(
+            &stub,
             Duration::from_secs(5),
             || marker.exists(),
             "chat disconnect slow target probe started",
-        );
+        )
+        .await;
     }
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "req_chat_target_queued",
@@ -1731,8 +1986,9 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     assert!(!queued_marker.exists());
 
     stub.state.ws_unavailable.store(1, Ordering::SeqCst);
-    let _ = stub.state.control.send(WsControl::Drop);
+    stub.send_control(WsControl::Drop);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || {
             stub.state
@@ -1745,7 +2001,8 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
                 >= 2
         },
         "rejected reconnect while Server is temporarily unavailable",
-    );
+    )
+    .await;
     fake.send_event(json!({
         "type":"session.text.delta","id":"evt_real_wss_offline_delta",
         "data":{"sessionID":native,"assistantMessageID":"msg_real_wss","ordinal":0,"delta":"offline execution continued"}
@@ -1755,6 +2012,7 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
         "data":{"sessionID":native}
     }));
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || {
             rusqlite::Connection::open(state_dir.join("chat.sqlite"))
@@ -1769,7 +2027,8 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
                 == 1
         },
         "first terminal persisted across WSS disconnect",
-    );
+    )
+    .await;
     assert!(
         !queued_marker.exists(),
         "disconnect must cancel the queued target probe before it launches"
@@ -1785,17 +2044,20 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     );
     stub.state.ws_unavailable.store(0, Ordering::SeqCst);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
         "second websocket after execution disconnect and transient 503",
-    );
+    )
+    .await;
 
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         submit("req_real_wss_turn_002", false).to_string(),
     ));
     let second_ack = wait_chat_frame(&stub, "second chat ack", |frame| {
         frame["type"] == "chat_ack" && frame["request_id"] == "req_real_wss_turn_002"
-    });
+    })
+    .await;
     assert_eq!(second_ack["ok"], true);
     assert!(
         fake.wait_for(|state| state.session_prompts.len() == 2)
@@ -1808,7 +2070,8 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     }));
     wait_chat_frame(&stub, "second running status", |frame| {
         frame["request_id"] == "req_real_wss_turn_002" && frame["event"]["kind"] == "status"
-    });
+    })
+    .await;
     let permission = json!({
         "id":"per_real_wss_offline","sessionID":native,"action":"write",
         "resources":["allowed.txt"],"save":["*"],"message":"explicit approval required",
@@ -1817,16 +2080,19 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     fake.state.lock().unwrap().permission_detail = json!({"data":permission});
     let rejected_before = stub.state.ws_rejections.load(Ordering::SeqCst);
     stub.state.ws_unavailable.store(1, Ordering::SeqCst);
-    let _ = stub.state.control.send(WsControl::Drop);
+    stub.send_control(WsControl::Drop);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_rejections.load(Ordering::SeqCst) > rejected_before,
         "permission turn enters a newly confirmed 503 rejection window",
-    );
+    )
+    .await;
     fake.send_event(json!({
         "type":"permission.asked","id":"evt_real_wss_permission","data":permission
     }));
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || {
             rusqlite::Connection::open(state_dir.join("chat.sqlite"))
@@ -1838,7 +2104,7 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
             ).unwrap() == 1
         },
         "offline permission persisted",
-    );
+    ).await;
     assert!(
         fake.requests()
             .iter()
@@ -1848,11 +2114,13 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     assert!(process_alive(original_pid));
     stub.state.ws_unavailable.store(0, Ordering::SeqCst);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 3,
         "third websocket after permission disconnect",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type":"chat_interaction_reply","interaction_id":"permission:per_real_wss_offline",
             "request_id":"req_real_wss_turn_002","session_id":"clw_real_wss",
@@ -1864,7 +2132,8 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
     let interaction = wait_chat_frame(&stub, "explicit post-reconnect approval", |frame| {
         frame["type"] == "chat_interaction_ack"
             && frame["interaction_id"] == "permission:per_real_wss_offline"
-    });
+    })
+    .await;
     assert_eq!(interaction["outcome"], "applied");
     assert_eq!(
         fake.requests()
@@ -1883,16 +2152,15 @@ async fn real_wss_disconnect_preserves_turn_and_offline_permission_until_explici
         "native session ID must stay local"
     );
 
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let output = wait_child(child, Duration::from_secs(5)).await;
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(original_pid),
         "fatal environment revocation stops the active adapter child",
-    );
+    )
+    .await;
     let logs = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
@@ -1949,11 +2217,13 @@ async fn sigterm_after_successful_tool_query_exits_zero_and_stops_tool() {
     let (child, _stdin) = spawn_daemon(&args, &[]);
     let daemon_pid = child.id() as i32;
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_sigterm",
@@ -1965,7 +2235,7 @@ async fn sigterm_after_successful_tool_query_exits_zero_and_stops_tool() {
         })
         .to_string(),
     ));
-    let response = wait_target_response(&stub, "tgt_sigterm", Duration::from_secs(15));
+    let response = wait_target_response(&stub, "tgt_sigterm", Duration::from_secs(15)).await;
     assert_eq!(response["ok"], json!(true), "{response}");
     let tool_pid: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
@@ -1977,7 +2247,7 @@ async fn sigterm_after_successful_tool_query_exits_zero_and_stops_tool() {
     unsafe {
         libc::kill(daemon_pid, libc::SIGTERM);
     }
-    let output = wait_child(child, Duration::from_secs(5));
+    let output = wait_child(child, Duration::from_secs(5)).await;
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -1986,10 +2256,12 @@ async fn sigterm_after_successful_tool_query_exits_zero_and_stops_tool() {
         String::from_utf8_lossy(&output.stderr)
     );
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(tool_pid),
         "tool instance stops after SIGTERM",
-    );
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2140,11 +2412,13 @@ for line in sys.stdin:
     let daemon_pid = child.id() as i32;
     let kill_guard = ProcessKillGuard::new();
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_sigterm_hermes",
@@ -2156,7 +2430,7 @@ for line in sys.stdin:
         })
         .to_string(),
     ));
-    let response = wait_target_response(&stub, "tgt_sigterm_hermes", Duration::from_secs(15));
+    let response = wait_target_response(&stub, "tgt_sigterm_hermes", Duration::from_secs(15)).await;
     assert_eq!(response["ok"], json!(true), "{response}");
     let pids: Vec<i32> =
         serde_json::from_str(&std::fs::read_to_string(&pids_file).unwrap()).unwrap();
@@ -2185,7 +2459,7 @@ for line in sys.stdin:
     unsafe {
         libc::kill(daemon_pid, libc::SIGTERM);
     }
-    let output = wait_child(child, Duration::from_secs(12));
+    let output = wait_child(child, Duration::from_secs(12)).await;
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -2251,11 +2525,13 @@ async fn target_probe_verifies_effective_os_account_and_tool_uid() {
     args.push(config.display().to_string());
     let (child, _stdin) = spawn_daemon(&args, &[]);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_list_uid",
@@ -2265,10 +2541,10 @@ async fn target_probe_verifies_effective_os_account_and_tool_uid() {
         })
         .to_string(),
     ));
-    let listed = wait_target_response(&stub, "tgt_list_uid", Duration::from_secs(5));
+    let listed = wait_target_response(&stub, "tgt_list_uid", Duration::from_secs(5)).await;
     assert_eq!(listed["ok"], json!(true), "{listed}");
     assert_eq!(listed["instances"][0]["system_account"], json!(account));
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_check_uid",
@@ -2280,7 +2556,7 @@ async fn target_probe_verifies_effective_os_account_and_tool_uid() {
         })
         .to_string(),
     ));
-    let checked = wait_target_response(&stub, "tgt_check_uid", Duration::from_secs(15));
+    let checked = wait_target_response(&stub, "tgt_check_uid", Duration::from_secs(15)).await;
     assert_eq!(checked["ok"], json!(true), "{checked}");
     let actual_uid: u32 = std::fs::read_to_string(&uid_file)
         .unwrap()
@@ -2288,11 +2564,8 @@ async fn target_probe_verifies_effective_os_account_and_tool_uid() {
         .parse()
         .unwrap();
     assert_eq!(actual_uid, unsafe { libc::geteuid() });
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2348,11 +2621,13 @@ async fn target_probe_rejects_paired_account_mismatch_without_running_tool_or_mo
     args.push(config.display().to_string());
     let (child, _stdin) = spawn_daemon(&args, &[]);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_list_mismatch",
@@ -2362,10 +2637,10 @@ async fn target_probe_rejects_paired_account_mismatch_without_running_tool_or_mo
         })
         .to_string(),
     ));
-    let listed = wait_target_response(&stub, "tgt_list_mismatch", Duration::from_secs(5));
+    let listed = wait_target_response(&stub, "tgt_list_mismatch", Duration::from_secs(5)).await;
     assert_eq!(listed["ok"], json!(false), "{listed}");
     assert_eq!(listed["error"], json!("execution_account_mismatch"));
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_check_mismatch",
@@ -2377,7 +2652,7 @@ async fn target_probe_rejects_paired_account_mismatch_without_running_tool_or_mo
         })
         .to_string(),
     ));
-    let checked = wait_target_response(&stub, "tgt_check_mismatch", Duration::from_secs(5));
+    let checked = wait_target_response(&stub, "tgt_check_mismatch", Duration::from_secs(5)).await;
     assert_eq!(checked["ok"], json!(false), "{checked}");
     assert_eq!(checked["error"], json!("execution_account_mismatch"));
     std::thread::sleep(Duration::from_millis(100));
@@ -2389,11 +2664,8 @@ async fn target_probe_rejects_paired_account_mismatch_without_running_tool_or_mo
         fake.requests().is_empty(),
         "mismatched execution account must not query model catalog"
     );
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let output = wait_child(child, Duration::from_secs(5)).await;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let warning = stderr
         .lines()
@@ -2462,11 +2734,13 @@ async fn directory_check_rejects_server_expected_account_mismatch_before_tool_la
     args.push(config.display().to_string());
     let (child, _stdin) = spawn_daemon(&args, &[]);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_b24_check",
@@ -2478,10 +2752,10 @@ async fn directory_check_rejects_server_expected_account_mismatch_before_tool_la
         })
         .to_string(),
     ));
-    let checked = wait_target_response(&stub, "tgt_b24_check", Duration::from_secs(5));
+    let checked = wait_target_response(&stub, "tgt_b24_check", Duration::from_secs(5)).await;
     assert_eq!(checked["ok"], json!(false), "{checked}");
     assert_eq!(checked["error"], json!("execution_account_mismatch"));
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_b24_list",
@@ -2491,12 +2765,12 @@ async fn directory_check_rejects_server_expected_account_mismatch_before_tool_la
         })
         .to_string(),
     ));
-    let listed = wait_target_response(&stub, "tgt_b24_list", Duration::from_secs(5));
+    let listed = wait_target_response(&stub, "tgt_b24_list", Duration::from_secs(5)).await;
     assert_eq!(listed["ok"], json!(false), "{listed}");
     assert_eq!(listed["error"], json!("execution_account_mismatch"));
 
     // S36: omitted expected_system_account must also fail closed on real WSS requests.
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_missing_list",
@@ -2505,10 +2779,11 @@ async fn directory_check_rejects_server_expected_account_mismatch_before_tool_la
         })
         .to_string(),
     ));
-    let missing_list = wait_target_response(&stub, "tgt_missing_list", Duration::from_secs(5));
+    let missing_list =
+        wait_target_response(&stub, "tgt_missing_list", Duration::from_secs(5)).await;
     assert_eq!(missing_list["ok"], json!(false), "{missing_list}");
     assert_eq!(missing_list["error"], json!("execution_account_mismatch"));
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_missing_check",
@@ -2519,7 +2794,8 @@ async fn directory_check_rejects_server_expected_account_mismatch_before_tool_la
         })
         .to_string(),
     ));
-    let missing_check = wait_target_response(&stub, "tgt_missing_check", Duration::from_secs(5));
+    let missing_check =
+        wait_target_response(&stub, "tgt_missing_check", Duration::from_secs(5)).await;
     assert_eq!(missing_check["ok"], json!(false), "{missing_check}");
     assert_eq!(missing_check["error"], json!("execution_account_mismatch"));
 
@@ -2529,11 +2805,8 @@ async fn directory_check_rejects_server_expected_account_mismatch_before_tool_la
         "expected-account mismatch/missing must not launch tool"
     );
     assert!(fake.requests().is_empty());
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2587,12 +2860,14 @@ async fn hanging_model_query_times_out_clears_adapter_and_retry_recovers() {
     args.push(config.display().to_string());
     let (child, _stdin) = spawn_daemon(&args, &[("CLOWDER_DAEMON_PROBE_TIMEOUT_SECS", "1")]);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
+    )
+    .await;
     let directory = work.display().to_string();
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_hang",
@@ -2604,7 +2879,7 @@ async fn hanging_model_query_times_out_clears_adapter_and_retry_recovers() {
         })
         .to_string(),
     ));
-    let hung = wait_target_response(&stub, "tgt_hang", Duration::from_secs(10));
+    let hung = wait_target_response(&stub, "tgt_hang", Duration::from_secs(10)).await;
     assert_eq!(hung["ok"], json!(false), "{hung}");
     assert_eq!(hung["error"], json!("query_failed"));
     let first_pid: i32 = std::fs::read_to_string(&pid_file)
@@ -2613,12 +2888,14 @@ async fn hanging_model_query_times_out_clears_adapter_and_retry_recovers() {
         .parse()
         .unwrap();
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(first_pid),
         "timed out adapter process cleared",
-    );
+    )
+    .await;
     fake.state.lock().unwrap().stall_prefixes.clear();
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_retry",
@@ -2630,7 +2907,7 @@ async fn hanging_model_query_times_out_clears_adapter_and_retry_recovers() {
         })
         .to_string(),
     ));
-    let retried = wait_target_response(&stub, "tgt_retry", Duration::from_secs(10));
+    let retried = wait_target_response(&stub, "tgt_retry", Duration::from_secs(10)).await;
     assert_eq!(retried["ok"], json!(true), "{retried}");
     let second_pid: i32 = std::fs::read_to_string(&pid_file)
         .unwrap()
@@ -2639,16 +2916,15 @@ async fn hanging_model_query_times_out_clears_adapter_and_retry_recovers() {
         .unwrap();
     assert_ne!(second_pid, first_pid);
     assert!(process_alive(second_pid));
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5)).await;
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(second_pid),
         "retried tool stops on daemon exit",
-    );
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2669,11 +2945,13 @@ async fn extreme_probe_timeout_configuration_does_not_panic() {
         &[("CLOWDER_DAEMON_PROBE_TIMEOUT_SECS", &u64::MAX.to_string())],
     );
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "tgt_extreme",
@@ -2683,13 +2961,10 @@ async fn extreme_probe_timeout_configuration_does_not_panic() {
         })
         .to_string(),
     ));
-    let response = wait_target_response(&stub, "tgt_extreme", Duration::from_secs(5));
+    let response = wait_target_response(&stub, "tgt_extreme", Duration::from_secs(5)).await;
     assert_eq!(response["ok"], json!(true), "{response}");
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2714,7 +2989,7 @@ async fn connect_reports_independent_safe_local_state_error_without_connecting()
     .unwrap();
     let before = std::fs::read(state_dir.join("chat.sqlite")).unwrap();
     let (child, _stdin) = spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
-    let output = wait_child(child, Duration::from_secs(10));
+    let output = wait_child(child, Duration::from_secs(10)).await;
     assert_ne!(output.status.code(), Some(0));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -2822,14 +3097,16 @@ async fn real_wss_slow_probe_does_not_block_list_or_other_instance_and_target_ca
     args.push(config.display().to_string());
     let (child, _stdin) = spawn_daemon(&args, &[]);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "websocket subscription",
-    );
+    )
+    .await;
     let directory = work.display().to_string();
 
     let send_request = |request_id: &str, instance: &str| {
-        let _ = stub.state.control.send(WsControl::Text(
+        stub.send_control(WsControl::Text(
             json!({
                 "type": "target_request",
                 "request_id": request_id,
@@ -2843,7 +3120,7 @@ async fn real_wss_slow_probe_does_not_block_list_or_other_instance_and_target_ca
         ));
     };
     let send_cancel = |request_id: &str| {
-        let _ = stub.state.control.send(WsControl::Text(
+        stub.send_control(WsControl::Text(
             json!({
                 "type": "target_cancel",
                 "request_id": request_id,
@@ -2856,11 +3133,13 @@ async fn real_wss_slow_probe_does_not_block_list_or_other_instance_and_target_ca
     // Phase 1: one slow launch must not block list_instances or another instance.
     send_request("req_slow0", "slow0");
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || slow_markers[0].exists(),
         "slow0 launch started",
-    );
-    let _ = stub.state.control.send(WsControl::Text(
+    )
+    .await;
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "req_list1",
@@ -2870,10 +3149,10 @@ async fn real_wss_slow_probe_does_not_block_list_or_other_instance_and_target_ca
         })
         .to_string(),
     ));
-    let listed = wait_target_response(&stub, "req_list1", Duration::from_secs(5));
+    let listed = wait_target_response(&stub, "req_list1", Duration::from_secs(5)).await;
     assert_eq!(listed["ok"], json!(true), "{listed}");
     send_request("req_fast", "fast");
-    let fast = wait_target_response(&stub, "req_fast", Duration::from_secs(10));
+    let fast = wait_target_response(&stub, "req_fast", Duration::from_secs(10)).await;
     assert_eq!(fast["ok"], json!(true), "{fast}");
 
     // Phase 2: occupy all four execution permits, queue a marker probe, cancel
@@ -2883,10 +3162,12 @@ async fn real_wss_slow_probe_does_not_block_list_or_other_instance_and_target_ca
     }
     for marker in slow_markers.iter().skip(1) {
         wait_until(
+            &stub,
             Duration::from_secs(5),
             || marker.exists(),
             "slow probe launch started",
-        );
+        )
+        .await;
     }
     send_request("req_queued", "queued-fast");
     send_cancel("req_queued");
@@ -2897,13 +3178,15 @@ async fn real_wss_slow_probe_does_not_block_list_or_other_instance_and_target_ca
         .parse()
         .unwrap();
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(slow0_pid),
         "cancelled running launch child process stopped",
-    );
+    )
+    .await;
     let deadline = Instant::now() + Duration::from_millis(600);
     while !queued_marker.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
         !queued_marker.exists(),
@@ -2920,11 +3203,8 @@ async fn real_wss_slow_probe_does_not_block_list_or_other_instance_and_target_ca
         "cancelled request must not emit a response"
     );
 
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(5));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(5)).await;
     for pid_file in slow_pids.iter().skip(1) {
         let pid: i32 = std::fs::read_to_string(pid_file)
             .unwrap()
@@ -2932,10 +3212,12 @@ async fn real_wss_slow_probe_does_not_block_list_or_other_instance_and_target_ca
             .parse()
             .unwrap();
         wait_until(
+            &stub,
             Duration::from_secs(5),
             || !process_alive(pid),
             "slow probe child stopped on daemon exit",
-        );
+        )
+        .await;
     }
     let fast_pid_value: i32 = std::fs::read_to_string(&fast_pid)
         .unwrap()
@@ -2943,10 +3225,12 @@ async fn real_wss_slow_probe_does_not_block_list_or_other_instance_and_target_ca
         .parse()
         .unwrap();
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(fast_pid_value),
         "fast probe child stopped on daemon exit",
-    );
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3013,17 +3297,19 @@ async fn real_wss_probe_queue_overflow_and_reconnect_reset_without_orphan_proces
     let (child, _stdin) = spawn_daemon(&args, &[]);
     let daemon_pid = child.id() as i32;
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "first websocket subscription",
-    );
+    )
+    .await;
     let directory = work.display().to_string();
 
     // 4 instances * 4 admitted requests each = 16 check_admit slots (one running
     // launch per instance, three queued per instance).
     for index in 0..4 {
         for slot in 0..4 {
-            let _ = stub.state.control.send(WsControl::Text(
+            stub.send_control(WsControl::Text(
                 json!({
                     "type": "target_request",
                     "request_id": format!("req_admit_{index}_{slot}"),
@@ -3039,12 +3325,14 @@ async fn real_wss_probe_queue_overflow_and_reconnect_reset_without_orphan_proces
     }
     for marker in slow_markers.iter().take(4) {
         wait_until(
+            &stub,
             Duration::from_secs(5),
             || marker.exists(),
             "running slow probe launch started",
-        );
+        )
+        .await;
     }
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "req_overflow",
@@ -3056,7 +3344,7 @@ async fn real_wss_probe_queue_overflow_and_reconnect_reset_without_orphan_proces
         })
         .to_string(),
     ));
-    let overflow = wait_target_response(&stub, "req_overflow", Duration::from_secs(5));
+    let overflow = wait_target_response(&stub, "req_overflow", Duration::from_secs(5)).await;
     assert_eq!(overflow["ok"], json!(false), "{overflow}");
     assert_eq!(
         overflow["error"],
@@ -3084,23 +3372,27 @@ async fn real_wss_probe_queue_overflow_and_reconnect_reset_without_orphan_proces
         );
     }
 
-    let _ = stub.state.control.send(WsControl::Drop);
+    stub.send_control(WsControl::Drop);
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
         "reconnect after drop",
-    );
+    )
+    .await;
     for (index, pid) in old_pids.iter().enumerate() {
         wait_until(
+            &stub,
             Duration::from_secs(5),
             || !process_alive(*pid),
             "old probe child must be reaped after disconnect",
-        );
+        )
+        .await;
         let _ = index;
     }
 
     // Reconnected connection starts with full quota and can list/check again.
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "req_after_list",
@@ -3110,9 +3402,9 @@ async fn real_wss_probe_queue_overflow_and_reconnect_reset_without_orphan_proces
         })
         .to_string(),
     ));
-    let listed = wait_target_response(&stub, "req_after_list", Duration::from_secs(5));
+    let listed = wait_target_response(&stub, "req_after_list", Duration::from_secs(5)).await;
     assert_eq!(listed["ok"], json!(true), "{listed}");
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "req_after_fast",
@@ -3124,7 +3416,7 @@ async fn real_wss_probe_queue_overflow_and_reconnect_reset_without_orphan_proces
         })
         .to_string(),
     ));
-    let after_fast = wait_target_response(&stub, "req_after_fast", Duration::from_secs(10));
+    let after_fast = wait_target_response(&stub, "req_after_fast", Duration::from_secs(10)).await;
     assert_eq!(after_fast["ok"], json!(true), "{after_fast}");
     let fresh_fast_pid: i32 = std::fs::read_to_string(&fast_pid)
         .unwrap()
@@ -3136,7 +3428,7 @@ async fn real_wss_probe_queue_overflow_and_reconnect_reset_without_orphan_proces
     unsafe {
         libc::kill(daemon_pid, libc::SIGTERM);
     }
-    let output = wait_child(child, Duration::from_secs(5));
+    let output = wait_child(child, Duration::from_secs(5)).await;
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -3145,10 +3437,12 @@ async fn real_wss_probe_queue_overflow_and_reconnect_reset_without_orphan_proces
         String::from_utf8_lossy(&output.stderr)
     );
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_alive(fresh_fast_pid),
         "fresh fast probe child stopped on daemon exit",
-    );
+    )
+    .await;
     let _ = fake;
 }
 
@@ -3263,12 +3557,14 @@ for line in sys.stdin:
     let (child, _stdin) = spawn_daemon(&args, &envs);
     let kill_guard = ProcessKillGuard::new();
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "hermes blocked websocket subscription",
-    );
+    )
+    .await;
     let request_id = format!("hermes_blocked_{scenario}");
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": request_id,
@@ -3281,6 +3577,7 @@ for line in sys.stdin:
         .to_string(),
     ));
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || {
             agent_pid_file.exists()
@@ -3291,7 +3588,8 @@ for line in sys.stdin:
                     .is_some_and(|pids| pids.len() == 2)
         },
         "blocking initialize children spawned",
-    );
+    )
+    .await;
     let agent_pid: i32 = std::fs::read_to_string(&agent_pid_file)
         .unwrap()
         .trim()
@@ -3322,7 +3620,7 @@ for line in sys.stdin:
 
     match scenario {
         "cancel" => {
-            let _ = stub.state.control.send(WsControl::Text(
+            stub.send_control(WsControl::Text(
                 json!({
                     "type": "target_cancel",
                     "request_id": request_id,
@@ -3331,10 +3629,12 @@ for line in sys.stdin:
                 .to_string(),
             ));
             wait_until(
+                &stub,
                 Duration::from_secs(8),
                 || all_pids.iter().all(|pid| !process_running(*pid)),
                 "target_cancel cleans blocked Hermes gateway children and agent",
-            );
+            )
+            .await;
             assert!(
                 stub.state
                     .target_responses
@@ -3346,17 +3646,21 @@ for line in sys.stdin:
             );
         }
         "disconnect" => {
-            let _ = stub.state.control.send(WsControl::Drop);
+            stub.send_control(WsControl::Drop);
             wait_until(
+                &stub,
                 Duration::from_secs(10),
                 || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
                 "reconnect after disconnect during blocked Hermes initialize",
-            );
+            )
+            .await;
             wait_until(
+                &stub,
                 Duration::from_secs(8),
                 || all_pids.iter().all(|pid| !process_running(*pid)),
                 "disconnect cleans blocked Hermes gateway children and agent",
-            );
+            )
+            .await;
             assert!(
                 stub.state
                     .target_responses
@@ -3368,14 +3672,16 @@ for line in sys.stdin:
             );
         }
         "timeout" => {
-            let response = wait_target_response(&stub, &request_id, Duration::from_secs(8));
+            let response = wait_target_response(&stub, &request_id, Duration::from_secs(8)).await;
             assert_eq!(response["ok"], json!(false), "{response}");
             assert_eq!(response["error"], json!("query_failed"), "{response}");
             wait_until(
+                &stub,
                 Duration::from_secs(8),
                 || all_pids.iter().all(|pid| !process_running(*pid)),
                 "timeout cleans blocked Hermes gateway children and agent",
-            );
+            )
+            .await;
         }
         other => panic!("unknown scenario {other}"),
     }
@@ -3386,7 +3692,7 @@ for line in sys.stdin:
     // Daemon remains healthy and capacity is restored after the cancelled or
     // timed-out launch: a fresh list request succeeds.
     let list_id = format!("hermes_blocked_list_{scenario}");
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": list_id,
@@ -3396,13 +3702,10 @@ for line in sys.stdin:
         })
         .to_string(),
     ));
-    let listed = wait_target_response(&stub, &list_id, Duration::from_secs(5));
+    let listed = wait_target_response(&stub, &list_id, Duration::from_secs(5)).await;
     assert_eq!(listed["ok"], json!(true), "{listed}");
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(8));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(8)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3573,12 +3876,14 @@ time.sleep(10)
     let (mut child, _stdin) = spawn_daemon(&args, &envs);
     let kill_guard = ProcessKillGuard::new();
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "post-init hermes websocket subscription",
-    );
+    )
+    .await;
     let request_id = format!("hermes_post_init_{scenario}");
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": request_id,
@@ -3591,6 +3896,7 @@ time.sleep(10)
         .to_string(),
     ));
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || {
             agent_pid_file.exists()
@@ -3602,7 +3908,8 @@ time.sleep(10)
                     .is_some_and(|pids| pids.len() == 2)
         },
         "initialized Hermes reached blocked session/new",
-    );
+    )
+    .await;
     let agent_pid: i32 = std::fs::read_to_string(&agent_pid_file)
         .unwrap()
         .trim()
@@ -3634,14 +3941,16 @@ time.sleep(10)
     // `client.shutdown()` closes stdin before its term grace; the EOF marker
     // proves the coordinator is inside the asynchronous adapter shutdown.
     wait_until(
+        &stub,
         Duration::from_secs(8),
         || eof_marker.exists(),
         "Hermes teardown started and closed stdin",
-    );
+    )
+    .await;
     let mut terminal_exit = false;
     match scenario {
         "error_cancel" => {
-            let _ = stub.state.control.send(WsControl::Text(
+            stub.send_control(WsControl::Text(
                 json!({
                     "type": "target_cancel",
                     "request_id": request_id,
@@ -3652,7 +3961,7 @@ time.sleep(10)
             // A new probe queued behind the cancelled request must not run or
             // answer while the old process is still being torn down.
             let second_id = format!("hermes_post_init_reuse_{scenario}");
-            let _ = stub.state.control.send(WsControl::Text(
+            stub.send_control(WsControl::Text(
                 json!({
                     "type": "target_request",
                     "request_id": second_id,
@@ -3692,7 +4001,7 @@ time.sleep(10)
                         "queued next probe never answered after old process reaped"
                     );
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
             let second = stub
                 .state
@@ -3718,14 +4027,16 @@ time.sleep(10)
             }
             kill_guard.set(refreshed.clone());
             wait_until(
+                &stub,
                 Duration::from_secs(8),
                 || refreshed.iter().all(|pid| !process_running(*pid)),
                 "post-init Hermes shutdown converges after cancel",
-            );
+            )
+            .await;
         }
         "timeout_disconnect" => {
-            let _ = stub.state.control.send(WsControl::Drop);
-            std::thread::sleep(Duration::from_millis(200));
+            stub.send_control(WsControl::Drop);
+            tokio::time::sleep(Duration::from_millis(200)).await;
             assert_eq!(
                 stub.state.ws_subscribed.load(Ordering::SeqCst),
                 1,
@@ -3736,10 +4047,12 @@ time.sleep(10)
                 "teardown should still be inside its grace window before reconnect"
             );
             wait_until(
+                &stub,
                 Duration::from_secs(15),
                 || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
                 "reconnect after disconnect during post-init Hermes shutdown",
-            );
+            )
+            .await;
             assert!(
                 all_pids.iter().all(|pid| !process_running(*pid)),
                 "reconnect completed before old Hermes process was reaped"
@@ -3752,8 +4065,8 @@ time.sleep(10)
             } else {
                 "replaced"
             };
-            let _ = stub.state.control.send(WsControl::Close(code, reason));
-            std::thread::sleep(Duration::from_millis(150));
+            stub.send_control(WsControl::Close(code, reason));
+            tokio::time::sleep(Duration::from_millis(150)).await;
             assert!(
                 child.try_wait().unwrap().is_none(),
                 "{scenario}: daemon exited before old process was reaped"
@@ -3781,7 +4094,7 @@ time.sleep(10)
                     Instant::now() < deadline,
                     "{scenario}: daemon did not exit after close"
                 );
-                std::thread::sleep(Duration::from_millis(25));
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
             terminal_exit = true;
         }
@@ -3789,7 +4102,7 @@ time.sleep(10)
             unsafe {
                 libc::kill(child.id() as i32, libc::SIGTERM);
             }
-            std::thread::sleep(Duration::from_millis(150));
+            tokio::time::sleep(Duration::from_millis(150)).await;
             assert!(
                 child.try_wait().unwrap().is_none(),
                 "SIGTERM exited daemon before old Hermes process was reaped"
@@ -3813,7 +4126,7 @@ time.sleep(10)
                     Instant::now() < deadline,
                     "daemon did not exit after SIGTERM"
                 );
-                std::thread::sleep(Duration::from_millis(25));
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
             terminal_exit = true;
         }
@@ -3821,10 +4134,12 @@ time.sleep(10)
     }
     if !terminal_exit {
         wait_until(
+            &stub,
             Duration::from_secs(15),
             || all_pids.iter().all(|pid| !process_running(*pid)),
             "post-init Hermes shutdown converges after abort/disconnect",
-        );
+        )
+        .await;
     }
     assert!(
         clowder_daemon::acp::find_hermes_home_processes(&hermes_home).is_empty(),
@@ -3843,7 +4158,7 @@ time.sleep(10)
         return;
     }
     let list_id = format!("hermes_post_init_list_{scenario}");
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": list_id,
@@ -3853,13 +4168,10 @@ time.sleep(10)
         })
         .to_string(),
     ));
-    let listed = wait_target_response(&stub, &list_id, Duration::from_secs(5));
+    let listed = wait_target_response(&stub, &list_id, Duration::from_secs(5)).await;
     assert_eq!(listed["ok"], json!(true), "{listed}");
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(8));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(8)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4028,12 +4340,14 @@ for line in sys.stdin:
     let (child, _stdin) = spawn_daemon(&args, &[]);
     let kill_guard = ProcessKillGuard::new();
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "concurrent hermes websocket subscription",
-    );
+    )
+    .await;
     for index in 0..2 {
-        let _ = stub.state.control.send(WsControl::Text(
+        stub.send_control(WsControl::Text(
             json!({
                 "type": "target_request",
                 "request_id": format!("concurrent_hermes_{index}"),
@@ -4047,6 +4361,7 @@ for line in sys.stdin:
         ));
     }
     wait_until(
+        &stub,
         Duration::from_secs(10),
         || {
             hermes_pids_files.iter().all(|path| {
@@ -4057,7 +4372,8 @@ for line in sys.stdin:
             })
         },
         "both concurrent Hermes fixtures spawned gateway children",
-    );
+    )
+    .await;
     let mut all_pids = Vec::new();
     for path in &hermes_pids_files {
         let pids: Vec<i32> = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -4080,7 +4396,7 @@ for line in sys.stdin:
     }
     // Cancel both blocked launches concurrently.
     for index in 0..2 {
-        let _ = stub.state.control.send(WsControl::Text(
+        stub.send_control(WsControl::Text(
             json!({
                 "type": "target_cancel",
                 "request_id": format!("concurrent_hermes_{index}"),
@@ -4090,10 +4406,12 @@ for line in sys.stdin:
         ));
     }
     wait_until(
+        &stub,
         Duration::from_secs(8),
         || sigterm_markers.iter().all(|path| path.exists()),
         "background Hermes cleanup sent SIGTERM to both stubborn gateways",
-    );
+    )
+    .await;
     // Both background cleanups are now inside their bounded grace window
     // (stubborn gateways ignore SIGTERM and stay alive). The single-threaded
     // daemon runtime must still answer list_instances and another instance.
@@ -4113,7 +4431,7 @@ for line in sys.stdin:
     }
     let list_id = "concurrent_cleanup_list";
     let list_started = Instant::now();
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": list_id,
@@ -4123,12 +4441,12 @@ for line in sys.stdin:
         })
         .to_string(),
     ));
-    let listed = wait_target_response(&stub, list_id, Duration::from_secs(2));
+    let listed = wait_target_response(&stub, list_id, Duration::from_secs(2)).await;
     assert_eq!(listed["ok"], json!(true), "{listed}");
     let list_elapsed = list_started.elapsed();
     let check_id = "concurrent_cleanup_fast";
     let check_started = Instant::now();
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": check_id,
@@ -4140,7 +4458,7 @@ for line in sys.stdin:
         })
         .to_string(),
     ));
-    let checked = wait_target_response(&stub, check_id, Duration::from_secs(5));
+    let checked = wait_target_response(&stub, check_id, Duration::from_secs(5)).await;
     assert_eq!(checked["ok"], json!(true), "{checked}");
     let check_elapsed = check_started.elapsed();
     assert!(
@@ -4158,10 +4476,12 @@ for line in sys.stdin:
         );
     }
     wait_until(
+        &stub,
         Duration::from_secs(8),
         || all_pids.iter().all(|pid| !process_running(*pid)),
         "concurrent Hermes launch cleanup converged with no residual processes",
-    );
+    )
+    .await;
     for root in &roots {
         let sessions = root.join(clowder_daemon::acp::HERMES_SESSIONS_DIR);
         let entries: Vec<_> = std::fs::read_dir(&sessions)
@@ -4176,7 +4496,7 @@ for line in sys.stdin:
         );
     }
     // Daemon stays healthy and its capacity is restored after both cancels.
-    let _ = stub.state.control.send(WsControl::Text(
+    stub.send_control(WsControl::Text(
         json!({
             "type": "target_request",
             "request_id": "concurrent_cleanup_list_after",
@@ -4190,22 +4510,22 @@ for line in sys.stdin:
         &stub,
         "concurrent_cleanup_list_after",
         Duration::from_secs(5),
-    );
+    )
+    .await;
     assert_eq!(listed_after["ok"], json!(true), "{listed_after}");
-    let _ = stub
-        .state
-        .control
-        .send(WsControl::Close(4403, "environment_revoked"));
-    let _output = wait_child(child, Duration::from_secs(8));
+    stub.send_control(WsControl::Close(4403, "environment_revoked"));
+    let _output = wait_child(child, Duration::from_secs(8)).await;
     let fast_pid: i32 = std::fs::read_to_string(&fast_pid_file)
         .unwrap()
         .trim()
         .parse()
         .unwrap();
     wait_until(
+        &stub,
         Duration::from_secs(5),
         || !process_running(fast_pid),
         "fast instance stops on daemon exit",
-    );
+    )
+    .await;
     let _ = fake;
 }

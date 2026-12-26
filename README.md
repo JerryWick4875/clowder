@@ -6,6 +6,18 @@
 
 全仓检查需要 Node.js 24.15 或更高的 24.x 版本、npm 11、Rust 稳定版（支持 2024 edition）、Clippy 和 rustfmt。使用 rustup 时可运行 `rustup toolchain install stable --component clippy,rustfmt`。如果当前终端尚未识别新安装的 Cargo，在 Linux 或 macOS 上可运行 `. "$HOME/.cargo/env"`。在根目录运行 `just setup` 安装项目依赖与钩子，`just check` 检查所有应用和共享包。
 
+## Linux 自用安装
+
+在干净的 Git 检出中，用普通用户运行：
+
+```bash
+deploy/install.sh --prefix "$HOME/clowder-$(git rev-parse HEAD)"
+```
+
+安装器从当前提交用 `cargo build --locked --release` 和 `npm ci` 构建，在同一文件系统校验后一次发布 `bin/`、`web/`、`manifest.json` 和 `SHA256SUMS`。可指定空目录或尚不存在的目录，父目录须已存在。相同产物可复用，冲突会退出。当前协议为 1，Server 数据库为 v8，Daemon 聊天库为 v4。
+
+按[自用启动说明](docs/self-hosting.md)准备可信 HTTPS、在安装目录外初始化、登录并配对。升级时另装新目录，回退前停机并选回原程序和匹配的状态备份。安装器不注册服务或迁移数据库。需要常驻时可分别启用 Server 和 Daemon 的 [systemd 用户服务](docs/self-hosting.md#systemd-用户服务)。
+
 ## Rust 后端
 
 [Server](apps/server/README.md) 和 [Daemon](apps/daemon/README.md) 分开构建，共用[协议版本](packages/protocol/README.md)。Server 支持本机初始化账号、HTTPS 服务、配对邀请与运行环境目录；Daemon 通过一次性邀请完成配对后，用独立可撤销凭据主动连接 WSS。当前不包含工具发现、执行命令或文件操作。命令、环境变量和 HTTPS 证书配置见 [Server 说明](apps/server/README.md) 与 [Daemon 说明](apps/daemon/README.md)。
@@ -26,9 +38,13 @@ cargo run --locked -p clowder-daemon -- connect --server https://127.0.0.1:8443 
   --ca-cert ./ca.pem
 ```
 
-`init` 在本机从标准输入或无回显终端读取密码，不接收密码参数；`serve` 必须显式配置可信 HTTPS 证书和私钥，默认只监听 `127.0.0.1`。数据库使用单一 SQLite 当前 schema v7，由 `init` 直接创建，同时保存账号、登录会话、配对、运行环境目录、直聊会话/消息状态与引用；`serve` 严格校验当前结构和账号，不迁移、不改写旧库，旧版本、无关或结构不匹配的数据库会被原样拒绝。当前只支持默认回滚日志模式；检测到主文件 WAL header 或相邻 `-wal`/`-shm` 时会原样拒绝且不 checkpoint，请保持文件原样并使用尚不存在的新路径运行 `init` 创建新数据库。当前不提供迁移或回滚流程。完整的可选参数与环境变量见 [apps/server/README.md](apps/server/README.md)，占位配置见 [.env.example](.env.example)。
+`init` 在本机从标准输入或无回显终端读取密码，不接收密码参数；`serve` 必须显式配置可信 HTTPS 证书和私钥，默认只监听 `127.0.0.1`。数据库使用单一 SQLite 当前 schema v8，由 `init` 直接创建，同时保存账号、登录会话、配对、运行环境目录、直聊会话/消息状态与引用；`serve` 严格校验当前结构和账号，不迁移、不改写旧库，旧版本、无关或结构不匹配的数据库会被原样拒绝。当前只支持默认回滚日志模式；检测到主文件 WAL header 或相邻 `-wal`/`-shm` 时会原样拒绝且不 checkpoint，请保持文件原样并使用尚不存在的新路径运行 `init` 创建新数据库。当前不提供迁移或回滚流程。完整的可选参数与环境变量见 [apps/server/README.md](apps/server/README.md)，占位配置见 [.env.example](.env.example)。
 
 根目录的 `Cargo.lock` 由整个工作区共用。用 `cargo fmt --all` 格式化 Rust 代码，`cargo clippy --workspace --all-targets -- -D warnings` 检查所有目标。工具链和依赖的分工见 [ADR-0012](docs/adr/0012-rust-workspace.md)。
+
+## Linux 离线诊断
+
+从源码目录运行 [deploy/doctor.sh](deploy/README.md)，分别核对安装产物、角色配置和冷备。两个程序共用 [packages/offline](docs/adr/0033-offline-snapshot.md) 的只读检查入口。开发环境自检仍用 `just doctor`。
 
 ## Web 前端
 

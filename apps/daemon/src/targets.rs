@@ -388,6 +388,7 @@ fn valid_broker_endpoint(endpoint: &str) -> bool {
 fn validate_config_source(
     def: &InstanceDef,
     source: &ConfigSource,
+    inspect_contents: bool,
 ) -> Result<(), InstanceDefError> {
     if source
         .kind
@@ -441,7 +442,7 @@ fn validate_config_source(
         if !canonical.starts_with(&root)
             || !canonical.is_file()
             || canonical.file_name().and_then(|name| name.to_str()) != Some("opencode.json")
-            || !opencode_static_config_allowed(&canonical)
+            || (inspect_contents && !opencode_static_config_allowed(&canonical))
         {
             return Err(InstanceDefError::InvalidConfigSource);
         }
@@ -473,7 +474,9 @@ fn validate_config_source(
             }
         }
         ConfigSourceKind::OpencodeGlobal => {
-            if !canonical.is_file() || !opencode_static_config_allowed(&canonical) {
+            if !canonical.is_file()
+                || (inspect_contents && !opencode_static_config_allowed(&canonical))
+            {
                 return Err(InstanceDefError::InvalidConfigSource);
             }
         }
@@ -490,6 +493,10 @@ fn validate_config_source(
 /// tool/label table, shell-free argv, bounded and tool-registered
 /// `env_allowlist`, and tool-bound read-only configuration sources.
 pub fn validate_instance_def(def: &InstanceDef) -> Result<(), InstanceDefError> {
+    validate_definition(def, true)
+}
+
+fn validate_definition(def: &InstanceDef, inspect_contents: bool) -> Result<(), InstanceDefError> {
     if !is_valid_instance_id(&def.id) {
         return Err(InstanceDefError::InvalidId);
     }
@@ -535,7 +542,7 @@ pub fn validate_instance_def(def: &InstanceDef) -> Result<(), InstanceDefError> 
         {
             return Err(InstanceDefError::InvalidConfigSource);
         }
-        validate_config_source(def, source)?;
+        validate_config_source(def, source, inspect_contents)?;
     }
     if !def.root.is_absolute() {
         return Err(InstanceDefError::RelativeRoot);
@@ -571,6 +578,52 @@ pub fn load_instances(path: &Path) -> Result<Vec<InstanceDef>, String> {
         validate_instance_def(def).map_err(|error| error.to_string())?;
     }
     Ok(file.instances)
+}
+
+/// Offline input is the public catalog only. Never read tool configuration
+/// bodies, probe tools, or accept paths with a symlink component.
+pub fn check_instances(input: impl std::io::Read) -> Result<(), &'static str> {
+    let invalid = "实例配置无效，请核对格式、工具、路径和唯一标识";
+    let file: InstancesFile = serde_json::from_reader(input).map_err(|_| invalid)?;
+    let account = current_system_account().map_err(|_| "实例配置未检查，请确认系统账号")?;
+    let mut seen = HashSet::new();
+    for def in file.instances {
+        if def
+            .system_account
+            .as_ref()
+            .is_some_and(|name| name != &account)
+        {
+            return Err("实例配置账号不符，请使用实例所属账号");
+        }
+        if !seen.insert(def.id.clone()) || !normalized_absolute_path(&def.binary) {
+            return Err(invalid);
+        }
+        if !clowder_offline::readable(&def.binary, false)
+            || !crate::adapter::executable_present(&def.binary)
+        {
+            return Err("实例程序缺失或不可执行，请检查安装和路径权限");
+        }
+        for dir in std::iter::once(&def.root)
+            .chain(&def.allowed_directories)
+            .chain(&def.allowed_git_metadata_roots)
+        {
+            if !clowder_offline::readable(dir, true) || !dir.is_dir() {
+                return Err("实例配置目录缺失或不可用，请核对目录路径和权限");
+            }
+        }
+        for source in &def.config_sources {
+            if let Some(path) = &source.path
+                && !clowder_offline::readable(
+                    &def.root.join(path),
+                    source.kind == ConfigSourceKind::HermesInstallsReadOnlyLink,
+                )
+            {
+                return Err(invalid);
+            }
+        }
+        validate_definition(&def, false).map_err(|_| invalid)?;
+    }
+    Ok(())
 }
 
 struct InstanceAdapterSlot {

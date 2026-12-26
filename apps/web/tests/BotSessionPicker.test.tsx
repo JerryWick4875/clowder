@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState, type ReactNode } from 'react'
-import { afterEach, expect, test, vi } from 'vitest'
+import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
 import { Chat, type BotChatEntry, type BotChatSelection } from '../src/Chat'
 import { BotSessionPicker, type BotSessionPickerProps } from '../src/BotSessionPicker'
 import { TargetSelection, type ChatTarget, type TargetEnvironment } from '../src/TargetSelection'
@@ -1242,4 +1242,147 @@ test('bot_session_picker_rereads_bot_list_after_not_found', async () => {
   expect(listReads).toBe(3)
   expect(onSelectionChange).toHaveBeenLastCalledWith(null)
   expect(calls.filter((call) => call.url === '/api/bots/bot_ops/sessions')).toHaveLength(1)
+})
+
+function mobileChat() {
+  vi.stubGlobal('matchMedia', () => ({
+    matches: true,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }))
+  // jsdom does not implement the native dialog methods.
+  const prototype = HTMLDialogElement.prototype
+  if (!prototype.showModal) {
+    prototype.showModal = function () {
+      this.open = true
+    }
+    prototype.close = function () {
+      this.open = false
+    }
+    onTestFinished(() => {
+      Reflect.deleteProperty(prototype, 'showModal')
+      Reflect.deleteProperty(prototype, 'close')
+    })
+  }
+  const user = userEvent.setup()
+  const session = botSession('original', '查日志')
+  const calls = installFetch((url) => {
+    if (url === '/api/sessions') return json(200, { sessions: [session] })
+    if (url === '/api/sessions/original') {
+      return json(200, {
+        session,
+        requests: [requestRecord('original', 'req_a', '原任务')],
+        events: [],
+      })
+    }
+    if (url === '/api/bots') {
+      return json(200, {
+        bots: [bot(), bot({ id: 'other', name: '备用助手', environment_id: 'env_remote_bob' })],
+      })
+    }
+    if (url === '/api/bots/bot_ops/sessions') return json(200, { sessions: [session] })
+    throw new Error('unexpected request ' + url)
+  })
+  render(<Harness environments={offlineEnvironments} />)
+  const button = (name: string | RegExp) => screen.getByRole('button', { name })
+  return { user, button, calls }
+}
+
+test('mobile_open_bot_from_session', async () => {
+  const { user, button, calls } = mobileChat()
+  await user.click(button('会话'))
+  await user.click(await screen.findByRole('button', { name: /查日志/ }))
+  expect(await screen.findByText('原任务')).toBeTruthy()
+  await user.click(button('Bot'))
+  const dialog = screen.getByRole('dialog', { name: '选择 Bot' })
+  await user.click(await within(dialog).findByRole('radio', { name: /运维助手/ }))
+  expect(isDisabled(button('进入对话'))).toBe(true)
+  await user.click(within(dialog).getByRole('radio', { name: /新建会话/ }))
+  await user.click(button('进入对话'))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  const selected = screen.getByRole('radio', { name: /新建会话/ })
+  expect(selected).toHaveProperty('checked', true)
+  await user.click(button('Bot'))
+  const next = within(screen.getByRole('dialog'))
+  expect(isDisabled(button('进入对话'))).toBe(true)
+  await user.click(await next.findByRole('radio', { name: /备用助手/ }))
+  await user.click(button('返回对话'))
+  expect(screen.getByRole('radio', { name: /新建会话/ })).toBe(selected)
+  expect(selected).toHaveProperty('checked', true)
+  expect(posts(calls)).toHaveLength(0)
+})
+
+test('cancel_keeps_original_draft', async () => {
+  const { user, button, calls } = mobileChat()
+  await user.click(button('会话'))
+  await user.click(await screen.findByRole('button', { name: /查日志/ }))
+  expect(await screen.findByText('原任务')).toBeTruthy()
+  const message = screen.getByRole('textbox', { name: '消息' })
+  await user.type(message, '别丢这句')
+  const history = screen.getByRole('region', { name: '消息历史' })
+  history.scrollTop = 75
+  await user.click(button('Bot'))
+  await user.click(await screen.findByRole('radio', { name: /备用助手.*运行环境离线/ }))
+  await user.click(screen.getByRole('radio', { name: /新建会话/ }))
+  history.scrollTop = 120
+  await user.click(button('返回对话'))
+  expect(history.scrollTop).toBe(75)
+  expect(screen.getByText('原任务')).toBeTruthy()
+  expect(message).toHaveProperty('value', '别丢这句')
+  await user.click(button('Bot'))
+  await user.click(await screen.findByRole('radio', { name: /运维助手/ }))
+  await user.click(screen.getByRole('radio', { name: /继续最近会话/ }))
+  expect(isDisabled(button('进入对话'))).toBe(true)
+  await user.click(await screen.findByRole('radio', { name: /查日志/ }))
+  await user.click(button('进入对话'))
+  expect(screen.getByRole('radio', { name: /查日志/ })).toHaveProperty('checked', true)
+  await user.click(button('会话'))
+  await user.click(button(/查日志/))
+  expect(await screen.findByText('原任务')).toBeTruthy()
+  expect(message).toHaveProperty('value', '别丢这句')
+  expect(posts(calls)).toHaveLength(0)
+})
+
+test('narrow_keyboard_navigation', async () => {
+  const { user, button, calls } = mobileChat()
+  for (const name of ['会话', 'Bot']) {
+    const trigger = button(name)
+    trigger.focus()
+    await user.keyboard('{Enter}')
+    const dialog = screen.getByRole('dialog')
+    button('返回对话').focus()
+    await user.tab()
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    // Native dialogs dispatch cancel on Escape.
+    fireEvent(dialog, new Event('cancel', { cancelable: true }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+  }
+  expect(posts(calls)).toHaveLength(0)
+})
+
+test('窄屏预览只允许返回或确认，改用普通目标须从已确认的 Bot 会话退出', async () => {
+  const { user, button, calls } = mobileChat()
+  await user.click(button('Bot'))
+  await user.click(await screen.findByRole('radio', { name: /运维助手/ }))
+  await user.click(screen.getByRole('radio', { name: /继续最近会话/ }))
+  await user.click(await screen.findByRole('radio', { name: /查日志/ }))
+  await user.click(button('进入对话'))
+  const message = screen.getByRole('textbox', { name: '消息' })
+  await user.type(message, '待核对')
+  expect(isDisabled(button('发送'))).toBe(false)
+
+  await user.click(button('Bot'))
+  const preview = within(screen.getByRole('dialog'))
+  await preview.findByRole('radio', { name: /运维助手/ })
+  expect(preview.queryByRole('button', { name: '改用普通目标' })).toBeNull()
+  await user.click(button('返回对话'))
+  expect(screen.getByRole('radio', { name: /查日志/ })).toHaveProperty('checked', true)
+  expect(message).toHaveProperty('value', '待核对')
+
+  await user.click(button('改用普通目标'))
+  expect(screen.getByRole('region', { name: '发送前目标选择' })).toBeTruthy()
+  expect(isDisabled(button('发送'))).toBe(true)
+  expect(message).toHaveProperty('value', '待核对')
+  expect(posts(calls)).toHaveLength(0)
 })

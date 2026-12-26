@@ -1,0 +1,28 @@
+.progress {
+  display: grid;
+  gap: var(--space-2);
+  margin-block: var(--space-3);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.progress article {
+  padding: var(--space-3);
+  background: var(--canvas);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+}
+
+.progress header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  color: var(--muted);
+  font-size: var(--size-caption);
+}
+
+.progress p {
+  margin: var(--space-2) 0 0;
+  white-space: pre-wrap;
+}
