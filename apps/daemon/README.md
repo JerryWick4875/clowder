@@ -119,6 +119,8 @@ Daemon 处理 Server 的 `chat_stop`（见 [ADR-0018](../../docs/adr/0018-stop-s
 - **重复或并发查看文件树**：工作区与允许目录相同时，每次读取根目录都相对已固定的工作区目录描述符打开 `.`，各次读取的位置互相独立。重新打开文件面板仍能看到目录中的文件。
 - **`.git`、非 UTF-8、超时取消与生命周期并发上限**：任何含 `.git` 组件的请求返回 `git_path_forbidden`，目录树完全隐藏 `.git`；非 UTF-8 文件名与内容返回稳定 `invalid_utf8` 状态（绝不做 lossy 解码）；含 NUL 字节文件归 `binary`。硬上限为深度 8、节点 1000、单文件 512 KiB（超限返回截断前缀且无 `digest`）、完整 UTF-8 文本计算 SHA-256（复用工作区既有 `sha2`）、序列化响应不超过 `DAEMON_WS_MAX_MESSAGE_BYTES`（超限返回紧凑 `response_too_large`）、单请求 5 秒、单会话最多 4 并发且全进程最多 16 个活动阻塞工作槽；工作 permit 移入阻塞闭包直至线程真正退出才释放，超时置位协作取消标志并立即返回 `timeout` 而不提前释放活动槽位。
 
+直接调用 Rust 文件原语时，在初始化时用 `PinnedAllowedRoot::open` 固定每个允许目录，跨请求复用同一组句柄。原有的 `safe_read_file` 和 `safe_list_tree` 已移除，调用方需改用 `safe_read_file_pinned` 和 `safe_list_tree_pinned`，传入句柄切片和请求的取消标志。每次请求都重新固定路径会把替换后的目录当作已授权目录。
+
 ### 安全只读 Git status/diff 与 worktree 元数据
 
 `connect` 通过 `GitService`（`src/git.rs`，详见 [ADR-0023](../../docs/adr/0023-safe-readonly-git-access.md)）处理 Server 的 `git_request`（`git_status`/`git_diff`）：

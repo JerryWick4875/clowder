@@ -16,6 +16,18 @@
 //! - Non-UTF-8 filenames and file contents are reported with stable `invalid_utf8` states
 //!   and are never lossily decoded.
 //! - Never launches or interacts with any Agent adapter or subprocess.
+//!
+//! Pin each configured root with [`PinnedAllowedRoot::open`] at startup and reuse it across
+//! requests. Opening it again per request would trust a replacement directory at the same path.
+//! The public read and tree primitives deliberately exclude the path-based shortcuts:
+//!
+//! ```compile_fail
+//! use clowder_daemon::files::safe_read_file;
+//! ```
+//!
+//! ```compile_fail
+//! use clowder_daemon::files::safe_list_tree;
+//! ```
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1002,46 +1014,6 @@ fn pin_allowed_directories(allowed_directories: &[PathBuf]) -> Vec<PinnedAllowed
         .iter()
         .filter_map(|dir| PinnedAllowedRoot::open(dir).ok())
         .collect()
-}
-
-/// Low-level safe read primitive for Linux FD-pinned reads (also directly testable).
-/// Pins configured `allowed_directories` as FDs first, then opens the workspace
-/// strictly relative to the matching pinned allow-root FD.
-pub fn safe_read_file(
-    canonical_root: &Path,
-    allowed_directories: &[PathBuf],
-    relative_path: &str,
-    max_read_bytes: usize,
-) -> Result<ReadFileOutcome, FileOpError> {
-    let pinned = pin_allowed_directories(allowed_directories);
-    let cancelled = AtomicBool::new(false);
-    safe_read_file_pinned(
-        canonical_root,
-        &pinned,
-        relative_path,
-        max_read_bytes,
-        &cancelled,
-    )
-}
-
-/// Low-level safe tree primitive for Linux FD-pinned directory walks.
-pub fn safe_list_tree(
-    canonical_root: &Path,
-    allowed_directories: &[PathBuf],
-    relative_path: &str,
-    max_depth: usize,
-    max_nodes: usize,
-) -> Result<TreeOutcome, FileOpError> {
-    let pinned = pin_allowed_directories(allowed_directories);
-    let cancelled = AtomicBool::new(false);
-    safe_list_tree_pinned(
-        canonical_root,
-        &pinned,
-        relative_path,
-        max_depth,
-        max_nodes,
-        &cancelled,
-    )
 }
 
 #[derive(Default)]
