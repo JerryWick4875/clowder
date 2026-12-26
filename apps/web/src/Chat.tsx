@@ -36,6 +36,7 @@ import { DelegationTree } from './DelegationTree'
 import { SessionDiff } from './SessionDiff'
 import { SessionFiles } from './SessionFiles'
 import type { ChatTarget, TargetEnvironment } from './TargetSelection'
+import { DelegationProgress, parentResults, withParentResults } from './DelegationProgress'
 import {
   parseTargetCapabilities,
   type ParsedTargetCapabilities,
@@ -3933,6 +3934,10 @@ export function Chat({
     }
   })
   const staleReferenceStates = draftReferenceStates.filter((item) => item.staleness.stale)
+  const delegationResults = useMemo(
+    () => parentResults(visibleDetail?.events ?? []),
+    [visibleDetail?.events],
+  )
   const sessionInteractions = useMemo(
     () =>
       visibleDetail
@@ -5858,6 +5863,11 @@ export function Chat({
                 <Network aria-hidden />
                 调用树
               </Button>
+              {delegationsPanelOpen && (
+                <Button onClick={() => setDelegationRefreshNonce((value) => value + 1)}>
+                  刷新委派进度
+                </Button>
+              )}
             </>
           )}
           {activeEnvironment && (
@@ -6020,8 +6030,15 @@ export function Chat({
               <p role="status" className={styles.note}>
                 正在加载会话历史…
               </p>
-            ) : visibleDetail && visibleDetail.requests.length > 0 ? (
-              visibleDetail.requests.map((request) => {
+            ) : visibleDetail && (visibleDetail.requests.length || delegationResults.length) ? (
+              withParentResults(
+                visibleDetail.requests,
+                visibleDetail.events,
+                delegationsPanelOpen ? [] : delegationResults,
+              ).map((request) => {
+                if (Array.isArray(request)) {
+                  return <DelegationProgress key={`results:${request[0]!.seq}`} results={request} />
+                }
                 const stateInfo = requestStateLabel(request.state)
                 const events = visibleDetail.events.filter(
                   (item) => item.request_id === request.request_id,
@@ -6498,6 +6515,7 @@ export function Chat({
       {delegationsPanelOpen && activeSessionId && (
         <DelegationTree
           key={activeSessionId}
+          parentResults={delegationResults}
           sessionId={activeSessionId}
           connection={connection}
           environmentStatus={activeEnvironment?.status ?? null}
