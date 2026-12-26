@@ -359,30 +359,60 @@ fn validate_parent_directory(
     Ok(())
 }
 
-fn remove_session_tree(base_root: &Path, session_root: &Path) {
-    let Ok(meta) = std::fs::symlink_metadata(session_root) else {
-        return;
+/// Result of a controlled session-directory removal attempt. Callers that
+/// own launch/shutdown cleanup must only release ownership after a terminal
+/// outcome; a real filesystem failure stays retryable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CleanupOutcome {
+    /// The controlled tree was removed (or was already absent).
+    Removed,
+    /// The directory was intentionally preserved (persistent history or a
+    /// safety refusal that must never delete the path).
+    Preserved,
+    /// A newer launch generation owns the path; rollback must not delete it.
+    HandedOff,
+    /// The filesystem removal failed and ownership is retained for retry.
+    Failed,
+}
+
+impl CleanupOutcome {
+    pub(crate) fn is_done(self) -> bool {
+        !matches!(self, Self::Failed)
+    }
+}
+
+fn remove_session_tree(base_root: &Path, session_root: &Path) -> CleanupOutcome {
+    let meta = match std::fs::symlink_metadata(session_root) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return CleanupOutcome::Removed;
+        }
+        Err(_) => return CleanupOutcome::Failed,
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return;
+        return CleanupOutcome::Preserved;
     }
     if !session_root.starts_with(base_root)
         || session_root == base_root
         || session_root.parent().is_none()
         || session_root.file_name().is_none()
     {
-        return;
+        return CleanupOutcome::Preserved;
     }
     let Ok(canonical_base) = std::fs::canonicalize(base_root) else {
-        return;
+        return CleanupOutcome::Failed;
     };
     let Ok(canonical_session) = std::fs::canonicalize(session_root) else {
-        return;
+        return CleanupOutcome::Failed;
     };
     if !canonical_session.starts_with(&canonical_base) || canonical_session == canonical_base {
-        return;
+        return CleanupOutcome::Preserved;
     }
-    let _ = std::fs::remove_dir_all(session_root);
+    match std::fs::remove_dir_all(session_root) {
+        Ok(()) => CleanupOutcome::Removed,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => CleanupOutcome::Removed,
+        Err(_) => CleanupOutcome::Failed,
+    }
 }
 
 impl CodexSessionEnvironment {
@@ -486,7 +516,7 @@ impl CodexSessionEnvironment {
         match created {
             Ok(environment) => Ok(environment),
             Err(error) => {
-                remove_session_tree(&base_root, &config.session_root);
+                let _ = remove_session_tree(&base_root, &config.session_root);
                 Err(error)
             }
         }
@@ -591,7 +621,7 @@ impl CodexSessionEnvironment {
         match created {
             Ok(environment) => Ok(environment),
             Err(error) => {
-                remove_session_tree(base_root, &config.session_root);
+                let _ = remove_session_tree(base_root, &config.session_root);
                 Err(error)
             }
         }
@@ -688,41 +718,78 @@ impl CodexSessionEnvironment {
         })
     }
 
+    /// Release this launch's ownership record without touching the directory.
+    /// A newer launch's generation is left intact.
+    fn release_ownership_if_current_locked(&self, table: &mut SessionOwnershipTable) {
+        if table.current.get(&self.session_root).copied() == Some(self.ownership_generation) {
+            table.current.remove(&self.session_root);
+        }
+    }
+
     /// Remove only this session's controlled directory after the process has
     /// stopped. Never follows a symlink and never removes the base root.
     pub fn cleanup(&self) {
-        remove_session_tree(&self.base_root, &self.session_root);
+        let mut table = ownership_table()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let outcome = remove_session_tree(&self.base_root, &self.session_root);
+        if outcome == CleanupOutcome::Removed {
+            self.release_ownership_if_current_locked(&mut table);
+        }
+    }
+
+    pub(crate) fn cleanup_on_failure_status(&self) -> CleanupOutcome {
+        if !self.persistent || self.created {
+            self.cleanup_if_owner_status()
+        } else {
+            let mut table = ownership_table()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.release_ownership_if_current_locked(&mut table);
+            CleanupOutcome::Preserved
+        }
     }
 
     /// Roll back a failed launch. Temporary directories and newly created
     /// persistent directories are removed; an existing persistent directory
     /// is preserved so a failed reopen cannot destroy prior history.
     pub fn cleanup_on_failure(&self) {
-        if !self.persistent || self.created {
-            self.cleanup_if_owner();
+        let _ = self.cleanup_on_failure_status();
+    }
+
+    pub(crate) fn cleanup_after_shutdown_status(&self) -> CleanupOutcome {
+        if !self.persistent {
+            self.cleanup_if_owner_status()
+        } else {
+            let mut table = ownership_table()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.release_ownership_if_current_locked(&mut table);
+            CleanupOutcome::Preserved
         }
     }
 
     /// Cleanup after a successful/aborted process shutdown. Persistent Chat
     /// directories keep `codex-home` and metadata for cross-process recovery.
     pub fn cleanup_after_shutdown(&self) {
-        if !self.persistent {
-            self.cleanup_if_owner();
-        }
+        let _ = self.cleanup_after_shutdown_status();
     }
 
     /// Remove the controlled directory only while this launch still owns the
     /// deterministic path. A newer launch's reopen/claim revokes older
     /// rollback cleanup so an already-taken-over directory is never deleted.
-    fn cleanup_if_owner(&self) {
+    fn cleanup_if_owner_status(&self) -> CleanupOutcome {
         let mut table = ownership_table()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if table.current.get(&self.session_root).copied() != Some(self.ownership_generation) {
-            return;
+            return CleanupOutcome::HandedOff;
         }
-        self.cleanup();
-        table.current.remove(&self.session_root);
+        let outcome = remove_session_tree(&self.base_root, &self.session_root);
+        if outcome.is_done() {
+            self.release_ownership_if_current_locked(&mut table);
+        }
+        outcome
     }
 }
 

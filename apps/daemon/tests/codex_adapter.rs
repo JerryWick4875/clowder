@@ -23,8 +23,8 @@ use clowder_daemon::codex::fake_transport::{FakeHandle, FakeTransport};
 use clowder_daemon::codex::{
     ApprovalFailClosedPolicy, CODEX_APPROVAL_POLICY_DEFAULT, CODEX_DEFAULT_VARIANT,
     CODEX_SANDBOX_READ_ONLY, CodexAdapter, CodexClient, CodexClientError, CodexInstanceConfig,
-    CodexTransport, EXPECTED_CODEX_VERSION, StdioTransport, ThreadTurnsListParams, ThreadTurnsSort,
-    codex_capabilities,
+    CodexSessionEnvironment, CodexTransport, EXPECTED_CODEX_VERSION, StdioTransport,
+    ThreadTurnsListParams, ThreadTurnsSort, codex_capabilities,
 };
 use clowder_daemon::opencode::{
     AdapterError, AdapterEvent, ModelSelection, PermissionDecision, SafeErrorCategory, TurnStatus,
@@ -3385,8 +3385,8 @@ async fn codex_open_turn_cancel_and_turn_drop_cleanup() {
     open_task.abort();
     let cancelled = open_task.await;
     assert!(cancelled.is_err(), "open_turn task must be cancelled");
-    assert!(adapter.process_exited());
     wait_pid_gone(pid);
+    assert!(adapter.process_exited());
     wait_for_condition(Duration::from_secs(2), || !env.session_root.exists()).await;
     assert!(
         !env.session_root.exists(),
@@ -3430,8 +3430,8 @@ async fn codex_open_turn_cancel_and_turn_drop_cleanup() {
         .unwrap();
     assert!(pid_alive(pid));
     drop(turn);
-    assert!(adapter.process_exited());
     wait_pid_gone(pid);
+    assert!(adapter.process_exited());
     wait_for_condition(Duration::from_secs(2), || !env.session_root.exists()).await;
     assert!(
         !env.session_root.exists(),
@@ -5132,6 +5132,920 @@ async fn codex_adapter_cancelled_persistent_launch_rollback_preserves_reopened_d
         session_root.exists(),
         "persistent session directory must survive confirmed shutdown"
     );
+}
+
+fn build_test_inject_library(dir: &Path) -> PathBuf {
+    let source = dir.join("clowder-test-inject.c");
+    let library = dir.join("libclowder_test_inject.so");
+    let body = r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+static pthread_once_t resolve_once = PTHREAD_ONCE_INIT;
+static int (*real_clock_gettime)(clockid_t, struct timespec *);
+static int (*real_pthread_create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+static int (*real_unlink)(const char *);
+static int (*real_unlinkat)(int, const char *, int);
+static _Thread_local int reader_clock_count;
+static atomic_int unlink_delay_consumed;
+
+static void resolve_real(void) {
+    real_clock_gettime = dlsym(RTLD_NEXT, "clock_gettime");
+    real_pthread_create = dlsym(RTLD_NEXT, "pthread_create");
+    real_unlink = dlsym(RTLD_NEXT, "unlink");
+    real_unlinkat = dlsym(RTLD_NEXT, "unlinkat");
+}
+
+static int path_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+static void make_marker(const char *dir, const char *name) {
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+}
+
+static int current_thread_name(char *name, size_t size) {
+    memset(name, 0, size);
+    return pthread_getname_np(pthread_self(), name, size) == 0;
+}
+
+int clock_gettime(clockid_t clk, struct timespec *ts) {
+    pthread_once(&resolve_once, resolve_real);
+    const char *pause_dir = getenv("CLOWDER_TEST_CLOCK_PAUSE_DIR");
+    if (pause_dir != NULL) {
+        char name[64];
+        if (current_thread_name(name, sizeof(name)) &&
+            strncmp(name, "clowder-codex-r", 15) == 0) {
+            char arm[4096];
+            snprintf(arm, sizeof(arm), "%s/arm", pause_dir);
+            if (path_exists(arm)) {
+                reader_clock_count += 1;
+                if (reader_clock_count == 7) {
+                    make_marker(pause_dir, "paused");
+                    char release[4096];
+                    snprintf(release, sizeof(release), "%s/release", pause_dir);
+                    while (!path_exists(release)) usleep(1000);
+                }
+            }
+        }
+    }
+    return real_clock_gettime(clk, ts);
+}
+
+int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                   void *(*start_routine)(void *), void *arg) {
+    pthread_once(&resolve_once, resolve_real);
+    const char *fail_file = getenv("CLOWDER_TEST_PTHREAD_FAIL_FILE");
+    if (fail_file != NULL) {
+        char name[64];
+        if (current_thread_name(name, sizeof(name)) &&
+            strncmp(name, "clowder-codex-s", 15) == 0 &&
+            path_exists(fail_file)) {
+            unlink(fail_file);
+            return EAGAIN;
+        }
+    }
+    return real_pthread_create(thread, attr, start_routine, arg);
+}
+
+static void maybe_delay_unlink(const char *path) {
+    const char *delay_name = getenv("CLOWDER_TEST_UNLINK_DELAY_NAME");
+    if (delay_name == NULL || path == NULL) return;
+    const char *base = strrchr(path, '/');
+    base = base == NULL ? path : base + 1;
+    if (strcmp(base, delay_name) != 0) return;
+    if (atomic_exchange(&unlink_delay_consumed, 1) != 0) return;
+    const char *dir = getenv("CLOWDER_TEST_EVIDENCE_DIR");
+    if (dir != NULL) make_marker(dir, "delay-entered");
+    usleep(700000);
+    if (dir != NULL) make_marker(dir, "delay-done");
+}
+
+int unlink(const char *path) {
+    pthread_once(&resolve_once, resolve_real);
+    maybe_delay_unlink(path);
+    return real_unlink(path);
+}
+
+int unlinkat(int dirfd, const char *path, int flags) {
+    pthread_once(&resolve_once, resolve_real);
+    maybe_delay_unlink(path);
+    return real_unlinkat(dirfd, path, flags);
+}
+"#;
+    std::fs::write(&source, body).unwrap();
+    let status = Command::new("cc")
+        .arg("-shared")
+        .arg("-fPIC")
+        .arg("-O2")
+        .arg("-o")
+        .arg(&library)
+        .arg(&source)
+        .arg("-ldl")
+        .arg("-lpthread")
+        .status()
+        .expect("cc must be available for the injected regression harness");
+    assert!(status.success(), "test injection library must compile");
+    library
+}
+
+fn run_injected_child_test(test_name: &str, evidence_dir: &Path, extra_env: &[(&str, String)]) {
+    let library = build_test_inject_library(evidence_dir);
+    let stdout_path = evidence_dir.join("child.stdout");
+    let stderr_path = evidence_dir.join("child.stderr");
+    let stdout_file = std::fs::File::create(&stdout_path).unwrap();
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut command = Command::new(exe);
+    command
+        .arg("--exact")
+        .arg(test_name)
+        .arg("--nocapture")
+        .env("LD_PRELOAD", &library)
+        .env("CLOWDER_TEST_CHILD_ACTIVE", "1")
+        .env("CLOWDER_TEST_EVIDENCE_DIR", evidence_dir)
+        .stdout(std::process::Stdio::from(stdout_file))
+        .stderr(std::process::Stdio::from(stderr_file));
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().expect("injected child test must start");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        match child.try_wait().expect("wait injected child") {
+            Some(status) => break Some(status),
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let Some(status) = status else {
+        panic!(
+            "injected child test `{test_name}` exceeded bounded wait\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        );
+    };
+    assert!(
+        status.success() && stdout.contains("1 passed; 0 failed"),
+        "injected child test `{test_name}` failed; status={status:?}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+    );
+}
+
+fn write_hang_initialize_script(dir: &Path, pid_path: &Path) -> PathBuf {
+    let path = dir.join(format!("hang-init-{}.py", unique_suffix()));
+    let pid_literal = format!("{:?}", pid_path.to_string_lossy().to_string());
+    let body = format!(
+        r#"#!/usr/bin/python3
+import os
+import time
+
+PID_PATH = {pid_literal}
+with open(PID_PATH, "w") as handle:
+    handle.write(str(os.getpid()))
+time.sleep(60)
+"#
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn write_hanging_version_script(dir: &Path, pid_path: &Path) -> PathBuf {
+    let path = dir.join(format!("hanging-version-{}.py", unique_suffix()));
+    let pid_literal = format!("{:?}", pid_path.to_string_lossy().to_string());
+    let body = format!(
+        r#"#!/usr/bin/python3
+import os
+import sys
+import time
+
+PID_PATH = {pid_literal}
+
+if "--version" in sys.argv:
+    with open(PID_PATH, "w") as handle:
+        handle.write(str(os.getpid()))
+    time.sleep(30)
+    sys.exit(0)
+time.sleep(30)
+"#
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+struct ApprovalPauseStopState {
+    calls: usize,
+    completed: usize,
+    released: bool,
+}
+
+struct ApprovalPauseTransport {
+    inner: Arc<StdioTransport>,
+    block_method: &'static str,
+    send_entered: Arc<(Mutex<bool>, Condvar)>,
+    send_release: Arc<(Mutex<bool>, Condvar)>,
+    stop_state: Arc<(Mutex<ApprovalPauseStopState>, Condvar)>,
+}
+
+impl ApprovalPauseTransport {
+    fn stop_gate(&self) {
+        let (lock, ready) = &*self.stop_state;
+        {
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.calls += 1;
+            ready.notify_all();
+            while !state.released {
+                state = ready
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+    }
+}
+
+impl CodexTransport for ApprovalPauseTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        if method == self.block_method {
+            {
+                let (lock, ready) = &*self.send_entered;
+                *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+                ready.notify_all();
+            }
+            {
+                let (lock, ready) = &*self.send_release;
+                let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*guard {
+                    guard = ready
+                        .wait(guard)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
+        }
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn shutdown_confirmed<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        self.inner.shutdown_confirmed()
+    }
+
+    fn stop_blocking(&self) {
+        self.stop_gate();
+        let status = self.inner.stop_blocking_confirmed();
+        let (lock, ready) = &*self.stop_state;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if status {
+            state.completed += 1;
+        }
+        ready.notify_all();
+    }
+
+    fn stop_blocking_confirmed(&self) -> bool {
+        self.stop_gate();
+        let status = self.inner.stop_blocking_confirmed();
+        let (lock, ready) = &*self.stop_state;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if status {
+            state.completed += 1;
+        }
+        ready.notify_all();
+        status
+    }
+}
+
+#[tokio::test]
+async fn codex_adapter_cancel_after_approval_permit_blocks_final_stdin_write() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_adapter_cancel_after_approval_permit_blocks_final_stdin_write",
+            evidence.path(),
+            &[(
+                "CLOWDER_TEST_CLOCK_PAUSE_DIR",
+                evidence.path().to_string_lossy().to_string(),
+            )],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let arm = evidence.join("arm");
+    let paused = evidence.join("paused");
+    let release = evidence.join("release");
+
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let project = make_project(&work);
+    let script = write_approval_gate_script(work.path());
+    let stdin_log = work.path().join("child-stdin.log");
+    let trigger = work.path().join("trigger-approval");
+    let emitted = work.path().join("approval-emitted");
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let mut cmd = Command::new(&script);
+    cmd.arg(&stdin_log)
+        .arg(&trigger)
+        .arg(&emitted)
+        .env("CODEX_HOME", config.session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(700),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let send_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let send_release = Arc::new((Mutex::new(false), Condvar::new()));
+    let stop_state = Arc::new((
+        Mutex::new(ApprovalPauseStopState {
+            calls: 0,
+            completed: 0,
+            released: false,
+        }),
+        Condvar::new(),
+    ));
+    struct ReleaseStopAndSend {
+        stop_state: Arc<(Mutex<ApprovalPauseStopState>, Condvar)>,
+        send_release: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl Drop for ReleaseStopAndSend {
+        fn drop(&mut self) {
+            let (lock, ready) = &*self.stop_state;
+            lock.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .released = true;
+            ready.notify_all();
+            let (lock, ready) = &*self.send_release;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            ready.notify_all();
+        }
+    }
+    let _release_guard = ReleaseStopAndSend {
+        stop_state: Arc::clone(&stop_state),
+        send_release: Arc::clone(&send_release),
+    };
+    let transport: Arc<dyn CodexTransport> = Arc::new(ApprovalPauseTransport {
+        inner: Arc::clone(&inner),
+        block_method: "model/list",
+        send_entered: Arc::clone(&send_entered),
+        send_release: Arc::clone(&send_release),
+        stop_state: Arc::clone(&stop_state),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    wait_for_condition(Duration::from_secs(2), || {
+        std::fs::read(&stdin_log)
+            .map(|bytes| String::from_utf8_lossy(&bytes).contains("\"initialized\""))
+            .unwrap_or(false)
+    })
+    .await;
+
+    let probe_adapter = Arc::clone(&adapter);
+    let probe_project = project.clone();
+    let probe = tokio::spawn(async move { probe_adapter.probe_directory(&probe_project).await });
+    wait_for_condition(Duration::from_secs(2), || {
+        *send_entered
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    })
+    .await;
+    let before = std::fs::read(&stdin_log).expect("stdin log readable");
+    std::fs::write(&arm, b"arm").unwrap();
+    std::fs::write(&trigger, b"go").unwrap();
+    wait_for_condition(Duration::from_secs(2), || paused.exists()).await;
+    wait_for_condition(Duration::from_secs(2), || {
+        let stop_state = stop_state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stop_state.calls >= 1
+    })
+    .await;
+
+    let cancel_started = Instant::now();
+    probe.abort();
+    let error = probe
+        .await
+        .expect_err("probe request future must be dropped on cancel");
+    assert!(error.is_cancelled(), "probe request must be cancelled");
+    let cancel_elapsed = cancel_started.elapsed();
+    assert!(
+        cancel_elapsed < Duration::from_millis(250),
+        "cancel must not wait for a paused pre-write reader; elapsed={cancel_elapsed:?}"
+    );
+    assert!(
+        paused.exists(),
+        "approval response writer must still be paused before its final write"
+    );
+
+    std::fs::write(&release, b"release").unwrap();
+    wait_for_condition(Duration::from_secs(2), || {
+        let stop_state = stop_state
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stop_state.calls >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let after = std::fs::read(&stdin_log).expect("stdin log readable");
+    let text = String::from_utf8_lossy(&after);
+    assert_eq!(
+        before,
+        after,
+        "approval response that had permission but was cancelled before the final write must not reach stdin; before={} after={}",
+        String::from_utf8_lossy(&before),
+        text
+    );
+    assert!(
+        !text.contains("-32601") && !text.contains("\"id\":99"),
+        "approval fail-closed response must never be written after cancellation"
+    );
+
+    let (lock, ready) = &*stop_state;
+    lock.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .released = true;
+    ready.notify_all();
+    let (lock, ready) = &*send_release;
+    *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+    ready.notify_all();
+    wait_pid_gone(pid);
+    adapter.shutdown().await;
+    assert!(!adapter.session_environment().session_root.exists());
+}
+
+struct UnconfirmedStopTransport {
+    inner: Arc<StdioTransport>,
+    confirm: Arc<AtomicBool>,
+    stop_calls: Arc<AtomicU64>,
+}
+
+impl CodexTransport for UnconfirmedStopTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn shutdown_confirmed<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        let inner = Arc::clone(&self.inner);
+        let confirm = Arc::clone(&self.confirm);
+        Box::pin(async move {
+            if confirm.load(Ordering::SeqCst) {
+                inner.shutdown_confirmed().await
+            } else {
+                false
+            }
+        })
+    }
+
+    fn stop_blocking(&self) {
+        self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        if self.confirm.load(Ordering::SeqCst) {
+            self.inner.stop_blocking();
+        }
+    }
+
+    fn stop_blocking_confirmed(&self) -> bool {
+        self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        if self.confirm.load(Ordering::SeqCst) {
+            self.inner.stop_blocking_confirmed()
+        } else {
+            false
+        }
+    }
+}
+
+#[tokio::test]
+async fn codex_adapter_launch_failure_unconfirmed_stop_retains_directory_until_retry() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.arg("--fake-behavior=missing-codex-home-slow-stop")
+        .env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(700),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let confirm = Arc::new(AtomicBool::new(false));
+    let stop_calls = Arc::new(AtomicU64::new(0));
+    let transport: Arc<dyn CodexTransport> = Arc::new(UnconfirmedStopTransport {
+        inner: Arc::clone(&inner),
+        confirm: Arc::clone(&confirm),
+        stop_calls: Arc::clone(&stop_calls),
+    });
+    let error = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AdapterError::Protocol(_)), "{error:?}");
+    assert!(
+        pid_alive(pid),
+        "unconfirmed initialize failure must not report the process stopped"
+    );
+    assert!(
+        session_root.exists(),
+        "unconfirmed stop/reap must retain the session directory for retry"
+    );
+    assert!(!adapter_reaped(pid));
+
+    confirm.store(true, Ordering::SeqCst);
+    wait_for_condition(Duration::from_secs(3), || {
+        !pid_alive(pid) && !session_root.exists()
+    })
+    .await;
+    assert!(child_waitpid_reaped(pid));
+    assert!(
+        stop_calls.load(Ordering::SeqCst) >= 2,
+        "retry must call the confirmation-returning stop path again"
+    );
+}
+
+fn adapter_reaped(pid: u32) -> bool {
+    child_waitpid_reaped(pid)
+}
+
+#[tokio::test]
+async fn codex_adapter_cancelled_launch_unconfirmed_stop_retains_directory_until_retry() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let pid_path = work.path().join("hang-init.pid");
+    let script = write_hang_initialize_script(work.path(), &pid_path);
+    let mut config = base_config(&work, script.clone(), auth, Vec::new());
+    config.request_timeout = Duration::from_secs(30);
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(700),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let confirm = Arc::new(AtomicBool::new(false));
+    let stop_calls = Arc::new(AtomicU64::new(0));
+    let transport: Arc<dyn CodexTransport> = Arc::new(UnconfirmedStopTransport {
+        inner: Arc::clone(&inner),
+        confirm: Arc::clone(&confirm),
+        stop_calls: Arc::clone(&stop_calls),
+    });
+    let launch_task = tokio::spawn(CodexAdapter::with_transport(config, transport));
+    wait_for_condition(Duration::from_secs(3), || pid_path.exists()).await;
+    let cancel_started = Instant::now();
+    launch_task.abort();
+    let cancelled = launch_task.await;
+    assert!(cancelled.is_err(), "launch task must be cancelled");
+    assert!(
+        cancel_started.elapsed() < Duration::from_millis(250),
+        "cancellation must hand off unconfirmed rollback without blocking"
+    );
+    wait_for_condition(Duration::from_secs(2), || {
+        stop_calls.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(pid_alive(pid), "unconfirmed child must remain owned/alive");
+    assert!(
+        session_root.exists(),
+        "unconfirmed cancellation rollback must preserve the session directory"
+    );
+
+    confirm.store(true, Ordering::SeqCst);
+    wait_for_condition(Duration::from_secs(3), || {
+        !pid_alive(pid) && !session_root.exists()
+    })
+    .await;
+    assert!(child_waitpid_reaped(pid));
+}
+
+struct FailOnceCleanupTransport {
+    inner: Arc<StdioTransport>,
+    fail_next_stop: Arc<AtomicBool>,
+}
+
+impl FailOnceCleanupTransport {
+    fn consume_failure(&self) -> bool {
+        self.fail_next_stop.swap(false, Ordering::SeqCst)
+    }
+}
+
+impl CodexTransport for FailOnceCleanupTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        let inner = Arc::clone(&self.inner);
+        let fail = self.consume_failure();
+        Box::pin(async move {
+            if !fail {
+                inner.shutdown().await;
+            }
+        })
+    }
+
+    fn shutdown_confirmed<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        let inner = Arc::clone(&self.inner);
+        let fail = self.consume_failure();
+        Box::pin(async move {
+            if fail {
+                false
+            } else {
+                inner.shutdown_confirmed().await
+            }
+        })
+    }
+
+    fn stop_blocking(&self) {
+        if !self.consume_failure() {
+            self.inner.stop_blocking();
+        }
+    }
+
+    fn stop_blocking_confirmed(&self) -> bool {
+        if self.consume_failure() {
+            false
+        } else {
+            self.inner.stop_blocking_confirmed()
+        }
+    }
+}
+
+#[tokio::test]
+async fn codex_adapter_cleanup_retry_after_unconfirmed_stop_reaps_and_removes_directory() {
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let transport: Arc<dyn CodexTransport> = Arc::new(FailOnceCleanupTransport {
+        inner: Arc::clone(&inner),
+        fail_next_stop: Arc::new(AtomicBool::new(true)),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+
+    adapter.shutdown().await;
+    assert!(
+        pid_alive(pid),
+        "first failed stop must leave the real child alive"
+    );
+    assert!(
+        session_root.exists(),
+        "first failed stop must retain the session directory"
+    );
+    assert!(
+        !adapter.process_exited(),
+        "retired adapter must not report the still-live process as exited"
+    );
+
+    adapter.shutdown().await;
+    assert!(
+        !pid_alive(pid),
+        "later shutdown call after failure must retry and reap the child"
+    );
+    assert!(child_waitpid_reaped(pid));
+    assert!(
+        !session_root.exists(),
+        "successful retry must complete directory cleanup"
+    );
+    assert!(adapter.process_exited());
+}
+
+#[tokio::test]
+async fn codex_adapter_shutdown_worker_creation_panic_recovers_waiters() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-pthread-once");
+        std::fs::write(&fail_file, b"fail").unwrap();
+        run_injected_child_test(
+            "codex_adapter_shutdown_worker_creation_panic_recovers_waiters",
+            evidence.path(),
+            &[(
+                "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                fail_file.to_string_lossy().to_string(),
+            )],
+        );
+        return;
+    }
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let adapter = CodexAdapter::with_transport(config, inner.clone())
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(2), adapter.shutdown()).await;
+    assert!(
+        result.is_ok(),
+        "shutdown waiter must be woken after shutdown-thread scheduling panic; elapsed={:?}",
+        started.elapsed()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "recovered shutdown must stay bounded"
+    );
+    assert!(!pid_alive(pid));
+    assert!(child_waitpid_reaped(pid));
+    assert!(!session_root.exists());
+    assert!(adapter.process_exited());
+}
+
+#[tokio::test]
+async fn codex_adapter_real_launch_version_cancel_handoff_confirms_before_cleanup() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_adapter_real_launch_version_cancel_handoff_confirms_before_cleanup",
+            evidence.path(),
+            &[
+                ("CLOWDER_TEST_UNLINK_DELAY_NAME", "delay-marker".to_owned()),
+                (
+                    "CLOWDER_TEST_UNLINK_DELAY_DIR",
+                    evidence.path().to_string_lossy().to_string(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let delay_entered = evidence.join("delay-entered");
+
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let pid_path = work.path().join("version-child.pid");
+    let script = write_hanging_version_script(work.path(), &pid_path);
+    let mut config = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    config.persistent_session = true;
+    let session_root = config.session_root.clone();
+
+    let other_config = base_config(&work, script, auth, Vec::new());
+    let other_env = CodexSessionEnvironment::prepare(&other_config).unwrap();
+    std::fs::write(other_env.session_root.join("delay-marker"), b"delay").unwrap();
+    let cleanup_thread = std::thread::spawn(move || other_env.cleanup_after_shutdown());
+    wait_for_condition(Duration::from_secs(2), || delay_entered.exists()).await;
+
+    let launch_task = tokio::spawn(CodexAdapter::launch(config));
+    wait_for_condition(Duration::from_secs(3), || {
+        std::fs::read_to_string(&pid_path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .is_some()
+    })
+    .await;
+    let version_pid: u32 = std::fs::read_to_string(&pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _kill_guard = KillPidOnDrop { pid: version_pid };
+    assert!(pid_alive(version_pid));
+    assert!(session_root.exists());
+
+    let cancel_started = Instant::now();
+    launch_task.abort();
+    let cancelled = launch_task.await;
+    let cancel_elapsed = cancel_started.elapsed();
+    assert!(cancelled.is_err(), "launch task must be cancelled");
+    assert!(
+        session_root.exists(),
+        "version-phase cancellation must not delete the session directory before confirmed version process exit and ownership handoff"
+    );
+    assert!(
+        cancel_elapsed < Duration::from_millis(250),
+        "version-phase cancellation must not wait on another session's filesystem deletion; elapsed={cancel_elapsed:?}"
+    );
+
+    wait_for_condition(Duration::from_secs(3), || !pid_alive(version_pid)).await;
+    assert!(child_waitpid_reaped(version_pid));
+    wait_for_condition(Duration::from_secs(3), || !session_root.exists()).await;
+    assert!(
+        !session_root.exists(),
+        "rollback must remove the session directory after confirmed version child exit and ownership lock availability"
+    );
+    cleanup_thread.join().expect("other cleanup thread");
 }
 
 // ---------- Real Codex 0.179.0 verification (ignored: requires local login) ----------

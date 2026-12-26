@@ -148,7 +148,13 @@ impl Drop for CodexClient {
             .spawn(move || stop_and_finalize_state(&state));
         if spawned.is_err() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                drop(handle.spawn_blocking(move || stop_and_finalize_state(&fallback_state)));
+                let final_fallback = Arc::clone(&fallback_state);
+                let scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(handle.spawn_blocking(move || stop_and_finalize_state(&fallback_state)));
+                }));
+                if scheduled.is_err() {
+                    stop_and_finalize_state(&final_fallback);
+                }
             } else {
                 stop_and_finalize_state(&fallback_state);
             }
@@ -561,6 +567,11 @@ struct SendGateState {
 
 pub(super) struct SendGate {
     state: Mutex<SendGateState>,
+    /// Serializes connection close/cancellation against the final single
+    /// nonblocking stdin write syscall. Never held while waiting for pipe
+    /// writability; only the immediate decision+syscall section takes it.
+    write_commit: Mutex<()>,
+    closed_flag: AtomicBool,
 }
 
 pub(super) fn new_send_gate() -> Arc<SendGate> {
@@ -575,6 +586,8 @@ impl SendGate {
                 active: Vec::new(),
                 stop_scheduled: false,
             }),
+            write_commit: Mutex::new(()),
+            closed_flag: AtomicBool::new(false),
         }
     }
 
@@ -638,6 +651,16 @@ impl SendGate {
     }
 
     fn close(&self, error: CodexClientError) {
+        // Hold the write-commit lock across publishing closed state and
+        // cancelling every active control. A concurrent writer either finished
+        // its single nonblocking syscall before this lock (linearized before
+        // cancel returns) or observes the closed/cancelled state before it can
+        // start another syscall.
+        let _commit = self
+            .write_commit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.closed_flag.store(true, Ordering::SeqCst);
         let active = {
             let mut gate = self
                 .state
@@ -695,6 +718,37 @@ impl SendControl {
         state.cancelled.then_some(CodexClientError::Closed)
     }
 
+    fn write_ordered(
+        &self,
+        stdin: &mut std::process::ChildStdin,
+        bytes: &[u8],
+    ) -> std::io::Result<usize> {
+        // Only one nonblocking write syscall is covered by the commit lock;
+        // a full pipe is waited on outside this section by the adapter write
+        // loop, so cancellation never waits for POLLOUT.
+        let _commit = self
+            .gate
+            .write_commit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_cancelled()
+            || self.gate.closed_flag.load(Ordering::SeqCst)
+            || self
+                .gate
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .closed
+                .is_some()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "stdin write cancelled",
+            ));
+        }
+        std::io::Write::write(stdin, bytes)
+    }
+
     fn cancel(self: &Arc<Self>) {
         // Do not hold control.state while acquiring the shared gate: keep the
         // existing lock order gate -> control.state everywhere.
@@ -737,7 +791,13 @@ fn schedule_blocking_stop(transport: Arc<dyn CodexTransport>) {
         .spawn(move || transport.stop_blocking());
     if spawned.is_err() {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            drop(handle.spawn_blocking(move || fallback.stop_blocking()));
+            let final_fallback = Arc::clone(&fallback);
+            let scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(handle.spawn_blocking(move || fallback.stop_blocking()));
+            }));
+            if scheduled.is_err() {
+                final_fallback.stop_blocking();
+            }
         } else {
             fallback.stop_blocking();
         }
@@ -982,6 +1042,61 @@ struct StdioShared {
     ready: Condvar,
 }
 
+fn finalize_stdio_stop_state(
+    shared: &Arc<StdioShared>,
+    status: ReclaimStatus,
+    process: Option<Arc<BoundedStdioProcess>>,
+) -> Arc<Notify> {
+    let mut guard = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if status.is_reclaimed() {
+        guard.phase = StopPhase::Stopped;
+        guard.process = None;
+    } else {
+        // Unconfirmed reclamation: retain ownership for a retry and never
+        // publish stopped.
+        guard.phase = StopPhase::Failed;
+        guard.process = process;
+    }
+    Arc::clone(&guard.notify)
+}
+
+fn wake_stdio_stop_waiters(shared: &Arc<StdioShared>, notify: &Notify) {
+    shared.ready.notify_all();
+    notify.notify_waiters();
+}
+
+/// Recovery guard for the dedicated shutdown thread. If scheduling, runtime
+/// creation, execution or notification panics/unwinds, restore `Failed` while
+/// retaining the process and wake both Condvar and Notify waiters.
+struct StdioStopThreadGuard {
+    shared: Arc<StdioShared>,
+    process: Option<Arc<BoundedStdioProcess>>,
+    armed: bool,
+}
+
+impl StdioStopThreadGuard {
+    fn complete(mut self, status: ReclaimStatus) {
+        self.armed = false;
+        let process = self.process.take();
+        let notify = finalize_stdio_stop_state(&self.shared, status, process);
+        wake_stdio_stop_waiters(&self.shared, &notify);
+    }
+}
+
+impl Drop for StdioStopThreadGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            let process = self.process.take();
+            let notify = finalize_stdio_stop_state(&self.shared, ReclaimStatus::Failed, process);
+            wake_stdio_stop_waiters(&self.shared, &notify);
+        }
+    }
+}
+
 /// Real bounded stdio transport for `codex app-server --stdio`.
 pub struct StdioTransport {
     shared: Arc<StdioShared>,
@@ -1021,9 +1136,15 @@ impl Drop for StdioTransport {
             });
         if spawned.is_err() {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                drop(handle.spawn_blocking(move || {
-                    let _ = stop_stdio_blocking_checked(&fallback);
+                let final_fallback = Arc::clone(&fallback);
+                let scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(handle.spawn_blocking(move || {
+                        let _ = stop_stdio_blocking_checked(&fallback);
+                    }));
                 }));
+                if scheduled.is_err() {
+                    let _ = stop_stdio_blocking_checked(&final_fallback);
+                }
             } else {
                 let _ = stop_stdio_blocking_checked(&fallback);
             }
@@ -1082,34 +1203,28 @@ impl StdioTransport {
         let spawned = std::thread::Builder::new()
             .name("clowder-codex-shutdown".to_owned())
             .spawn(move || {
-                let status = match process.as_ref() {
-                    Some(process) => match tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        Ok(runtime) => runtime.block_on(process.shutdown_with_status()).1,
-                        Err(_) => process.force_kill_blocking_checked(),
-                    },
-                    None => ReclaimStatus::Reclaimed,
+                let guard = StdioStopThreadGuard {
+                    shared: Arc::clone(&thread_shared),
+                    process,
+                    armed: true,
                 };
-                let notify = {
-                    let mut guard = thread_shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if status.is_reclaimed() {
-                        guard.phase = StopPhase::Stopped;
-                        guard.process = None;
-                    } else {
-                        // Unconfirmed reclamation: retain ownership for a retry
-                        // and never publish stopped.
-                        guard.phase = StopPhase::Failed;
-                        guard.process = process;
-                    }
-                    Arc::clone(&guard.notify)
-                };
-                thread_shared.ready.notify_all();
-                notify.notify_waiters();
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        match guard.process.as_ref() {
+                            Some(process) => match tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                            {
+                                Ok(runtime) => runtime.block_on(process.shutdown_with_status()).1,
+                                Err(_) => process.force_kill_blocking_checked(),
+                            },
+                            None => ReclaimStatus::Reclaimed,
+                        }
+                    }));
+                match outcome {
+                    Ok(status) => guard.complete(status),
+                    Err(_) => drop(guard),
+                }
             });
         match spawned {
             Ok(handle) => {
@@ -1124,32 +1239,28 @@ impl StdioTransport {
                 // Thread creation failed: attempt the verified synchronous
                 // force-kill fallback, but only publish stopped when the reap
                 // is actually confirmed.
-                let status = match fallback_process.as_ref() {
-                    Some(process) => process.force_kill_blocking_checked(),
-                    None => ReclaimStatus::Reclaimed,
+                let guard = StdioStopThreadGuard {
+                    shared: Arc::clone(&self.shared),
+                    process: fallback_process,
+                    armed: true,
                 };
-                let notify = {
-                    let mut guard = self
-                        .shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if status.is_reclaimed() {
-                        guard.phase = StopPhase::Stopped;
-                        guard.process = None;
-                    } else {
-                        guard.phase = StopPhase::Failed;
-                        guard.process = fallback_process;
-                    }
-                    Arc::clone(&guard.notify)
-                };
-                shared.ready.notify_all();
-                notify.notify_waiters();
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        match guard.process.as_ref() {
+                            Some(process) => process.force_kill_blocking_checked(),
+                            None => ReclaimStatus::Reclaimed,
+                        }
+                    }));
+                match outcome {
+                    Ok(status) => guard.complete(status),
+                    Err(_) => drop(guard),
+                }
             }
         }
     }
 
     async fn shutdown_confirmed_inner(&self) -> bool {
+        let mut waiting_for_attempt = false;
         loop {
             let notify = {
                 let mut guard = self
@@ -1159,14 +1270,20 @@ impl StdioTransport {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 match guard.phase {
                     StopPhase::Stopped => return true,
-                    StopPhase::Failed => return false,
-                    StopPhase::Stopping => Arc::clone(&guard.notify),
-                    StopPhase::Running => {
+                    StopPhase::Failed if waiting_for_attempt => return false,
+                    StopPhase::Stopping => {
+                        waiting_for_attempt = true;
+                        Arc::clone(&guard.notify)
+                    }
+                    StopPhase::Running | StopPhase::Failed => {
+                        // A fresh call may retry a previously failed attempt;
+                        // exhausted ownership is retained in `guard.process`.
                         guard.phase = StopPhase::Stopping;
                         let process = guard.process.take();
                         let notify = Arc::clone(&guard.notify);
                         drop(guard);
                         self.spawn_background_shutdown(process);
+                        waiting_for_attempt = true;
                         notify
                     }
                 }
@@ -1211,9 +1328,12 @@ impl CodexTransport for StdioTransport {
         };
         let send_control = active_send_control();
         let write_result = match send_control.as_ref() {
-            Some(control) => {
-                process.write_stdin_until(&bytes, control.deadline, || control.is_cancelled())
-            }
+            Some(control) => process.write_stdin_until_ordered(
+                &bytes,
+                control.deadline,
+                || control.is_cancelled(),
+                |stdin, data| control.write_ordered(stdin, data),
+            ),
             None => process.write_stdin(&bytes),
         };
         write_result.map_err(|err| {
@@ -1249,11 +1369,11 @@ impl CodexTransport for StdioTransport {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match guard.phase {
             StopPhase::Stopped => true,
-            StopPhase::Stopping | StopPhase::Failed => false,
-            StopPhase::Running => guard
+            StopPhase::Stopping => false,
+            StopPhase::Failed | StopPhase::Running => guard
                 .process
                 .as_ref()
-                .is_none_or(|process| process.has_exited()),
+                .is_some_and(|process| process.has_exited()),
         }
     }
 

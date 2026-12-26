@@ -2028,10 +2028,46 @@ impl BoundedStdioProcess {
         &self,
         bytes: &[u8],
         deadline: Instant,
-        mut cancelled: F,
+        cancelled: F,
     ) -> std::io::Result<()>
     where
         F: FnMut() -> bool,
+    {
+        #[cfg(unix)]
+        {
+            self.write_stdin_until_ordered(bytes, deadline, cancelled, |stdin, data| {
+                let fd = stdin.as_raw_fd();
+                let written = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+                if written < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(written as usize)
+                }
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            self.write_stdin_until_ordered(bytes, deadline, cancelled, |stdin, data| {
+                std::io::Write::write_all(stdin, data).map(|()| data.len())
+            })
+        }
+    }
+
+    /// Ordered variant used by the Codex client send gate. `write_once` is
+    /// called for each individual nonblocking write syscall and may sequence
+    /// that single call against connection close/cancellation. It must return
+    /// promptly (no pipe-writability wait inside the ordered section); waiting
+    /// for POLLOUT happens in this loop outside the callback.
+    pub(crate) fn write_stdin_until_ordered<F, W>(
+        &self,
+        bytes: &[u8],
+        deadline: Instant,
+        mut cancelled: F,
+        mut write_once: W,
+    ) -> std::io::Result<()>
+    where
+        F: FnMut() -> bool,
+        W: FnMut(&mut ChildStdin, &[u8]) -> std::io::Result<usize>,
     {
         if self.stdin_closed.load(Ordering::Acquire) {
             return Err(stdin_closed_error("stdin is closed"));
@@ -2059,128 +2095,8 @@ impl BoundedStdioProcess {
             self.poison_stdin_locked(&mut guard);
             return Err(stdin_timeout_error());
         }
-        #[cfg(not(unix))]
-        {
-            // Non-Unix stdio does not expose a nonblocking pipe write here, so
-            // cancellation/deadline checks only bound entry and post-write
-            // state; mid-write preemption is Unix-only.
-            let stdin = match guard.as_mut() {
-                Some(stdin) => stdin,
-                None => {
-                    self.poison_stdin_locked(&mut guard);
-                    return Err(stdin_closed_error("stdin is closed"));
-                }
-            };
-            let result = std::io::Write::write_all(stdin, bytes);
-            if result.is_ok() {
-                if self.stdin_closed.load(Ordering::Acquire) || cancelled() {
-                    self.poison_stdin_locked(&mut guard);
-                    return Err(stdin_closed_error("stdin write cancelled"));
-                }
-                if Instant::now() >= deadline {
-                    self.poison_stdin_locked(&mut guard);
-                    return Err(stdin_timeout_error());
-                }
-            } else {
-                self.poison_stdin_locked(&mut guard);
-            }
-            return result;
-        }
-        #[cfg(unix)]
-        {
-            let mut offset = 0usize;
-            while offset < bytes.len() {
-                if cancelled() {
-                    self.poison_stdin_locked(&mut guard);
-                    return Err(stdin_closed_error("stdin write cancelled"));
-                }
-                if self.stdin_closed.load(Ordering::Acquire) {
-                    self.poison_stdin_locked(&mut guard);
-                    return Err(stdin_closed_error("stdin is closed"));
-                }
-                if Instant::now() >= deadline {
-                    self.poison_stdin_locked(&mut guard);
-                    return Err(stdin_timeout_error());
-                }
-                let fd = match guard.as_ref() {
-                    Some(stdin) => stdin.as_raw_fd(),
-                    None => {
-                        self.poison_stdin_locked(&mut guard);
-                        return Err(stdin_closed_error("stdin is closed"));
-                    }
-                };
-                let written = unsafe {
-                    libc::write(fd, bytes[offset..].as_ptr().cast(), bytes.len() - offset)
-                };
-                if written > 0 {
-                    offset += written as usize;
-                    continue;
-                }
-                if written == 0 {
-                    self.poison_stdin_locked(&mut guard);
-                    return Err(stdin_closed_error("stdin write returned zero bytes"));
-                }
-                let err = std::io::Error::last_os_error();
-                match err.raw_os_error() {
-                    Some(libc::EINTR) => continue,
-                    Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            self.poison_stdin_locked(&mut guard);
-                            return Err(stdin_timeout_error());
-                        }
-                        // Wake at least every 5ms so cancellation is observed
-                        // promptly even while the pipe is full.
-                        let timeout_ms = remaining.as_millis().clamp(1, 5) as libc::c_int;
-                        let mut pfds = [
-                            libc::pollfd {
-                                fd,
-                                events: libc::POLLOUT,
-                                revents: 0,
-                            },
-                            libc::pollfd {
-                                fd: self.wake_read.as_raw_fd(),
-                                events: libc::POLLIN,
-                                revents: 0,
-                            },
-                        ];
-                        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
-                        if rc < 0 {
-                            let poll_err = std::io::Error::last_os_error();
-                            if poll_err.raw_os_error() == Some(libc::EINTR) {
-                                continue;
-                            }
-                            self.poison_stdin_locked(&mut guard);
-                            return Err(poll_err);
-                        }
-                        if rc == 0 {
-                            if Instant::now() >= deadline {
-                                self.poison_stdin_locked(&mut guard);
-                                return Err(stdin_timeout_error());
-                            }
-                            // Rounding down the remaining budget may wake just
-                            // before the absolute deadline or cancellation:
-                            // re-check at the loop top instead of timing out.
-                            continue;
-                        }
-                        if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
-                            || self.stdin_closed.load(Ordering::Acquire)
-                        {
-                            self.poison_stdin_locked(&mut guard);
-                            return Err(stdin_closed_error("stdin is closed"));
-                        }
-                        if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                            self.poison_stdin_locked(&mut guard);
-                            return Err(stdin_closed_error("stdin pipe closed"));
-                        }
-                        continue;
-                    }
-                    _ => {
-                        self.poison_stdin_locked(&mut guard);
-                        return Err(err);
-                    }
-                }
-            }
+        let mut offset = 0usize;
+        while offset < bytes.len() {
             if cancelled() {
                 self.poison_stdin_locked(&mut guard);
                 return Err(stdin_closed_error("stdin write cancelled"));
@@ -2193,15 +2109,116 @@ impl BoundedStdioProcess {
                 self.poison_stdin_locked(&mut guard);
                 return Err(stdin_timeout_error());
             }
-            // A concurrent close may race with the final check above while we
-            // still hold the lock. Re-check after releasing and poison under
-            // the lock so the last writer always physically drops the pipe.
-            drop(guard);
-            if self.stdin_closed.load(Ordering::Acquire) {
-                self.poison_if_unlocked();
+            let stdin = match guard.as_mut() {
+                Some(stdin) => stdin,
+                None => {
+                    self.poison_stdin_locked(&mut guard);
+                    return Err(stdin_closed_error("stdin is closed"));
+                }
+            };
+            let write_result = write_once(stdin, &bytes[offset..]);
+            match write_result {
+                Ok(0) => {
+                    self.poison_stdin_locked(&mut guard);
+                    return Err(stdin_closed_error("stdin write returned zero bytes"));
+                }
+                Ok(written) => {
+                    offset += written;
+                    continue;
+                }
+                Err(err) => {
+                    #[cfg(unix)]
+                    match err.raw_os_error() {
+                        Some(libc::EINTR) => continue,
+                        Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                self.poison_stdin_locked(&mut guard);
+                                return Err(stdin_timeout_error());
+                            }
+                            // Wait for pipe writability outside the ordered
+                            // single-write section so close/cancel never waits
+                            // for a full pipe.
+                            let fd = match guard.as_ref() {
+                                Some(stdin) => stdin.as_raw_fd(),
+                                None => {
+                                    self.poison_stdin_locked(&mut guard);
+                                    return Err(stdin_closed_error("stdin is closed"));
+                                }
+                            };
+                            let timeout_ms = remaining.as_millis().clamp(1, 5) as libc::c_int;
+                            let mut pfds = [
+                                libc::pollfd {
+                                    fd,
+                                    events: libc::POLLOUT,
+                                    revents: 0,
+                                },
+                                libc::pollfd {
+                                    fd: self.wake_read.as_raw_fd(),
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                            ];
+                            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+                            if rc < 0 {
+                                let poll_err = std::io::Error::last_os_error();
+                                if poll_err.raw_os_error() == Some(libc::EINTR) {
+                                    continue;
+                                }
+                                self.poison_stdin_locked(&mut guard);
+                                return Err(poll_err);
+                            }
+                            if rc == 0 {
+                                continue;
+                            }
+                            if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+                                || self.stdin_closed.load(Ordering::Acquire)
+                            {
+                                self.poison_stdin_locked(&mut guard);
+                                return Err(stdin_closed_error("stdin is closed"));
+                            }
+                            if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)
+                                != 0
+                            {
+                                self.poison_stdin_locked(&mut guard);
+                                return Err(stdin_closed_error("stdin pipe closed"));
+                            }
+                            continue;
+                        }
+                        _ => {
+                            self.poison_stdin_locked(&mut guard);
+                            return Err(err);
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = &err;
+                        self.poison_stdin_locked(&mut guard);
+                        return Err(err);
+                    }
+                }
             }
-            Ok(())
         }
+        if cancelled() {
+            self.poison_stdin_locked(&mut guard);
+            return Err(stdin_closed_error("stdin write cancelled"));
+        }
+        if self.stdin_closed.load(Ordering::Acquire) {
+            self.poison_stdin_locked(&mut guard);
+            return Err(stdin_closed_error("stdin is closed"));
+        }
+        if Instant::now() >= deadline {
+            self.poison_stdin_locked(&mut guard);
+            return Err(stdin_timeout_error());
+        }
+        // A concurrent close may race with the final check above while we
+        // still hold the lock. Re-check after releasing and poison under
+        // the lock so the last writer always physically drops the pipe.
+        drop(guard);
+        if self.stdin_closed.load(Ordering::Acquire) {
+            self.poison_if_unlocked();
+        }
+        Ok(())
     }
 
     /// Write bytes to stdin with an explicit bounded timeout. The deadline
@@ -2285,34 +2302,70 @@ impl BoundedStdioProcess {
     pub(crate) async fn shutdown_with_status(&self) -> (ProcessShutdownReport, ReclaimStatus) {
         self.wake_stdin_waiters();
         let start = Instant::now();
-        let slot = Arc::clone(&self.lifecycle);
-        let lease = match take_owned_lifecycle(&slot) {
-            Ok(Some(lease)) => lease,
-            Ok(None) => return (empty_shutdown_report(), ReclaimStatus::Reclaimed),
-            Err(status) => return (empty_shutdown_report(), status),
-        };
+        {
+            let guard = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*guard {
+                LifecycleSlot::Reaped => {
+                    return (empty_shutdown_report(), ReclaimStatus::Reclaimed);
+                }
+                LifecycleSlot::Reclaiming => {
+                    return (empty_shutdown_report(), ReclaimStatus::Incomplete);
+                }
+                LifecycleSlot::Owned(_) => {}
+            }
+        }
         let policy = self.policy;
+        let slot = Arc::clone(&self.lifecycle);
         let stdin = Arc::clone(&self.stdin);
         let fallback_slot = Arc::clone(&self.lifecycle);
         let fallback_stdin = Arc::clone(&self.stdin);
-        let task = tokio::task::spawn_blocking(move || {
-            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                shutdown_stdio_inner(lease, Arc::clone(&stdin), policy)
-            }));
-            match attempt {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    // The lease restored `Owned` while unwinding; reclaim with
-                    // the verified fallback before classifying the outcome.
-                    force_kill_lifecycle(
-                        &fallback_slot,
-                        Some(&fallback_stdin),
-                        start,
-                        ReclaimStatus::ReclaimedAfterFailure,
-                    )
+        // The lease is taken *inside* the blocking task, not before creating
+        // it. If Tokio panics while creating the worker thread, the queued
+        // task may never run; ownership stays `Owned` and the synchronous
+        // fallback below can still verify reap/close instead of hanging on an
+        // unowned `Reclaiming` slot.
+        let spawned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tokio::task::spawn_blocking(move || {
+                let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    match take_owned_lifecycle(&slot) {
+                        Ok(Some(lease)) => shutdown_stdio_inner(lease, Arc::clone(&stdin), policy),
+                        Ok(None) => (empty_shutdown_report(), ReclaimStatus::Reclaimed),
+                        Err(status) => (empty_shutdown_report(), status),
+                    }
+                }));
+                match attempt {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        // The lease restored `Owned` while unwinding; reclaim with
+                        // the verified fallback before classifying the outcome.
+                        force_kill_lifecycle(
+                            &fallback_slot,
+                            Some(&fallback_stdin),
+                            start,
+                            ReclaimStatus::ReclaimedAfterFailure,
+                        )
+                    }
                 }
+            })
+        }));
+        let task = match spawned {
+            Ok(task) => task,
+            Err(_) => {
+                // Creating the blocking worker panicked before the task could
+                // run; ownership was never leased, so reclaim synchronously
+                // here. The queued closure only holds Arc handles and is inert
+                // if it later observes `Reclaimed`.
+                return force_kill_lifecycle(
+                    &self.lifecycle,
+                    Some(&self.stdin),
+                    start,
+                    ReclaimStatus::ReclaimedAfterFailure,
+                );
             }
-        });
+        };
         match task.await {
             Ok(outcome) => outcome,
             Err(_) => {

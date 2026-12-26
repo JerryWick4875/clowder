@@ -26,7 +26,7 @@ use self::interrupt::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -296,17 +296,179 @@ fn kill_version_group(pid: i32) {
     }
 }
 
-fn terminate_version_child(child: &mut std::process::Child) {
-    let pid = child.id() as i32;
-    kill_version_group(pid);
-    let _ = child.kill();
-    let _ = child.wait();
+enum VersionPhase {
+    Pending,
+    Running(std::process::Child),
+    Reclaiming,
+    Reaped,
+}
+
+struct VersionCheckShared {
+    state: Mutex<VersionPhase>,
+    ready: Condvar,
+    cancelled: AtomicBool,
+    task_done: AtomicBool,
+}
+
+struct VersionStopLease<'a> {
+    shared: &'a VersionCheckShared,
+    child: Option<std::process::Child>,
+}
+
+impl<'a> VersionStopLease<'a> {
+    fn mark_reaped(mut self) {
+        self.child.take();
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = VersionPhase::Reaped;
+        self.shared.ready.notify_all();
+    }
+}
+
+impl Drop for VersionStopLease<'_> {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            let mut guard = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = VersionPhase::Running(child);
+            self.shared.ready.notify_all();
+        }
+    }
+}
+
+impl VersionCheckShared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(VersionPhase::Pending),
+            ready: Condvar::new(),
+            cancelled: AtomicBool::new(false),
+            task_done: AtomicBool::new(false),
+        }
+    }
+
+    fn is_reaped(&self) -> bool {
+        matches!(
+            &*self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            VersionPhase::Reaped
+        )
+    }
+
+    fn cancel_and_stop_confirmed(&self) -> bool {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.ready.notify_all();
+        self.stop_confirmed()
+    }
+
+    fn stop_confirmed(&self) -> bool {
+        loop {
+            let mut reclaim = None;
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &mut *guard {
+                VersionPhase::Pending => {
+                    *guard = VersionPhase::Reaped;
+                    self.ready.notify_all();
+                    return true;
+                }
+                VersionPhase::Reaped => {
+                    self.ready.notify_all();
+                    return true;
+                }
+                VersionPhase::Reclaiming => {
+                    let (next, _) = self
+                        .ready
+                        .wait_timeout(guard, Duration::from_millis(50))
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    drop(next);
+                    continue;
+                }
+                VersionPhase::Running(_) => {
+                    let previous = std::mem::replace(&mut *guard, VersionPhase::Reclaiming);
+                    if let VersionPhase::Running(child) = previous {
+                        reclaim = Some(child);
+                    }
+                }
+            }
+            drop(guard);
+            let Some(mut child) = reclaim else {
+                continue;
+            };
+            let pid = child.id() as i32;
+            kill_version_group(pid);
+            let _ = child.kill();
+            let mut lease = VersionStopLease {
+                shared: self,
+                child: Some(child),
+            };
+            let wait_result = lease
+                .child
+                .as_mut()
+                .expect("version lease owns child")
+                .wait();
+            match wait_result {
+                Ok(status) => {
+                    let _ = status.success();
+                    lease.mark_reaped();
+                    return true;
+                }
+                Err(_) => {
+                    // Dropping the lease restores `Running(child)` so a later
+                    // caller can retry reaping; never delete directories yet.
+                    drop(lease);
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn wait_task_done(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !self.task_done.load(Ordering::SeqCst) {
+            let (next, _) = self
+                .ready
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        }
+    }
+}
+
+struct VersionTaskGuard {
+    version: Arc<VersionCheckShared>,
+}
+
+impl Drop for VersionTaskGuard {
+    fn drop(&mut self) {
+        let _guard = self
+            .version
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.version.task_done.store(true, Ordering::SeqCst);
+        self.version.ready.notify_all();
+    }
 }
 
 fn verify_codex_version(
+    version: &VersionCheckShared,
     config: &CodexInstanceConfig,
     env: &CodexSessionEnvironment,
 ) -> Result<(), AdapterError> {
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut cmd = std::process::Command::new(&config.binary);
     cmd.arg("--version");
     configure_controlled_env(&mut cmd, &config.binary, env);
@@ -314,61 +476,143 @@ fn verify_codex_version(
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::null());
     let _ = crate::adapter::configure_isolated_process_group(&mut cmd);
-    let mut child = cmd.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            AdapterError::NotInstalled
-        } else {
-            AdapterError::StartFailed("codex version check could not start".into())
+
+    // Spawn while holding the lifecycle slot lock so cancellation rollback can
+    // never miss the child or delete its directory before ownership is known.
+    let (child_pid, stdout) = {
+        let mut guard = version
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if version.cancelled.load(Ordering::SeqCst) || !matches!(*guard, VersionPhase::Pending) {
+            return Err(AdapterError::StartFailed(
+                "codex version check cancelled".into(),
+            ));
         }
-    })?;
-    let child_pid = child.id() as i32;
-    let stdout = child.stdout.take();
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                *guard = VersionPhase::Reaped;
+                version.ready.notify_all();
+                return Err(if error.kind() == std::io::ErrorKind::NotFound {
+                    AdapterError::NotInstalled
+                } else {
+                    AdapterError::StartFailed("codex version check could not start".into())
+                });
+            }
+        };
+        let pid = child.id() as i32;
+        let stdout = child.stdout.take();
+        *guard = VersionPhase::Running(child);
+        (pid, stdout)
+    };
     let (output_tx, output_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(stdout) = stdout {
-            let mut limited = stdout.take((MAX_VERSION_OUTPUT_BYTES + 1) as u64);
-            let _ = limited.read_to_end(&mut bytes);
+    let reader = std::thread::Builder::new()
+        .name("clouder-codex-version-reader".to_owned())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(stdout) = stdout {
+                let mut limited = stdout.take((MAX_VERSION_OUTPUT_BYTES + 1) as u64);
+                let _ = limited.read_to_end(&mut bytes);
+            }
+            let _ = output_tx.send(bytes);
+        });
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(_) => {
+            let _ = version.stop_confirmed();
+            return Err(AdapterError::StartFailed(
+                "codex version check could not start".into(),
+            ));
         }
-        let _ = output_tx.send(bytes);
-    });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
+    };
+
+    let exit = loop {
+        if version.cancelled.load(Ordering::SeqCst) {
+            return Err(AdapterError::StartFailed(
+                "codex version check cancelled".into(),
+            ));
+        }
+        enum Step {
+            Exited(bool),
+            Running,
+            Failed,
+            Aborted,
+        }
+        let step = {
+            let mut guard = version
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let step = match &mut *guard {
+                VersionPhase::Running(child) => match child.try_wait() {
+                    Ok(Some(status)) => Step::Exited(status.success()),
+                    Ok(None) => Step::Running,
+                    Err(_) => Step::Failed,
+                },
+                VersionPhase::Pending | VersionPhase::Reclaiming | VersionPhase::Reaped => {
+                    Step::Aborted
+                }
+            };
+            if let Step::Exited(_) = step {
+                *guard = VersionPhase::Reaped;
+                version.ready.notify_all();
+            }
+            step
+        };
+        match step {
+            Step::Exited(success) => break success,
+            Step::Running => {
+                if Instant::now() >= deadline {
+                    let confirmed = version.stop_confirmed();
+                    return Err(AdapterError::StartFailed(
+                        if confirmed {
+                            "codex version check timed out"
+                        } else {
+                            "codex version check failed"
+                        }
+                        .into(),
+                    ));
+                }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Ok(None) => {
-                terminate_version_child(&mut child);
-                // Never join the reader on the abnormal branch: a descendant
-                // may inherit stdout and keep the pipe open forever.
-                return Err(AdapterError::StartFailed(
-                    "codex version check timed out".into(),
-                ));
-            }
-            Err(_) => {
-                terminate_version_child(&mut child);
+            Step::Failed => {
+                let _ = version.stop_confirmed();
                 return Err(AdapterError::StartFailed(
                     "codex version check failed".into(),
                 ));
             }
+            Step::Aborted => {
+                return Err(AdapterError::StartFailed(
+                    "codex version check cancelled".into(),
+                ));
+            }
         }
     };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let output = match output_rx.recv_timeout(remaining) {
-        Ok(output) => output,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            kill_version_group(child_pid);
+
+    let output = loop {
+        if version.cancelled.load(Ordering::SeqCst) {
             return Err(AdapterError::StartFailed(
-                "codex version output timed out".into(),
+                "codex version check cancelled".into(),
             ));
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            kill_version_group(child_pid);
-            return Err(AdapterError::StartFailed(
-                "codex version output was unavailable".into(),
-            ));
+        match output_rx.try_recv() {
+            Ok(output) => break output,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if Instant::now() >= deadline {
+                    kill_version_group(child_pid);
+                    return Err(AdapterError::StartFailed(
+                        "codex version output timed out".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                kill_version_group(child_pid);
+                return Err(AdapterError::StartFailed(
+                    "codex version output was unavailable".into(),
+                ));
+            }
         }
     };
     let _ = reader.join();
@@ -377,7 +621,7 @@ fn verify_codex_version(
             "codex version output exceeded the bound".into(),
         ));
     }
-    if !status.success() {
+    if !exit {
         return Err(AdapterError::VersionUnsupported {
             found: "unknown".into(),
         });
@@ -422,65 +666,194 @@ struct AdapterState {
 
 struct SessionLaunchGuard {
     env: Option<CodexSessionEnvironment>,
-    transport: Option<Arc<dyn CodexTransport>>,
+    owner: Option<LaunchProcessOwner>,
+}
+
+enum LaunchProcessOwner {
+    Version(Arc<VersionCheckShared>),
+    Transport(Arc<dyn CodexTransport>),
+}
+
+#[derive(Clone)]
+enum RollbackProcess {
+    Version(Arc<VersionCheckShared>),
+    Transport(Arc<dyn CodexTransport>),
+}
+
+impl RollbackProcess {
+    fn stop_confirmed(&self) -> bool {
+        match self {
+            Self::Version(version) => {
+                let stopped = version.cancel_and_stop_confirmed();
+                if stopped {
+                    version.wait_task_done();
+                }
+                stopped
+            }
+            Self::Transport(transport) => transport.stop_blocking_confirmed(),
+        }
+    }
+}
+
+struct RollbackJobState {
+    running: bool,
+    completed: bool,
+}
+
+/// Retryable launch rollback owner: process first (confirmed stop/reap), then
+/// session directory cleanup. A failed attempt never drops the environment or
+/// releases its directory while the process/cleanup outcome is unconfirmed.
+struct LaunchRollbackJob {
+    env: CodexSessionEnvironment,
+    process: Option<RollbackProcess>,
+    state: Mutex<RollbackJobState>,
+}
+
+impl LaunchRollbackJob {
+    fn new(env: CodexSessionEnvironment, process: Option<RollbackProcess>) -> Self {
+        Self {
+            env,
+            process,
+            state: Mutex::new(RollbackJobState {
+                running: false,
+                completed: false,
+            }),
+        }
+    }
+
+    fn try_once(&self) -> bool {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.completed {
+                return true;
+            }
+            if state.running {
+                return false;
+            }
+            state.running = true;
+        }
+        let confirmed = self
+            .process
+            .as_ref()
+            .is_none_or(RollbackProcess::stop_confirmed);
+        let done = if confirmed {
+            self.env.cleanup_on_failure_status().is_done()
+        } else {
+            false
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.running = false;
+        if done {
+            state.completed = true;
+        }
+        done
+    }
+}
+
+fn drive_launch_rollback(job: Arc<LaunchRollbackJob>) {
+    let mut delay = Duration::from_millis(20);
+    loop {
+        if job.try_once() {
+            break;
+        }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_millis(200));
+    }
+}
+
+fn submit_launch_rollback(env: CodexSessionEnvironment, process: Option<LaunchProcessOwner>) {
+    let job = Arc::new(LaunchRollbackJob::new(
+        env,
+        process.map(|owner| match owner {
+            LaunchProcessOwner::Version(version) => RollbackProcess::Version(version),
+            LaunchProcessOwner::Transport(transport) => RollbackProcess::Transport(transport),
+        }),
+    ));
+    let fallback_job = Arc::clone(&job);
+    let spawned = std::thread::Builder::new()
+        .name("clowder-codex-launch-rollback".to_owned())
+        .spawn(move || drive_launch_rollback(job));
+    if spawned.is_err() {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            drop(handle.spawn_blocking(move || drive_launch_rollback(fallback_job)));
+        } else {
+            drive_launch_rollback(fallback_job);
+        }
+    }
+}
+
+/// Run one cleanup attempt off the Tokio worker and retain retry
+/// responsibility if deletion fails. Used by launch failure paths that already
+/// confirmed process reclamation and can await the first cleanup result.
+async fn cleanup_reaped_env_async(env: CodexSessionEnvironment) -> bool {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let thread_env = env.clone();
+    let spawned = std::thread::Builder::new()
+        .name("clowder-codex-failed-launch-cleanup".to_owned())
+        .spawn(move || {
+            let first = thread_env.cleanup_on_failure_status().is_done();
+            let _ = tx.send(first);
+            if first {
+                return;
+            }
+            let mut delay = Duration::from_millis(20);
+            loop {
+                if thread_env.cleanup_on_failure_status().is_done() {
+                    break;
+                }
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(200));
+            }
+        });
+    if spawned.is_err() {
+        submit_launch_rollback(env, None);
+        return false;
+    }
+    rx.await.unwrap_or(false)
 }
 
 impl SessionLaunchGuard {
     fn new(env: &CodexSessionEnvironment) -> Self {
         Self {
             env: Some(env.clone()),
-            transport: None,
+            owner: None,
         }
     }
 
+    fn set_version(&mut self, version: Arc<VersionCheckShared>) {
+        self.owner = Some(LaunchProcessOwner::Version(version));
+    }
+
+    fn clear_version(&mut self) {
+        self.owner = None;
+    }
+
     fn set_transport(&mut self, transport: Arc<dyn CodexTransport>) {
-        self.transport = Some(transport);
+        self.owner = Some(LaunchProcessOwner::Transport(transport));
     }
 
     fn disarm(&mut self) {
         self.env = None;
-        self.transport = None;
+        self.owner = None;
     }
 }
 
 impl Drop for SessionLaunchGuard {
     fn drop(&mut self) {
-        let transport = self.transport.take();
-        let env = self.env.take();
-        // Process first, directory second. The stop/reap and directory
-        // cleanup run on a dedicated executor so cancellation/drop on a Tokio
-        // worker never waits for process termination.
-        let Some(transport) = transport else {
-            if let Some(env) = env {
-                env.cleanup_on_failure();
-            }
+        let Some(env) = self.env.take() else {
             return;
         };
-        let fallback_transport = Arc::clone(&transport);
-        let fallback_env = env.clone();
-        let spawned = std::thread::Builder::new()
-            .name("clowder-codex-launch-cleanup".to_owned())
-            .spawn(move || {
-                transport.stop_blocking();
-                if let Some(env) = env {
-                    env.cleanup_on_failure();
-                }
-            });
-        if spawned.is_err() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                drop(handle.spawn_blocking(move || {
-                    fallback_transport.stop_blocking();
-                    if let Some(env) = fallback_env {
-                        env.cleanup_on_failure();
-                    }
-                }));
-            } else {
-                fallback_transport.stop_blocking();
-                if let Some(env) = fallback_env {
-                    env.cleanup_on_failure();
-                }
-            }
-        }
+        let owner = self.owner.take();
+        // Process first, directory second, off the caller's thread: cancellation
+        // on a Tokio worker only hands off rollback responsibility and never
+        // waits for process stop/reap or another session's filesystem cleanup.
+        submit_launch_rollback(env, owner);
     }
 }
 
@@ -490,34 +863,46 @@ enum CleanupMode {
     Force,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupPhase {
+    Idle,
+    Running,
+    Completed,
+    Failed,
+}
+
 struct CleanupStatus {
-    started: bool,
-    completed: bool,
-    failed: bool,
+    phase: CleanupPhase,
+    generation: u64,
 }
 
 /// RAII completion marker for a cleanup executor. Any panic, dropped task, or
-/// unconfirmed stop marks the gate failed instead of leaving waiters blocked
-/// forever; only verified reclamation completes the gate.
+/// unconfirmed stop marks the current attempt failed (releasing it for retry)
+/// instead of leaving waiters blocked forever; only verified reclamation and
+/// directory cleanup completes the gate.
 struct CleanupFinishGuard {
     gate: Arc<CleanupGate>,
+    generation: u64,
     armed: bool,
 }
 
 impl CleanupFinishGuard {
-    fn new(gate: Arc<CleanupGate>) -> Self {
-        Self { gate, armed: true }
+    fn new(gate: Arc<CleanupGate>, generation: u64) -> Self {
+        Self {
+            gate,
+            generation,
+            armed: true,
+        }
     }
 
     fn complete(mut self) {
         self.armed = false;
-        self.gate.complete();
+        self.gate.complete(self.generation);
     }
 
     fn fail(mut self) {
         self.armed = false;
-        self.gate.fail();
+        self.gate.fail(self.generation);
     }
 }
 
@@ -525,64 +910,83 @@ impl Drop for CleanupFinishGuard {
     fn drop(&mut self) {
         if self.armed {
             self.armed = false;
-            self.gate.fail();
+            self.gate.fail(self.generation);
         }
     }
 }
 
-/// One-shot cleanup coordination shared by cancellation/Drop and async
-/// fail-closed callers. Only the thread/task that claims `started` performs
-/// stop/reap + directory removal after confirmed reclamation; everyone else
-/// waits for `completed` only when they explicitly need the result.
+/// Exclusive but retryable cleanup coordination shared by cancellation/Drop
+/// and async fail-closed callers. Only one attempt runs at a time; concurrent
+/// waiters join that attempt, and after a failed attempt a later call can
+/// claim a fresh attempt with retained process/directory ownership.
 struct CleanupGate {
     status: Mutex<CleanupStatus>,
     condvar: Condvar,
     notify: tokio::sync::Notify,
+    retry_started: AtomicBool,
 }
 
 impl CleanupGate {
     fn new() -> Self {
         Self {
-            status: Mutex::new(CleanupStatus::default()),
+            status: Mutex::new(CleanupStatus {
+                phase: CleanupPhase::Idle,
+                generation: 0,
+            }),
             condvar: Condvar::new(),
             notify: tokio::sync::Notify::new(),
+            retry_started: AtomicBool::new(false),
         }
     }
 
-    fn claim(&self) -> bool {
+    fn register_retry(&self) -> bool {
+        !self.retry_started.swap(true, Ordering::SeqCst)
+    }
+
+    fn is_completed(&self) -> bool {
+        self.status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .phase
+            == CleanupPhase::Completed
+    }
+
+    fn claim(&self) -> Option<u64> {
         let mut status = self
             .status
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if status.started {
-            false
+        if matches!(status.phase, CleanupPhase::Idle | CleanupPhase::Failed) {
+            status.phase = CleanupPhase::Running;
+            status.generation = status.generation.wrapping_add(1);
+            Some(status.generation)
         } else {
-            status.started = true;
-            true
+            None
         }
     }
 
-    fn complete(&self) {
+    fn complete(&self, generation: u64) {
         {
             let mut status = self
                 .status
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            status.completed = true;
-            status.failed = false;
+            if status.phase == CleanupPhase::Running && status.generation == generation {
+                status.phase = CleanupPhase::Completed;
+            }
         }
         self.condvar.notify_all();
         self.notify.notify_waiters();
     }
 
-    fn fail(&self) {
+    fn fail(&self, generation: u64) {
         {
             let mut status = self
                 .status
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !status.completed {
-                status.failed = true;
+            if status.phase == CleanupPhase::Running && status.generation == generation {
+                status.phase = CleanupPhase::Failed;
             }
         }
         self.condvar.notify_all();
@@ -599,11 +1003,10 @@ impl CleanupGate {
                     .status
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if status.completed {
-                    return true;
-                }
-                if status.failed {
-                    return false;
+                match status.phase {
+                    CleanupPhase::Completed => return true,
+                    CleanupPhase::Failed => return false,
+                    CleanupPhase::Idle | CleanupPhase::Running => {}
                 }
             }
             notified.await;
@@ -617,11 +1020,10 @@ impl CleanupGate {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            if status.completed {
-                return true;
-            }
-            if status.failed {
-                return false;
+            match status.phase {
+                CleanupPhase::Completed => return true,
+                CleanupPhase::Failed => return false,
+                CleanupPhase::Idle | CleanupPhase::Running => {}
             }
             let now = Instant::now();
             if now >= deadline {
@@ -636,12 +1038,84 @@ impl CleanupGate {
     }
 }
 
+fn schedule_cleanup_retry(
+    gate: Arc<CleanupGate>,
+    client: Arc<CodexClient>,
+    env: CodexSessionEnvironment,
+    mode: CleanupMode,
+) {
+    if !gate.register_retry() {
+        return;
+    }
+    let fallback_gate = Arc::clone(&gate);
+    let fallback_client = Arc::clone(&client);
+    let fallback_env = env.clone();
+    let spawned = std::thread::Builder::new()
+        .name("clowder-codex-cleanup-retry".to_owned())
+        .spawn(move || {
+            let mut delay = Duration::from_millis(150);
+            loop {
+                std::thread::sleep(delay);
+                if gate.is_completed() {
+                    break;
+                }
+                if let Some(generation) = gate.claim() {
+                    let completion = CleanupFinishGuard::new(Arc::clone(&gate), generation);
+                    run_cleanup_executor(Arc::clone(&client), env.clone(), mode, completion);
+                    if gate.is_completed() {
+                        break;
+                    }
+                }
+                delay = (delay * 2).min(Duration::from_millis(200));
+            }
+        });
+    if spawned.is_err() {
+        // Retain best-effort retry responsibility via blocking fallback when a
+        // dedicated thread cannot be created.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let scheduled_gate = Arc::clone(&fallback_gate);
+            let scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(handle.spawn_blocking(move || {
+                    let mut delay = Duration::from_millis(150);
+                    loop {
+                        std::thread::sleep(delay);
+                        if fallback_gate.is_completed() {
+                            break;
+                        }
+                        if let Some(generation) = fallback_gate.claim() {
+                            let completion =
+                                CleanupFinishGuard::new(Arc::clone(&fallback_gate), generation);
+                            run_cleanup_executor(
+                                Arc::clone(&fallback_client),
+                                fallback_env.clone(),
+                                mode,
+                                completion,
+                            );
+                            if fallback_gate.is_completed() {
+                                break;
+                            }
+                        }
+                        delay = (delay * 2).min(Duration::from_millis(200));
+                    }
+                    let _ = scheduled_gate;
+                }));
+            }));
+            let _ = scheduled;
+        } else if fallback_gate.claim().is_some() {
+            let _ = (fallback_client, fallback_env);
+        }
+    }
+}
+
 fn run_cleanup_executor(
     client: Arc<CodexClient>,
     env: CodexSessionEnvironment,
     mode: CleanupMode,
     completion: CleanupFinishGuard,
 ) {
+    let retry_gate = Arc::clone(&completion.gate);
+    let retry_client = Arc::clone(&client);
+    let retry_env = env.clone();
     let confirmed = match mode {
         CleanupMode::Force => client.stop_and_finalize_blocking(),
         CleanupMode::Graceful => match tokio::runtime::Builder::new_current_thread()
@@ -656,11 +1130,18 @@ fn run_cleanup_executor(
         // Unconfirmed stop/reap: retain the directory for a later retry and
         // notify waiters with a failure state instead of marking success.
         completion.fail();
+        schedule_cleanup_retry(retry_gate, retry_client, retry_env, CleanupMode::Force);
         return;
     }
-    // Directory removal is strictly ordered after confirmed stop/reap.
-    env.cleanup_after_shutdown();
-    completion.complete();
+    // Directory removal is strictly ordered after confirmed stop/reap. A
+    // filesystem failure releases this attempt for a later retry instead of
+    // falsely completing cleanup.
+    if env.cleanup_after_shutdown_status().is_done() {
+        completion.complete();
+    } else {
+        completion.fail();
+        schedule_cleanup_retry(retry_gate, retry_client, retry_env, CleanupMode::Force);
+    }
 }
 
 struct FailClosedScope {
@@ -702,7 +1183,7 @@ impl FailClosedScope {
         }
     }
 
-    fn launch_cleanup_executor(&self, mode: CleanupMode) {
+    fn launch_cleanup_executor(&self, mode: CleanupMode, generation: u64) {
         let client = Arc::clone(&self.client);
         let env = self.env.clone();
         let gate = Arc::clone(&self.cleanup_gate);
@@ -712,21 +1193,31 @@ impl FailClosedScope {
         let spawned = std::thread::Builder::new()
             .name("clowder-codex-cleanup".to_owned())
             .spawn(move || {
-                let completion = CleanupFinishGuard::new(Arc::clone(&gate));
+                let completion = CleanupFinishGuard::new(Arc::clone(&gate), generation);
                 run_cleanup_executor(client, env, mode, completion);
             });
         if spawned.is_err() {
             // Thread creation failed: fall back to a bounded blocking task.
             // The completion guard is moved into the task closure so a task
             // dropped by runtime shutdown still marks the gate failed instead
-            // of leaving waiters blocked forever.
+            // of leaving waiters blocked forever. Creating the blocking worker
+            // itself can panic; if no task was scheduled, fail this generation
+            // explicitly so waiters are never stranded.
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let completion = CleanupFinishGuard::new(Arc::clone(&fallback_gate));
-                drop(handle.spawn_blocking(move || {
-                    run_cleanup_executor(fallback_client, fallback_env, mode, completion);
+                let completion = CleanupFinishGuard::new(Arc::clone(&fallback_gate), generation);
+                let client = fallback_client;
+                let env = fallback_env;
+                let fail_gate = Arc::clone(&fallback_gate);
+                let scheduled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(handle.spawn_blocking(move || {
+                        run_cleanup_executor(client, env, mode, completion);
+                    }));
                 }));
+                if scheduled.is_err() {
+                    fail_gate.fail(generation);
+                }
             } else {
-                let completion = CleanupFinishGuard::new(Arc::clone(&fallback_gate));
+                let completion = CleanupFinishGuard::new(Arc::clone(&fallback_gate), generation);
                 run_cleanup_executor(fallback_client, fallback_env, mode, completion);
             }
         }
@@ -738,8 +1229,8 @@ impl FailClosedScope {
         // Publish the stop state immediately, then hand the actual
         // stop/wait/reap/directory cleanup to the dedicated cleanup executor.
         self.client.publish_stop();
-        if self.cleanup_gate.claim() {
-            self.launch_cleanup_executor(CleanupMode::Graceful);
+        if let Some(generation) = self.cleanup_gate.claim() {
+            self.launch_cleanup_executor(CleanupMode::Graceful, generation);
         }
         let _ = self.cleanup_gate.wait_async().await;
     }
@@ -750,8 +1241,8 @@ impl FailClosedScope {
     pub(super) fn shutdown_nonblocking(&self) {
         self.mark_retired();
         self.client.publish_stop();
-        if self.cleanup_gate.claim() {
-            self.launch_cleanup_executor(CleanupMode::Force);
+        if let Some(generation) = self.cleanup_gate.claim() {
+            self.launch_cleanup_executor(CleanupMode::Force, generation);
         }
     }
 
@@ -761,8 +1252,8 @@ impl FailClosedScope {
     pub(super) fn shutdown_and_wait_bounded(&self, timeout: Duration) -> bool {
         self.mark_retired();
         self.client.publish_stop();
-        if self.cleanup_gate.claim() {
-            self.launch_cleanup_executor(CleanupMode::Force);
+        if let Some(generation) = self.cleanup_gate.claim() {
+            self.launch_cleanup_executor(CleanupMode::Force, generation);
         }
         self.cleanup_gate.wait_timeout(timeout)
     }
@@ -829,21 +1320,70 @@ impl std::fmt::Debug for CodexAdapter {
     }
 }
 
+/// Roll back a failed launch after `initialize`/`initialized`. Only a
+/// confirmed transport stop/reap releases the guard and hands directory
+/// cleanup to the dedicated executor; unconfirmed failures keep the guard
+/// armed and retain retry responsibility through its rollback job.
+async fn rollback_failed_launch(
+    guard: &mut SessionLaunchGuard,
+    client: &Arc<CodexClient>,
+    env: &CodexSessionEnvironment,
+    error: AdapterError,
+) -> AdapterError {
+    if client.shutdown_confirmed().await {
+        guard.disarm();
+        let _ = cleanup_reaped_env_async(env.clone()).await;
+    }
+    error
+}
+
 impl CodexAdapter {
     /// Launch the real app-server binary in an isolated environment and
     /// complete `initialize` / `initialized`.
     pub async fn launch(config: CodexInstanceConfig) -> Result<Arc<Self>, AdapterError> {
         let env = prepare_environment(&config)?;
         let mut guard = SessionLaunchGuard::new(&env);
+        let version = Arc::new(VersionCheckShared::new());
+        guard.set_version(Arc::clone(&version));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let thread_version = Arc::clone(&version);
         let version_config = config.clone();
         let version_env = env.clone();
-        match tokio::task::spawn_blocking(move || {
-            verify_codex_version(&version_config, &version_env)
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return Err(error),
+        let spawned = std::thread::Builder::new()
+            .name("clowder-codex-version-check".to_owned())
+            .spawn(move || {
+                let _done = VersionTaskGuard {
+                    version: Arc::clone(&thread_version),
+                };
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    verify_codex_version(&thread_version, &version_config, &version_env)
+                }))
+                .unwrap_or_else(|_| {
+                    Err(AdapterError::StartFailed(
+                        "codex version check task failed".into(),
+                    ))
+                });
+                let _ = tx.send(result);
+            });
+        if spawned.is_err() {
+            guard.disarm();
+            let _ = cleanup_reaped_env_async(env.clone()).await;
+            return Err(AdapterError::StartFailed(
+                "codex version check could not start".into(),
+            ));
+        }
+        match rx.await {
+            Ok(Ok(())) => {
+                guard.clear_version();
+            }
+            Ok(Err(error)) => {
+                if version.is_reaped() {
+                    guard.clear_version();
+                    guard.disarm();
+                    let _ = cleanup_reaped_env_async(env.clone()).await;
+                }
+                return Err(error);
+            }
             Err(_) => {
                 return Err(AdapterError::StartFailed(
                     "codex version check task failed".into(),
@@ -854,7 +1394,11 @@ impl CodexAdapter {
         let transport: Arc<dyn CodexTransport> =
             match StdioTransport::spawn(cmd, StdioShutdownPolicy::default()) {
                 Ok(transport) => Arc::new(transport),
-                Err(error) => return Err(error),
+                Err(error) => {
+                    guard.disarm();
+                    let _ = cleanup_reaped_env_async(env.clone()).await;
+                    return Err(error);
+                }
             };
         guard.set_transport(Arc::clone(&transport));
         Self::finish_launch(config, env, transport, guard).await
@@ -907,38 +1451,48 @@ impl CodexAdapter {
         let result = match client.request_result("initialize", Some(init_params)).await {
             Ok(result) => result,
             Err(error) => {
-                client.shutdown().await;
-                guard.disarm();
-                env.cleanup_on_failure();
-                return Err(error.into_adapter_error());
+                return Err(rollback_failed_launch(
+                    &mut guard,
+                    &client,
+                    &env,
+                    error.into_adapter_error(),
+                )
+                .await);
             }
         };
         let codex_home = result.get("codexHome").and_then(Value::as_str);
         if let Some(value) = codex_home {
             if !same_isolated_home(value, &env.codex_home) {
-                client.shutdown().await;
-                guard.disarm();
-                env.cleanup_on_failure();
-                return Err(AdapterError::LoginUnavailable(
-                    "codex did not acknowledge the isolated CODEX_HOME".into(),
-                ));
+                return Err(rollback_failed_launch(
+                    &mut guard,
+                    &client,
+                    &env,
+                    AdapterError::LoginUnavailable(
+                        "codex did not acknowledge the isolated CODEX_HOME".into(),
+                    ),
+                )
+                .await);
             }
         } else {
-            client.shutdown().await;
-            guard.disarm();
-            env.cleanup_on_failure();
-            return Err(AdapterError::Protocol(
-                "codex initialize omitted codexHome".into(),
-            ));
+            return Err(rollback_failed_launch(
+                &mut guard,
+                &client,
+                &env,
+                AdapterError::Protocol("codex initialize omitted codexHome".into()),
+            )
+            .await);
         }
         if let Err(error) = client
             .send_notification("initialized", Some(json!({})))
             .await
         {
-            client.shutdown().await;
-            guard.disarm();
-            env.cleanup_on_failure();
-            return Err(error.into_adapter_error());
+            return Err(rollback_failed_launch(
+                &mut guard,
+                &client,
+                &env,
+                error.into_adapter_error(),
+            )
+            .await);
         }
         let state = Arc::new(Mutex::new(AdapterState::default()));
         let interrupts = Arc::new(InterruptCoordinator::new(
@@ -1511,7 +2065,9 @@ fn parse_turns_page(result: &Value, expected_thread_id: &str) -> Result<ThreadTu
 
 impl AgentAdapter for CodexAdapter {
     fn process_exited(&self) -> bool {
-        self.client.process_exited() || self.cleanup.is_retired()
+        // Retirement is an adapter-policy state; process_exited reports only
+        // the backing child process's observed exit/reap contract.
+        self.client.process_exited()
     }
 
     fn probe_directory<'a>(
