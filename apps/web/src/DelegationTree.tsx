@@ -1257,7 +1257,7 @@ export function DelegationTree({
         <Badge tone="neutral">调用树只读查看</Badge>
         {selectedNode && renderChild && !error && !takeoverUnavailable && (
           hasConfirmedPath(selectedNode, sessionId, roots, nodeIndex)
-            ? renderChild(selectedNode, LIFECYCLE_LABEL[selectedNode.state], loading)
+            ? renderChild(selectedNode, LIFECYCLE_LABEL[selectedNode.state], loading || checking)
             : <span className={styles.hint}>尚未确认子会话。</span>
         )}
       </header>
