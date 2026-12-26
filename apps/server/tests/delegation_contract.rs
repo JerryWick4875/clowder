@@ -331,12 +331,14 @@ fn spawn_fake_target_daemon(
                     let req: TargetRequest = serde_json::from_value(val).unwrap();
                     let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                         TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
                             environment_id: cfg.env_id.clone(),
                             action: req.action,
                             ok: true,
                             instances: vec![TargetInstanceView {
+                                supports_bot_prompt: false,
                                 id: cfg.instance_id.clone(),
                                 tool: "opencode".into(),
                                 tool_label: "OpenCode".into(),
@@ -359,6 +361,7 @@ fn spawn_fake_target_daemon(
                             == Some(cfg.system_account.as_str());
                         let env_ok = req.environment_id == cfg.env_id;
                         TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
                             environment_id: cfg.env_id.clone(),
@@ -2738,6 +2741,15 @@ async fn delegation_http_requires_idempotency_header_and_rejects_body_request_ke
 // =========================================================================
 #[tokio::test]
 async fn delegation_result_projection_writes_parent_once() {
+    assert_single_result_projection(true).await;
+}
+
+#[tokio::test]
+async fn rejected_delegation_submit_projects_failure_without_binding_a_child() {
+    assert_single_result_projection(false).await;
+}
+
+async fn assert_single_result_projection(accept_submit: bool) {
     let fixture = Fixture::new();
     let server = fixture.start();
     let client = fixture.client();
@@ -2753,7 +2765,7 @@ async fn delegation_result_projection_writes_parent_once() {
     );
 
     let (ws, _) = connect_daemon(&server, &fixture, &cred).await;
-    let (_submits, _h) = spawn_fake_target_daemon(
+    let (submits, _h) = spawn_fake_target_daemon(
         ws,
         FakeTargetConfig {
             env_id: env_id.clone(),
@@ -2761,7 +2773,7 @@ async fn delegation_result_projection_writes_parent_once() {
             instance_id: "opencode-work".into(),
             canonical_directory: "/workspace".into(),
             supports_delegation: true,
-            accept_submit: true,
+            accept_submit,
             reject_error: None,
             emit_terminal: true,
             terminal_summary: Some(DelegationResultSummary {
@@ -2790,9 +2802,24 @@ async fn delegation_result_projection_writes_parent_once() {
     assert_eq!(r.status(), 200);
     let body: Value = r.json().await.unwrap();
     let dlg_id = body["delegation_id"].as_str().unwrap();
-    assert_eq!(body["state"], "succeeded");
+    assert_eq!(submits.load(Ordering::SeqCst), 1);
     assert_eq!(body["result_delivery_state"], "delivered");
-    assert_eq!(body["result_summary"]["text"], "Root cause fixed");
+    if accept_submit {
+        assert_eq!(body["state"], "succeeded");
+        assert_eq!(body["result_summary"]["text"], "Root cause fixed");
+    } else {
+        assert_eq!(body["state"], "failed");
+        assert_eq!(body["error_code"], "target_unavailable");
+        assert_eq!(body["child_session_id"], Value::Null);
+        assert_eq!(
+            db_query_i64(
+                &fixture.db,
+                "SELECT COUNT(*) FROM chat_sessions WHERE id = (SELECT reserved_child_session_id FROM delegations WHERE id = ?1)",
+                dlg_id,
+            ),
+            0
+        );
+    }
 
     // Re-invoking project_delegation_result_to_parent must remain strictly idempotent (1 row).
     let store = Store::open_initialized(&fixture.db).unwrap();
@@ -2829,9 +2856,9 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
         "opencode-work",
         "/workspace",
     );
-    let (mut ws, _) = connect_daemon(&server, &fixture, &cred).await;
-    let terminal_sends = Arc::new(AtomicUsize::new(0));
-    let sends_clone = Arc::clone(&terminal_sends);
+    let (mut ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let mut receipts = Vec::new();
+    let mut submits = 0;
     let env_clone = env_id.clone();
     let daemon = tokio::spawn(async move {
         while let Some(Ok(msg)) = ws.next().await {
@@ -2852,12 +2879,14 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
                     let req: TargetRequest = serde_json::from_value(val).unwrap();
                     let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                         TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
                             environment_id: env_clone.clone(),
                             action: req.action,
                             ok: true,
                             instances: vec![TargetInstanceView {
+                                supports_bot_prompt: false,
                                 id: "opencode-work".into(),
                                 tool: "opencode".into(),
                                 tool_label: "OpenCode".into(),
@@ -2877,6 +2906,7 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
                         }
                     } else {
                         TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
                             environment_id: env_clone.clone(),
@@ -2905,6 +2935,7 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
                         .await;
                 }
                 Some(DELEGATION_SUBMIT_TYPE) => {
+                    submits += 1;
                     let submit: DelegationSubmit = serde_json::from_value(val).unwrap();
                     let ack = DelegationSubmitAck {
                         message_type: DELEGATION_SUBMIT_ACK_TYPE.into(),
@@ -2919,41 +2950,79 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
                         supports_interrupt: true,
                         supports_delegation: true,
                     };
-                    let _ = ws
-                        .send(WsMessage::Text(serde_json::to_string(&ack).unwrap().into()))
-                        .await;
-                    for _ in 0..2 {
-                        let terminal = DelegationEventFrame {
-                            message_type: DELEGATION_EVENT_TYPE.into(),
-                            delegation_id: submit.delegation_id.clone(),
-                            child_request_id: submit.child_request_id.clone(),
-                            child_session_id: submit.child_session_id.clone(),
-                            environment_id: env_clone.clone(),
-                            connection_generation: submit.connection_generation,
-                            event_id: format!("{}:1", submit.child_request_id),
-                            daemon_seq: 1,
-                            event: DelegationEventData::Terminal {
-                                state: DelegationTerminalState::Succeeded,
+                    let frame = |seq, event| {
+                        late_event_frame(
+                            &submit.delegation_id,
+                            &submit.child_request_id,
+                            &submit.child_session_id,
+                            &env_clone,
+                            submit.connection_generation,
+                            seq,
+                            event,
+                        )
+                    };
+                    let running = frame(
+                        1,
+                        DelegationEventData::Status {
+                            state: DelegationDaemonStatus::Running,
+                        },
+                    );
+                    let terminal = frame(
+                        2,
+                        DelegationEventData::Terminal {
+                            state: DelegationTerminalState::Succeeded,
+                            error_code: None,
+                            summary: Some(DelegationResultSummary {
+                                text: "Duplicate terminal proof".into(),
+                                truncated: false,
                                 error_code: None,
-                                summary: Some(DelegationResultSummary {
-                                    text: "Duplicate terminal proof".into(),
-                                    truncated: false,
-                                    error_code: None,
-                                }),
-                            },
-                        };
-                        let _ = ws
-                            .send(WsMessage::Text(
-                                serde_json::to_string(&terminal).unwrap().into(),
-                            ))
-                            .await;
-                        sends_clone.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                            }),
+                        },
+                    );
+                    // Neither a mismatched ACK nor an event can confirm the reserved child.
+                    let stale = DelegationSubmitAck {
+                        connection_generation: ack.connection_generation + 1,
+                        ..ack.clone()
+                    };
+                    let wrong_child = DelegationSubmitAck {
+                        child_session_id: submit.parent_session_id.clone(),
+                        ..ack.clone()
+                    };
+                    let early = frame(
+                        1,
+                        DelegationEventData::Status {
+                            state: DelegationDaemonStatus::Waiting,
+                        },
+                    );
+                    for rejected in [json!(stale), json!(wrong_child), json!(early)] {
+                        ws.feed(WsMessage::Text(rejected.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    // A fast Daemon may flush the submit ACK and its first event together.
+                    ws.feed(WsMessage::Text(serde_json::to_string(&ack).unwrap().into()))
+                        .await
+                        .unwrap();
+                    for event in [&running, &terminal, &terminal] {
+                        ws.send(WsMessage::Text(
+                            serde_json::to_string(event).unwrap().into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                }
+                Some(DELEGATION_EVENT_ACK_TYPE) => {
+                    let receipt: DelegationEventAck = serde_json::from_value(val).unwrap();
+                    assert!(validate_delegation_event_ack(&receipt));
+                    receipts.push(receipt);
+                    if receipts.len() == 3 {
+                        break;
                     }
                 }
                 _ => {}
             }
         }
+        (receipts, submits)
     });
 
     let r = client
@@ -2977,16 +3046,27 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
     assert_eq!(body["state"], "succeeded");
     assert_eq!(body["result_delivery_state"], "delivered");
     assert_eq!(body["result_summary"]["text"], "Duplicate terminal proof");
-    // Wait until the fake daemon actually sent both duplicate terminal frames
-    // and the Server connection loop had a chance to process the duplicate.
-    for _ in 0..100 {
-        if terminal_sends.load(Ordering::SeqCst) >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let (receipts, submits) = tokio::time::timeout(Duration::from_secs(5), daemon)
+        .await
+        .expect("missing event ACK")
+        .unwrap();
+    assert_eq!(submits, 1);
+    assert_eq!(receipts.len(), 3);
+    for (receipt, seq) in receipts.iter().zip([1, 2, 2]) {
+        assert_eq!(receipt.through_daemon_seq, seq);
+        assert_eq!(receipt.delegation_id, dlg_id);
+        assert_eq!(receipt.environment_id, env_id);
+        assert_eq!(
+            Some(receipt.connection_generation),
+            ready.connection_generation
+        );
+        assert_eq!(receipt.child_session_id, body["child_session_id"]);
+        assert_eq!(receipt.child_request_id, body["child_request_id"]);
+        assert_eq!(
+            receipt.event_id,
+            format!("{}:{seq}", receipt.child_request_id)
+        );
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(terminal_sends.load(Ordering::SeqCst), 2);
 
     let store = Store::open_initialized(&fixture.db).unwrap();
     let (_, again) = store
@@ -3007,18 +3087,27 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
         parent_rows, 1,
         "duplicate terminal must project parent result once"
     );
-    let daemon_rows: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND event_id = ?2",
-            params![
-                dlg_id,
-                format!("{}:1", body["child_request_id"].as_str().unwrap_or(""))
-            ],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    assert!(daemon_rows <= 1);
-    daemon.abort();
+    let persisted = store
+        .find_delegation_for_account(dlg_id, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.last_daemon_seq, 2);
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND daemon_seq = 1 AND kind = 'status'",
+            dlg_id,
+        ),
+        1
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND daemon_seq = 2",
+            dlg_id,
+        ),
+        1
+    );
 }
 
 // =========================================================================
@@ -5109,12 +5198,14 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
                 {
                     env65_queries_clone.fetch_add(1, Ordering::SeqCst);
                     let resp = TargetResponse {
+                        supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
                         environment_id: env65_id.clone(),
                         action: req.action,
                         ok: true,
                         instances: vec![TargetInstanceView {
+                            supports_bot_prompt: false,
                             id: "opencode-65".into(),
                             tool: "opencode".into(),
                             tool_label: "OpenCode".into(),
@@ -5185,12 +5276,14 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
                     && req.action == TARGET_ACTION_LIST_INSTANCES
                 {
                     let resp = TargetResponse {
+                        supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
                         environment_id: parent_env.clone(),
                         action: req.action,
                         ok: true,
                         instances: vec![TargetInstanceView {
+                            supports_bot_prompt: false,
                             id: "opencode-parent".into(),
                             tool: "opencode".into(),
                             tool_label: "OpenCode".into(),
@@ -5264,12 +5357,14 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
                     && req.action == TARGET_ACTION_LIST_INSTANCES
                 {
                     let resp = TargetResponse {
+                        supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
                         environment_id: parent_env.clone(),
                         action: req.action,
                         ok: true,
                         instances: vec![TargetInstanceView {
+                            supports_bot_prompt: false,
                             id: "opencode-parent".into(),
                             tool: "opencode".into(),
                             tool_label: "OpenCode".into(),
@@ -5372,6 +5467,7 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
                 {
                     let instances = (0..65)
                         .map(|i| TargetInstanceView {
+                            supports_bot_prompt: false,
                             id: format!("opencode-{i:02}"),
                             tool: "opencode".into(),
                             tool_label: "OpenCode".into(),
@@ -5381,6 +5477,7 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
                         })
                         .collect();
                     let resp = TargetResponse {
+                        supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
                         environment_id: parent_env.clone(),
@@ -5566,12 +5663,14 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
                     && req.action == TARGET_ACTION_LIST_INSTANCES
                 {
                     let resp = TargetResponse {
+                        supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
                         environment_id: p_env.to_owned(),
                         action: req.action,
                         ok: true,
                         instances: vec![TargetInstanceView {
+                            supports_bot_prompt: false,
                             id: "opencode-parent".into(),
                             tool: "opencode".into(),
                             tool_label: "OpenCode".into(),
@@ -10438,12 +10537,14 @@ fn spawn_interactive_daemon(
                     let req: TargetRequest = serde_json::from_value(val).unwrap();
                     let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                         TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
                             environment_id: env_id.clone(),
                             action: req.action,
                             ok: true,
                             instances: vec![TargetInstanceView {
+                                supports_bot_prompt: false,
                                 id: instance_id.clone(),
                                 tool: "opencode".into(),
                                 tool_label: "OpenCode".into(),
@@ -10463,6 +10564,7 @@ fn spawn_interactive_daemon(
                         }
                     } else {
                         TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
                             environment_id: env_id.clone(),
@@ -13830,12 +13932,14 @@ impl CancelFakeDaemon {
                                 };
                                 let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                                     TargetResponse {
+                                        supports_bot_prompt: false,
                                         message_type: TARGET_RESPONSE_TYPE.into(),
                                         request_id: req.request_id,
                                         environment_id: env_id,
                                         action: req.action,
                                         ok: true,
                                         instances: vec![TargetInstanceView {
+                                            supports_bot_prompt: false,
                                             id: inst_id,
                                             tool: "opencode".into(),
                                             tool_label: "OpenCode".into(),
@@ -13855,6 +13959,7 @@ impl CancelFakeDaemon {
                                     }
                                 } else {
                                     TargetResponse {
+                                        supports_bot_prompt: false,
                                         message_type: TARGET_RESPONSE_TYPE.into(),
                                         request_id: req.request_id,
                                         environment_id: env_id.clone(),
@@ -19638,12 +19743,14 @@ impl QueueFakeDaemon {
                                 };
                                 let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                                     TargetResponse {
+                                        supports_bot_prompt: false,
                                         message_type: TARGET_RESPONSE_TYPE.into(),
                                         request_id: req.request_id,
                                         environment_id: env_id,
                                         action: req.action,
                                         ok: true,
                                         instances: vec![TargetInstanceView {
+                                            supports_bot_prompt: false,
                                             id: inst_id,
                                             tool: "opencode".into(),
                                             tool_label: "OpenCode".into(),
@@ -19663,6 +19770,7 @@ impl QueueFakeDaemon {
                                     }
                                 } else {
                                     TargetResponse {
+                                        supports_bot_prompt: false,
                                         message_type: TARGET_RESPONSE_TYPE.into(),
                                         request_id: req.request_id,
                                         environment_id: env_id.clone(),
@@ -24960,6 +25068,7 @@ async fn recv_next_delegation_result(ws: &mut DaemonWs) -> (String, DelegationRe
                         && let Ok(req) = serde_json::from_value::<TargetRequest>(v.clone())
                     {
                         let resp = TargetResponse {
+                            supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
                             environment_id: req.environment_id,
@@ -26468,4 +26577,180 @@ async fn resolve_delegation_e2e_races_capability_revoke_session_delete_and_pipel
     );
 
     target_task.abort();
+}
+
+const LOOKUP_PARENT: &str = "ses_epoch_parent_0123456789ab";
+const LOOKUP_KEY: &str = "epoch-request-key";
+
+async fn assert_lookup_error(request: reqwest::RequestBuilder, status: u16, code: &str) {
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), status);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error": code})
+    );
+}
+
+#[tokio::test]
+async fn lookup_wrong_caller_hidden() {
+    let (fixture, server, client, cookie, csrf, id) = seeded_epoch_fixture().await;
+    let lookup = |parent: &str| {
+        client
+            .post(server.url("/api/delegations/lookup"))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+            .header("Idempotency-Key", LOOKUP_KEY)
+            .json(&json!({"parent_session_id":parent}))
+    };
+    let db = &fixture.db;
+    let other = "ses_other_parent_0123456789abcd";
+    seed_parent_session(db, other, 1, "env_epoch", "opencode-work", "/workspace");
+    assert_lookup_error(lookup(other), 404, "not_found").await;
+    let child = "ses_epoch_child_0123456789";
+    seed_delegation_fixture(
+        db,
+        "dlg_nested_0123456789abcd",
+        1,
+        child,
+        "creq_nested_0123456789abcd",
+        "ses_nested_0123456789abcd",
+        LOOKUP_KEY,
+        "env_epoch",
+        "alice_os",
+        "nested task",
+        "[]",
+        200,
+    );
+    assert_lookup_error(lookup(child), 404, "not_found").await;
+    seed_account_and_env(db, 2, "other", "env_other", "other_os");
+    let foreign = "ses_foreign_parent_0123456789abcd";
+    seed_parent_session(db, foreign, 2, "env_other", "opencode-work", "/workspace");
+    seed_delegation_fixture(
+        db,
+        "dlg_foreign_0123456789abcd",
+        2,
+        foreign,
+        "creq_foreign_0123456789abcd",
+        "ses_foreign_0123456789abcd",
+        LOOKUP_KEY,
+        "env_other",
+        "other_os",
+        "other task",
+        "[]",
+        200,
+    );
+    assert_lookup_error(lookup(foreign), 404, "not_found").await;
+    for assignments in [
+        "caller_kind='http_token', caller_id='token:tok_other'",
+        "caller_kind='parent_session', caller_id=parent_session_id, parent_environment_id='env_epoch'",
+    ] {
+        apply_delegation_update(db, &id, assignments);
+        assert_lookup_error(lookup(LOOKUP_PARENT), 404, "not_found").await;
+    }
+}
+
+#[tokio::test]
+async fn lookup_rejects_invalid_keys_and_non_object_or_ambiguous_requests() {
+    let (_fixture, server, client, cookie, csrf, _id) = seeded_epoch_fixture().await;
+    let post = || {
+        client
+            .post(server.url("/api/delegations/lookup"))
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf)
+    };
+    let valid = || post().json(&json!({"parent_session_id":LOOKUP_PARENT}));
+    for request in [
+        valid(),
+        valid().header("Idempotency-Key", ""),
+        valid().header("Idempotency-Key", "a".repeat(201)),
+        valid().header("Idempotency-Key", "a\tb"),
+        valid()
+            .header("Idempotency-Key", LOOKUP_KEY)
+            .header("Idempotency-Key", LOOKUP_KEY),
+    ] {
+        assert_lookup_error(request, 400, "invalid_idempotency_key").await;
+    }
+    for body in [
+        "{}".to_owned(),
+        json!({"parent_session_id":"!"}).to_string(),
+        format!(
+            r#"{{"parent_session_id":"{LOOKUP_PARENT}","parent_session_id":"{LOOKUP_PARENT}"}}"#
+        ),
+        json!({"parent_session_id":LOOKUP_PARENT,"task_text":"extra"}).to_string(),
+        json!({"parent_session_id":LOOKUP_PARENT,"caller_id":"account:1"}).to_string(),
+        json!([LOOKUP_PARENT]).to_string(),
+    ] {
+        assert_lookup_error(
+            post().header("Idempotency-Key", LOOKUP_KEY).body(body),
+            400,
+            "invalid_request",
+        )
+        .await;
+    }
+    for request in [
+        valid().query(&[("caller_id", "account:1")]),
+        valid().header("X-Controller-Epoch", "1"),
+    ] {
+        assert_lookup_error(
+            request.header("Idempotency-Key", LOOKUP_KEY),
+            400,
+            "invalid_request",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn lookup_requires_current_browser_and_delegation_permission() {
+    let (fixture, server, client, cookie, csrf, _) = seeded_epoch_fixture().await;
+    let post = || {
+        client
+            .post(server.url("/api/delegations/lookup"))
+            .header("Idempotency-Key", LOOKUP_KEY)
+            .json(&json!({"parent_session_id":LOOKUP_PARENT}))
+    };
+    let same_origin = || {
+        post()
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+    };
+    let browser = || same_origin().header("X-CSRF-Token", &csrf);
+    let (_, secret) = create_token(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        "lookup",
+        json!(["delegation", "read_targets", "write_sessions"]),
+    )
+    .await;
+    assert_lookup_error(post().bearer_auth(secret), 403, "forbidden").await;
+    assert_lookup_error(post(), 401, "unauthenticated").await;
+    assert_lookup_error(
+        same_origin().header("X-CSRF-Token", "wrong"),
+        403,
+        "invalid_csrf",
+    )
+    .await;
+    assert_lookup_error(
+        post()
+            .header("Cookie", &cookie)
+            .header("X-CSRF-Token", &csrf),
+        403,
+        "cross_origin",
+    )
+    .await;
+    assert_eq!(browser().send().await.unwrap().status(), 200);
+    set_owner_capabilities(&fixture.db, 1, &["read_targets"]);
+    assert_lookup_error(browser(), 403, "forbidden").await;
+    set_owner_capabilities(&fixture.db, 1, &full_owner_capabilities());
+    let db = Connection::open(&fixture.db).unwrap();
+    db.execute("ALTER TABLE delegations RENAME TO unavailable", [])
+        .unwrap();
+    assert_lookup_error(browser(), 500, "internal_error").await;
+    db.execute("DELETE FROM login_sessions", []).unwrap();
+    assert_lookup_error(browser(), 401, "unauthenticated").await;
 }

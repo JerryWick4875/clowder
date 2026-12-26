@@ -14,7 +14,7 @@ commit-msg:
 pre-push:
   parallel: true
   commands:
-    typecheck:
-      run: just typecheck
-    test:
-      run: just test
+    rust:
+      run: ./scripts/check.sh push-rust
+    other:
+      run: ./scripts/check.sh push-other

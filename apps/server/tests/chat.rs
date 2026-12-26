@@ -1606,6 +1606,114 @@ async fn concurrent_same_idempotency_key_dispatches_once_and_returns_original_re
 }
 
 #[tokio::test]
+async fn idempotency_key_binds_existing_request_read_only_and_rejects_other_key() {
+    let (
+        fixture,
+        server,
+        client,
+        cookie,
+        csrf,
+        env_id,
+        session_id,
+        mut daemon,
+        _credential,
+        generation,
+    ) = setup_chat_session().await;
+    let request_id = "req_bind_existing_0001";
+    let body = json!({
+        "request_id": request_id,
+        "session_id": session_id,
+        "connection_generation": generation,
+        "text": "既有请求绑定幂等键",
+    });
+    let pending = spawn_post_chat(&server, &client, &cookie, &csrf, body.clone());
+    let submit = next_daemon_submit(&mut daemon).await;
+    assert_eq!(submit["request_id"], json!(request_id));
+    assert_eq!(submit["session_id"], json!(session_id));
+    send_daemon_frame(
+        &mut daemon,
+        json!({
+            "type": "chat_ack",
+            "request_id": request_id,
+            "environment_id": env_id,
+            "session_id": session_id,
+            "ok": true,
+        }),
+    )
+    .await;
+    assert_eq!(pending.await.unwrap().status(), 202);
+
+    // Replaying an existing request_id with a new key binds that key to the
+    // persisted request without changing state or dispatching another turn.
+    let bound = client
+        .post(server.url("/api/sessions"))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .header("Idempotency-Key", "bind-key-1")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bound.status(), 202);
+    let bound_body: Value = bound.json().await.unwrap();
+    assert_eq!(bound_body["request"]["request_id"], json!(request_id));
+    assert_eq!(bound_body["request"]["state"], json!("accepted"));
+    assert_eq!(bound_body["session"]["id"], json!(session_id));
+    assert!(
+        next_daemon_submit_with_timeout(&mut daemon, Duration::from_millis(150))
+            .await
+            .is_none(),
+        "binding an idempotency key to an existing request must not redispatch"
+    );
+
+    // Reusing the same request_id with a different key conflicts and leaves
+    // the original request and its key mapping unchanged.
+    let conflict = client
+        .post(server.url("/api/sessions"))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .header("Idempotency-Key", "bind-key-2")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), 409);
+    assert_eq!(
+        conflict.json::<Value>().await.unwrap(),
+        json!({"error": "request_conflict", "state": "failed"})
+    );
+    assert!(
+        next_daemon_submit_with_timeout(&mut daemon, Duration::from_millis(150))
+            .await
+            .is_none(),
+        "a conflicting key on an existing request must not dispatch"
+    );
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    let requests = detail["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().any(|request| {
+        request["request_id"] == json!(request_id) && request["state"] == json!("accepted")
+    }));
+    let conn = rusqlite::Connection::open(&fixture.db).unwrap();
+    let key_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chat_idempotency", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let mapped_key: String = conn
+        .query_row(
+            "SELECT client_key FROM chat_idempotency WHERE request_id = ?1",
+            [request_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(key_count, 1);
+    assert_eq!(mapped_key, "bind-key-1");
+}
+
+#[tokio::test]
 async fn invalid_or_duplicate_idempotency_headers_are_rejected_before_dispatch() {
     let (
         _fixture,

@@ -226,19 +226,39 @@ function HttpsRequired() {
 }
 
 export function App({ location = window.location }: { location?: AppLocation } = {}) {
+  const [login, setLogin] = useState({ epoch: 0, notice: '' })
+  const [dark, setDark] = useState(false)
+  // Remount all private state together. Late callbacks belong to the old login.
+  const endLogin = useCallback((notice: string) => {
+    setLogin((current) => current === login ? { epoch: login.epoch + 1, notice } : current)
+  }, [login])
   if (location.protocol !== 'https:') {
     return <HttpsRequired />
   }
-  return <SecureApp location={location} />
+  return (
+    <SecureApp
+      key={login.epoch}
+      location={location}
+      initialNotice={login.notice}
+      endLogin={endLogin}
+      dark={dark}
+      setDark={setDark}
+    />
+  )
 }
 
-function SecureApp({ location }: { location: AppLocation }) {
+function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
+  location: AppLocation
+  initialNotice: string
+  endLogin: (notice: string) => void
+  dark: boolean
+  setDark: (dark: boolean) => void
+}) {
   const [route, setRoute] = useState<AppRoute>(() =>
-    parseRoute(location.pathname ?? window.location.pathname),
+    initialNotice ? 'chat' : parseRoute(location.pathname ?? window.location.pathname),
   )
   const [managing, setManaging] = useState(false)
-  const [dark, setDark] = useState(false)
-  const [phase, setPhase] = useState<Phase>('checking')
+  const [phase, setPhase] = useState<Phase>(initialNotice ? 'login' : 'checking')
   const [sessionCheck, setSessionCheck] = useState(0)
   const [faultMessage, setFaultMessage] = useState(SYSTEM_FAULT)
   const [account, setAccount] = useState<Account | null>(null)
@@ -247,7 +267,7 @@ function SecureApp({ location }: { location: AppLocation }) {
   const [password, setPassword] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [loginError, setLoginError] = useState('')
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState(initialNotice)
   const [environments, setEnvironments] = useState<Environment[] | null>(null)
   const [environmentError, setEnvironmentError] = useState('')
   const [environmentActionError, setEnvironmentActionError] = useState('')
@@ -266,6 +286,7 @@ function SecureApp({ location }: { location: AppLocation }) {
   const [chatEvents, setChatEvents] = useState<ChatEventMessage[]>([])
   const chatEventNonce = useRef(0)
   const [chatResync, setChatResync] = useState(0)
+  const [handshakeFailures, setHandshakeFailures] = useState(0)
   const consumeChatEvents = useCallback((throughNonce: number) => {
     setChatEvents((current) => {
       if (current.length === 0) return current
@@ -278,7 +299,7 @@ function SecureApp({ location }: { location: AppLocation }) {
   // Incremented whenever the realtime channel delivers a directory snapshot.
   // A REST request that started before a newer WSS update must be discarded.
   const directoryEpoch = useRef(0)
-  const previousConnection = useRef<Connection>('connecting')
+  const environmentRead = useRef(0)
 
   useDocumentTheme(dark ? 'dark' : 'light')
 
@@ -305,35 +326,7 @@ function SecureApp({ location }: { location: AppLocation }) {
     return () => window.removeEventListener('popstate', handlePopState)
   }, [])
 
-  const clearSessionState = useCallback(() => {
-    setManaging(false)
-    setRoute('chat')
-    window.history.replaceState({ managing: false }, '', ROUTE_PATHS.chat)
-    setPhase('login')
-    setAccount(null)
-    setCsrfToken('')
-    setEnvironments(null)
-    setEnvironmentError('')
-    setEnvironmentActionError('')
-    setInvitations(null)
-    setInvitationError('')
-    setInvitationActionError('')
-    setCreatedInvitation(null)
-    setInvitationActionBusy(null)
-    setRevokingId(null)
-    setConnection('connecting')
-    setChatTarget(null)
-    setBotEntry({ mode: 'normal' })
-    setChatEvents([])
-    chatEventNonce.current = 0
-    setChatResync(0)
-    setLogoutError('')
-  }, [])
-
-  const expireSession = useCallback(() => {
-    clearSessionState()
-    setNotice(SESSION_EXPIRED)
-  }, [clearSessionState])
+  const expireSession = useCallback(() => endLogin(SESSION_EXPIRED), [endLogin])
 
   // The Bot entry replaces the normal target selection. A previously validated
   // target is dropped on entry so a stale selection can neither bypass the
@@ -349,6 +342,10 @@ function SecureApp({ location }: { location: AppLocation }) {
   }, [])
 
   useEffect(() => {
+    if (initialNotice) {
+      window.history.replaceState({ managing: false }, '', ROUTE_PATHS.chat)
+      return
+    }
     let cancelled = false
     async function checkSession() {
       try {
@@ -389,18 +386,21 @@ function SecureApp({ location }: { location: AppLocation }) {
     return () => {
       cancelled = true
     }
-  }, [sessionCheck])
+  }, [sessionCheck, initialNotice])
 
   useEffect(() => {
     if (phase !== 'ready' || !account) return
     let cancelled = false
     const requestEpoch = directoryEpoch.current
+    const read = ++environmentRead.current
+    const superseded = () =>
+      cancelled || directoryEpoch.current !== requestEpoch || environmentRead.current !== read
     setEnvironments(null)
     setEnvironmentError('')
     async function loadEnvironments() {
       try {
         const response = await fetch('/api/environments', { credentials: 'same-origin' })
-        if (cancelled || directoryEpoch.current !== requestEpoch) return
+        if (superseded()) return
         if (response.status === 401) {
           expireSession()
           return
@@ -410,10 +410,10 @@ function SecureApp({ location }: { location: AppLocation }) {
           return
         }
         const data: unknown = await response.json()
-        if (cancelled || directoryEpoch.current !== requestEpoch) return
+        if (superseded()) return
         setEnvironments(parseEnvironmentList(data))
       } catch {
-        if (cancelled || directoryEpoch.current !== requestEpoch) return
+        if (superseded()) return
         setEnvironmentError(ENVIRONMENT_FAULT)
       }
     }
@@ -423,43 +423,43 @@ function SecureApp({ location }: { location: AppLocation }) {
     }
   }, [phase, account, reloadEnvironments, expireSession])
 
-  // After a transient WSS reconnect, refresh the environment directory over
-  // REST as a fallback beside the server's reconnect snapshot. Keep the
-  // existing directory visible while the refresh is in flight and discard a
-  // late REST result if a newer WSS snapshot already arrived.
-  useEffect(() => {
-    const previous = previousConnection.current
-    previousConnection.current = connection
-    if (phase !== 'ready' || !account) return
-    if (connection !== 'connected' || previous !== 'reconnecting') return
-    let cancelled = false
-    const requestEpoch = directoryEpoch.current
-    async function refreshEnvironments() {
-      try {
-        const response = await fetch('/api/environments', { credentials: 'same-origin' })
-        if (cancelled || directoryEpoch.current !== requestEpoch) return
-        if (response.status === 401) {
-          expireSession()
-          return
-        }
-        if (!response.ok) {
-          setEnvironmentError(ENVIRONMENT_FAULT)
-          return
-        }
-        const data: unknown = await response.json()
-        if (cancelled || directoryEpoch.current !== requestEpoch) return
-        setEnvironments(parseEnvironmentList(data))
-        setEnvironmentError('')
-      } catch {
-        if (cancelled || directoryEpoch.current !== requestEpoch) return
-        setEnvironmentError(ENVIRONMENT_FAULT)
-      }
+  const revalidate = useCallback(async (signal: AbortSignal) => {
+    const options = { credentials: 'same-origin', signal } as const
+    const response = await fetch('/api/auth/session', options)
+    signal.throwIfAborted()
+    if (response.status === 401) {
+      expireSession()
+      return false
     }
-    void refreshEnvironments()
-    return () => {
-      cancelled = true
+    if (!response.ok) return false
+    const session: unknown = await response.json()
+    signal.throwIfAborted()
+    if (!isRecord(session) || !isRecord(session.account) ||
+        typeof session.account.username !== 'string' || typeof session.csrf_token !== 'string') return false
+    if (session.account.username !== account?.username || session.csrf_token !== csrfToken) {
+      expireSession()
+      return false
     }
-  }, [connection, phase, account, expireSession])
+    const epoch = directoryEpoch.current
+    const read = ++environmentRead.current
+    const directory = await fetch('/api/environments', options)
+    signal.throwIfAborted()
+    if (directory.status === 401) {
+      expireSession()
+      return false
+    }
+    if (epoch !== directoryEpoch.current) return true
+    if (read !== environmentRead.current) return false
+    if (!directory.ok) return false
+    const data: unknown = await directory.json()
+    signal.throwIfAborted()
+    if (epoch !== directoryEpoch.current) return true
+    if (read !== environmentRead.current) return false
+    if (!isRecord(data) || !Array.isArray(data.environments)) return false
+    setEnvironments(parseEnvironmentList(data))
+    setEnvironmentError('')
+    return true
+  }, [account, csrfToken, expireSession])
 
   useEffect(() => {
     if (phase !== 'ready' || !account) return
@@ -503,11 +503,14 @@ function SecureApp({ location }: { location: AppLocation }) {
       if (disposed) return
       const next = new WebSocket(websocketUrl(location))
       socket = next
+      let opened = false
       next.onopen = () => {
-        if (!disposed) setConnection('connected')
+        if (disposed || next !== socket) return
+        opened = true
+        setConnection('connected')
       }
       next.onmessage = (event) => {
-        if (disposed || typeof event.data !== 'string') return
+        if (disposed || next !== socket || typeof event.data !== 'string') return
         try {
           const message: unknown = JSON.parse(event.data)
           if (!isRecord(message)) return
@@ -536,30 +539,18 @@ function SecureApp({ location }: { location: AppLocation }) {
         }
       }
       next.onclose = (event) => {
-        if (disposed) return
+        if (disposed || next !== socket) return
+        socket = null
         if (event.code === 4401) {
           disposed = true
           expireSession()
           return
         }
-        // 1011 and other close codes are transient transport/server faults: keep the
-        // session and reconnect, only expiring when the session endpoint reports 401.
+        // A failed handshake has no open event. Ask the same foreground
+        // check to verify the login, including account and session changes.
         setConnection('reconnecting')
-        retryTimer = window.setTimeout(async () => {
-          if (disposed) return
-          try {
-            const response = await fetch('/api/auth/session', { credentials: 'same-origin' })
-            if (disposed) return
-            if (response.status === 401) {
-              disposed = true
-              expireSession()
-              return
-            }
-          } catch {
-            // The server may still be unreachable; retry the WebSocket below.
-          }
-          if (!disposed) connect()
-        }, 1000)
+        if (!opened) setHandshakeFailures((value) => value + 1)
+        retryTimer = window.setTimeout(connect, 1000)
       }
       next.onerror = () => {
         // Browsers deliver a close event after an error; reconnect is handled there.
@@ -637,8 +628,7 @@ function SecureApp({ location }: { location: AppLocation }) {
         headers: { 'X-CSRF-Token': csrfToken },
       })
       if (response.ok || response.status === 401) {
-        clearSessionState()
-        setNotice('已退出登录')
+        endLogin('已退出登录')
       } else {
         setLogoutError(LOGOUT_FAULT)
       }
@@ -921,6 +911,8 @@ function SecureApp({ location }: { location: AppLocation }) {
 
       <main hidden={route !== 'chat' || managing} className={styles.desk}>
         <Chat
+          revalidate={revalidate}
+          handshakeFailures={handshakeFailures}
           environments={environments}
           csrfToken={csrfToken}
           connection={connection}

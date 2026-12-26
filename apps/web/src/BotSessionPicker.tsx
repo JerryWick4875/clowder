@@ -25,8 +25,8 @@ export interface BotSessionPickerProps {
   environments: TargetEnvironment[] | null
   /** Reports the complete explicit choice, or null while it is still incomplete. */
   onSelectionChange: (selection: BotChatSelection | null) => void
-  /** Leaves the Bot entry and returns to the normal target selection. */
-  onExit: () => void
+  /** Only the active Bot entry can switch back to a normal target. */
+  onExit?: () => void
   onSessionExpired: () => void
 }
 
@@ -301,9 +301,11 @@ export function BotSessionPicker({
         </p>
       )}
 
-      <div className={styles.rowActions}>
-        <Button onClick={onExit}>改用普通目标</Button>
-      </div>
+      {onExit && (
+        <div className={styles.rowActions}>
+          <Button onClick={onExit}>改用普通目标</Button>
+        </div>
+      )}
     </section>
   )
 }

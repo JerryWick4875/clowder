@@ -22,6 +22,24 @@ cargo run --locked -p clowder-cli -- stop --profile work --session SESSION_ID --
 cargo run --locked -p clowder-cli -- stop --profile work --session SESSION_ID --generation 7 --wait 15
 ```
 
+## 登录时选择权限
+
+默认登录只申请读取权限，适合只读脚本。要执行上面的聊天、回复和停止命令，先用相应的 `--access` 登录，再在浏览器中核对客户端和请求权限，确认后使用同一个 profile。例如，以下命令申请表中最后一行的全部四项权限。
+
+```bash
+cargo run --locked -p clowder-cli -- device login --server https://clowder.example --profile work --access chat,interactions,stop --ca-cert ./ca.pem
+```
+
+| `--access` | 请求权限 |
+|---|---|
+| 省略或 `read` | 读取目标与会话（`read_targets`）。省略时仍只发送 `client_name` |
+| `chat` | 读取，并可提交和续聊（`write_sessions`） |
+| `chat,interactions` | 在 `chat` 基础上回复提问与审批（`control_interactions`） |
+| `chat,stop` | 在 `chat` 基础上停止任务（`control_stop`） |
+| `chat,interactions,stop` 或 `chat,stop,interactions` | 读取、提交、回复和停止 |
+
+只接受表中的小写组合。空项、空格、重复项、重复参数或其他组合会在联网前返回 `invalid_arguments`，退出码为 `2`。浏览器拒绝或设备码过期时，CLI 不保存 profile。Server 按当前有效权限检查每次操作，缺少权限返回 `forbidden`（退出码 `5`），撤销或过期后返回 `unauthenticated`（退出码 `4`）。
+
 ## profile 与 HTTPS
 
 profile 默认在 `~/.config/clowder/profiles.json`，也可用 `CLOWDER_PROFILE_FILE` 或 `--profile-file` 指定。文件原子更新、父目录使用 0700、拒绝符号链接并保持 0600。profile 和命令行的 `--ca-cert` 都必须指向可信 CA PEM，query 的 `--ca-cert` 可覆盖 profile 配置。HTTP 客户端禁止重定向，连接超时 5 秒，请求超时 15 秒。
@@ -58,6 +76,20 @@ token 只从 profile 读取并放在 HTTPS `Authorization: Bearer` 请求头，�
 | `5` | device flow 或服务端请求失败 | 参数通过本地校验但 Server/Daemon 拒绝（如 `invalid_directory`、`forbidden`、`not_found`）、5xx、非 JSON 响应、429 限流 |
 
 过期或已撤销 token 的查询返回 `{"error":"unauthenticated"}`、退出码 `4`，不会自动刷新 token、重试写操作或修改 profile。
+
+## 用 chat start 发起任务
+
+使用已获 `read_targets` 和 `write_sessions` 权限的 profile，从 `query environments` 和 `query instances` 取得环境与实例 ID。指定目标机器上的工作目录和消息即可启动任务。
+
+```bash
+cargo run --locked -p clowder-cli -- chat start --profile work --environment ENV_ID --instance INSTANCE_ID --directory /workspace/project --text '检查本周的提交'
+```
+
+CLI 用同一份 profile 核对环境是否在线、实例是否可用，再用实例列表的连接代次做只读 `target-check`。它只采用本次检查返回的规范目录和模型，最后最多提交一次消息。可用 `--profile-file` 和 `--ca-cert` 指定 profile 文件和 CA。无需也不能传 `--generation`、`--canonical-directory`、`--session` 或 `--request-id`。
+
+- 只有一个模型时可省略 `--provider` 和 `--model`。指定时二者必须一起传。多个模型时按 `query target-check` 返回的 `provider_id` 和 `id` 选择。
+- `variants` 为空时只能用 `default`，只有一项时可省略 `--variant`，多项时必须明确指定。选择有歧义时退出码为 `2`。模型或变体不可用、目录不符、代次变化时退出码为 `5`。预检失败不会提交消息。
+- `--key` 沿用下文的幂等规则。发送消息时若未收到响应，CLI 返回 `network` 和 `uncertain`，退出码为 `3`。收到响应头后读体失败或响应非 JSON 时返回 `invalid_response`，退出码为 `5`。两种情况都保留本次 `request_id`，请用 `query request-state --profile work --request REQUEST_ID` 只读核对。CLI 不自动重试或切换账号。
 
 ## chat submit、续聊与恢复
 
