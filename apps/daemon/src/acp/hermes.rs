@@ -3427,15 +3427,15 @@ impl HermesActiveTurn {
             if let Some(bounded) = self.minus_32601_deadline {
                 remaining = remaining.min(bounded.saturating_duration_since(now));
             }
-            if remaining.is_zero() {
-                if self
+            if remaining.is_zero()
+                && self
                     .minus_32601_deadline
                     .is_some_and(|deadline| now >= deadline)
-                {
-                    return Err(self.finish_permission_timeout().await);
-                }
-                return Err(self.fail_timeout().await);
+            {
+                return Err(self.finish_permission_timeout().await);
             }
+            // Pass an expired prompt budget through ACP as well, so it marks
+            // the transport closed before timeout cleanup awaits the state lock.
             let frame = match turn.next_frame(remaining).await {
                 Ok(frame) => frame,
                 Err(AcpError::Rpc { .. }) => {
@@ -4072,6 +4072,7 @@ impl std::fmt::Debug for HermesBroker {
 }
 
 fn sanitize_broker_path(target: &str) -> String {
+    let target = target.split_once('?').map_or(target, |(path, _)| path);
     let cleaned: String = target
         .chars()
         .filter(|ch| ch.is_ascii_graphic() && *ch != '"')
@@ -4373,11 +4374,13 @@ async fn read_broker_head(stream: &mut TcpStream) -> Option<BrokerHead> {
     let head = std::str::from_utf8(&buffer[..header_end]).ok()?;
     let mut lines = head.split("\r\n");
     let request_line = lines.next()?;
-    let mut parts = request_line.split_whitespace();
+    let mut parts = request_line.split(' ');
     let method = parts.next()?;
     let target = parts.next()?;
-    let _version = parts.next()?;
-    if method.is_empty()
+    let version = parts.next()?;
+    if version != "HTTP/1.1"
+        || parts.next().is_some()
+        || method.is_empty()
         || method.len() > 16
         || !method.bytes().all(|byte| byte.is_ascii_alphabetic())
         || !target.starts_with('/')
@@ -4434,7 +4437,7 @@ async fn read_broker_head(stream: &mut TcpStream) -> Option<BrokerHead> {
         return None;
     }
     Some(BrokerHead {
-        method: method.to_ascii_uppercase(),
+        method: method.to_owned(),
         target: target.to_owned(),
         headers,
         content_length,
@@ -4775,6 +4778,37 @@ async fn handle_broker_connection(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn broker_head_requires_exact_http_1_1_request_line() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        for (line, expected) in [
+            ("GET /models HTTP/1.1", Some(("GET", "/models"))),
+            (
+                "POST /chat/completions HTTP/1.1",
+                Some(("POST", "/chat/completions")),
+            ),
+            ("GET /models HTTP/1.1 extra", None),
+            ("GET /models invalid HTTP/1.1", None),
+            ("GET /models HTTP/2.0", None),
+            ("GET /models", None),
+        ] {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            client
+                .write_all(format!("{line}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            let head = read_broker_head(&mut server).await;
+            assert_eq!(
+                head.as_ref()
+                    .map(|head| (head.method.as_str(), head.target.as_str())),
+                expected,
+                "{line}"
+            );
+        }
+    }
+
     fn permission_request(id: &str) -> PermissionRequest {
         PermissionRequest {
             id: id.to_owned(),
@@ -4836,6 +4870,127 @@ mod tests {
             None => {}
         }
         state
+    }
+
+    #[tokio::test]
+    async fn hermes_prompt_deadline_between_chunks_closes_acp_before_turn_cleanup() {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.env_clear().env("HERMES_HOME", home.path()).args([
+            "-c",
+            r#"
+                read -r initialize
+                printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+                read -r initialized
+                read -r prompt
+                /bin/sleep 120 &
+                for chunk in first second buffered; do
+                    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$chunk"
+                done
+                while read -r message; do :; done
+                wait
+            "#,
+        ]);
+        let process = BoundedStdioProcess::spawn(command, StdioShutdownPolicy::default()).unwrap();
+        let stdout = process.take_stdout().unwrap();
+        let client = AcpClient::new(process, stdout);
+        client.initialize().await.unwrap();
+        let wire_turn = client
+            .begin_turn("session/prompt", json!({}))
+            .await
+            .unwrap();
+        let mut state = state_with_pending(Some(CancelPhase::Running));
+        state
+            .turn_request_ids
+            .insert("turn-1".into(), HashSet::from(["fixture-request".into()]));
+        let cancel = Arc::clone(&state.active_cancels["turn-1"]);
+        let inner = Arc::new(HermesAdapterInner {
+            client,
+            allowed_directories: vec![home.path().to_owned()],
+            hermes_home: home.path().to_owned(),
+            broker: TokioMutex::new(None),
+            state: TokioMutex::new(state),
+            ledger: TokioMutex::new(ReplayLedger::open(home.path()).unwrap()),
+            load_gate: TokioMutex::new(()),
+            shutdown: TokioMutex::new(false),
+            ownership: HomeOwnership::acquire(home.path()),
+            torn_down: false.into(),
+            permission_wait: Duration::from_secs(1),
+            prompt_timeout: HERMES_PROMPT_TIMEOUT,
+            question_mode: QuestionMode::Blocked,
+        });
+        let native_handle = NativeTurnHandle::new("turn-1");
+        let mut turn = HermesActiveTurn::new(
+            wire_turn,
+            "s1".into(),
+            native_handle.clone(),
+            "msg-1".into(),
+            TurnContext {
+                inner: Arc::clone(&inner),
+                turn_handle: "turn-1".into(),
+                cancel: Arc::clone(&cancel),
+                baseline: Vec::new(),
+                user_sha256: text_sha256("fixture prompt"),
+                user_chars: 14,
+                permission_wait: inner.permission_wait,
+                prompt_timeout: inner.prompt_timeout,
+                workspace: home.path().to_owned(),
+            },
+        );
+        let adapter = HermesAdapter {
+            inner: Arc::clone(&inner),
+        };
+        assert!(adapter.get_permission("s1", "public-id").await.is_ok());
+        for chunk in ["first", "second"] {
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), turn.next_event()).await.unwrap().unwrap(),
+                Some(AdapterEvent::TextDelta { delta, .. }) if delta == chunk
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        assert!(find_hermes_home_processes(home.path()).len() >= 2);
+        assert!(!inner.client.is_closed());
+
+        // Model the consumer resuming after the full prompt deadline while
+        // another frame is waiting. Hold the state lock to observe the ACP
+        // connection before asynchronous turn cleanup can close it.
+        turn.deadline -= Duration::from_secs(240);
+        let state = inner.state.lock().await;
+        let mut next = turn.next_event();
+        assert!(futures_util::poll!(next.as_mut()).is_pending());
+        assert!(
+            inner.client.is_closed(),
+            "ACP must close before waiting for turn cleanup"
+        );
+        assert!(matches!(
+            inner.client.notify("session/cancel", None).await,
+            Err(AcpError::Closed)
+        ));
+        drop(state);
+
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(10), next).await.unwrap(),
+            Err(AdapterError::Unknown(message)) if message == "hermes prompt timed out"
+        ));
+        assert!(
+            matches!(turn.terminal(), Some(TurnStatus::Incomplete { reason }) if reason == "timeout")
+        );
+        assert!(turn.next_event().await.unwrap().is_none());
+        assert_eq!(cancel.phase(), CancelPhase::Terminal);
+        assert!(!adapter.interrupt("s1", &native_handle).await.unwrap());
+        assert!(matches!(
+            adapter.get_permission("s1", "public-id").await,
+            Err(AdapterError::InteractionNotPending)
+        ));
+        assert!(inner.state.lock().await.turn_request_ids.is_empty());
+        #[cfg(target_os = "linux")]
+        assert!(find_hermes_home_processes(home.path()).is_empty());
+        assert_eq!(
+            adapter.last_gateway_residual().await,
+            Some(GatewayResidual::Clean {
+                stale_files: Vec::new()
+            })
+        );
     }
 
     #[test]
