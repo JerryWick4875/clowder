@@ -10279,7 +10279,10 @@ async fn codex_adapter_blocking_rollback_directory_lock_runtime_exit_bounded() {
                 launch_task.abort();
                 let cancelled = launch_task.await.expect_err("launch must be cancelled");
                 assert!(cancelled.is_cancelled());
-                wait_for_condition(Duration::from_secs(3), || child_waitpid_reaped(pid)).await;
+                wait_for_condition(Duration::from_secs(3), || {
+                    !pid_alive(pid) && child_waitpid_reaped(pid)
+                })
+                .await;
                 (pid, _kill_guard)
             });
             let started = Instant::now();
