@@ -1566,7 +1566,11 @@ impl AgentAdapter for CodexAdapter {
                 Err(error) => return Err(error),
             };
             let public_session_id = format!("codex-session-{}", short_hash(native_session_id));
-            let turn_deadline = Instant::now() + self.config.turn_timeout;
+            // #165 sliding idle window: the timeout is retained as an idle
+            // interval and starts when the active turn is confirmed. Only a
+            // non-terminal event actually delivered to the caller renews it.
+            let idle_timeout = self.config.turn_timeout;
+            let last_progress = tokio::time::Instant::now();
             let coordinator_signals = self.interrupts.subscribe();
             pending_guard.disarm();
             Ok(Box::new(CodexTurn {
@@ -1581,7 +1585,8 @@ impl AgentAdapter for CodexAdapter {
                 native_turn_id: turn_id.clone(),
                 turn_handle: NativeTurnHandle::new(turn_id),
                 public_session_id,
-                turn_deadline,
+                idle_timeout,
+                last_progress,
                 notifications,
                 pending_events: VecDeque::new(),
                 emitted_permissions: HashSet::new(),
@@ -1850,7 +1855,8 @@ struct CodexTurn {
     native_turn_id: String,
     turn_handle: NativeTurnHandle,
     public_session_id: String,
-    turn_deadline: Instant,
+    idle_timeout: Duration,
+    last_progress: tokio::time::Instant,
     notifications: broadcast::Receiver<Value>,
     pending_events: VecDeque<AdapterEvent>,
     emitted_permissions: HashSet<String>,
@@ -1914,6 +1920,72 @@ impl CodexTurn {
             }
         }
         true
+    }
+
+    fn is_idle_expired(&self) -> bool {
+        self.last_progress.elapsed() >= self.idle_timeout
+    }
+
+    fn idle_remaining(&self) -> Duration {
+        self.idle_timeout
+            .saturating_sub(self.last_progress.elapsed())
+    }
+
+    fn event_renews_idle(event: &AdapterEvent) -> bool {
+        matches!(
+            event,
+            AdapterEvent::ExecutionStarted { .. }
+                | AdapterEvent::TextDelta { .. }
+                | AdapterEvent::TextEnded { .. }
+                | AdapterEvent::ToolInputStarted { .. }
+                | AdapterEvent::ToolCalled { .. }
+                | AdapterEvent::ToolSuccess { .. }
+                | AdapterEvent::ToolFailed { .. }
+                | AdapterEvent::PermissionAsked(_)
+                | AdapterEvent::PermissionReplied { .. }
+        )
+    }
+
+    fn deliver_pending_event(&mut self) -> Option<AdapterEvent> {
+        if self.cleaned_up {
+            // Once cleanup completed no stale progress may be delivered.
+            self.pending_events.clear();
+            return None;
+        }
+        let event = self.pending_events.pop_front()?;
+        // Renew once per event actually delivered while the window is still
+        // valid. Queued events taken after expiry stay FIFO but do not restart
+        // an already expired window; terminal events never renew.
+        if Self::event_renews_idle(&event) && !self.is_idle_expired() {
+            self.last_progress = tokio::time::Instant::now();
+        }
+        Some(event)
+    }
+
+    async fn timeout_idle_turn(&mut self) -> Result<(), AdapterError> {
+        match self.interrupt_coordinator.begin_turn_timeout_cleanup(
+            self.interrupt_generation,
+            &self.native_session_id,
+            &self.native_turn_id,
+        ) {
+            TransportFailureDecision::RunCleanup => {
+                let outcome = self
+                    .interrupt_coordinator
+                    .run_claimed_cleanup(
+                        self.interrupt_generation,
+                        &self.native_session_id,
+                        &self.native_turn_id,
+                        self.cleanup.as_ref(),
+                    )
+                    .await;
+                self.apply_interrupt_outcome(outcome);
+                Ok(())
+            }
+            TransportFailureDecision::WaitCleanup => Ok(()),
+            TransportFailureDecision::NotInterruptRequested => {
+                Err(self.cleanup_fail_closed("codex turn timed out").await)
+            }
+        }
     }
 
     fn ensure_tool(&mut self, public_id: &str, assistant_message_id: &str) -> usize {
@@ -2366,11 +2438,9 @@ impl AdapterTurn for CodexTurn {
     fn next_event(&mut self) -> AdapterFuture<'_, Result<Option<AdapterEvent>, AdapterError>> {
         Box::pin(async move {
             loop {
-                if let Some(event) = self.pending_events.pop_front() {
-                    return Ok(Some(event));
-                }
-                self.emit_pending_permissions();
-                if let Some(event) = self.pending_events.pop_front() {
+                // Already queued events keep FIFO even if the caller polls
+                // after expiry; delivering them does not restart the window.
+                if let Some(event) = self.deliver_pending_event() {
                     return Ok(Some(event));
                 }
                 if self.terminal.is_some() || self.cleaned_up {
@@ -2421,51 +2491,46 @@ impl AdapterTurn for CodexTurn {
                     TurnDirective::Wait(deadline) => deadline,
                     TurnDirective::Continue => None,
                 };
-                let now = Instant::now();
-                let remaining_turn = self.turn_deadline.saturating_duration_since(now);
-                if remaining_turn.is_zero() {
-                    match self.interrupt_coordinator.begin_turn_timeout_cleanup(
-                        self.interrupt_generation,
-                        &self.native_session_id,
-                        &self.native_turn_id,
-                    ) {
-                        TransportFailureDecision::RunCleanup => {
-                            let outcome = self
-                                .interrupt_coordinator
-                                .run_claimed_cleanup(
-                                    self.interrupt_generation,
-                                    &self.native_session_id,
-                                    &self.native_turn_id,
-                                    self.cleanup.as_ref(),
-                                )
-                                .await;
-                            self.apply_interrupt_outcome(outcome);
-                            continue;
-                        }
-                        TransportFailureDecision::WaitCleanup => continue,
-                        TransportFailureDecision::NotInterruptRequested => {
-                            return Err(self.cleanup_fail_closed("codex turn timed out").await);
-                        }
-                    }
+                // Expiry is checked before accepting new progress such as
+                // frames or approvals, and before renewing the idle window.
+                if self.is_idle_expired() {
+                    self.timeout_idle_turn().await?;
+                    continue;
+                }
+                self.emit_pending_permissions();
+                if let Some(event) = self.deliver_pending_event() {
+                    return Ok(Some(event));
+                }
+                let remaining_idle = self.idle_remaining();
+                if remaining_idle.is_zero() {
+                    self.timeout_idle_turn().await?;
+                    continue;
                 }
                 let remaining = match wait_at {
                     Some(deadline) => {
-                        let until = deadline.saturating_duration_since(now);
+                        let until = deadline.saturating_duration_since(Instant::now());
                         if until.is_zero() {
                             // Post-ACK deadline reached; let the directive run cleaning.
                             continue;
                         }
-                        remaining_turn.min(until)
+                        remaining_idle.min(until)
                     }
-                    None => remaining_turn,
+                    None => remaining_idle,
                 };
                 let notifications_open = !self.notifications_closed;
                 tokio::select! {
                     _ = tokio::time::sleep(remaining) => {
-                        // Re-evaluate post-ACK/turn deadlines on the next loop.
+                        // Re-evaluate idle/post-ACK deadlines on the next loop.
                     }
                     frame = self.notifications.recv(), if notifications_open => match frame {
-                        Ok(frame) => self.process_notification(frame),
+                        Ok(frame) => {
+                            // A late ready frame must not revive an expired
+                            // window or be parsed after expiry.
+                            if self.is_idle_expired() {
+                                continue;
+                            }
+                            self.process_notification(frame);
+                        }
                         Err(broadcast::error::RecvError::Closed) => {
                             match self.interrupt_coordinator.begin_transport_failure_cleanup(
                                 self.interrupt_generation,
