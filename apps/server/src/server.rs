@@ -8089,7 +8089,10 @@ async fn run_daemon_reader<St>(
                                 }
                                 DELEGATION_SUBMIT_ACK_TYPE => {
                                     if let Ok(ack) = serde_json::from_str::<DelegationSubmitAck>(text.as_str()) {
-                                        state.targets.complete_delegation_submit(&delegation_submit_pending, ack);
+                                        if let Some(settled) = state.targets.route_delegation_submit_ack(&delegation_submit_pending, ack) {
+                                            // Only wait for the synchronous database transition, never the child result.
+                                            let _ = settled.await;
+                                        }
                                     } else {
                                         tracing::warn!(
                                             environment_id = %environment_id,

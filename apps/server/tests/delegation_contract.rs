@@ -2738,6 +2738,15 @@ async fn delegation_http_requires_idempotency_header_and_rejects_body_request_ke
 // =========================================================================
 #[tokio::test]
 async fn delegation_result_projection_writes_parent_once() {
+    assert_single_result_projection(true).await;
+}
+
+#[tokio::test]
+async fn rejected_delegation_submit_projects_failure_without_binding_a_child() {
+    assert_single_result_projection(false).await;
+}
+
+async fn assert_single_result_projection(accept_submit: bool) {
     let fixture = Fixture::new();
     let server = fixture.start();
     let client = fixture.client();
@@ -2753,7 +2762,7 @@ async fn delegation_result_projection_writes_parent_once() {
     );
 
     let (ws, _) = connect_daemon(&server, &fixture, &cred).await;
-    let (_submits, _h) = spawn_fake_target_daemon(
+    let (submits, _h) = spawn_fake_target_daemon(
         ws,
         FakeTargetConfig {
             env_id: env_id.clone(),
@@ -2761,7 +2770,7 @@ async fn delegation_result_projection_writes_parent_once() {
             instance_id: "opencode-work".into(),
             canonical_directory: "/workspace".into(),
             supports_delegation: true,
-            accept_submit: true,
+            accept_submit,
             reject_error: None,
             emit_terminal: true,
             terminal_summary: Some(DelegationResultSummary {
@@ -2790,9 +2799,24 @@ async fn delegation_result_projection_writes_parent_once() {
     assert_eq!(r.status(), 200);
     let body: Value = r.json().await.unwrap();
     let dlg_id = body["delegation_id"].as_str().unwrap();
-    assert_eq!(body["state"], "succeeded");
+    assert_eq!(submits.load(Ordering::SeqCst), 1);
     assert_eq!(body["result_delivery_state"], "delivered");
-    assert_eq!(body["result_summary"]["text"], "Root cause fixed");
+    if accept_submit {
+        assert_eq!(body["state"], "succeeded");
+        assert_eq!(body["result_summary"]["text"], "Root cause fixed");
+    } else {
+        assert_eq!(body["state"], "failed");
+        assert_eq!(body["error_code"], "target_unavailable");
+        assert_eq!(body["child_session_id"], Value::Null);
+        assert_eq!(
+            db_query_i64(
+                &fixture.db,
+                "SELECT COUNT(*) FROM chat_sessions WHERE id = (SELECT reserved_child_session_id FROM delegations WHERE id = ?1)",
+                dlg_id,
+            ),
+            0
+        );
+    }
 
     // Re-invoking project_delegation_result_to_parent must remain strictly idempotent (1 row).
     let store = Store::open_initialized(&fixture.db).unwrap();
@@ -2829,9 +2853,9 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
         "opencode-work",
         "/workspace",
     );
-    let (mut ws, _) = connect_daemon(&server, &fixture, &cred).await;
-    let terminal_sends = Arc::new(AtomicUsize::new(0));
-    let sends_clone = Arc::clone(&terminal_sends);
+    let (mut ws, ready) = connect_daemon(&server, &fixture, &cred).await;
+    let mut receipts = Vec::new();
+    let mut submits = 0;
     let env_clone = env_id.clone();
     let daemon = tokio::spawn(async move {
         while let Some(Ok(msg)) = ws.next().await {
@@ -2905,6 +2929,7 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
                         .await;
                 }
                 Some(DELEGATION_SUBMIT_TYPE) => {
+                    submits += 1;
                     let submit: DelegationSubmit = serde_json::from_value(val).unwrap();
                     let ack = DelegationSubmitAck {
                         message_type: DELEGATION_SUBMIT_ACK_TYPE.into(),
@@ -2919,41 +2944,79 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
                         supports_interrupt: true,
                         supports_delegation: true,
                     };
-                    let _ = ws
-                        .send(WsMessage::Text(serde_json::to_string(&ack).unwrap().into()))
-                        .await;
-                    for _ in 0..2 {
-                        let terminal = DelegationEventFrame {
-                            message_type: DELEGATION_EVENT_TYPE.into(),
-                            delegation_id: submit.delegation_id.clone(),
-                            child_request_id: submit.child_request_id.clone(),
-                            child_session_id: submit.child_session_id.clone(),
-                            environment_id: env_clone.clone(),
-                            connection_generation: submit.connection_generation,
-                            event_id: format!("{}:1", submit.child_request_id),
-                            daemon_seq: 1,
-                            event: DelegationEventData::Terminal {
-                                state: DelegationTerminalState::Succeeded,
+                    let frame = |seq, event| {
+                        late_event_frame(
+                            &submit.delegation_id,
+                            &submit.child_request_id,
+                            &submit.child_session_id,
+                            &env_clone,
+                            submit.connection_generation,
+                            seq,
+                            event,
+                        )
+                    };
+                    let running = frame(
+                        1,
+                        DelegationEventData::Status {
+                            state: DelegationDaemonStatus::Running,
+                        },
+                    );
+                    let terminal = frame(
+                        2,
+                        DelegationEventData::Terminal {
+                            state: DelegationTerminalState::Succeeded,
+                            error_code: None,
+                            summary: Some(DelegationResultSummary {
+                                text: "Duplicate terminal proof".into(),
+                                truncated: false,
                                 error_code: None,
-                                summary: Some(DelegationResultSummary {
-                                    text: "Duplicate terminal proof".into(),
-                                    truncated: false,
-                                    error_code: None,
-                                }),
-                            },
-                        };
-                        let _ = ws
-                            .send(WsMessage::Text(
-                                serde_json::to_string(&terminal).unwrap().into(),
-                            ))
-                            .await;
-                        sends_clone.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                            }),
+                        },
+                    );
+                    // Neither a mismatched ACK nor an event can confirm the reserved child.
+                    let stale = DelegationSubmitAck {
+                        connection_generation: ack.connection_generation + 1,
+                        ..ack.clone()
+                    };
+                    let wrong_child = DelegationSubmitAck {
+                        child_session_id: submit.parent_session_id.clone(),
+                        ..ack.clone()
+                    };
+                    let early = frame(
+                        1,
+                        DelegationEventData::Status {
+                            state: DelegationDaemonStatus::Waiting,
+                        },
+                    );
+                    for rejected in [json!(stale), json!(wrong_child), json!(early)] {
+                        ws.feed(WsMessage::Text(rejected.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    // A fast Daemon may flush the submit ACK and its first event together.
+                    ws.feed(WsMessage::Text(serde_json::to_string(&ack).unwrap().into()))
+                        .await
+                        .unwrap();
+                    for event in [&running, &terminal, &terminal] {
+                        ws.send(WsMessage::Text(
+                            serde_json::to_string(event).unwrap().into(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                }
+                Some(DELEGATION_EVENT_ACK_TYPE) => {
+                    let receipt: DelegationEventAck = serde_json::from_value(val).unwrap();
+                    assert!(validate_delegation_event_ack(&receipt));
+                    receipts.push(receipt);
+                    if receipts.len() == 3 {
+                        break;
                     }
                 }
                 _ => {}
             }
         }
+        (receipts, submits)
     });
 
     let r = client
@@ -2977,16 +3040,27 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
     assert_eq!(body["state"], "succeeded");
     assert_eq!(body["result_delivery_state"], "delivered");
     assert_eq!(body["result_summary"]["text"], "Duplicate terminal proof");
-    // Wait until the fake daemon actually sent both duplicate terminal frames
-    // and the Server connection loop had a chance to process the duplicate.
-    for _ in 0..100 {
-        if terminal_sends.load(Ordering::SeqCst) >= 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let (receipts, submits) = tokio::time::timeout(Duration::from_secs(5), daemon)
+        .await
+        .expect("missing event ACK")
+        .unwrap();
+    assert_eq!(submits, 1);
+    assert_eq!(receipts.len(), 3);
+    for (receipt, seq) in receipts.iter().zip([1, 2, 2]) {
+        assert_eq!(receipt.through_daemon_seq, seq);
+        assert_eq!(receipt.delegation_id, dlg_id);
+        assert_eq!(receipt.environment_id, env_id);
+        assert_eq!(
+            Some(receipt.connection_generation),
+            ready.connection_generation
+        );
+        assert_eq!(receipt.child_session_id, body["child_session_id"]);
+        assert_eq!(receipt.child_request_id, body["child_request_id"]);
+        assert_eq!(
+            receipt.event_id,
+            format!("{}:{seq}", receipt.child_request_id)
+        );
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(terminal_sends.load(Ordering::SeqCst), 2);
 
     let store = Store::open_initialized(&fixture.db).unwrap();
     let (_, again) = store
@@ -3007,18 +3081,27 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
         parent_rows, 1,
         "duplicate terminal must project parent result once"
     );
-    let daemon_rows: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND event_id = ?2",
-            params![
-                dlg_id,
-                format!("{}:1", body["child_request_id"].as_str().unwrap_or(""))
-            ],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    assert!(daemon_rows <= 1);
-    daemon.abort();
+    let persisted = store
+        .find_delegation_for_account(dlg_id, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.last_daemon_seq, 2);
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND daemon_seq = 1 AND kind = 'status'",
+            dlg_id,
+        ),
+        1
+    );
+    assert_eq!(
+        db_query_i64(
+            &fixture.db,
+            "SELECT COUNT(*) FROM delegation_events WHERE delegation_id = ?1 AND daemon_seq = 2",
+            dlg_id,
+        ),
+        1
+    );
 }
 
 // =========================================================================
