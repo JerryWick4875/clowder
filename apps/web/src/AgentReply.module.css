@@ -1,0 +1,73 @@
+.reply {
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+}
+.reply p {
+  white-space: pre-wrap;
+}
+.block {
+  --bar-height: calc(var(--control-height) + 2 * var(--space-1) + 1px);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+  background: var(--canvas);
+}
+.block pre {
+  margin: 0;
+  padding: var(--space-3);
+  overflow: auto;
+  /* The first line already reserves the toolbar height. Do not compensate a second time. */
+  overflow-anchor: none;
+  scrollbar-width: thin;
+  white-space: pre;
+  font: 13px/1.7 var(--font-code);
+  tab-size: 2;
+}
+.block code {
+  font: inherit;
+}
+/* The literal opening line occupies the same space as the copy bar that replaces it. */
+.pending::first-line {
+  line-height: var(--bar-height);
+}
+.bar {
+  box-sizing: border-box;
+  min-height: var(--bar-height);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-bottom: 1px solid var(--divider);
+  color: var(--muted);
+}
+.bar > :first-child {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-code);
+}
+.reply a {
+  color: var(--accent);
+}
+.reply pre:focus-visible,
+.reply a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.reply > * {
+  margin-block: 0;
+}
+.reply > * + * {
+  margin-top: var(--space-3);
+}
+.reply :is(ul, ol) {
+  margin-bottom: 0;
+  padding-inline-start: var(--space-6);
+}
+.reply :is(p, li, td) code {
+  padding-inline: var(--space-1);
+  font-family: var(--font-code);
+  border-radius: var(--radius-sm);
+  background: var(--canvas);
+}

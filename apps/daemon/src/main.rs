@@ -24,6 +24,19 @@ fn main() -> ExitCode {
             println!("{}", Command::help_text(topic));
             ExitCode::SUCCESS
         }
+        Command::CheckInstances => {
+            match clowder_daemon::targets::check_instances(std::io::stdin().lock()) {
+                Ok(()) => {
+                    println!("实例配置通过");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("{message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::CheckDb(path) => clowder_daemon::chat::check_snapshot(&path),
         Command::Version => {
             println!("{}", Command::version_line());
             ExitCode::SUCCESS

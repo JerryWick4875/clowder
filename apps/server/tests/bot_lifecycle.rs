@@ -396,6 +396,9 @@ async fn submit_bot_recent(
         "/api/sessions".to_owned(),
         body,
     );
+    let probe = next_target(daemon).await;
+    assert_eq!(probe["directory"], "/work");
+    answer_target_ok(daemon, &probe, environment_id, default_models()).await;
     let submit = next_submit(daemon).await;
     assert_eq!(submit["session_id"], session_id);
     send(
@@ -430,6 +433,9 @@ async fn submit_session_only(
         "/api/sessions".to_owned(),
         body,
     );
+    let probe = next_target(daemon).await;
+    assert_eq!(probe["directory"], "/work");
+    answer_target_ok(daemon, &probe, environment_id, default_models()).await;
     let submit = next_submit(daemon).await;
     assert_eq!(submit["session_id"], session_id);
     send(
@@ -2809,6 +2815,867 @@ async fn bot_cross_owner_get_and_foreign_environment_create_are_not_found() {
         .unwrap();
     assert_eq!(bob_list.status(), 200);
     assert_eq!(bob_list.json::<Value>().await.unwrap()["bots"], json!([]));
+}
+
+fn execute_sql(db: &Path, sql: &str) {
+    let conn = Connection::open(db).unwrap();
+    conn.execute_batch(sql).unwrap();
+}
+
+fn log_offset(server: &TestServer) -> usize {
+    server.logs().len()
+}
+
+fn log_message_count(server: &TestServer, message: &str) -> usize {
+    server.logs().matches(message).count()
+}
+
+async fn wait_for_log_message_count(server: &TestServer, message: &str, target: usize) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let logs = server.logs();
+        if logs.matches(message).count() >= target {
+            return logs;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {target} occurrences of {message:?}; logs: {logs}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn assert_log_line_contains(delta: &str, required: &[&str]) {
+    let matching: Vec<&str> = delta
+        .lines()
+        .filter(|line| required.iter().all(|part| line.contains(part)))
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "expected one log line containing {required:?} in delta {delta:?}"
+    );
+    let line = matching[0];
+    for ch in line.chars() {
+        assert!(
+            !ch.is_control(),
+            "log line contains raw control U+{:04X}: {line:?}",
+            ch as u32
+        );
+        assert!(
+            ch != '\u{2028}' && ch != '\u{2029}',
+            "log line contains raw Unicode separator U+{:04X}: {line:?}",
+            ch as u32
+        );
+    }
+}
+
+const CONTROL_PATH_ENCODED: &str =
+    "S%0AM%0DT%09N%00E%1BX%01Y%7FC%C2%80D%C2%85L%E2%80%A8P%E2%80%A9Z";
+const CONTROL_PATH_ESCAPED: &str =
+    "S\\nM\\rT\\tN\\x00E\\x1bX\\x01Y\\x7fC\\u{80}D\\u{85}L\\u{2028}P\\u{2029}Z";
+
+fn control_bot_path(prefix: &str) -> (String, String) {
+    (
+        format!("{prefix}{CONTROL_PATH_ENCODED}"),
+        format!("{prefix}{CONTROL_PATH_ESCAPED}"),
+    )
+}
+
+struct BotScenario {
+    server: TestServer,
+    daemon: WsStream,
+    client: reqwest::Client,
+    cookie: String,
+    csrf: String,
+    environment_id: String,
+    generation: u64,
+    bot_id: String,
+    fixture: Fixture,
+}
+
+impl BotScenario {
+    async fn start(name: &str) -> Self {
+        let fixture = Fixture::new();
+        let server = fixture.start_with(None, vec![("RUST_LOG".to_owned(), "info".to_owned())]);
+        let client = fixture.client();
+        let (cookie, csrf, _) =
+            login_ok(&server, &client, &fixture.username, &fixture.password).await;
+        let (environment_id, credential) = pair_with_daemon(&server, &client, &cookie, &csrf).await;
+        let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+        let ready = receive(&mut daemon).await;
+        assert_eq!(ready["type"], "daemon_ready");
+        let generation = ready["connection_generation"].as_u64().unwrap();
+        let created = create_bot(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &mut daemon,
+            &environment_id,
+            generation,
+            name,
+        )
+        .await;
+        let bot_id = created["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["version"], 1);
+        Self {
+            server,
+            daemon,
+            client,
+            cookie,
+            csrf,
+            environment_id,
+            generation,
+            bot_id,
+            fixture,
+        }
+    }
+}
+
+fn storage_error_counts(server: &TestServer) -> Vec<usize> {
+    const MESSAGES: [&str; 11] = [
+        "bot listing failed",
+        "bot session owner lookup failed",
+        "bot session listing failed",
+        "bot lookup failed",
+        "bot creation failed",
+        "bot lifecycle operation failed",
+        "invalid bot session snapshot",
+        "chat session lookup failed",
+        "chat session listing failed",
+        "chat request lookup failed",
+        "chat event ownership lookup failed",
+    ];
+    let logs = server.logs();
+    MESSAGES
+        .iter()
+        .map(|message| logs.matches(message).count())
+        .collect()
+}
+
+#[tokio::test]
+async fn bot_lookup_errors_stay_on_one_line() {
+    let fixture = Fixture::new();
+    let server = fixture.start_with(None, vec![("RUST_LOG".to_owned(), "info".to_owned())]);
+    let client = fixture.client();
+    let (cookie, csrf, _) = login_ok(&server, &client, &fixture.username, &fixture.password).await;
+    execute_sql(&fixture.db, "ALTER TABLE bots RENAME TO bots_offline");
+
+    let (encoded, escaped) = control_bot_path("owner-");
+    let before = log_offset(&server);
+    let count_before = log_message_count(&server, "bot session owner lookup failed");
+    let response = client
+        .get(server.url(&format!("/api/bots/{encoded}/sessions")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 500);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"internal_error"})
+    );
+    let logs =
+        wait_for_log_message_count(&server, "bot session owner lookup failed", count_before + 1)
+            .await;
+    let delta = &logs[before..];
+    assert_log_line_contains(
+        delta,
+        &[
+            "ERROR",
+            "bot session owner lookup failed",
+            "account_id=1",
+            &format!("bot_id={escaped}"),
+        ],
+    );
+
+    let (encoded, escaped) = control_bot_path("get-");
+    let before = log_offset(&server);
+    let count_before = log_message_count(&server, "bot lookup failed");
+    let response = client
+        .get(server.url(&format!("/api/bots/{encoded}")))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 500);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"internal_error"})
+    );
+    let logs = wait_for_log_message_count(&server, "bot lookup failed", count_before + 1).await;
+    let delta = &logs[before..];
+    assert_log_line_contains(
+        delta,
+        &[
+            "ERROR",
+            "bot lookup failed",
+            "account_id=1",
+            &format!("bot_id={escaped}"),
+        ],
+    );
+
+    let (encoded, escaped) = control_bot_path("patch-");
+    let before = log_offset(&server);
+    let count_before = log_message_count(&server, "bot lookup failed");
+    let response = json_response(
+        &server,
+        &client,
+        Caller::browser(&server, &cookie, &csrf),
+        Method::PATCH,
+        &format!("/api/bots/{encoded}"),
+        edit_body("env-placeholder", 1, 1, "valid-name", "valid prompt"),
+    )
+    .await;
+    assert_eq!(response.status(), 500);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"internal_error"})
+    );
+    let logs = wait_for_log_message_count(&server, "bot lookup failed", count_before + 1).await;
+    let delta = &logs[before..];
+    assert_log_line_contains(
+        delta,
+        &[
+            "ERROR",
+            "bot lookup failed",
+            "account_id=1",
+            &format!("bot_id={escaped}"),
+        ],
+    );
+    assert!(
+        server.stdout.lock().unwrap().is_empty(),
+        "stdout mixed into logs"
+    );
+}
+
+#[tokio::test]
+async fn bot_list_and_lifecycle_errors_keep_context() {
+    {
+        let scenario = BotScenario::start("list-target").await;
+        execute_sql(
+            &scenario.fixture.db,
+            "ALTER TABLE chat_sessions RENAME TO chat_sessions_offline",
+        );
+        let before = log_offset(&scenario.server);
+        let count_before = log_message_count(&scenario.server, "bot session listing failed");
+        let response = scenario
+            .client
+            .get(
+                scenario
+                    .server
+                    .url(&format!("/api/bots/{}/sessions", scenario.bot_id)),
+            )
+            .header("Cookie", &scenario.cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 500);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":"internal_error"})
+        );
+        let logs = wait_for_log_message_count(
+            &scenario.server,
+            "bot session listing failed",
+            count_before + 1,
+        )
+        .await;
+        let delta = &logs[before..];
+        assert_log_line_contains(
+            delta,
+            &[
+                "ERROR",
+                "bot session listing failed",
+                "account_id=1",
+                &format!("bot_id={}", scenario.bot_id),
+            ],
+        );
+        assert!(scenario.server.stdout.lock().unwrap().is_empty());
+    }
+
+    {
+        let mut scenario = BotScenario::start("update-target").await;
+        let stored_before = stored_bot(&scenario.fixture.db, &scenario.bot_id);
+        let before = log_offset(&scenario.server);
+        let count_before = log_message_count(&scenario.server, "bot lifecycle operation failed");
+        let pending = spawn_json(
+            &scenario.server,
+            &scenario.client,
+            Caller::browser(&scenario.server, &scenario.cookie, &scenario.csrf),
+            Method::PATCH,
+            format!("/api/bots/{}", scenario.bot_id),
+            edit_body(
+                &scenario.environment_id,
+                scenario.generation,
+                1,
+                "update-target",
+                "updated prompt",
+            ),
+        );
+        let target = next_target(&mut scenario.daemon).await;
+        assert_eq!(target["action"], "check_directory");
+        execute_sql(
+            &scenario.fixture.db,
+            "CREATE TRIGGER fail_bot_update BEFORE UPDATE ON bots BEGIN SELECT RAISE(ABORT, 'injected update failure'); END;",
+        );
+        answer_target_ok(
+            &mut scenario.daemon,
+            &target,
+            &scenario.environment_id,
+            default_models(),
+        )
+        .await;
+        let response = pending.await.unwrap();
+        assert_eq!(response.status(), 500);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":"internal_error"})
+        );
+        let logs = wait_for_log_message_count(
+            &scenario.server,
+            "bot lifecycle operation failed",
+            count_before + 1,
+        )
+        .await;
+        let delta = &logs[before..];
+        assert_log_line_contains(
+            delta,
+            &[
+                "ERROR",
+                "bot lifecycle operation failed",
+                "account_id=1",
+                &format!("bot_id={}", scenario.bot_id),
+                "error_kind=\"sqlite\"",
+            ],
+        );
+        assert_eq!(
+            stored_bot(&scenario.fixture.db, &scenario.bot_id),
+            stored_before
+        );
+        assert!(scenario.server.stdout.lock().unwrap().is_empty());
+    }
+
+    {
+        let scenario = BotScenario::start("disable-target").await;
+        let stored_before = stored_bot(&scenario.fixture.db, &scenario.bot_id);
+        execute_sql(
+            &scenario.fixture.db,
+            "CREATE TRIGGER fail_bot_disable BEFORE UPDATE ON bots WHEN NEW.status = 'disabled' BEGIN SELECT RAISE(ABORT, 'injected disable failure'); END;",
+        );
+        let before = log_offset(&scenario.server);
+        let count_before = log_message_count(&scenario.server, "bot lifecycle operation failed");
+        let response = json_response(
+            &scenario.server,
+            &scenario.client,
+            Caller::browser(&scenario.server, &scenario.cookie, &scenario.csrf),
+            Method::POST,
+            &format!("/api/bots/{}/disable", scenario.bot_id),
+            json!({"expected_version": 1}),
+        )
+        .await;
+        assert_eq!(response.status(), 500);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":"internal_error"})
+        );
+        let logs = wait_for_log_message_count(
+            &scenario.server,
+            "bot lifecycle operation failed",
+            count_before + 1,
+        )
+        .await;
+        let delta = &logs[before..];
+        assert_log_line_contains(
+            delta,
+            &[
+                "ERROR",
+                "bot lifecycle operation failed",
+                "account_id=1",
+                &format!("bot_id={}", scenario.bot_id),
+                "error_kind=\"sqlite\"",
+            ],
+        );
+        assert_eq!(
+            stored_bot(&scenario.fixture.db, &scenario.bot_id),
+            stored_before
+        );
+        assert!(scenario.server.stdout.lock().unwrap().is_empty());
+    }
+
+    {
+        let scenario = BotScenario::start("enable-target").await;
+        let disabled = json_response(
+            &scenario.server,
+            &scenario.client,
+            Caller::browser(&scenario.server, &scenario.cookie, &scenario.csrf),
+            Method::POST,
+            &format!("/api/bots/{}/disable", scenario.bot_id),
+            json!({"expected_version": 1}),
+        )
+        .await;
+        assert_eq!(disabled.status(), 200);
+        let stored_before = stored_bot(&scenario.fixture.db, &scenario.bot_id);
+        assert_eq!(stored_before.status, "disabled");
+        assert_eq!(stored_before.version, 2);
+        execute_sql(
+            &scenario.fixture.db,
+            "CREATE TRIGGER fail_bot_enable BEFORE UPDATE ON bots WHEN NEW.status = 'enabled' BEGIN SELECT RAISE(ABORT, 'injected enable failure'); END;",
+        );
+        let before = log_offset(&scenario.server);
+        let count_before = log_message_count(&scenario.server, "bot lifecycle operation failed");
+        let response = json_response(
+            &scenario.server,
+            &scenario.client,
+            Caller::browser(&scenario.server, &scenario.cookie, &scenario.csrf),
+            Method::POST,
+            &format!("/api/bots/{}/enable", scenario.bot_id),
+            json!({"expected_version": 2}),
+        )
+        .await;
+        assert_eq!(response.status(), 500);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":"internal_error"})
+        );
+        let logs = wait_for_log_message_count(
+            &scenario.server,
+            "bot lifecycle operation failed",
+            count_before + 1,
+        )
+        .await;
+        let delta = &logs[before..];
+        assert_log_line_contains(
+            delta,
+            &[
+                "ERROR",
+                "bot lifecycle operation failed",
+                "account_id=1",
+                &format!("bot_id={}", scenario.bot_id),
+                "error_kind=\"sqlite\"",
+            ],
+        );
+        assert_eq!(
+            stored_bot(&scenario.fixture.db, &scenario.bot_id),
+            stored_before
+        );
+        assert!(scenario.server.stdout.lock().unwrap().is_empty());
+    }
+
+    {
+        let scenario = BotScenario::start("delete-target").await;
+        let stored_before = stored_bot(&scenario.fixture.db, &scenario.bot_id);
+        execute_sql(
+            &scenario.fixture.db,
+            "CREATE TRIGGER fail_bot_delete BEFORE UPDATE ON bots WHEN NEW.status = 'deleted' BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END;",
+        );
+        let before = log_offset(&scenario.server);
+        let count_before = log_message_count(&scenario.server, "bot lifecycle operation failed");
+        let response = json_response(
+            &scenario.server,
+            &scenario.client,
+            Caller::browser(&scenario.server, &scenario.cookie, &scenario.csrf),
+            Method::DELETE,
+            &format!("/api/bots/{}", scenario.bot_id),
+            json!({"expected_version": 1}),
+        )
+        .await;
+        assert_eq!(response.status(), 500);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":"internal_error"})
+        );
+        let logs = wait_for_log_message_count(
+            &scenario.server,
+            "bot lifecycle operation failed",
+            count_before + 1,
+        )
+        .await;
+        let delta = &logs[before..];
+        assert_log_line_contains(
+            delta,
+            &[
+                "ERROR",
+                "bot lifecycle operation failed",
+                "account_id=1",
+                &format!("bot_id={}", scenario.bot_id),
+                "error_kind=\"sqlite\"",
+            ],
+        );
+        assert_eq!(
+            stored_bot(&scenario.fixture.db, &scenario.bot_id),
+            stored_before
+        );
+        assert!(scenario.server.stdout.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn rejected_inputs_are_not_echoed() {
+    const QUERY_SENTINEL: &str = "SENTINEL_QUERY_NON_SECRET_151";
+    const HEADER_SENTINEL: &str = "SENTINEL_HEADER_NON_SECRET_151";
+    const NAME_SENTINEL: &str = "SENTINEL_NAME_NON_SECRET_151";
+    const PROMPT_SENTINEL: &str = "SENTINEL_PROMPT_NON_SECRET_151";
+    const ERROR_SENTINEL: &str = "SENTINEL_UPSTREAM_ERROR_NON_SECRET_151";
+    const SESSION_SENTINEL: &str = "SENTINEL_SESSION_NON_SECRET_151";
+    const INTERACTION_SENTINEL: &str = "SENTINEL_INTERACTION_NON_SECRET_151";
+    const REQUEST_ID_SENTINEL: &str = "SENTINEL REQUEST ID";
+    const INSTANCE_ID_SENTINEL: &str = "SENTINEL INSTANCE ID";
+
+    let mut scenario = BotScenario::start("normal-bot").await;
+    let edited = edit_ok(
+        &scenario.server,
+        &scenario.client,
+        &scenario.cookie,
+        &scenario.csrf,
+        &mut scenario.daemon,
+        &scenario.environment_id,
+        &scenario.bot_id,
+        edit_body(
+            &scenario.environment_id,
+            scenario.generation,
+            1,
+            "normal-bot",
+            "normal prompt v2",
+        ),
+    )
+    .await;
+    assert_eq!(edited["version"], 2);
+    let disabled = json_response(
+        &scenario.server,
+        &scenario.client,
+        Caller::browser(&scenario.server, &scenario.cookie, &scenario.csrf),
+        Method::POST,
+        &format!("/api/bots/{}/disable", scenario.bot_id),
+        json!({"expected_version": 2}),
+    )
+    .await;
+    assert_eq!(disabled.status(), 200);
+    let enabled = json_response(
+        &scenario.server,
+        &scenario.client,
+        Caller::browser(&scenario.server, &scenario.cookie, &scenario.csrf),
+        Method::POST,
+        &format!("/api/bots/{}/enable", scenario.bot_id),
+        json!({"expected_version": 3}),
+    )
+    .await;
+    assert_eq!(enabled.status(), 200);
+    let (accepted, submit) = submit_bot_new(
+        &scenario.server,
+        &scenario.client,
+        &scenario.cookie,
+        &scenario.csrf,
+        &mut scenario.daemon,
+        &scenario.environment_id,
+        &scenario.bot_id,
+        "req_sentinel_negative_001",
+        "normal accepted turn",
+    )
+    .await;
+    assert_eq!(accepted["request"]["state"], "accepted");
+    let session_id = submit["session_id"].as_str().unwrap().to_owned();
+    let baseline_counts = storage_error_counts(&scenario.server);
+
+    let unknown_bot = format!("bot_missing_{NAME_SENTINEL}");
+    let query_url = scenario
+        .server
+        .url(&format!("/api/bots/{unknown_bot}?probe={QUERY_SENTINEL}"));
+    let response = scenario
+        .client
+        .get(&query_url)
+        .header("Cookie", &scenario.cookie)
+        .header("X-Sentinel-Check", HEADER_SENTINEL)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"not_found"})
+    );
+
+    let response = json_response(
+        &scenario.server,
+        &scenario.client,
+        Caller::browser(&scenario.server, &scenario.cookie, &scenario.csrf),
+        Method::PATCH,
+        &format!("/api/bots/{unknown_bot}?probe={QUERY_SENTINEL}"),
+        json!({
+            "expected_version": 1,
+            "name": NAME_SENTINEL,
+            "environment_id": scenario.environment_id,
+            "instance_id": "opencode-work",
+            "directory": "/work",
+            "connection_generation": scenario.generation,
+            "model": {"provider_id":"litellm","id":"glm--glm-5.4","variant":"low"},
+            "prompt": PROMPT_SENTINEL
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 404);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"not_found"})
+    );
+
+    execute_sql(
+        &scenario.fixture.db,
+        "INSERT INTO accounts (username, password_hash, created_at) VALUES ('bob', 'placeholder-hash', 1)",
+    );
+    {
+        let hash = clowder_server::auth::hash_password("bob password").unwrap();
+        let conn = Connection::open(&scenario.fixture.db).unwrap();
+        conn.execute(
+            "UPDATE accounts SET password_hash = ?1 WHERE username = 'bob'",
+            [hash],
+        )
+        .unwrap();
+    }
+    let (bob_cookie, bob_csrf, _) =
+        login_ok(&scenario.server, &scenario.client, "bob", "bob password").await;
+    let response = scenario
+        .client
+        .get(scenario.server.url(&format!(
+            "/api/bots/{}?probe={QUERY_SENTINEL}",
+            scenario.bot_id
+        )))
+        .header("Cookie", &bob_cookie)
+        .header("X-Sentinel-Check", HEADER_SENTINEL)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"not_found"})
+    );
+    let response = json_response(
+        &scenario.server,
+        &scenario.client,
+        Caller::browser(&scenario.server, &bob_cookie, &bob_csrf),
+        Method::PATCH,
+        &format!("/api/bots/{}", scenario.bot_id),
+        edit_body(
+            &scenario.environment_id,
+            scenario.generation,
+            4,
+            "hijack-name",
+            PROMPT_SENTINEL,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 404);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"not_found"})
+    );
+
+    let response = json_response(
+        &scenario.server,
+        &scenario.client,
+        Caller::browser(&scenario.server, &scenario.cookie, &scenario.csrf),
+        Method::PATCH,
+        &format!("/api/bots/{}?probe={QUERY_SENTINEL}", scenario.bot_id),
+        edit_body(
+            &scenario.environment_id,
+            scenario.generation,
+            1,
+            "normal-bot",
+            PROMPT_SENTINEL,
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), 409);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"bot_version_conflict"})
+    );
+
+    let response = scenario
+        .client
+        .get(scenario.server.url(&format!(
+            "/api/bots/{}?probe={QUERY_SENTINEL}",
+            scenario.bot_id
+        )))
+        .header("X-Sentinel-Check", HEADER_SENTINEL)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"unauthenticated"})
+    );
+
+    let malformed = scenario
+        .client
+        .post(scenario.server.url("/api/bots"))
+        .header("Cookie", &scenario.cookie)
+        .header("X-CSRF-Token", &scenario.csrf)
+        .header("Origin", scenario.server.origin())
+        .header("Content-Type", "application/json")
+        .header("X-Sentinel-Check", HEADER_SENTINEL)
+        .body(format!(
+            "{{\"name\":\"{NAME_SENTINEL}\",\"prompt\":\"{PROMPT_SENTINEL}\""
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), 400);
+    assert_eq!(
+        malformed.json::<Value>().await.unwrap(),
+        json!({"error":"invalid_bot"})
+    );
+
+    let response = json_response(
+        &scenario.server,
+        &scenario.client,
+        Caller::browser(&scenario.server, &scenario.cookie, &scenario.csrf),
+        Method::POST,
+        "/api/sessions",
+        json!({
+            "request_id": REQUEST_ID_SENTINEL,
+            "environment_id": scenario.environment_id,
+            "instance_id": "opencode-work",
+            "directory": "/work",
+            "canonical_directory": "/work",
+            "connection_generation": scenario.generation,
+            "model": {"provider_id":"litellm","id":"glm--glm-5.4","variant":"low"},
+            "text": "invalid request id"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"invalid_request","state":"failed"})
+    );
+
+    let response = json_response(
+        &scenario.server,
+        &scenario.client,
+        Caller::browser(&scenario.server, &scenario.cookie, &scenario.csrf),
+        Method::POST,
+        "/api/sessions",
+        json!({
+            "request_id": "req_valid_instance_bad_001",
+            "environment_id": scenario.environment_id,
+            "instance_id": INSTANCE_ID_SENTINEL,
+            "directory": "/work",
+            "canonical_directory": "/work",
+            "connection_generation": scenario.generation,
+            "model": {"provider_id":"litellm","id":"glm--glm-5.4","variant":"low"},
+            "text": "invalid instance id"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"invalid_target","state":"failed"})
+    );
+
+    let response = scenario
+        .client
+        .get(scenario.server.url(&format!(
+            "/api/sessions/{SESSION_SENTINEL}?probe={QUERY_SENTINEL}"
+        )))
+        .header("Cookie", &scenario.cookie)
+        .header("X-Sentinel-Check", HEADER_SENTINEL)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"not_found"})
+    );
+
+    let response = json_response(
+        &scenario.server,
+        &scenario.client,
+        Caller::browser(&scenario.server, &scenario.cookie, &scenario.csrf),
+        Method::POST,
+        &format!("/api/sessions/{session_id}/interactions/{INTERACTION_SENTINEL}/reply"),
+        json!({"decision":"once"}),
+    )
+    .await;
+    assert_eq!(response.status(), 404);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"not_found"})
+    );
+
+    let before = log_offset(&scenario.server);
+    let pending = spawn_json(
+        &scenario.server,
+        &scenario.client,
+        Caller::browser(&scenario.server, &scenario.cookie, &scenario.csrf),
+        Method::POST,
+        "/api/bots".to_owned(),
+        json!({
+            "name": "upstream-error-bot",
+            "environment_id": scenario.environment_id,
+            "instance_id": "opencode-work",
+            "directory": "/work",
+            "connection_generation": scenario.generation,
+            "model": {"provider_id":"litellm","id":"glm--glm-5.4","variant":"low"},
+            "prompt": PROMPT_SENTINEL
+        }),
+    );
+    let target = next_target(&mut scenario.daemon).await;
+    answer_target_error(
+        &mut scenario.daemon,
+        &target,
+        &scenario.environment_id,
+        ERROR_SENTINEL,
+    )
+    .await;
+    let response = pending.await.unwrap();
+    assert_eq!(response.status(), 502);
+    let body = response.text().await.unwrap();
+    assert!(
+        !body.contains(ERROR_SENTINEL),
+        "upstream error echoed in response: {body}"
+    );
+    assert_eq!(body, "{\"error\":\"query_failed\"}");
+
+    let login_count = log_message_count(&scenario.server, "login succeeded");
+    let (_, _, _) = login_ok(
+        &scenario.server,
+        &scenario.client,
+        &scenario.fixture.username,
+        &scenario.fixture.password,
+    )
+    .await;
+    let logs =
+        wait_for_log_message_count(&scenario.server, "login succeeded", login_count + 1).await;
+    let delta = &logs[before..];
+    assert!(
+        !delta.contains(ERROR_SENTINEL),
+        "upstream error leaked into lifecycle delta: {delta:?}"
+    );
+    assert_eq!(storage_error_counts(&scenario.server), baseline_counts);
+    let logs = scenario.server.logs();
+    for sentinel in [
+        QUERY_SENTINEL,
+        HEADER_SENTINEL,
+        NAME_SENTINEL,
+        PROMPT_SENTINEL,
+        ERROR_SENTINEL,
+        SESSION_SENTINEL,
+        INTERACTION_SENTINEL,
+        REQUEST_ID_SENTINEL,
+        INSTANCE_ID_SENTINEL,
+    ] {
+        assert!(
+            !logs.contains(sentinel),
+            "rejected input sentinel {sentinel} leaked into logs: {logs}"
+        );
+    }
+    assert!(scenario.server.stdout.lock().unwrap().is_empty());
 }
 
 #[test]

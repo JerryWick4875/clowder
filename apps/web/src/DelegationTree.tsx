@@ -16,10 +16,18 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
+import {
+  DelegationProgress,
+  parseResultSummary,
+  TERMINAL_LABEL,
+  type DelegationResultSummary,
+  type ParentResult,
+} from './DelegationProgress'
 import styles from './DelegationTree.module.css'
 import { DelegationTakeover } from './DelegationTakeover'
 import { DelegationCancel, type ChildSnapshot } from './DelegationCancel'
-import { DelegationSupplement } from './DelegationSupplement'
+import type { Pending } from './useSessionActivity'
+import { DelegationSupplement, isBrowserAccountController } from './DelegationSupplement'
 
 const DELEGATION_STATES = [
   'submitting',
@@ -45,11 +53,7 @@ const RESULT_DELIVERY_STATES = [
 
 export type DelegationResultDeliveryState = (typeof RESULT_DELIVERY_STATES)[number]
 
-export interface DelegationResultSummary {
-  text: string
-  truncated: boolean
-  error_code: string | null
-}
+export type { DelegationResultSummary } from './DelegationProgress'
 
 export interface DelegationTargetSnapshot {
   environment_id: string
@@ -128,12 +132,16 @@ export interface DelegationPage {
 }
 
 export interface DelegationTreeProps {
+  renderChild?: (node: ConfirmedChild, status: string, refreshing: boolean) => ReactNode
   sessionId: string
   connection: 'connecting' | 'connected' | 'reconnecting'
   environmentStatus?: 'online' | 'offline' | 'revoked' | null
   environmentStatuses?: Record<string, 'online' | 'offline' | 'revoked'>
   csrfToken?: string
+  parentResults?: ParentResult[]
+  locate?: { id: string }
   refreshNonce?: number
+  suspended?: boolean
   onSnapshotUpdate?: (update: {
     sourceSessionId: string
     snapshots: Array<{ delegationId: string; childSessionId: string; controllerKind: string; controllerId: string; controllerEpoch: number }>
@@ -147,15 +155,12 @@ export interface DelegationTreeProps {
   tombstonedChildSessionIds?: string[]
 }
 
-const LIFECYCLE_LABEL: Record<DelegationLifecycleState, string> = {
+export const LIFECYCLE_LABEL: Record<DelegationLifecycleState, string> = {
   submitting: '提交中',
   running: '运行中',
   waiting: '等待中',
   uncertain: '不确定',
-  succeeded: '已完成',
-  failed: '失败',
-  cancelled: '已取消',
-  incomplete: '未确认完成',
+  ...TERMINAL_LABEL,
 }
 
 const RESULT_DELIVERY_LABEL: Record<DelegationResultDeliveryState, string> = {
@@ -228,7 +233,7 @@ function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
-function isLifecycleState(value: unknown): value is DelegationLifecycleState {
+export function isLifecycleState(value: unknown): value is DelegationLifecycleState {
   return (
     typeof value === 'string' &&
     (DELEGATION_STATES as readonly string[]).includes(value)
@@ -249,23 +254,6 @@ function isAbortError(error: unknown): boolean {
     'name' in error &&
     (error as { name?: unknown }).name === 'AbortError'
   )
-}
-
-function parseResultSummary(value: unknown): DelegationResultSummary | null | undefined {
-  if (value === null) return null
-  if (!isRecord(value)) return undefined
-  if (
-    typeof value.text !== 'string' ||
-    typeof value.truncated !== 'boolean' ||
-    !isNullableString(value.error_code)
-  ) {
-    return undefined
-  }
-  return {
-    text: value.text,
-    truncated: value.truncated,
-    error_code: value.error_code,
-  }
 }
 
 function parseTargetSnapshot(value: unknown): DelegationTargetSnapshot | null {
@@ -491,7 +479,7 @@ export function parseDelegationPage(
   const roots: DelegationNode[] = []
   for (const root of data.roots) {
     const parsed = parseDelegationNode(root, 1)
-    if (!parsed) return null
+    if (!parsed || parsed.parent_session_id !== data.session_id) return null
     roots.push(parsed)
   }
   return {
@@ -536,6 +524,72 @@ const invalidRequestError: LoadError = {
   kind: 'malformed',
   message: '调用树请求无效，无法显示。',
   retryable: true,
+}
+
+async function readDelegationById(id: string, signal: AbortSignal) {
+  let data: unknown
+  try {
+    const response = await fetch(`/api/delegations/${encodeURIComponent(id)}/tree`, {
+      credentials: 'same-origin', signal,
+    })
+    if (response.status === 401) return 'expired' as const
+    if (response.status === 403) return 'forbidden' as const
+    if (!response.ok) return null
+    data = await response.json()
+  } catch {
+    return null
+  }
+  if (signal.aborted || !isRecord(data)) return null
+  const root = parseDelegationNode(data.tree, 1)
+  if (!root || root.delegation_id !== data.root_delegation_id || root.depth !== 1 ||
+      root.parent_delegation_id !== null) return null
+
+  const nodes = new Map<string, DelegationNode>()
+  function visit(node: DelegationNode): boolean {
+    if (nodes.has(node.delegation_id) || node.root_delegation_id !== root?.delegation_id) return false
+    nodes.set(node.delegation_id, node)
+    return node.children.every((child) =>
+      child.depth === node.depth + 1 && child.parent_delegation_id === node.delegation_id &&
+      child.parent_session_id === node.child_session_id && visit(child))
+  }
+  if (!visit(root)) return null
+  return nodes.get(id) ?? null
+}
+
+export async function readPendingChild(
+  childId: string,
+  item: Pending & { delegation_id: string },
+  signal: AbortSignal,
+): Promise<DelegationNode | 'expired' | null> {
+  let cursor: string | null = null
+  const seen = new Set<string>()
+  do {
+    const result = await fetchDelegationPage(item.parent_session_id, cursor, signal)
+    if (result.kind !== 'ok') {
+      return result.kind === 'error' && result.error.kind === 'expired' ? 'expired' : null
+    }
+    let node = result.page.roots.find((root) => root.delegation_id === item.delegation_id)
+    if (node) {
+      if (node.depth !== 1 || node.parent_delegation_id !== null ||
+          node.root_delegation_id !== item.delegation_id) return null
+    } else if (result.page.has_more) {
+      cursor = result.page.next_cursor
+      if (!cursor || seen.has(cursor)) return null
+      seen.add(cursor)
+      continue
+    } else {
+      // Session pages contain only root delegations. A nested delegation
+      // belongs to the ancestor's tree, accessible by the delegation ID.
+      const nested = await readDelegationById(item.delegation_id, signal)
+      if (!nested || nested === 'expired') return nested
+      if (nested === 'forbidden' || !nested.parent_delegation_id) return null
+      node = nested
+    }
+    return node.parent_session_id === item.parent_session_id && node.child_session_id === childId &&
+      node.controller_epoch === item.controller_epoch && isBrowserAccountController(node) &&
+      node.terminal_at === null && !TERMINAL_STATES.has(node.state) ? node : null
+  } while (!signal.aborted)
+  return null
 }
 
 async function fetchDelegationPage(
@@ -639,6 +693,27 @@ function mergeRoots(
     changed = true
   }
   return changed ? next : existing
+}
+
+export type ConfirmedChild = DelegationNode & { child_session_id: string }
+
+function hasConfirmedPath(
+  node: DelegationNode,
+  sessionId: string,
+  roots: DelegationNode[],
+  index: Map<string, DelegationNode>,
+): node is ConfirmedChild {
+  if (!node.child_session_id || !/^[A-Za-z0-9_-]+$/.test(node.child_session_id) ||
+      node.child_session_id === sessionId || node.child_session_id === node.parent_session_id ||
+      node.state === 'submitting') return false
+  if (node.parent_delegation_id === null) {
+    return roots.includes(node) && node.parent_session_id === sessionId &&
+      node.depth === 1 && node.root_delegation_id === node.delegation_id
+  }
+  const parent = index.get(node.parent_delegation_id)
+  return !!parent && parent.children.includes(node) && parent.depth + 1 === node.depth &&
+    parent.child_session_id === node.parent_session_id && parent.root_delegation_id === node.root_delegation_id &&
+    hasConfirmedPath(parent, sessionId, roots, index)
 }
 
 interface TreeRow {
@@ -749,12 +824,18 @@ export function DelegationTree({
   onSessionExpired,
   environmentStatuses = {},
   csrfToken = '',
+  renderChild,
   onSnapshotUpdate,
   onTakeoverRefresh,
+  parentResults = [],
+  locate,
   refreshNonce = 0,
+  suspended,
   controllerSnapshots = {},
   tombstonedChildSessionIds = [],
 }: DelegationTreeProps) {
+  const [awaitingSnapshot, setAwaitingSnapshot] = useState(false)
+  const checking = suspended || awaitingSnapshot
   const [roots, setRoots] = useState<DelegationNode[]>([])
   const [takeoverUnavailable, setTakeoverUnavailable] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -764,8 +845,14 @@ export function DelegationTree({
   const [hasMore, setHasMore] = useState(false)
   const [nextCursor, setNextCursor] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  useEffect(() => {
+    if (locate) setSelectedId(locate.id)
+  }, [locate])
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
-  const [loadNonce, setLoadNonce] = useState(0)
+  const [refreshCount, setRefreshCount] = useState(0)
+  const [verifiedResults, setVerifiedResults] = useState<Set<number>>(() => new Set())
+  // A replay of the same result sequences must not reset pagination.
+  const loadNonce = [refreshCount, ...parentResults.map((result) => result.seq)].join(',')
   const refreshQueuedRef = useRef(false)
   const refreshWaitersRef = useRef<Array<(ok: boolean) => void>>([])
   const [activeKey, setActiveKey] = useState<string | null>(null)
@@ -845,7 +932,7 @@ export function DelegationTree({
     refreshQueuedRef.current = true
     queueMicrotask(() => {
       refreshQueuedRef.current = false
-      setLoadNonce((value) => value + 1)
+      setRefreshCount((value) => value + 1)
     })
   }, [])
 
@@ -866,10 +953,10 @@ export function DelegationTree({
   useEffect(() => {
     const previous = previousConnectionRef.current
     previousConnectionRef.current = connection
-    if (connection === 'connected' && previous !== 'connected') {
+    if (suspended === undefined && connection === 'connected' && previous !== 'connected') {
       void refreshTree()
     }
-  }, [connection, refreshTree])
+  }, [connection, refreshTree, suspended])
   const finishRefresh = useCallback((ok: boolean) => {
     const waiters = refreshWaitersRef.current.splice(0)
     waiters.forEach((notify) => notify(ok))
@@ -881,7 +968,7 @@ export function DelegationTree({
       refreshTree()
     }
     window.addEventListener('focus', refresh)
-    document.addEventListener('visibilitychange', refresh)
+    if (suspended === undefined) document.addEventListener('visibilitychange', refresh)
     let channel: BroadcastChannel | null = null
     if (typeof BroadcastChannel !== 'undefined') {
       channel = new BroadcastChannel('clowder-delegations')
@@ -903,7 +990,7 @@ export function DelegationTree({
       document.removeEventListener('visibilitychange', refresh)
       channel?.close()
     }
-  }, [refreshTree, sessionId])
+  }, [refreshTree, sessionId, suspended])
 
   const clearLoaded = useCallback(() => {
     setRoots([])
@@ -916,6 +1003,10 @@ export function DelegationTree({
   }, [])
 
   useEffect(() => {
+    if (suspended) {
+      setAwaitingSnapshot(true)
+      return
+    }
     if (sessionRef.current !== sessionId) {
       sessionRef.current = sessionId
       staleControllerRefs.current.clear()
@@ -936,7 +1027,19 @@ export function DelegationTree({
     initialControllerRef.current = controller
 
     async function load(): Promise<void> {
-      const outcome = await fetchDelegationPage(sessionId, null, controller.signal)
+      let outcome = await fetchDelegationPage(sessionId, null, controller.signal)
+      // A newly confirmed delegation may be beyond the first page. Read that
+      // one root without walking the entire history or changing the cursor.
+      if (locate && outcome.kind === 'ok' && outcome.page.has_more &&
+          !outcome.page.roots.some(root => root.delegation_id === locate.id)) {
+        const root = await readDelegationById(locate.id, controller.signal)
+        if (root === 'expired') outcome = { kind: 'error', error: expiredError }
+        else if (root === 'forbidden') outcome = { kind: 'error', error: forbiddenError }
+        else if (root?.parent_session_id === sessionId && root.depth === 1 &&
+                 root.parent_delegation_id === null && root.caller_kind === 'http_browser') {
+          outcome.page.roots.push(root)
+        }
+      }
       if (
         outcome.kind === 'cancelled' ||
         controller.signal.aborted ||
@@ -961,7 +1064,9 @@ export function DelegationTree({
         finishRefresh(false)
         return
       }
+      setAwaitingSnapshot(false)
       setRoots(outcome.page.roots)
+      setVerifiedResults(new Set(parentResults.map((result) => result.seq)))
       setHasMore(outcome.page.has_more)
       setNextCursor(outcome.page.next_cursor)
       setLoading(false)
@@ -978,11 +1083,11 @@ export function DelegationTree({
       }
       if (epoch === epochRef.current) epochRef.current += 1
     }
-  }, [sessionId, loadNonce, clearLoaded, refreshNonce, finishRefresh, reportProjection])
+  }, [sessionId, loadNonce, clearLoaded, locate, refreshNonce, finishRefresh, reportProjection, suspended])
 
   const requestMore = useCallback(
     async (cursor: string): Promise<void> => {
-      if (loadMoreInFlightRef.current) return
+      if (checking || loadMoreInFlightRef.current) return
       const epoch = epochRef.current
       const controller = new AbortController()
       loadMoreControllerRef.current?.abort()
@@ -1030,11 +1135,17 @@ export function DelegationTree({
         }
       }
     },
-    [clearLoaded, reportProjection, sessionId, onSnapshotUpdate],
+    [checking, clearLoaded, reportProjection, sessionId, onSnapshotUpdate],
   )
 
   const rows = useMemo(() => buildTreeRows(roots, collapsed), [roots, collapsed])
   const nodeIndex = useMemo(() => buildNodeIndex(roots), [roots])
+  // An older tree can survive a failed refresh. Keep its controls separate
+  // from the new parent projection until a successful read catches up.
+  const pendingResults = new Map(
+    parentResults.filter((result) => !verifiedResults.has(result.seq)).map((result) => [result.id, result]),
+  )
+  const selectedResult = selectedId ? pendingResults.get(selectedId) : undefined
   const selectedNode = selectedId ? (nodeIndex.get(selectedId) ?? null) : null
   const selectedChildSessionIds = useMemo(() => {
     if (!selectedNode) return []
@@ -1144,6 +1255,11 @@ export function DelegationTree({
           <strong>调用树</strong>
         </div>
         <Badge tone="neutral">调用树只读查看</Badge>
+        {selectedNode && renderChild && !error && !takeoverUnavailable && (
+          hasConfirmedPath(selectedNode, sessionId, roots, nodeIndex)
+            ? renderChild(selectedNode, LIFECYCLE_LABEL[selectedNode.state], loading)
+            : <span className={styles.hint}>尚未确认子会话。</span>
+        )}
       </header>
       {notice && (
         <p role="status" className={styles.offlineNotice}>
@@ -1176,7 +1292,7 @@ export function DelegationTree({
               {error.retryable && (
                 <Button
                   busy={loading}
-                  onClick={() => setLoadNonce((value) => value + 1)}
+                  onClick={() => setRefreshCount((value) => value + 1)}
                 >
                   <RefreshCw aria-hidden />
                   重试加载调用树
@@ -1184,10 +1300,13 @@ export function DelegationTree({
               )}
             </div>
           )}
-          {!loading && !error && roots.length === 0 && (
+          {!loading && !error && roots.length === 0 && parentResults.length === 0 && (
             <Empty title="暂无调用">
-              <span>当前会话还没有调用树记录。</span>
+              <span>当前会话还没有调用树记录。若刚派发过任务，结果仍未知，请稍后刷新。</span>
             </Empty>
+          )}
+          {!loading && !error && !locate && !selectedId && (roots.length > 0 || parentResults.length > 0) && (
+            <p className={styles.hint}>若未找到本次委派，结果仍未知。请稍后刷新，避免重复派发。</p>
           )}
           {rows.length > 0 && (
             <ul
@@ -1200,6 +1319,9 @@ export function DelegationTree({
               {rows.map((row) => {
                 const { node } = row
                 const selected = node.delegation_id === selectedId
+                const pending = pendingResults.get(node.delegation_id)
+                const state = pending?.state ?? node.state
+                const summary = pending ? pending.summary : node.result_summary
                 return (
                   <li key={node.delegation_id} role="none">
                     <div
@@ -1240,17 +1362,25 @@ export function DelegationTree({
                       >
                         <span className={styles.nodeMain}>
                           <span className={styles.nodeId}>{node.delegation_id}</span>
-                          <Badge tone={lifecycleTone(node.state)}>
-                            {LIFECYCLE_LABEL[node.state]}
+                          <Badge tone={lifecycleTone(state)}>
+                            {LIFECYCLE_LABEL[state]}
                           </Badge>
+                          {pending && <Badge tone="warning">快照待核对</Badge>}
+                          <span className={styles.hint}>
+                            {pending ? '已回传到父会话' : node.result_delivery_state === 'none'
+                              ? '结果尚未回传'
+                              : '结果' + RESULT_DELIVERY_LABEL[node.result_delivery_state]}
+                          </span>
                           {selected && <Check aria-hidden className={styles.selectedMark} />}
                         </span>
+                        {!selected && (
+                          <span className={styles.summaryText}>
+                            <span>{summary?.text || '暂无结果摘要。'}</span>
+                            {summary?.truncated && <Badge tone="warning">摘要已截断</Badge>}
+                          </span>
+                        )}
                         <span className={styles.nodeMeta}>
                           <span>深度 {node.depth}</span>
-                          <span>
-                            投递 {RESULT_DELIVERY_LABEL[node.result_delivery_state]}（
-                            {node.result_delivery_state}）
-                          </span>
                           {node.needs_verification && (
                             <Badge tone="warning">待核对</Badge>
                           )}
@@ -1272,6 +1402,7 @@ export function DelegationTree({
               })}
             </ul>
           )}
+          <DelegationProgress results={parentResults.filter((result) => !nodeIndex.has(result.id))} />
           {loadMoreError && (
             <div className={styles.stateBox}>
               <p role="alert" className={styles.errorText}>
@@ -1307,7 +1438,13 @@ export function DelegationTree({
         <section className={styles.detailSection} role="region" aria-label="子会话详情与控制权接管">
           <h3 className={styles.detailTitle}>子会话详情与控制权接管</h3>
           {!selectedNode ? (
-            <p className={styles.hint}>从调用树选择一个节点查看只读详情。</p>
+            <p className={styles.hint}>
+              {locate && selectedId === locate.id && !loading
+                ? '尚未读到本次委派，请刷新委派进度。'
+                : '从调用树选择一个节点查看只读详情。'}
+            </p>
+          ) : selectedResult ? (
+            <DelegationProgress results={[selectedResult]} />
           ) : (
             <div className={styles.detailContent}>
               <dl className={styles.detailList}>
@@ -1433,6 +1570,7 @@ export function DelegationTree({
                   node={selectedNode}
                   childSessionId={selectedNode.child_session_id}
                   csrfToken={csrfToken}
+                  checking={checking}
                   connection={connection}
                   targetStatus={environmentStatuses[selectedNode.target_snapshot.environment_id]}
                   pageDisabledBy404={takeoverUnavailable}
@@ -1453,6 +1591,7 @@ export function DelegationTree({
                   node={selectedNode}
                   isRoot={selectedNode.parent_delegation_id === null}
                   targetStatus={environmentStatuses[selectedNode.target_snapshot.environment_id] ?? null}
+                  checking={checking}
                   connection={connection}
                   csrfToken={csrfToken}
                   childSnapshot={selectedNode.child_session_id ? controllerSnapshots[selectedNode.child_session_id] ?? null : null}
@@ -1489,6 +1628,7 @@ export function DelegationTree({
                   node={selectedNode}
                   targetEnvironmentId={selectedNode.target_snapshot.environment_id || null}
                   environmentStatuses={environmentStatuses}
+                  checking={checking}
                   connection={connection}
                   csrfToken={csrfToken}
                   childSnapshot={selectedNode.child_session_id ? controllerSnapshots[selectedNode.child_session_id] ?? null : null}
