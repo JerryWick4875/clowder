@@ -338,6 +338,20 @@ impl InteractionRegistry {
         Ok(())
     }
 
+    /// Only the currently bound turn may move the cap on reverse RPC writes.
+    /// A concurrent stop or cleanup must never recreate a cleared binding.
+    pub(super) fn set_idle_deadline(
+        &self,
+        native_session_id: &str,
+        turn_id: &str,
+        deadline: Instant,
+    ) {
+        let mut state = self.lock();
+        if matches!(state.turns.get(native_session_id), Some(Some(active)) if active == turn_id) {
+            state.turn_deadline = Some(deadline);
+        }
+    }
+
     /// Abort or finish a turn: drop its binding, pending approvals and staged
     /// in-flight approvals with no automatic reply (late replies become
     /// NotPending and zero wire side effect).

@@ -28,6 +28,13 @@ use super::types::{
 
 const NOTIFICATION_CHANNEL_CAPACITY: usize = 256;
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Anchor the timer before queueing or writing so both consume the wait
+/// budget. A paused Tokio clock may have advanced independently of std time.
+pub(super) fn rpc_wait_deadline(deadline: Instant) -> tokio::time::Instant {
+    tokio::time::Instant::now() + deadline.saturating_duration_since(Instant::now())
+}
+
 #[derive(Debug)]
 struct PendingResponse {
     deadline: Instant,
@@ -345,6 +352,7 @@ impl CodexClient {
         deadline: Instant,
     ) -> Result<Value, CodexClientError> {
         let deadline = deadline.min(Instant::now() + self.request_timeout);
+        let wait_until = rpc_wait_deadline(deadline);
         let id = self.state.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         let pending = Arc::new(PendingResponse {
@@ -390,7 +398,7 @@ impl CodexClient {
             guard.remove_with(error);
             return Err(error);
         }
-        match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), rx).await {
+        match tokio::time::timeout_at(wait_until, rx).await {
             Ok(Ok(result)) => {
                 guard.disarm();
                 result

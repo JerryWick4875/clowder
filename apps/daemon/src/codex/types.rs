@@ -166,6 +166,9 @@ pub struct CodexInstanceConfig {
     pub approval_policy: String,
     pub server_request_policy: ApprovalFailClosedPolicy,
     pub request_timeout: Duration,
+    /// Idle interval for an active turn (#165): each non-terminal progress
+    /// event actually delivered to the caller renews it while the turn is
+    /// active. Zero means immediate expiry with the same bounded cleanup.
     pub turn_timeout: Duration,
     /// Chat sessions use a deterministic per-(instance, session) controlled
     /// directory that survives shutdown for cross-process recovery (#101).
