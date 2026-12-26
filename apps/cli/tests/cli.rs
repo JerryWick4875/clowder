@@ -77,6 +77,8 @@ fn query_ca_cert_accepts_trusted_ca_and_rejects_wrong_ca_over_real_tls() {
     let dir = tempdir().unwrap();
     let ca_key = dir.path().join("ca.key");
     let ca_pem = dir.path().join("ca.pem");
+    let unrelated_ca_key = dir.path().join("unrelated-ca.key");
+    let unrelated_ca_pem = dir.path().join("unrelated-ca.pem");
     let server_key = dir.path().join("server.key");
     let server_csr = dir.path().join("server.csr");
     let server_pem = dir.path().join("server.pem");
@@ -84,7 +86,7 @@ fn query_ca_cert_accepts_trusted_ca_and_rejects_wrong_ca_over_real_tls() {
     let server_config = dir.path().join("server.cnf");
     std::fs::write(
         &ca_config,
-        "[req]\ndistinguished_name=req_distinguished_name\nx509_extensions=v3_ca\nprompt=no\n[req_distinguished_name]\nCN=CLI test CA\n[v3_ca]\nbasicConstraints=critical,CA:true,pathlen:1\nkeyUsage=critical,keyCertSign,cRLSign\n",
+        "[req]\ndistinguished_name=req_distinguished_name\nx509_extensions=v3_ca\nprompt=no\n[req_distinguished_name]\n[v3_ca]\nbasicConstraints=critical,CA:true,pathlen:1\nkeyUsage=critical,keyCertSign,cRLSign\n",
     )
     .unwrap();
     std::fs::write(
@@ -100,21 +102,32 @@ fn query_ca_cert_accepts_trusted_ca_and_rejects_wrong_ca_over_real_tls() {
             String::from_utf8_lossy(&output.stderr)
         );
     };
-    openssl(&[
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-days",
-        "1",
-        "-config",
-        ca_config.to_str().unwrap(),
-        "-keyout",
-        ca_key.to_str().unwrap(),
-        "-out",
-        ca_pem.to_str().unwrap(),
-    ]);
+    for (subject, key, pem) in [
+        ("/CN=CLI test CA", &ca_key, &ca_pem),
+        (
+            "/CN=Unrelated CLI test CA",
+            &unrelated_ca_key,
+            &unrelated_ca_pem,
+        ),
+    ] {
+        openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-config",
+            ca_config.to_str().unwrap(),
+            "-subj",
+            subject,
+            "-keyout",
+            key.to_str().unwrap(),
+            "-out",
+            pem.to_str().unwrap(),
+        ]);
+    }
     openssl(&[
         "req",
         "-newkey",
@@ -191,11 +204,6 @@ fn query_ca_cert_accepts_trusted_ca_and_rejects_wrong_ca_over_real_tls() {
         ])
         .output()
         .unwrap();
-    assert_eq!(trusted.status.code(), Some(5));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&trusted.stdout).unwrap()["error"],
-        "invalid_response"
-    );
     let rejected = cli()
         .args([
             "query",
@@ -205,13 +213,21 @@ fn query_ca_cert_accepts_trusted_ca_and_rejects_wrong_ca_over_real_tls() {
             "--profile-file",
             profile_file.to_str().unwrap(),
             "--ca-cert",
-            "/etc/ssl/certs/ca-certificates.crt",
+            unrelated_ca_pem.to_str().unwrap(),
         ])
         .output()
         .unwrap();
-    assert_eq!(rejected.status.code(), Some(3));
     server.kill().unwrap();
     let _ = server.wait();
+
+    assert_eq!(trusted.status.code(), Some(5));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&trusted.stdout).unwrap()["error"],
+        "invalid_response"
+    );
+    assert_eq!(rejected.status.code(), Some(3));
+    let body: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(body["error"], "network");
 }
 
 #[test]
