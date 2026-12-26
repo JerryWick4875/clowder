@@ -5,14 +5,14 @@ cd "$(dirname "$0")/.."
 cmd="${1:-all}"
 if [ "$#" -gt 0 ]; then shift; fi
 if [ "$#" -gt 1 ]; then
-  echo "usage: check.sh <all|lint|typecheck|test|fmt|dev> [path]" >&2
+  echo "usage: check.sh <all|lint|typecheck|test|fmt|dev|push-rust|push-other> [path]" >&2
   exit 2
 fi
 target="${1:-}"
 
 case "$cmd" in
-  all|lint|typecheck|test|fmt|dev) ;;
-  *) echo "unknown command: $cmd (expected all|lint|typecheck|test|fmt|dev)" >&2; exit 2 ;;
+  all|lint|typecheck|test|fmt|dev|push-rust|push-other) ;;
+  *) echo "unknown command: $cmd (expected all|lint|typecheck|test|fmt|dev|push-rust|push-other)" >&2; exit 2 ;;
 esac
 
 failed=0
@@ -168,20 +168,50 @@ else
   dirs=(packages/* apps/*)
 fi
 
+actions=("$cmd")
+case "$cmd" in
+  push-rust|push-other) actions=(typecheck test) ;;
+esac
+
+run_unit() {
+  local action
+  for action in "${actions[@]}"; do
+    case "$1" in
+      rust) check_rust "$2" "$action" ;;
+      node) check_node "$2" "$action" ;;
+      python) check_python "$2" "$action" ;;
+      go) check_go "$2" "$action" ;;
+    esac
+  done
+}
+
+# shellcheck source=scripts/cargo-cache.sh
+source ./scripts/cargo-cache.sh
+cached_units=()
 for d in "${dirs[@]}"; do
   [ -d "$d" ] || continue
   if [ -f "$d/package.json" ]; then
-    found=1
-    check_node "$d" "$cmd"
+    checker=node
   elif [ -f "$d/pyproject.toml" ] || [ -f "$d/requirements.txt" ]; then
-    found=1
-    check_python "$d" "$cmd"
+    checker=python
   elif [ -f "$d/go.mod" ]; then
-    found=1
-    check_go "$d" "$cmd"
+    checker=go
   elif [ -f "$d/Cargo.toml" ]; then
-    found=1
-    check_rust "$d" "$cmd"
+    checker=rust
+  else
+    continue
+  fi
+
+  if [ "$checker" = rust ]; then
+    [ "$cmd" != push-other ] || continue
+  else
+    [ "$cmd" != push-rust ] || continue
+  fi
+  found=1
+  if [ "$checker" = rust ] && use_cargo_cache "$cmd"; then
+    cached_units+=("$d")
+  else
+    run_unit "$checker" "$d"
   fi
 done
 
@@ -190,13 +220,32 @@ if [ "$found" -eq 0 ]; then
     echo "FAIL: no recognized unit at: $target" >&2
     exit 1
   fi
+  if [[ "$cmd" == push-* ]]; then
+    echo "No matching units for $cmd."
+    exit 0
+  fi
   echo "No units detected under apps/ or packages/ yet (template bootstrap)."
   echo "Add a unit with package.json / pyproject.toml / go.mod / Cargo.toml."
   exit 0
 fi
 
-if [ "$executed" -eq 0 ] && [ "$skipped" -eq 0 ]; then
-  fail "no checks executed"
-fi
+finish_checks() {
+  if [ "$executed" -eq 0 ] && [ "$skipped" -eq 0 ]; then
+    fail "no checks executed"
+  fi
+  exit "$failed"
+}
 
-exit "$failed"
+# Group cached builds so unrelated checks never wait under the Cargo lock.
+# The subshell keeps the lock even if the calling script is interrupted.
+if [ "${#cached_units[@]}" -gt 0 ]; then
+  (
+    prepare_cargo_cache
+    for d in "${cached_units[@]}"; do
+      run_unit rust "$d" 9<&-
+    done
+    finish_checks
+  )
+else
+  finish_checks
+fi
