@@ -4905,10 +4905,10 @@ async fn respond_submitting_chat(
             err @ (StoreError::TokenNotFound | StoreError::TokenScopeExceeded),
         )) => token_store_error(err),
         Err(crate::db::ControlWriteError::Store(StoreError::BotDeleted)) => {
-            chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "failed")
+            chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "uncertain")
         }
         Err(crate::db::ControlWriteError::Store(StoreError::BotDisabled)) => {
-            chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "failed")
+            chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "uncertain")
         }
         Err(_) => {
             tracing::error!(
@@ -5896,11 +5896,11 @@ async fn resubmit_uncertain_chat(
         }
         Err(crate::db::ControlWriteError::Store(StoreError::BotDeleted)) => {
             state.chat_attempts.finish(&attempt_id);
-            return chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "failed");
+            return chat_error_with_state(StatusCode::CONFLICT, "bot_deleted", "uncertain");
         }
         Err(crate::db::ControlWriteError::Store(StoreError::BotDisabled)) => {
             state.chat_attempts.finish(&attempt_id);
-            return chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "failed");
+            return chat_error_with_state(StatusCode::CONFLICT, "bot_disabled", "uncertain");
         }
         Err(crate::db::ControlWriteError::Delegation(error)) => {
             state.chat_attempts.finish(&attempt_id);
@@ -11686,6 +11686,176 @@ mod daemon_connection_tests {
             .unwrap()
             .unwrap();
         assert_eq!(accepted.state, "accepted");
+    }
+
+    fn seed_bot_session_fixture(
+        fixture: &ConnectionFixture,
+        request_state: &str,
+        attempt_id: &str,
+        error: Option<&str>,
+    ) {
+        let bot_id = "bot_race";
+        let snapshot = json!({
+            "bot_id": bot_id,
+            "version": 1,
+            "environment_id": fixture.environment_id,
+            "instance_id": "opencode-work",
+            "directory": "/tmp/work",
+            "canonical_directory": "/tmp/work",
+            "connection_generation": fixture.generation,
+            "provider_id": "litellm",
+            "model_id": "glm--glm-5.4",
+            "variant": "default",
+            "prompt": "race prompt",
+        });
+        let conn = rusqlite::Connection::open(fixture._dir.path().join("connection.db")).unwrap();
+        conn.execute(
+            "INSERT INTO bots
+                (id, account_id, name, environment_id, instance_id, directory,
+                 canonical_directory, connection_generation, provider_id, model_id,
+                 variant, prompt, status, version, deleted_at, created_at, updated_at)
+             VALUES (?1, 1, 'race', ?2, 'opencode-work', '/tmp/work', '/tmp/work',
+                     ?3, 'litellm', 'glm--glm-5.4', 'default', 'race prompt',
+                     'enabled', 1, NULL, 1, 1)",
+            rusqlite::params![
+                bot_id,
+                fixture.environment_id,
+                i64::try_from(fixture.generation).unwrap()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE chat_sessions SET bot_id = ?1, bot_snapshot = ?2 WHERE id = ?3",
+            rusqlite::params![bot_id, snapshot.to_string(), fixture.session_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE chat_requests SET state = ?1, attempt_id = ?2, error = ?3
+             WHERE request_id = ?4",
+            rusqlite::params![request_state, attempt_id, error, fixture.request_id],
+        )
+        .unwrap();
+    }
+
+    fn update_bot_race_lifecycle(fixture: &ConnectionFixture, status: &str) {
+        let conn = rusqlite::Connection::open(fixture._dir.path().join("connection.db")).unwrap();
+        match status {
+            "disabled" => {
+                conn.execute(
+                    "UPDATE bots SET status = 'disabled' WHERE id = 'bot_race'",
+                    [],
+                )
+                .unwrap();
+            }
+            "deleted" => {
+                conn.execute(
+                    "UPDATE bots SET status = 'deleted', deleted_at = 1 WHERE id = 'bot_race'",
+                    [],
+                )
+                .unwrap();
+            }
+            other => panic!("unexpected bot lifecycle status: {other}"),
+        }
+    }
+
+    async fn assert_bot_race_uncertain(response: Response, expected_error: &str) {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, json!({"error": expected_error, "state": "uncertain"}));
+    }
+
+    #[tokio::test]
+    async fn bot_lifecycle_race_during_stale_recovery_returns_uncertain_without_state_change() {
+        for (status, error) in [("disabled", "bot_disabled"), ("deleted", "bot_deleted")] {
+            let mut fixture = connection_fixture();
+            seed_bot_session_fixture(&fixture, "submitting", "att_stale", None);
+            let existing = fixture
+                .state
+                .store
+                .find_chat_request_for_account(&fixture.request_id, 1)
+                .unwrap()
+                .unwrap();
+            let (entered, release) = pause_control_before_write(&fixture.state.store);
+            let state = fixture.state.clone();
+            let generation = fixture.generation;
+            let control = spawn_control(async move {
+                respond_submitting_chat(
+                    &state,
+                    &browser_context(),
+                    existing,
+                    Some(generation),
+                    None,
+                )
+                .await
+            });
+            arrive_at_control_barrier(entered).await;
+            update_bot_race_lifecycle(&fixture, status);
+            arrive_at_control_barrier(release).await;
+
+            let response = control.await.unwrap();
+            assert_bot_race_uncertain(response, error).await;
+            assert!(fixture.connection.chat_outbound.try_recv().is_err());
+            let current = fixture
+                .state
+                .store
+                .find_chat_request_for_account(&fixture.request_id, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(current.state, "submitting");
+            assert_eq!(current.attempt_id, "att_stale");
+            assert_eq!(current.error, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_lifecycle_race_during_retry_claim_returns_uncertain_without_state_change() {
+        for (status, error) in [("disabled", "bot_disabled"), ("deleted", "bot_deleted")] {
+            let mut fixture = connection_fixture();
+            seed_bot_session_fixture(
+                &fixture,
+                "uncertain",
+                "att_uncertain_before",
+                Some("request_cancelled"),
+            );
+            let existing = fixture
+                .state
+                .store
+                .find_chat_request_for_account(&fixture.request_id, 1)
+                .unwrap()
+                .unwrap();
+            let (entered, release) = pause_control_before_write(&fixture.state.store);
+            let state = fixture.state.clone();
+            let generation = fixture.generation;
+            let control = spawn_control(async move {
+                resubmit_uncertain_chat(
+                    &state,
+                    &browser_context(),
+                    existing,
+                    Some(generation),
+                    None,
+                )
+                .await
+            });
+            arrive_at_control_barrier(entered).await;
+            update_bot_race_lifecycle(&fixture, status);
+            arrive_at_control_barrier(release).await;
+
+            let response = control.await.unwrap();
+            assert_bot_race_uncertain(response, error).await;
+            assert!(fixture.connection.chat_outbound.try_recv().is_err());
+            let current = fixture
+                .state
+                .store
+                .find_chat_request_for_account(&fixture.request_id, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(current.state, "uncertain");
+            assert_eq!(current.attempt_id, "att_uncertain_before");
+            assert_eq!(current.error.as_deref(), Some("request_cancelled"));
+        }
     }
 
     fn controlled_sink(
