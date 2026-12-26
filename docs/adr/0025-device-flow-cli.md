@@ -29,8 +29,8 @@ CLI 退出码固定为 `0` 成功、`2` 参数或本地安全校验失败、`3` 
 
 ## 影响
 
-Server v6 校验增加 device_codes status CHECK 校验，启动会清理未领取的 approved 记录。Web 需要独立 `/device/confirm` 路由并复用现有登录/CSRF。CLI profile 旧权限或 HTTP origin 会被拒绝，用户需修正文件权限或使用可信 CA。ADR 文件名暂保留 0024，因与 #81 的编号冲突由调度器在合入顺序中处理。
+Server v6 校验增加 device_codes status CHECK 校验，启动会清理未领取的 approved 记录。Web 需要独立 `/device/confirm` 路由并复用现有登录/CSRF。CLI profile 旧权限或 HTTP origin 会被拒绝，用户需修正文件权限或使用可信 CA。本决策收录为 ADR-0025。
 
 ## 验证
 
-Server 集成测试覆盖 pending、确认、轮询一次性消费、过期、取消、并发确认、CSRF、Bearer 隔离和错误映射。CLI 测试覆盖 profile 权限、HTTPS、符号链接和原子写。Web 测试覆盖独立路由、详情展示、确认/拒绝终态、错误态和不写入 URL/localStorage。V01 与后续真实命令输出记录在本票 `report-2.md` 和 `evidence-2/`。
+Server 集成测试覆盖 pending、确认、轮询一次性消费、过期、取消、并发确认、CSRF、Bearer 隔离和错误映射。CLI 测试覆盖 profile 权限、HTTPS、符号链接和原子写。Web 测试覆盖独立路由、详情展示、确认/拒绝终态、错误态和不写入 URL/localStorage。V01 与后续真实命令输出记录在本票 `report-3.md` 和 `evidence-3/`。

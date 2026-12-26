@@ -951,7 +951,7 @@ async fn confirm_device_flow(
         return error_response(StatusCode::CONFLICT, "device_code_unavailable");
     }
     if current.expires_at <= now {
-        let _ = state
+        let result = state
             .store
             .confirm_device_code(crate::db::DeviceConfirmation {
                 code_hash: &current.code_hash,
@@ -963,7 +963,12 @@ async fn confirm_device_flow(
                 scope: &scope,
                 now,
             });
-        return error_response(StatusCode::CONFLICT, "device_code_expired");
+        return match result {
+            Err(crate::db::StoreError::InvitationExpired) => {
+                error_response(StatusCode::CONFLICT, "device_code_expired")
+            }
+            _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        };
     }
     let (token_id, token_hash) = if approve {
         let mut secrets = state

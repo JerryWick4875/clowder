@@ -74,9 +74,11 @@ fn target_check_requires_positive_generation_with_json_usage_error() {
     assert_eq!(body["error"], "invalid_generation");
 }
 
-fn generate_certificates(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+fn generate_certificates(dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let ca_key = dir.join("ca.key");
     let ca_pem = dir.join("ca.pem");
+    let unrelated_ca_key = dir.join("unrelated-ca.key");
+    let unrelated_ca_pem = dir.join("unrelated-ca.pem");
     let server_key = dir.join("server.key");
     let server_csr = dir.join("server.csr");
     let server_pem = dir.join("server.pem");
@@ -84,7 +86,7 @@ fn generate_certificates(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let server_config = dir.join("server.cnf");
     std::fs::write(
         &ca_config,
-        "[req]\ndistinguished_name=req_distinguished_name\nx509_extensions=v3_ca\nprompt=no\n[req_distinguished_name]\nCN=CLI test CA\n[v3_ca]\nbasicConstraints=critical,CA:true,pathlen:1\nkeyUsage=critical,keyCertSign,cRLSign\n",
+        "[req]\ndistinguished_name=req_distinguished_name\nx509_extensions=v3_ca\nprompt=no\n[req_distinguished_name]\n[v3_ca]\nbasicConstraints=critical,CA:true,pathlen:1\nkeyUsage=critical,keyCertSign,cRLSign\n",
     )
     .unwrap();
     std::fs::write(
@@ -100,21 +102,32 @@ fn generate_certificates(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
             String::from_utf8_lossy(&output.stderr)
         );
     };
-    openssl(&[
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-days",
-        "1",
-        "-config",
-        ca_config.to_str().unwrap(),
-        "-keyout",
-        ca_key.to_str().unwrap(),
-        "-out",
-        ca_pem.to_str().unwrap(),
-    ]);
+    for (subject, key, pem) in [
+        ("/CN=CLI test CA", &ca_key, &ca_pem),
+        (
+            "/CN=Unrelated CLI test CA",
+            &unrelated_ca_key,
+            &unrelated_ca_pem,
+        ),
+    ] {
+        openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-config",
+            ca_config.to_str().unwrap(),
+            "-subj",
+            subject,
+            "-keyout",
+            key.to_str().unwrap(),
+            "-out",
+            pem.to_str().unwrap(),
+        ]);
+    }
     openssl(&[
         "req",
         "-newkey",
@@ -146,13 +159,13 @@ fn generate_certificates(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
         "-out",
         server_pem.to_str().unwrap(),
     ]);
-    (ca_pem, server_pem, server_key)
+    (ca_pem, server_pem, server_key, unrelated_ca_pem)
 }
 
 #[test]
 fn query_ca_cert_accepts_trusted_ca_and_rejects_wrong_ca_over_real_tls() {
     let dir = tempdir().unwrap();
-    let (ca_pem, server_pem, server_key) = generate_certificates(dir.path());
+    let (ca_pem, server_pem, server_key, unrelated_ca_pem) = generate_certificates(dir.path());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -198,11 +211,6 @@ fn query_ca_cert_accepts_trusted_ca_and_rejects_wrong_ca_over_real_tls() {
         ])
         .output()
         .unwrap();
-    assert_eq!(trusted.status.code(), Some(5));
-    assert_eq!(
-        serde_json::from_slice::<Value>(&trusted.stdout).unwrap()["error"],
-        "invalid_response"
-    );
     let rejected = cli()
         .args([
             "query",
@@ -212,13 +220,21 @@ fn query_ca_cert_accepts_trusted_ca_and_rejects_wrong_ca_over_real_tls() {
             "--profile-file",
             profile_file.to_str().unwrap(),
             "--ca-cert",
-            "/etc/ssl/certs/ca-certificates.crt",
+            unrelated_ca_pem.to_str().unwrap(),
         ])
         .output()
         .unwrap();
-    assert_eq!(rejected.status.code(), Some(3));
     server.kill().unwrap();
     let _ = server.wait();
+
+    assert_eq!(trusted.status.code(), Some(5));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&trusted.stdout).unwrap()["error"],
+        "invalid_response"
+    );
+    assert_eq!(rejected.status.code(), Some(3));
+    let body: Value = serde_json::from_slice(&rejected.stdout).unwrap();
+    assert_eq!(body["error"], "network");
 }
 
 #[test]
@@ -378,7 +394,7 @@ impl Drop for DeviceServer {
 
 impl DeviceServer {
     fn start(dir: &Path, mode: &str) -> Self {
-        let (ca, cert, key) = generate_certificates(dir);
+        let (ca, cert, key, _) = generate_certificates(dir);
         let requests = dir.join("requests");
         let mut child = Command::new("python3")
             .args(["-u", "-c", DEVICE_SERVER])
