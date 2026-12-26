@@ -76,6 +76,7 @@ fn submit_with_allow(
     allow_create_session: bool,
 ) -> ChatSubmit {
     ChatSubmit {
+        bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: request_id.into(),
         session_id: session_id.into(),
@@ -2031,6 +2032,7 @@ if launch == 1:
     let req = "req_codex_chat_stop_1";
     let session = "clw_ses_codex_stop";
     let submit = ChatSubmit {
+        bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: req.into(),
         session_id: session.into(),
@@ -2113,6 +2115,7 @@ if launch == 1:
         "clw_ses_codex_recover"
     };
     let second = ChatSubmit {
+        bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: second_req.into(),
         session_id: second_session.into(),
@@ -2337,6 +2340,7 @@ if launch == 1:
     let req = "req_hermes_chat_stop_1";
     let session = "clw_ses_hermes_stop";
     let submit = ChatSubmit {
+        bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: req.into(),
         session_id: session.into(),
@@ -2436,6 +2440,7 @@ if launch == 1:
         "clw_ses_hermes_recover"
     };
     let second = ChatSubmit {
+        bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: second_req.into(),
         session_id: second_session.into(),
@@ -2486,4 +2491,30 @@ if launch == 1:
         check_cleanup.await;
     }
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn bot_prompt_rejected_before_native_session() {
+    let work = TempDir::new().unwrap();
+    let fake = start_fake().await;
+    let (chat, canonical, state_dir) = start_chat(&fake, &work).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    for (i, (prompt, error)) in [
+        ("x\0y".to_owned(), "invalid_request"),
+        ("责".repeat(1366), "invalid_request"),
+        ("x".repeat(4096), "capability_unsupported"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("req_bot_prompt_000{i}");
+        let mut request = submit(&id, "clw_ses_bot", &canonical, "user");
+        request.bot_prompt = Some(prompt);
+        spawn_submit(&chat, &tx, request);
+        let ack = recv_ack(&mut rx, &id).await;
+        assert_eq!(ack["error"], error);
+        assert_eq!(ack["ok"], false);
+        assert_eq!(db_count(&state_dir, "chat_sessions"), 0);
+    }
+    chat.shutdown().await;
 }

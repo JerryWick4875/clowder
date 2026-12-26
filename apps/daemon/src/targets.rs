@@ -137,6 +137,7 @@ pub fn current_system_account() -> Result<String, String> {
 /// Build a redacted failure response for a probe that exceeded its total deadline.
 pub fn query_failed_response(request: &TargetRequest) -> TargetResponse {
     TargetResponse {
+        supports_bot_prompt: false,
         message_type: TARGET_RESPONSE_TYPE.to_owned(),
         request_id: request.request_id.clone(),
         environment_id: request.environment_id.clone(),
@@ -848,6 +849,7 @@ impl TargetRegistry {
         directory: Option<String>,
     ) -> TargetResponse {
         TargetResponse {
+            supports_bot_prompt: false,
             message_type: TARGET_RESPONSE_TYPE.to_owned(),
             request_id: request.request_id.clone(),
             environment_id: request.environment_id.clone(),
@@ -1025,15 +1027,17 @@ impl TargetRegistry {
                     .is_none_or(|account| account == actual)
             })
             .map(|item| {
-                let available = self
-                    .adapter_registry
-                    .get(&item.def.tool)
+                let factory = self.adapter_registry.get(&item.def.tool);
+                let available = factory
+                    .as_ref()
                     .is_some_and(|factory| factory.is_available(&item.def));
                 let supports_delegation = available
                     && self
                         .probed_capabilities(&item.def.id)
                         .is_some_and(|caps| caps.supports_delegation);
                 TargetInstanceView {
+                    supports_bot_prompt: available
+                        && factory.is_some_and(|factory| factory.supports_bot_prompt(&item.def)),
                     id: item.def.id.clone(),
                     tool: item.def.tool.clone(),
                     tool_label: self.adapter_registry.tool_label(&item.def.tool),
@@ -1051,6 +1055,7 @@ impl TargetRegistry {
             })
             .collect();
         TargetResponse {
+            supports_bot_prompt: false,
             message_type: TARGET_RESPONSE_TYPE.to_owned(),
             request_id: request.request_id.clone(),
             environment_id: self.environment_id.clone(),
@@ -1311,6 +1316,7 @@ impl TargetRegistry {
             };
 
         TargetResponse {
+            supports_bot_prompt: factory.supports_bot_prompt(def),
             message_type: TARGET_RESPONSE_TYPE.to_owned(),
             request_id: request.request_id.clone(),
             environment_id: self.environment_id.clone(),
@@ -1345,6 +1351,7 @@ enum PrecheckedRequest {
 /// Redacted `concurrency_limit_exceeded` response bound to the rejected request.
 pub fn concurrency_limit_response(request: &TargetRequest) -> TargetResponse {
     TargetResponse {
+        supports_bot_prompt: false,
         message_type: TARGET_RESPONSE_TYPE.to_owned(),
         request_id: request.request_id.clone(),
         environment_id: request.environment_id.clone(),

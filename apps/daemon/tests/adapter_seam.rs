@@ -593,6 +593,10 @@ impl AdapterFactory for FakeAdapterFactory {
         &self.tool_label
     }
 
+    fn supports_bot_prompt(&self, def: &InstanceDef) -> bool {
+        def.tool == "fake-codex"
+    }
+
     fn process_policy(&self) -> ProcessLifecyclePolicy {
         self.policy
     }
@@ -696,6 +700,7 @@ async fn fake_adapter_seam_drives_target_registry_and_chat_service_without_openc
     assert_eq!(listed.instances[0].tool, "fake-codex");
     assert_eq!(listed.instances[0].tool_label, "Fake Tool");
     assert_eq!(listed.instances[0].status, "available");
+    assert!(listed.instances[0].supports_bot_prompt);
 
     // 2. TargetRegistry probes the fake adapter and populates all capability bits.
     let checked = target_registry
@@ -713,6 +718,7 @@ async fn fake_adapter_seam_drives_target_registry_and_chat_service_without_openc
     assert_eq!(checked.models.len(), 1);
     assert_eq!(checked.interactions, vec!["permission", "question"]);
     assert!(checked.supports_interrupt);
+    assert!(checked.instances.is_empty() && checked.supports_bot_prompt);
     let cached = target_registry.probed_capabilities("codex-work").unwrap();
     assert!(cached.supports_config_options);
     assert_eq!(cached.config_options.len(), 1);
@@ -724,6 +730,7 @@ async fn fake_adapter_seam_drives_target_registry_and_chat_service_without_openc
 
     // 3. ChatService executes a turn through the fake adapter without OpenCode.
     let submit = ChatSubmit {
+        bot_prompt: Some("职责\n test".into()),
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_fake_chat_00001".into(),
         session_id: "clw_fake_session_1".into(),
@@ -739,7 +746,7 @@ async fn fake_adapter_seam_drives_target_registry_and_chat_service_without_openc
 
         references: Vec::new(),
     };
-    let task = tokio::spawn(Arc::clone(&chat).handle_submit(submit, tx.clone()));
+    let task = tokio::spawn(Arc::clone(&chat).handle_submit(submit.clone(), tx.clone()));
     let ack = recv_type(&mut rx, "chat_ack").await;
     assert_eq!(ack["ok"], json!(true));
     assert_eq!(ack["interactions"], json!(["permission", "question"]));
@@ -774,6 +781,17 @@ async fn fake_adapter_seam_drives_target_registry_and_chat_service_without_openc
     assert_eq!(terminal["event"]["status"], json!("succeeded"));
     task.await.unwrap();
 
+    Arc::clone(&chat).handle_submit(submit, tx).await;
+    assert_eq!(recv_type(&mut rx, "chat_ack").await["ok"], true);
+    {
+        let st = fake_state.lock().unwrap();
+        assert_eq!(st.created_sessions.len(), 1);
+        assert_eq!(st.opened_turns.len(), 1);
+        let turn = &st.opened_turns[0].request;
+        assert_eq!(turn.text, "hello fake adapter");
+        assert_eq!(turn.bot_prompt.as_deref(), Some("职责\n test"));
+        assert!(!format!("{turn:?}").contains("职责"));
+    }
     target_registry.shutdown().await;
     chat.shutdown().await;
     assert_eq!(fake_state.lock().unwrap().shutdown_count, 2);
@@ -813,6 +831,7 @@ async fn opaque_handle_reaches_interrupt() {
     chat.attach_outbound_with_server_generation(tx.clone(), Some(3));
 
     let submit = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_opaque_stop_001".into(),
         session_id: "clw_ses_opaque_stop".into(),
@@ -977,6 +996,7 @@ async fn per_turn_model_effort_config_options_survive_chat_service() {
         mcp_injection: Some(mcp_slot.clone()),
     };
     let submit1 = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_opts_turn_00001".into(),
         session_id: "clw_ses_opts".into(),
@@ -1024,6 +1044,7 @@ async fn per_turn_model_effort_config_options_survive_chat_service() {
         mcp_injection: None,
     };
     let submit2 = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_opts_turn_00002".into(),
         session_id: "clw_ses_opts".into(),
@@ -1154,6 +1175,7 @@ async fn approval_question_round_trip_through_chat_service() {
     );
 
     let submit = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_roundtrip_int_01".into(),
         session_id: "clw_ses_roundtrip".into(),
@@ -1702,6 +1724,7 @@ async fn non_opencode_process_lifecycle_policies_shutdown_and_reconnect_isolatio
         let (tx, mut rx) = mpsc::unbounded_channel();
         chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
         let submit = ChatSubmit {
+            bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: "req_per_turn_000001".into(),
             session_id: "clw_ses_pt_1".into(),
@@ -1790,6 +1813,7 @@ async fn non_opencode_process_lifecycle_policies_shutdown_and_reconnect_isolatio
 
         // Start two distinct sessions on ChatService (each gets its own process).
         let make_submit = |req_id: &str, ses_id: &str| ChatSubmit {
+            bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: req_id.into(),
             session_id: ses_id.into(),
@@ -2095,6 +2119,7 @@ async fn recovery_id_mismatch_and_unsupported_history_replay_enter_needs_verific
         chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
         chat.spawn_submit(
             ChatSubmit {
+                bot_prompt: None,
                 message_type: CHAT_SUBMIT_TYPE.into(),
                 request_id: "req_recovery_fake_01".into(),
                 session_id: "clw_ses_rec_fake".into(),
@@ -2608,6 +2633,7 @@ async fn unknown_capability_clears_generation_cache_and_projects_blocked() {
 
     // 2. ChatAck projects only the bound instance/session.
     let submit = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_cap_chat_000001".into(),
         session_id: "clw_cap_session_1".into(),
@@ -2699,6 +2725,7 @@ async fn unknown_capability_clears_generation_cache_and_projects_blocked() {
 
     // 4. After the switch an acknowledgement omits capabilities and fails closed.
     let submit2 = ChatSubmit {
+        bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_cap_chat_000002".into(),
         session_id: "clw_cap_session_1".into(),

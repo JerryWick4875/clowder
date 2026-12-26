@@ -402,6 +402,7 @@ fn spawn_target_daemon(mut ws: DaemonWs, behavior: TargetBehavior) -> TargetDaem
                                     .unwrap_or("OpenCode")
                                     .to_owned();
                                 vec![TargetInstanceView {
+                                    supports_bot_prompt: false,
                                     id: b.instance_id.clone(),
                                     tool: b.list_instances_tool.clone(),
                                     tool_label: label,

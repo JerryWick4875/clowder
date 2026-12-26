@@ -1304,8 +1304,10 @@ pub struct SessionAdoptRequest {
 
 /// Per-turn execution request passed from `ChatService` to
 /// `AgentAdapter::open_turn`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TurnRequest {
+    /// Server-bound context for opted-in adapters only, never a permission.
+    pub bot_prompt: Option<String>,
     pub text: String,
     pub model: ModelSelection,
     /// Explicit per-turn reasoning/effort label (derived from explicit option
@@ -1314,6 +1316,12 @@ pub struct TurnRequest {
     /// Per-turn configuration option overrides preserved verbatim through
     /// `ChatService`.
     pub config_options: Vec<ConfigOptionOverride>,
+}
+
+impl std::fmt::Debug for TurnRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnRequest").finish_non_exhaustive()
+    }
 }
 
 /// Streaming active turn returned by `AgentAdapter::open_turn`.
@@ -1454,6 +1462,11 @@ pub trait AdapterFactory: Send + Sync {
 
     /// Human-readable tool label projected to target directory views.
     fn tool_label(&self) -> &str;
+
+    /// Opt in only if every chat launch for this instance consumes Bot context.
+    fn supports_bot_prompt(&self, _def: &InstanceDef) -> bool {
+        false
+    }
 
     /// Process pooling / lifetime strategy for chat execution.
     fn process_policy(&self) -> ProcessLifecyclePolicy;

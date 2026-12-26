@@ -146,6 +146,10 @@ async fn daemon_ws_connect(
         "Authorization",
         format!("Bearer {credential}").parse().unwrap(),
     );
+    request.headers_mut().insert(
+        "X-Clowder-Daemon-Capabilities",
+        "bot_prompt".parse().unwrap(),
+    );
     let connector = tokio_tungstenite::Connector::Rustls(rustls_client_config(ca_der));
     let (stream, _) =
         tokio_tungstenite::connect_async_tls_with_config(request, None, false, Some(connector))
@@ -210,6 +214,7 @@ async fn answer_target_ok(ws: &mut WsStream, target: &Value, environment_id: &st
             "canonical_directory":canonical,
             "models":models,
             "interactions":[],
+            "supports_bot_prompt":true,
             "supports_interrupt":false
         }),
     )

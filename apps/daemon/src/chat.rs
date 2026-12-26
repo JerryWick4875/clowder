@@ -3071,6 +3071,7 @@ impl ChatService {
             .open_turn(
                 &child.native_session_id,
                 TurnRequest {
+                    bot_prompt: None,
                     text: child.task_text.clone(),
                     model: model.clone(),
                     effort,
@@ -5080,6 +5081,10 @@ impl ChatService {
             || submit.text.trim().is_empty()
             || submit.text.len() > MAX_TEXT_BYTES
             || submit.text.contains('\0')
+            || submit
+                .bot_prompt
+                .as_deref()
+                .is_some_and(|prompt| !clowder_protocol::valid_bot_prompt(prompt))
         {
             return Err("invalid_request");
         }
@@ -5125,6 +5130,11 @@ impl ChatService {
         let Some(factory) = self.adapter_registry.get(&def.tool) else {
             return Err("tool_unavailable");
         };
+        if submit.bot_prompt.as_deref().is_some_and(|s| !s.is_empty())
+            && !factory.supports_bot_prompt(&def)
+        {
+            return Err("capability_unsupported");
+        }
         let model = ModelSelection::new(
             submit.provider_id.clone(),
             submit.model_id.clone(),
@@ -6680,6 +6690,7 @@ impl ChatService {
             .clone()
             .or_else(|| model_effort(&submit.variant));
         let turn_request = TurnRequest {
+            bot_prompt: submit.bot_prompt.clone().filter(|s| !s.is_empty()),
             text: submit.text.clone(),
             model: model.clone(),
             effort,
@@ -7294,6 +7305,7 @@ mod wire_fallback_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         service.attach_outbound(tx);
         let submit = ChatSubmit {
+            bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: "req_wire_unit_000001".into(),
             session_id: "clw_wire_unit".into(),
