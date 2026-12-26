@@ -22,9 +22,10 @@ fn now_secs() -> u64 {
 }
 
 async fn device_login(args: &[String]) -> i32 {
-    let Ok((positionals, flags)) =
-        parse_args(args, &["server", "profile", "profile-file", "ca-cert"])
-    else {
+    let Ok((positionals, flags)) = parse_args(
+        args,
+        &["server", "profile", "profile-file", "ca-cert", "access"],
+    ) else {
         output(json!({"error":"invalid_arguments"}));
         return EXIT_USAGE;
     };
@@ -32,6 +33,27 @@ async fn device_login(args: &[String]) -> i32 {
         output(json!({"error":"invalid_arguments"}));
         return EXIT_USAGE;
     }
+    let scopes = match flags.get("access").map(String::as_str) {
+        None => None,
+        Some("read") => Some(json!(["read_targets"])),
+        Some("chat") => Some(json!(["read_targets", "write_sessions"])),
+        Some("chat,interactions") => Some(json!([
+            "read_targets",
+            "write_sessions",
+            "control_interactions"
+        ])),
+        Some("chat,stop") => Some(json!(["read_targets", "write_sessions", "control_stop"])),
+        Some("chat,interactions,stop" | "chat,stop,interactions") => Some(json!([
+            "read_targets",
+            "write_sessions",
+            "control_interactions",
+            "control_stop"
+        ])),
+        _ => {
+            output(json!({"error":"invalid_arguments"}));
+            return EXIT_USAGE;
+        }
+    };
     let Some(server) = flags.get("server") else {
         output(json!({"error":"missing_server"}));
         return EXIT_USAGE;
@@ -67,9 +89,13 @@ async fn device_login(args: &[String]) -> i32 {
         return EXIT_NETWORK;
     };
     let origin = server.trim_end_matches('/');
+    let mut request = json!({"client_name":name});
+    if let Some(scopes) = scopes {
+        request["scopes"] = scopes;
+    }
     let response = match http
         .post(format!("{origin}/api/device/flow"))
-        .json(&json!({"client_name":name}))
+        .json(&request)
         .send()
         .await
     {
