@@ -966,3 +966,26 @@ fn serve_rejects_wal_current_v2_database_with_future_wal_version_without_touchin
     }
     drop(conn);
 }
+
+#[test]
+fn check_db_requires_an_explicit_cold_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("clowder.db");
+    let path = file.to_str().unwrap();
+    for args in [
+        &["check-db"][..],
+        &["check-db", "--snapshot", "clowder.db"],
+        &["check-db", "--snapshot", path, "--snapshot", path],
+    ] {
+        let output = command_output(args, &[("CLOWDER_DATABASE", path)]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(path));
+    }
+    assert!(!file.exists());
+    init_account(&file, "admin", "a valid password");
+    let before = std::fs::read(&file).unwrap();
+    let output = command_output(&["check-db", "--snapshot", path], &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("未检查"));
+    assert_eq!(std::fs::read(file).unwrap(), before);
+}

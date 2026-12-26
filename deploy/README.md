@@ -1,0 +1,35 @@
+# Linux 离线诊断
+
+从与安装版本匹配的源码目录，用原系统账号运行 `deploy/doctor.sh`。需要 Python 3.11 及以上（含 ssl）、支持 openat2 的 Linux 和 /proc。只检查自己从可信源码构建的安装目录。脚本先逐项比对 `SHA256SUMS`、清单和目录，再运行安装的 Server、Daemon 核对协议和版本。CLI 没有版本入口，只检查可执行权限和摘要。清单能发现混装或损坏，无法证明发布者身份。
+
+## 准备冷备
+
+先确认没有在途任务，停止所有写入进程，将对应角色的数据库、状态及配置目录整体复制到独立位置，再以只读方式挂载副本。以下示例假定已分别准备好两个挂载点。**传入 `--offline-snapshot` 或 `check-db --snapshot` 即声明已经停写并独立复制。** 挂载只读无法证明源数据停写，严禁使用在线目录的只读别名。不要在检查期间改动副本或安装目录。
+
+每次选择一个角色，安装根与冷备目录分开。配置和状态参数使用同一冷备挂载内的绝对路径。不要使用符号链接、硬链接或嵌套挂载。
+
+```bash
+prefix="$HOME/clowder-build"
+server=/mnt/cold-server
+deploy/doctor.sh --role server --prefix "$prefix" --offline-snapshot "$server" \
+  --cert "$server/server.pem" --key "$server/server.key"
+
+daemon=/mnt/cold-daemon
+deploy/doctor.sh --role daemon --prefix "$prefix" --offline-snapshot "$daemon" \
+  --ca-cert "$daemon/ca.pem" --instances "$daemon/instances.json" --state-dir "$daemon/state"
+```
+
+- Server 检查冷备目录下的 `clowder.db`，私钥限本人读取（0400 或 0600）。
+- Daemon 检查 `--state-dir` 下的 `identity.json` 和 `chat.sqlite`，目录 0700、文件 0600。状态目录可以就是冷备目录。只有已经配对且尚未首次连接时，才可加 `--before-first-connect`。身份文件元数据和其他检查都通过、确实缺少聊天库且没有旁文件时，报告“未初始化”，不创建数据库。
+- 公开证书检查 PEM 格式。私钥和身份文件只查元数据，不验证凭据内容或证书与私钥是否匹配。实例配置中的工具和工作目录按当前机器上的路径检查权限，显式账号须匹配当前用户。不会读取工具配置正文、启动实例、联网探测或重新配对。
+- 只看安装产物时运行 `deploy/doctor.sh --role server --prefix "$prefix"`。未提供冷备时数据库报告“未检查”。
+
+## 结果与复查
+
+退出码 0 表示所选角色通过，含上述明确的首次连接例外。1 表示缺失、不可读、不兼容或无法验证。2 表示参数错误。按输出项目核对路径、账号、权限和版本，修正来源后重建副本。出现 `-journal`、`-wal`、`-shm` 或 WAL 文件头时须重新确认停写和备份一致性，不要手动删除旁文件。
+
+遇到上级目录缺失、类型错误或无法遍历时，按提示核对安装目录或冷备目录的每一级路径和执行权限。程序启动失败或超时时，提示会标明程序和子命令，不回显私有路径或子进程的原始错误。
+
+单独核对数据库可用 `"$prefix/bin/clowder-server" check-db --snapshot "$server/clowder.db"` 或 `"$prefix/bin/clowder-daemon" check-db --snapshot "$daemon/state/chat.sqlite"`。两者都先核对只读挂载，再使用本程序的结构校验，不执行恢复或迁移。
+
+本地回归需 OpenSSL 和可创建隔离挂载命名空间的 bubblewrap。在仓库根运行 `cargo build --workspace --locked`，再运行 `python3 deploy/test-doctor.py -v`。测试使用临时目录，不需要真实凭据或主机挂载变更。

@@ -30,6 +30,10 @@ cargo run --locked -p clowder-daemon -- connect --server https://127.0.0.1:8443 
 
 根目录的 `Cargo.lock` 由整个工作区共用。用 `cargo fmt --all` 格式化 Rust 代码，`cargo clippy --workspace --all-targets -- -D warnings` 检查所有目标。工具链和依赖的分工见 [ADR-0012](docs/adr/0012-rust-workspace.md)。
 
+## Linux 离线诊断
+
+从源码目录运行 [deploy/doctor.sh](deploy/README.md)，分别核对安装产物、角色配置和冷备。两个程序共用 [packages/offline](docs/adr/0033-offline-snapshot.md) 的只读检查入口。开发环境自检仍用 `just doctor`。
+
 ## Web 前端
 
 [启动与构建](apps/web/README.md) · [共享组件](packages/ui/README.md) · [交互规范](docs/design/workbench.md) · [视觉规范与方案对比](docs/design/visual.md) · [前端工程调研](docs/research/frontend.md)

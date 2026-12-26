@@ -21,6 +21,7 @@ fn main() -> ExitCode {
             println!("{}", Command::help_text(topic));
             ExitCode::SUCCESS
         }
+        Command::CheckDb(path) => clowder_server::db::Store::check_snapshot(&path),
         Command::Version => {
             println!("{}", Command::version_line());
             ExitCode::SUCCESS

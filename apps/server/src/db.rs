@@ -2199,6 +2199,16 @@ impl Store {
         Ok(())
     }
 
+    pub fn check_snapshot(path: &Path) -> std::process::ExitCode {
+        clowder_offline::check(path, "clowder.db", |conn| {
+            Self::check_serve_connection(conn).map_err(|e| match e {
+                StoreError::UnsupportedSchema(_) => clowder_offline::VERSION,
+                StoreError::Uninitialized => "尚未初始化，请核对内置账号备份",
+                _ => clowder_offline::STRUCTURE,
+            })
+        })
+    }
+
     fn inspect_for_serve(path: &Path) -> Result<(), StoreError> {
         let conn = Self::connect_immutable(path)?;
         Self::check_serve_connection(&conn)
