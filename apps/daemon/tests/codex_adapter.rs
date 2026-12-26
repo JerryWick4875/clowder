@@ -25,10 +25,10 @@ use clowder_daemon::codex::{
     CODEX_SANDBOX_READ_ONLY, CodexAdapter, CodexClient, CodexClientError, CodexInstanceConfig,
     CodexSessionEnvironment, CodexTransport, EXPECTED_CODEX_VERSION, StdioTransport,
     ThreadTurnsListParams, ThreadTurnsSort, codex_capabilities,
-    retry_pending_codex_launch_rollbacks_for_test,
 };
 use clowder_daemon::opencode::{
-    AdapterError, AdapterEvent, ModelSelection, PermissionDecision, SafeErrorCategory, TurnStatus,
+    AdapterError, AdapterEvent, InstanceConfig, ModelSelection, OpenCodeAdapter,
+    PermissionDecision, SafeErrorCategory, TurnStatus,
 };
 use clowder_daemon::targets::{
     ConfigSource, ConfigSourceKind, InstanceDef, current_system_account,
@@ -312,6 +312,12 @@ if behavior == "missing-codex-home-slow-stop":
     std::fs::write(&path, body).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
+}
+
+fn pid_file_value(path: &Path) -> Option<u32> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -5246,8 +5252,11 @@ int clock_gettime(clockid_t clk, struct timespec *ts) {
     const char *pause_dir = getenv("CLOWDER_TEST_CLOCK_PAUSE_DIR");
     if (pause_dir != NULL) {
         char name[64];
-        if (current_thread_name(name, sizeof(name)) &&
-            strncmp(name, "clowder-codex-r", 15) == 0) {
+        const char *thread_prefix = getenv("CLOWDER_TEST_CLOCK_THREAD_PREFIX");
+        if (thread_prefix == NULL) thread_prefix = "clowder-codex-r";
+        size_t thread_prefix_len = strlen(thread_prefix);
+        if (thread_prefix_len > 0 && current_thread_name(name, sizeof(name)) &&
+            strncmp(name, thread_prefix, thread_prefix_len) == 0) {
             char arm[4096];
             snprintf(arm, sizeof(arm), "%s/arm", pause_dir);
             if (path_exists(arm)) {
@@ -5557,6 +5566,65 @@ if "--version" in sys.argv:
         handle.write(str(child.pid))
     print("codex-cli 0.179.0", flush=True)
     sys.exit(0)
+"#
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn write_version_detached_descendant_script(
+    dir: &Path,
+    main_pid_path: &Path,
+    descendant_pid_path: &Path,
+    marker_path: &Path,
+) -> PathBuf {
+    let path = dir.join(format!("version-detached-{}.py", unique_suffix()));
+    let main_literal = format!("{:?}", main_pid_path.to_string_lossy().to_string());
+    let descendant_literal = format!("{:?}", descendant_pid_path.to_string_lossy().to_string());
+    let marker_literal = format!("{:?}", marker_path.to_string_lossy().to_string());
+    let body = format!(
+        r#"#!/usr/bin/python3
+import os
+import subprocess
+import sys
+
+MAIN_PID = {main_literal}
+DESCENDANT_PID = {descendant_literal}
+MARKER = {marker_literal}
+
+if "--version" in sys.argv:
+    with open(MAIN_PID, "w") as handle:
+        handle.write(str(os.getpid()))
+    session_root = os.path.dirname(os.environ.get("CODEX_HOME", ""))
+    with open(os.path.join(session_root, "version-timeout-marker"), "wb") as handle:
+        handle.write(b"marker")
+    child = subprocess.Popen(
+        ["/bin/sleep", "30"], start_new_session=True, cwd="/"
+    )
+    with open(DESCENDANT_PID, "w") as handle:
+        handle.write(str(child.pid))
+    print("codex-cli 0.179.0", flush=True)
+    sys.exit(0)
+"#
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn write_opencode_idle_script(dir: &Path, pid_path: &Path) -> PathBuf {
+    let path = dir.join(format!("opencode-idle-{}.py", unique_suffix()));
+    let pid_literal = format!("{:?}", pid_path.to_string_lossy().to_string());
+    let body = format!(
+        r#"#!/usr/bin/python3
+import os
+import time
+
+PID_PATH = {pid_literal}
+with open(PID_PATH, "w") as handle:
+    handle.write(str(os.getpid()))
+time.sleep(60)
 "#
     );
     std::fs::write(&path, body).unwrap();
@@ -6098,7 +6166,10 @@ async fn codex_adapter_cancelled_launch_unconfirmed_stop_retains_directory_until
         stop_calls: Arc::clone(&stop_calls),
     });
     let launch_task = tokio::spawn(CodexAdapter::with_transport(config, transport));
-    wait_for_condition(Duration::from_secs(3), || pid_path.exists()).await;
+    wait_for_condition(Duration::from_secs(3), || {
+        pid_file_value(&pid_path).is_some()
+    })
+    .await;
     let cancel_started = Instant::now();
     launch_task.abort();
     let cancelled = launch_task.await;
@@ -6318,9 +6389,10 @@ async fn codex_adapter_shutdown_worker_creation_panic_recovers_waiters() {
         sync_result,
         "synchronous waiter must observe recovered confirmed cleanup"
     );
+    let async_result = async_result.expect("shutdown waiter must not time out");
     assert!(
         async_result.is_ok(),
-        "shutdown waiter must be woken after shutdown-thread scheduling panic; elapsed={:?}",
+        "shutdown waiter task must complete cleanly after scheduling panic: {async_result:?}; elapsed={:?}",
         started.elapsed()
     );
     assert!(
@@ -6614,26 +6686,41 @@ async fn codex_adapter_launch_version_cancel_scheduling_failure_recovers() {
                 .unwrap();
             runtime.block_on(async move {
                 let launch_task = tokio::spawn(CodexAdapter::launch(config));
-                wait_for_condition(Duration::from_secs(3), || pid_path_thread.exists()).await;
+                wait_for_condition(Duration::from_secs(3), || {
+                    pid_file_value(&pid_path_thread).is_some()
+                })
+                .await;
                 let pid: u32 = std::fs::read_to_string(&pid_path_thread)
                     .unwrap()
                     .trim()
                     .parse()
                     .unwrap();
                 let _kill_guard = KillPidOnDrop { pid };
+                // Zero blocking workers exist, so Tokio turns the second
+                // EAGAIN into a NoThreads worker-creation panic absorbed by
+                // the scheduling guard (distinct from the saturated-pool
+                // queue fallback exercised by the initialize scenario).
                 std::fs::write(&fail_file_thread, b"2\n").unwrap();
                 let started = Instant::now();
                 launch_task.abort();
                 let cancelled = launch_task.await;
                 let elapsed = started.elapsed();
-                assert!(cancelled.is_err(), "launch task must be cancelled");
+                let error = cancelled.expect_err("launch task must be cancelled");
+                assert!(
+                    error.is_cancelled(),
+                    "launch task must be cancelled rather than panicking: {error:?}"
+                );
+                assert!(
+                    !error.is_panic(),
+                    "scheduling failures must not panic the launch task: {error:?}"
+                );
                 assert!(
                     elapsed < Duration::from_millis(250),
                     "cancellation with rollback scheduling failure must stay bounded; elapsed={elapsed:?}"
                 );
                 assert!(
                     !fail_file_thread.exists(),
-                    "both dedicated-thread and blocking-worker injection failures must be consumed"
+                    "dedicated-thread and zero-worker blocking creation failures must be consumed"
                 );
                 assert!(
                     session_root_thread.exists(),
@@ -6641,7 +6728,8 @@ async fn codex_adapter_launch_version_cancel_scheduling_failure_recovers() {
                 );
                 assert!(pid_alive(pid), "unstarted rollback must retain the version child");
 
-                retry_pending_codex_launch_rollbacks_for_test();
+                // Production recovery retries the retained job without any
+                // new submission or test-only trigger once scheduling works.
                 wait_for_condition(Duration::from_secs(4), || {
                     !pid_alive(pid) && !session_root_thread.exists()
                 })
@@ -6702,7 +6790,7 @@ async fn codex_adapter_launch_initialize_cancel_scheduling_failure_recovers() {
             runtime.block_on(async move {
                 let launch_task = tokio::spawn(CodexAdapter::launch(config));
                 wait_for_condition(Duration::from_secs(3), || {
-                    pid_path_thread.exists() && init_marker_thread.exists()
+                    pid_file_value(&pid_path_thread).is_some() && init_marker_thread.exists()
                 })
                 .await;
                 let pid: u32 = std::fs::read_to_string(&pid_path_thread)
@@ -6737,21 +6825,28 @@ async fn codex_adapter_launch_initialize_cancel_scheduling_failure_recovers() {
                 launch_task.abort();
                 let cancelled = launch_task.await;
                 let elapsed = started.elapsed();
-                assert!(cancelled.is_err(), "launch task must be cancelled");
+                let error = cancelled.expect_err("launch task must be cancelled");
+                assert!(
+                    error.is_cancelled(),
+                    "launch task must be cancelled rather than panicking: {error:?}"
+                );
                 assert!(
                     elapsed < Duration::from_millis(250),
                     "initialize cancellation with scheduling failure must stay bounded; elapsed={elapsed:?}"
                 );
                 assert!(
                     !fail_file_thread.exists(),
-                    "both dedicated-thread and blocking-worker injection failures must be consumed"
+                    "dedicated-thread and saturated blocking-pool queue fallback must be consumed"
                 );
                 assert!(
                     session_root_thread.exists(),
                     "scheduling failure must retain the session directory until retry cleanup"
                 );
 
-                retry_pending_codex_launch_rollbacks_for_test();
+                // With existing blocking workers down to zero idle, Tokio turns
+                // the EAGAIN worker-create into a queued fallback rather than a
+                // NoThreads panic; keep every worker occupied while asserting
+                // production recovery completes without that queue.
                 wait_for_condition(Duration::from_secs(4), || {
                     !pid_alive(pid) && !session_root_thread.exists()
                 })
@@ -6839,7 +6934,10 @@ async fn codex_adapter_spawn_stdin_config_failure_retains_and_reaps() {
             runtime.block_on(async move { CodexAdapter::launch(config).await.map(|_| ()) })
         })
         .unwrap();
-    wait_for_condition(Duration::from_secs(3), || pid_path.exists()).await;
+    wait_for_condition(Duration::from_secs(3), || {
+        pid_file_value(&pid_path).is_some()
+    })
+    .await;
     let pid: u32 = std::fs::read_to_string(&pid_path)
         .unwrap()
         .trim()
@@ -6958,7 +7056,10 @@ async fn codex_adapter_spawn_stderr_drain_failure_retains_and_reaps() {
                 wait_for_condition(Duration::from_secs(3), || version_marker.exists()).await;
                 std::fs::write(&pthread_fail_thread, b"fail").unwrap();
                 std::fs::write(&version_release, b"go").unwrap();
-                wait_for_condition(Duration::from_secs(3), || pid_path.exists()).await;
+                wait_for_condition(Duration::from_secs(3), || {
+                    pid_file_value(&pid_path).is_some()
+                })
+                .await;
                 let pid: u32 = std::fs::read_to_string(&pid_path)
                     .unwrap()
                     .trim()
@@ -7123,7 +7224,7 @@ async fn codex_adapter_version_cancel_kills_descendant_and_joins_reader_before_c
     let session_root = config.session_root.clone();
     let launch_task = tokio::spawn(CodexAdapter::launch(config));
     wait_for_condition(Duration::from_secs(3), || {
-        main_pid_path.exists() && desc_pid_path.exists()
+        pid_file_value(&main_pid_path).is_some() && pid_file_value(&desc_pid_path).is_some()
     })
     .await;
     let main_pid: u32 = std::fs::read_to_string(&main_pid_path)
@@ -7148,6 +7249,14 @@ async fn codex_adapter_version_cancel_kills_descendant_and_joins_reader_before_c
         "descendant scenario must have created the session marker"
     );
     assert!(session_root.exists());
+    wait_for_condition(Duration::from_millis(500), || {
+        named_thread_present("clowder-vread")
+    })
+    .await;
+    assert!(
+        named_thread_present("clowder-vread"),
+        "version stdout reader must be observable and alive while descendant holds stdout"
+    );
 
     let started = Instant::now();
     launch_task.abort();
@@ -7171,9 +7280,13 @@ async fn codex_adapter_version_cancel_kills_descendant_and_joins_reader_before_c
         child_waitpid_reaped(main_pid),
         "version direct child must be reaped"
     );
+    wait_for_condition(Duration::from_millis(500), || {
+        !named_thread_present("clowder-vread")
+    })
+    .await;
     assert!(
-        !named_thread_present("clowder-codex-version-reader"),
-        "version stdout reader thread must have finished before directory cleanup"
+        !named_thread_present("clowder-vread"),
+        "short-lived version stdout reader must have finished before directory cleanup"
     );
     assert!(
         session_root.exists(),
@@ -7285,6 +7398,744 @@ async fn codex_adapter_real_launch_version_cancel_handoff_confirms_before_cleanu
         !session_root.exists(),
         "rollback must remove the session directory after confirmed version child exit and ownership lock availability"
     );
+}
+
+struct SustainedFailureTransport {
+    inner: Arc<StdioTransport>,
+    confirm: Arc<AtomicBool>,
+    attempts: Arc<AtomicU64>,
+    active: Arc<AtomicUsize>,
+    max_active: Arc<AtomicUsize>,
+}
+
+impl SustainedFailureTransport {
+    fn begin(&self) -> bool {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active.fetch_max(active, Ordering::SeqCst);
+        true
+    }
+
+    fn finish(&self) -> bool {
+        let result = if self.confirm.load(Ordering::SeqCst) {
+            self.inner.stop_blocking_confirmed()
+        } else {
+            false
+        };
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+}
+
+impl CodexTransport for SustainedFailureTransport {
+    fn send(&self, frame: Value) -> Result<(), CodexClientError> {
+        self.inner.send(frame)
+    }
+
+    fn recv(&self) -> Result<Option<Value>, CodexClientError> {
+        self.inner.recv()
+    }
+
+    fn is_exited(&self) -> bool {
+        self.inner.is_exited()
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.inner.pid()
+    }
+
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, ()> {
+        self.inner.shutdown()
+    }
+
+    fn shutdown_confirmed<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        let inner = Arc::clone(&self.inner);
+        let confirm = Arc::clone(&self.confirm);
+        Box::pin(async move {
+            if confirm.load(Ordering::SeqCst) {
+                inner.shutdown_confirmed().await
+            } else {
+                false
+            }
+        })
+    }
+
+    fn stop_blocking(&self) {
+        self.begin();
+        std::thread::sleep(Duration::from_millis(20));
+        if self.confirm.load(Ordering::SeqCst) {
+            self.inner.stop_blocking();
+        }
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn stop_blocking_confirmed(&self) -> bool {
+        self.begin();
+        std::thread::sleep(Duration::from_millis(20));
+        self.finish()
+    }
+}
+
+#[tokio::test]
+async fn codex_adapter_last_drop_cleanup_retry_thread_failure_recovers() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-cleanup-retry-drop");
+        std::fs::write(&fail_file, b"fail").unwrap();
+        run_injected_child_test(
+            "codex_adapter_last_drop_cleanup_retry_thread_failure_recovers",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-codex-c".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let transport: Arc<dyn CodexTransport> = Arc::new(FailOnceCleanupTransport {
+        inner,
+        fail_next_stop: Arc::new(AtomicBool::new(true)),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    std::fs::write(&fail_file, b"fail").unwrap();
+    drop(adapter);
+    wait_for_condition(Duration::from_secs(3), || !fail_file.exists()).await;
+    assert!(
+        !fail_file.exists(),
+        "cleanup retry thread-creation EAGAIN injection must be consumed"
+    );
+    wait_for_condition(Duration::from_secs(4), || {
+        !pid_alive(pid) && !session_root.exists()
+    })
+    .await;
+    assert!(!pid_alive(pid));
+    assert!(child_waitpid_reaped(pid));
+    assert!(!session_root.exists());
+}
+
+#[tokio::test]
+async fn codex_adapter_no_runtime_cleanup_thread_failure_bounded_by_cross_session_lock() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let release = evidence.path().join("release");
+        let fail_file = evidence.path().join("fail-no-runtime");
+        run_injected_child_test(
+            "codex_adapter_no_runtime_cleanup_thread_failure_bounded_by_cross_session_lock",
+            evidence.path(),
+            &[
+                ("CLOWDER_TEST_UNLINK_DELAY_NAME", "delay-marker".to_owned()),
+                (
+                    "CLOWDER_TEST_UNLINK_DELAY_RELEASE_FILE",
+                    release.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-test-b".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let delay_entered = evidence.join("delay-entered");
+    let delay_done = evidence.join("delay-done");
+    let release = evidence.join("release");
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth.clone(), Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let transport: Arc<dyn CodexTransport> = inner.clone();
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+
+    let other_config = base_config(&work, script, auth, Vec::new());
+    let other_env = CodexSessionEnvironment::prepare(&other_config).unwrap();
+    std::fs::write(other_env.session_root.join("delay-marker"), b"delay").unwrap();
+    let other_finished = Arc::new(AtomicBool::new(false));
+    let other_finished_thread = Arc::clone(&other_finished);
+    let cleanup_thread = std::thread::spawn(move || {
+        other_env.cleanup_after_shutdown();
+        other_finished_thread.store(true, Ordering::SeqCst);
+    });
+    wait_for_condition(Duration::from_secs(3), || delay_entered.exists()).await;
+    assert!(delay_entered.exists());
+    assert!(!delay_done.exists());
+    assert!(!other_finished.load(Ordering::SeqCst));
+
+    std::fs::write(&fail_file, b"fail").unwrap();
+    let adapter_thread = Arc::clone(&adapter);
+    let bounded = std::thread::Builder::new()
+        .name("clowder-test-b".to_owned())
+        .spawn(move || {
+            let started = Instant::now();
+            let outcome =
+                adapter_thread.shutdown_and_wait_bounded_for_test(Duration::from_millis(250));
+            (outcome, started.elapsed())
+        })
+        .unwrap()
+        .join()
+        .expect("bounded finish thread must not panic");
+    assert!(
+        !bounded.0,
+        "cross-session deletion lock must exhaust the bounded wait"
+    );
+    assert!(
+        bounded.1 < Duration::from_millis(750),
+        "no-runtime cleanup fallback must stay bounded by the caller budget; elapsed={:?}",
+        bounded.1
+    );
+    assert!(
+        !fail_file.exists(),
+        "dedicated cleanup thread-creation EAGAIN must be consumed on the named caller"
+    );
+    assert!(
+        session_root.exists(),
+        "cross-session lock must retain the session directory until released"
+    );
+    std::fs::write(&release, b"release").unwrap();
+    cleanup_thread.join().expect("other cleanup thread");
+    assert!(other_finished.load(Ordering::SeqCst));
+    wait_for_condition(Duration::from_secs(3), || {
+        !session_root.exists() && !pid_alive(pid)
+    })
+    .await;
+    assert!(!session_root.exists());
+    assert!(!pid_alive(pid));
+    assert!(child_waitpid_reaped(pid));
+}
+
+#[tokio::test]
+async fn codex_adapter_blocking_pool_saturated_cleanup_does_not_stall_shutdown() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-saturated");
+        run_injected_child_test(
+            "codex_adapter_blocking_pool_saturated_cleanup_does_not_stall_shutdown",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-test-b".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let handle = std::thread::Builder::new()
+        .name("clowder-test-b".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let work = TempDir::new().unwrap();
+                let (_auth_source, auth) = make_auth_file(&work);
+                let script = write_hanging_stdio_script(work.path());
+                let config = base_config(&work, script.clone(), auth, Vec::new());
+                let session_root = config.session_root.clone();
+                let mut cmd = Command::new(&script);
+                cmd.env("CODEX_HOME", session_root.join("codex-home"));
+                let inner: Arc<StdioTransport> = Arc::new(
+                    StdioTransport::spawn(
+                        cmd,
+                        StdioShutdownPolicy {
+                            eof_grace: Duration::from_millis(40),
+                            term_grace: Duration::from_millis(100),
+                            poll_interval: Duration::from_millis(10),
+                        },
+                    )
+                    .unwrap(),
+                );
+                let pid = inner.pid().expect("spawned pid");
+                let _kill_guard = KillPidOnDrop { pid };
+                let transport: Arc<dyn CodexTransport> = inner;
+                let adapter = CodexAdapter::with_transport(config, transport)
+                    .await
+                    .unwrap();
+                let entered = Arc::new(AtomicBool::new(false));
+                let release = Arc::new(AtomicBool::new(false));
+                let entered_worker = Arc::clone(&entered);
+                let release_worker = Arc::clone(&release);
+                let worker = tokio::task::spawn_blocking(move || {
+                    entered_worker.store(true, Ordering::SeqCst);
+                    while !release_worker.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                });
+                wait_for_condition(Duration::from_secs(2), || entered.load(Ordering::SeqCst)).await;
+                std::fs::write(&fail_file, b"fail").unwrap();
+                let started = Instant::now();
+                tokio::time::timeout(Duration::from_secs(2), adapter.shutdown())
+                    .await
+                    .expect("saturated blocking pool must not stall cleanup");
+                assert!(
+                    started.elapsed() < Duration::from_millis(1500),
+                    "cleanup must recover without waiting for the saturated worker; elapsed={:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    !fail_file.exists(),
+                    "cleanup thread-creation EAGAIN injection must be consumed"
+                );
+                assert!(
+                    !release.load(Ordering::SeqCst),
+                    "the single blocking worker must remain occupied while cleanup completes"
+                );
+                assert!(!pid_alive(pid));
+                assert!(child_waitpid_reaped(pid));
+                assert!(!session_root.exists());
+                release.store(true, Ordering::SeqCst);
+                let _ = worker.await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            });
+        })
+        .unwrap();
+    handle
+        .join()
+        .expect("saturated blocking-pool scenario must not panic");
+}
+
+#[tokio::test]
+async fn codex_adapter_continuous_failure_plus_thread_failure_single_retry_loop() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-continuous");
+        std::fs::write(&fail_file, b"100000\n").unwrap();
+        run_injected_child_test(
+            "codex_adapter_continuous_failure_plus_thread_failure_single_retry_loop",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-codex-c".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let confirm = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicU64::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let transport: Arc<dyn CodexTransport> = Arc::new(SustainedFailureTransport {
+        inner,
+        confirm: Arc::clone(&confirm),
+        attempts: Arc::clone(&attempts),
+        active: Arc::clone(&active),
+        max_active: Arc::clone(&max_active),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    let first = adapter.shutdown_and_wait_bounded_for_test(Duration::from_millis(250));
+    assert!(
+        !first,
+        "first bounded finish must report the failed stop attempt"
+    );
+    wait_for_condition(Duration::from_secs(3), || {
+        attempts.load(Ordering::SeqCst) >= 3
+    })
+    .await;
+    assert_eq!(
+        max_active.load(Ordering::SeqCst),
+        1,
+        "continuous failures with retry-thread creation failure must keep at most one loop"
+    );
+    assert!(
+        fail_file.exists(),
+        "persistent thread-creation fault must remain armed during sustained retries"
+    );
+    assert!(
+        pid_alive(pid),
+        "continuous failed stops must retain the live child"
+    );
+    assert!(
+        session_root.exists(),
+        "continuous failed stops must retain the session directory"
+    );
+    std::fs::remove_file(&fail_file).unwrap();
+    confirm.store(true, Ordering::SeqCst);
+    wait_for_condition(Duration::from_secs(3), || {
+        !pid_alive(pid) && !session_root.exists()
+    })
+    .await;
+    assert!(!pid_alive(pid));
+    assert!(child_waitpid_reaped(pid));
+    assert!(!session_root.exists());
+}
+
+#[tokio::test]
+async fn codex_adapter_continuous_delete_failure_thread_failure_single_retry_loop() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-delete-continuous");
+        std::fs::write(&fail_file, b"100000\n").unwrap();
+        run_injected_child_test(
+            "codex_adapter_continuous_delete_failure_thread_failure_single_retry_loop",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-codex-c".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let script = write_hanging_stdio_script(work.path());
+    let config = base_config(&work, script.clone(), auth, Vec::new());
+    let session_root = config.session_root.clone();
+    let mut cmd = Command::new(&script);
+    cmd.env("CODEX_HOME", session_root.join("codex-home"));
+    let inner: Arc<StdioTransport> = Arc::new(
+        StdioTransport::spawn(
+            cmd,
+            StdioShutdownPolicy {
+                eof_grace: Duration::from_millis(40),
+                term_grace: Duration::from_millis(100),
+                poll_interval: Duration::from_millis(10),
+            },
+        )
+        .unwrap(),
+    );
+    let pid = inner.pid().expect("spawned pid");
+    let _kill_guard = KillPidOnDrop { pid };
+    let confirm = Arc::new(AtomicBool::new(true));
+    let attempts = Arc::new(AtomicU64::new(0));
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let transport: Arc<dyn CodexTransport> = Arc::new(SustainedFailureTransport {
+        inner,
+        confirm,
+        attempts: Arc::clone(&attempts),
+        active: Arc::clone(&active),
+        max_active: Arc::clone(&max_active),
+    });
+    let adapter = CodexAdapter::with_transport(config, transport)
+        .await
+        .unwrap();
+    // Keep restarting attempts after confirmed reclamation but make the
+    // directory removal itself fail continuously until permissions recover.
+    std::fs::set_permissions(&session_root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let first = adapter.shutdown_and_wait_bounded_for_test(Duration::from_millis(250));
+    assert!(
+        !first,
+        "failing directory cleanup must not report completion"
+    );
+    wait_for_condition(Duration::from_secs(3), || {
+        attempts.load(Ordering::SeqCst) >= 3
+    })
+    .await;
+    assert_eq!(
+        max_active.load(Ordering::SeqCst),
+        1,
+        "continuous delete failures with retry-thread failure must keep at most one loop"
+    );
+    assert!(
+        fail_file.exists(),
+        "persistent thread-creation fault must remain armed during sustained delete retries"
+    );
+    assert!(
+        session_root.exists(),
+        "failed delete must retain the session directory"
+    );
+    assert!(
+        child_waitpid_reaped(pid),
+        "the stopped child must stay reaped while only directory cleanup retries"
+    );
+    std::fs::set_permissions(&session_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_file(&fail_file).unwrap();
+    wait_for_condition(Duration::from_secs(3), || !session_root.exists()).await;
+    assert!(!session_root.exists());
+    assert!(child_waitpid_reaped(pid));
+}
+
+#[tokio::test]
+async fn codex_adapter_version_timeout_with_detached_group_stdout_exits_reader() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        run_injected_child_test(
+            "codex_adapter_version_timeout_with_detached_group_stdout_exits_reader",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_CLOCK_PAUSE_DIR",
+                    evidence.path().to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_CLOCK_THREAD_PREFIX",
+                    "clowder-vcheck".to_owned(),
+                ),
+                ("CLOWDER_TEST_CLOCK_PAUSE_COUNT", "1".to_owned()),
+                ("CLOWDER_TEST_CLOCK_JUMP_NS", "10000000000".to_owned()),
+            ],
+        );
+        return;
+    }
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let arm = evidence.join("arm");
+    let paused = evidence.join("paused");
+    let release = evidence.join("release");
+    std::fs::write(&release, b"release").unwrap();
+    let work = TempDir::new().unwrap();
+    let (_auth_source, auth) = make_auth_file(&work);
+    let main_pid_path = work.path().join("version-main.pid");
+    let desc_pid_path = work.path().join("version-detached-desc.pid");
+    let marker_path = work.path().join("version-timeout-marker");
+    let script = write_version_detached_descendant_script(
+        work.path(),
+        &main_pid_path,
+        &desc_pid_path,
+        &marker_path,
+    );
+    let mut config = base_config(&work, script, auth, Vec::new());
+    config.request_timeout = Duration::from_secs(30);
+    let session_root = config.session_root.clone();
+    let launch_task = tokio::spawn(CodexAdapter::launch(config));
+    wait_for_condition(Duration::from_secs(3), || {
+        pid_file_value(&main_pid_path).is_some() && pid_file_value(&desc_pid_path).is_some()
+    })
+    .await;
+    let main_pid: u32 = std::fs::read_to_string(&main_pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let desc_pid: u32 = std::fs::read_to_string(&desc_pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let _kill_guard = KillPidOnDrop { pid: desc_pid };
+    wait_for_condition(Duration::from_secs(3), || !pid_alive(main_pid)).await;
+    wait_for_condition(Duration::from_millis(500), || {
+        named_thread_present("clowder-vread")
+    })
+    .await;
+    assert!(
+        named_thread_present("clowder-vread"),
+        "version stdout reader must be provably alive before the output deadline"
+    );
+    std::fs::write(&arm, b"arm").unwrap();
+    let launch = tokio::time::timeout(Duration::from_secs(2), launch_task)
+        .await
+        .expect("version timeout must not wait for a detached-group descendant holding stdout");
+    let launch = launch.expect("version launch task must not panic");
+    let error = launch.expect_err("detached stdout descendant must trigger version timeout");
+    assert!(
+        paused.exists(),
+        "injected clock jump must have fired on the version-check thread"
+    );
+    assert!(
+        matches!(&error, AdapterError::StartFailed(detail) if detail.contains("timed out")),
+        "unexpected version timeout error: {error:?}"
+    );
+    wait_for_condition(Duration::from_millis(500), || {
+        !named_thread_present("clowder-vread")
+    })
+    .await;
+    assert!(
+        !named_thread_present("clowder-vread"),
+        "bounded version stdout reader must finish after timeout"
+    );
+    assert!(
+        pid_running(desc_pid),
+        "detached process group must not be falsely assumed dead"
+    );
+    assert!(child_waitpid_reaped(main_pid));
+    wait_for_condition(Duration::from_secs(3), || !session_root.exists()).await;
+    assert!(!session_root.exists());
+}
+
+#[tokio::test]
+async fn opencode_launch_stderr_drain_thread_failure_does_not_continue_silently() {
+    if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
+        let evidence = TempDir::new().unwrap();
+        let fail_file = evidence.path().join("fail-opencode-stderr");
+        run_injected_child_test(
+            "opencode_launch_stderr_drain_thread_failure_does_not_continue_silently",
+            evidence.path(),
+            &[
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
+                    fail_file.to_string_lossy().to_string(),
+                ),
+                (
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
+                    "clowder-test-r7".to_owned(),
+                ),
+            ],
+        );
+        return;
+    }
+    let fail_file = PathBuf::from(
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
+    );
+    let evidence = std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR")
+        .map(PathBuf::from)
+        .expect("child evidence dir");
+    let fail_file_closure = fail_file.clone();
+    let outcome = std::thread::Builder::new()
+        .name("clowder-test-r7".to_owned())
+        .spawn(move || {
+            let work = TempDir::new().unwrap();
+            let pid_path = work.path().join("opencode-idle.pid");
+            let script = write_opencode_idle_script(work.path(), &pid_path);
+            let allowed = std::fs::canonicalize(work.path()).unwrap();
+            let mut config = InstanceConfig::new(
+                "r7",
+                script,
+                work.path().join("oc-root"),
+                vec![allowed],
+                ModelSelection::new("litellm", "test-model", "default"),
+            );
+            config.launch_timeout = Duration::from_secs(2);
+            std::fs::write(&fail_file_closure, b"fail").unwrap();
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async move {
+                    let adapter = OpenCodeAdapter::new(config);
+                    let _ = adapter.launch().await;
+                });
+            }));
+            let payload = caught.expect_err(
+                "shared stderr drain thread-creation failure must not silently continue OpenCode launch",
+            );
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("");
+            assert!(
+                message.contains("bounded stderr drain thread could not start"),
+                "unexpected stderr drain panic payload: {message}"
+            );
+            (pid_path, work)
+        })
+        .unwrap()
+        .join()
+        .expect("OpenCode stderr-drain scenario thread must not panic");
+    let (pid_path, _work) = outcome;
+    assert!(
+        !fail_file.exists(),
+        "shared stderr drain pthread failure injection must be consumed"
+    );
+    let _ = evidence;
+    if let Ok(text) = std::fs::read_to_string(&pid_path)
+        && let Ok(pid) = text.trim().parse::<u32>()
+    {
+        assert!(
+            !pid_alive(pid),
+            "ChildGuard must reclaim the OpenCode child when stderr drain creation fails"
+        );
+    }
 }
 
 // ---------- Real Codex 0.179.0 verification (ignored: requires local login) ----------

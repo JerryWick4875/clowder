@@ -2554,7 +2554,10 @@ pub(crate) fn configure_isolated_process_group(cmd: &mut Command) -> bool {
 /// discard every byte so noisy stderr never deadlocks pipes or leaks into
 /// errors/logs.
 pub(crate) fn spawn_bounded_stderr_drain(stderr: impl Read + Send + 'static) {
-    let _ = spawn_bounded_stderr_drain_checked(stderr);
+    match spawn_bounded_stderr_drain_checked(stderr) {
+        Ok(()) => {}
+        Err(_) => panic!("bounded stderr drain thread could not start"),
+    }
 }
 
 fn spawn_bounded_stderr_drain_checked(
