@@ -946,12 +946,19 @@ impl Store {
         &self,
         hook: Option<std::sync::Arc<dyn Fn() + Send + Sync + 'static>>,
     ) {
-        *self.control_authorization_hook.lock().unwrap() = hook;
+        *self
+            .control_authorization_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     #[cfg(test)]
     pub(crate) fn run_control_authorization_hook(&self) {
-        let hook = self.control_authorization_hook.lock().unwrap().clone();
+        let hook = self
+            .control_authorization_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(hook) = hook {
             hook();
         }
@@ -6135,10 +6142,9 @@ pub(crate) mod test_control_sync {
 
     #[derive(Debug)]
     struct GateState {
-        entered: bool,
         released: bool,
         cancelled: bool,
-        hook_exited: bool,
+        active_entries: usize,
         last_outcome: Option<HookWaitOutcome>,
         enter_count: usize,
     }
@@ -6152,10 +6158,9 @@ pub(crate) mod test_control_sync {
         pub(crate) fn new() -> Arc<Self> {
             Arc::new(Self {
                 state: Mutex::new(GateState {
-                    entered: false,
                     released: false,
                     cancelled: false,
-                    hook_exited: false,
+                    active_entries: 0,
                     last_outcome: None,
                     enter_count: 0,
                 }),
@@ -6168,36 +6173,27 @@ pub(crate) mod test_control_sync {
         pub(crate) fn on_hook_enter(&self, release_timeout: Duration) -> HookWaitOutcome {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.enter_count += 1;
-            guard.entered = true;
+            guard.active_entries += 1;
             self.cv.notify_all();
 
             let deadline = Instant::now() + release_timeout;
-            while !guard.released && !guard.cancelled {
+            let outcome = loop {
+                if guard.cancelled {
+                    break HookWaitOutcome::Cancelled;
+                }
+                if guard.released {
+                    break HookWaitOutcome::Released;
+                }
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    guard.hook_exited = true;
-                    guard.last_outcome = Some(HookWaitOutcome::TimedOut);
-                    self.cv.notify_all();
-                    return HookWaitOutcome::TimedOut;
+                    break HookWaitOutcome::TimedOut;
                 };
-                let (next_guard, wait_res) = self
+                guard = self
                     .cv
                     .wait_timeout(guard, remaining)
-                    .unwrap_or_else(|e| e.into_inner());
-                guard = next_guard;
-                if wait_res.timed_out() && !guard.released && !guard.cancelled {
-                    guard.hook_exited = true;
-                    guard.last_outcome = Some(HookWaitOutcome::TimedOut);
-                    self.cv.notify_all();
-                    return HookWaitOutcome::TimedOut;
-                }
-            }
-
-            let outcome = if guard.cancelled {
-                HookWaitOutcome::Cancelled
-            } else {
-                HookWaitOutcome::Released
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             };
-            guard.hook_exited = true;
+            guard.active_entries -= 1;
             guard.last_outcome = Some(outcome);
             self.cv.notify_all();
             outcome
@@ -6207,7 +6203,7 @@ pub(crate) mod test_control_sync {
         pub(crate) fn wait_entered(&self, timeout: Duration) -> Result<(), &'static str> {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let deadline = Instant::now() + timeout;
-            while !guard.entered && !guard.cancelled {
+            while guard.enter_count == 0 && !guard.cancelled {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     return Err("control hook enter timeout");
                 };
@@ -6216,11 +6212,11 @@ pub(crate) mod test_control_sync {
                     .wait_timeout(guard, remaining)
                     .unwrap_or_else(|e| e.into_inner());
                 guard = next_guard;
-                if wait_res.timed_out() && !guard.entered && !guard.cancelled {
+                if wait_res.timed_out() && guard.enter_count == 0 && !guard.cancelled {
                     return Err("control hook enter timeout");
                 }
             }
-            if guard.entered {
+            if guard.enter_count > 0 {
                 Ok(())
             } else {
                 Err("control hook cancelled before entry")
@@ -6241,14 +6237,11 @@ pub(crate) mod test_control_sync {
             self.cv.notify_all();
         }
 
-        /// Bounded wait confirming the hook closure has exited (no-op if hook was never entered).
+        /// Bounded wait until all active entries have exited.
         pub(crate) fn wait_hook_exited(&self, timeout: Duration) -> bool {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.entered || guard.hook_exited {
-                return true;
-            }
             let deadline = Instant::now() + timeout;
-            while !guard.hook_exited {
+            while guard.active_entries > 0 {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     return false;
                 };
@@ -6257,7 +6250,7 @@ pub(crate) mod test_control_sync {
                     .wait_timeout(guard, remaining)
                     .unwrap_or_else(|e| e.into_inner());
                 guard = next_guard;
-                if wait_res.timed_out() && !guard.hook_exited {
+                if wait_res.timed_out() && guard.active_entries > 0 {
                     return false;
                 }
             }
@@ -6326,7 +6319,8 @@ pub(crate) mod test_control_sync {
     pub(crate) struct ControlHookResetGuard<'a> {
         store: &'a Store,
         gate: Arc<ControlHookGate>,
-        worker: Option<WorkerExitSignal>,
+        additional_gates: Vec<Arc<ControlHookGate>>,
+        workers: Vec<WorkerExitSignal>,
         reclaim_timeout: Duration,
         cleaned: bool,
     }
@@ -6341,7 +6335,8 @@ pub(crate) mod test_control_sync {
             Self {
                 store,
                 gate,
-                worker: None,
+                additional_gates: Vec::new(),
+                workers: Vec::new(),
                 reclaim_timeout: WORKER_RECLAIM_TIMEOUT,
                 cleaned: false,
             }
@@ -6351,9 +6346,14 @@ pub(crate) mod test_control_sync {
             Arc::clone(&self.gate)
         }
 
+        /// Track a gate used by another worker for cancellation and exit waiting.
+        pub(crate) fn register_gate(&mut self, gate: Arc<ControlHookGate>) {
+            self.additional_gates.push(gate);
+        }
+
         pub(crate) fn attach_worker(&mut self) -> (WorkerExitSignal, WorkerExitMark) {
             let (signal, mark) = WorkerExitSignal::pair();
-            self.worker = Some(signal.clone());
+            self.workers.push(signal.clone());
             (signal, mark)
         }
 
@@ -6384,23 +6384,163 @@ pub(crate) mod test_control_sync {
                 return (true, true);
             }
             self.cleaned = true;
-            // Step 1: Wake any paused worker in hook closure FIRST.
-            self.gate.cancel();
-            // Step 2: Bounded wait for hook exit + worker reclamation.
-            let hook_exited = self.gate.wait_hook_exited(self.reclaim_timeout);
-            let worker_reclaimed = self
-                .worker
-                .take()
-                .is_none_or(|w| w.wait_done(self.reclaim_timeout));
-            // Step 3: Clear Store hook pointer LAST.
+            let gates = std::iter::once(&self.gate).chain(&self.additional_gates);
+            for gate in gates.clone() {
+                gate.cancel();
+            }
+            // Each gate and worker gets its own bounded wait, even after a timeout.
+            let mut hooks_exited = true;
+            for gate in gates {
+                hooks_exited &= gate.wait_hook_exited(self.reclaim_timeout);
+            }
+            let mut workers_reclaimed = true;
+            for worker in self.workers.drain(..) {
+                workers_reclaimed &= worker.wait_done(self.reclaim_timeout);
+            }
             self.store.set_control_authorization_hook(None);
-            (hook_exited, worker_reclaimed)
+            (hooks_exited, workers_reclaimed)
         }
     }
 
     impl Drop for ControlHookResetGuard<'_> {
         fn drop(&mut self) {
             let _ = self.cleanup_in_order();
+        }
+    }
+
+    mod tests {
+        use super::*;
+        use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+        use std::thread;
+
+        fn open_store() -> (tempfile::TempDir, Arc<Store>) {
+            let dir = tempfile::tempdir().unwrap();
+            let (store, _) = Store::open_for_init(&dir.path().join("db.sqlite")).unwrap();
+            (dir, Arc::new(store))
+        }
+
+        fn poison<T>(lock: &Mutex<T>) {
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    let _guard = lock.lock().unwrap();
+                    panic!("simulated mutex poisoning");
+                }))
+                .is_err()
+            );
+            assert!(lock.is_poisoned());
+        }
+
+        #[test]
+        fn hook_guard_finishes_when_worker_panics_and_locks_are_poisoned() {
+            let (_dir, store) = open_store();
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let gate = ControlHookGate::new();
+            guard.register_gate(Arc::clone(&gate));
+            let (normal_signal, normal_mark) = guard.attach_worker();
+            let (panic_signal, panic_mark) = guard.attach_worker();
+            poison(&store.control_authorization_hook);
+            poison(&gate.state);
+            let (exit_lock, _) = &*panic_signal.0;
+            poison(exit_lock);
+
+            let worker_store = Arc::clone(&store);
+            let normal_worker = thread::spawn(move || {
+                let _mark = normal_mark;
+                worker_store.run_control_authorization_hook();
+            });
+            let worker_gate = Arc::clone(&gate);
+            let panic_worker = thread::spawn(move || {
+                let _mark = panic_mark;
+                panic_any(worker_gate.on_hook_enter(HOOK_RELEASE_TIMEOUT));
+            });
+            guard.wait_entered(HOOK_ENTER_TIMEOUT).unwrap();
+            gate.wait_entered(HOOK_ENTER_TIMEOUT).unwrap();
+
+            assert_eq!(guard.finish(), (true, true));
+            assert!(normal_signal.is_done());
+            assert!(panic_signal.is_done());
+            normal_worker.join().unwrap();
+            let panic = panic_worker.join().unwrap_err();
+            assert_eq!(panic.downcast_ref(), Some(&HookWaitOutcome::Cancelled));
+            assert!(
+                store
+                    .control_authorization_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_none()
+            );
+        }
+
+        #[test]
+        fn hook_guard_drop_cancels_multiple_gates_and_reclaims_workers() {
+            let (_dir, store) = open_store();
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            let primary = guard.gate();
+            let secondary = ControlHookGate::new();
+            let late = ControlHookGate::new();
+            guard.register_gate(Arc::clone(&secondary));
+            guard.register_gate(Arc::clone(&late));
+            let (primary_signal, primary_mark) = guard.attach_worker();
+            let (secondary_signal, secondary_mark) = guard.attach_worker();
+
+            let worker_store = Arc::clone(&store);
+            let primary_worker = thread::spawn(move || {
+                let _mark = primary_mark;
+                worker_store.run_control_authorization_hook();
+            });
+            let worker_gate = Arc::clone(&secondary);
+            let secondary_worker = thread::spawn(move || {
+                let _mark = secondary_mark;
+                worker_gate.on_hook_enter(HOOK_RELEASE_TIMEOUT)
+            });
+            guard.wait_entered(HOOK_ENTER_TIMEOUT).unwrap();
+            secondary.wait_entered(HOOK_ENTER_TIMEOUT).unwrap();
+            assert!(!primary_signal.is_done());
+            assert!(!secondary_signal.is_done());
+
+            let panic = catch_unwind(AssertUnwindSafe(move || {
+                let _guard = guard;
+                panic!("simulated test failure with multiple workers");
+            }))
+            .unwrap_err();
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"simulated test failure with multiple workers")
+            );
+            assert!(primary_signal.is_done());
+            assert!(secondary_signal.is_done());
+            primary_worker.join().unwrap();
+            assert_eq!(secondary_worker.join().unwrap(), HookWaitOutcome::Cancelled);
+            assert_eq!(primary.last_outcome(), Some(HookWaitOutcome::Cancelled));
+            assert_eq!(
+                late.on_hook_enter(Duration::ZERO),
+                HookWaitOutcome::Cancelled
+            );
+
+            store.run_control_authorization_hook();
+            assert_eq!(primary.enter_count(), 1);
+        }
+
+        #[test]
+        fn hook_guard_gives_each_stalled_worker_a_bounded_wait() {
+            let (_dir, store) = open_store();
+            let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+            guard.reclaim_timeout = TEST_SHORT_HOOK_TIMEOUT;
+
+            let (first, _first_mark) = guard.attach_worker();
+            let (second, _second_mark) = guard.attach_worker();
+            let (finished, finished_mark) = guard.attach_worker();
+            drop(finished_mark);
+
+            let started = Instant::now();
+            assert_eq!(guard.finish(), (true, false));
+            let elapsed = started.elapsed();
+            assert!(elapsed >= 2 * TEST_SHORT_HOOK_TIMEOUT, "took {elapsed:?}");
+            assert!(elapsed < WORKER_RECLAIM_TIMEOUT, "took {elapsed:?}");
+            assert!(!first.is_done());
+            assert!(!second.is_done());
+            assert!(finished.is_done());
+            assert!(store.control_authorization_hook.lock().unwrap().is_none());
         }
     }
 }
@@ -6451,6 +6591,30 @@ mod control_sync_tests {
             .unwrap();
         }
         (dir, Arc::new(store))
+    }
+
+    #[test]
+    fn hook_exit_wait_tracks_all_workers_sharing_a_gate() {
+        let gate = ControlHookGate::new();
+        let worker_gate = Arc::clone(&gate);
+        let (signal, mark) = WorkerExitSignal::pair();
+        let worker = thread::spawn(move || {
+            let _mark = mark;
+            worker_gate.on_hook_enter(HOOK_RELEASE_TIMEOUT)
+        });
+
+        gate.wait_entered(HOOK_ENTER_TIMEOUT).unwrap();
+        assert_eq!(
+            gate.on_hook_enter(Duration::ZERO),
+            HookWaitOutcome::TimedOut
+        );
+        let all_exited_before_release = gate.wait_hook_exited(Duration::ZERO);
+        gate.release();
+        assert!(signal.wait_done(WORKER_RECLAIM_TIMEOUT));
+        assert_eq!(worker.join().unwrap(), HookWaitOutcome::Released);
+        assert!(!all_exited_before_release);
+        assert!(gate.wait_hook_exited(Duration::ZERO));
+        assert_eq!(gate.enter_count(), 2);
     }
 
     #[test]
