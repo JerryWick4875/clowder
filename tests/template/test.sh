@@ -117,6 +117,95 @@ EOF
 chmod +x "$tmp/fakego/go" "$tmp/fakego/gofmt"
 expect_rc "gofmt failure fails" 1 env PATH="$tmp/fakego:/usr/bin:/bin" "$repo/scripts/check.sh" all apps/g
 
+# ---- local Cargo cache: old mtimes must not reuse a different checkout ----
+if [ "$(uname -s)" = Linux ]; then
+  cache_test() (
+    set -eu
+    unset CI CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
+    export CLOWDER_CARGO_CACHE="$tmp/cache root"
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+    cd "$tmp" || exit 1
+    git init -q cache-a || exit 1
+    cd cache-a || exit 1
+    mkdir -p apps/demo/src
+    cp -r "$ROOT/scripts" .
+    printf '[workspace]\nmembers = ["apps/demo"]\n' > Cargo.toml
+    printf '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n' > apps/demo/Cargo.toml
+    echo '#[test] fn a() {}' > apps/demo/src/lib.rs
+    git add .
+    git -c user.name=fixture -c user.email=test@example.invalid commit -qm fixture || exit 1
+    git worktree add -q --detach ../cache-b || exit 1
+    echo '#[test] fn b() { panic!("expected failure") }' > ../cache-b/apps/demo/src/lib.rs
+    touch -t 202001010000 apps/demo/src/lib.rs ../cache-b/apps/demo/src/lib.rs
+    ./scripts/check.sh test || exit 1
+    [ ! -e target ] || exit 1
+    [ -d "$CLOWDER_CARGO_CACHE" ] || exit 1
+    if ../cache-b/scripts/check.sh test > "$tmp/b.log" 2>&1; then exit 1; fi
+    grep -q 'expected failure' "$tmp/b.log" || exit 1
+    [ ! -e ../cache-b/target ] || exit 1
+    [ "$(find "$CLOWDER_CARGO_CACHE" -name target -type d | wc -l)" -eq 1 ] || exit 1
+    ./scripts/check.sh test
+  )
+  expect_rc "shared Cargo cache switches A/B/A with old timestamps" 0 cache_test
+  cache_probe() (
+    unset CI CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+    cd "$tmp/cache-a" || exit 1
+    PATH="$tmp/probe:$PATH" CLOWDER_CARGO_CACHE="$1" ./scripts/check.sh test
+  )
+  mkdir "$tmp/probe"
+  cat > "$tmp/probe/cargo" <<'EOF_PROBE'
+#!/usr/bin/env bash
+slot="${CARGO_TARGET_DIR%/target}"
+if flock -n "$slot" true; then exit 1; fi
+for fd in /proc/self/fd/*; do
+  if [ "$fd" -ef "$slot" ]; then exit 1; fi
+done
+EOF_PROBE
+  chmod +x "$tmp/probe/cargo"
+  expect_rc "Cargo runs under lock without inheriting it" 0 cache_probe "$tmp/cache root"
+  expect_rc "reject a cache in another worktree" 2 cache_probe "$tmp/cache-b/cache"
+  mkdir "$tmp/redirect"
+  ln -s "$tmp/redirect" "$tmp/clowder-cargo-v1"
+  expect_rc "reject redirected cache directories" 2 cache_probe "$tmp"
+fi
+
+# ---- pre-push: both lanes must run all checks and propagate failures ----
+push="$tmp/push"
+mkdir -p "$push/apps/web" "$push/packages/core" "$push/bin"
+cp -r "$ROOT/scripts" "$push/"
+touch "$push/packages/core/Cargo.toml"
+cat > "$push/apps/web/package.json" <<'EOF_NODE'
+{"scripts":{"typecheck":"echo types >> ../../steps","test":"echo tests >> ../../steps; exit 1"}}
+EOF_NODE
+cat > "$push/bin/cargo" <<'EOF_CARGO'
+#!/usr/bin/env bash
+echo "$*" >> ../../steps
+[ "$1" != check ]
+EOF_CARGO
+chmod +x "$push/bin/cargo"
+push_check() {
+  : > "$push/steps"
+  expect_rc "pre-push $1 propagates failure" 1 env CLOWDER_CARGO_CACHE=0 PATH="$push/bin:$PATH" "$push/scripts/check.sh" "$1"
+  if [ "$(cat "$push/steps")" = "$2" ]; then
+    ok "pre-push $1 runs only its own typecheck and tests in order"
+  else
+    not_ok "pre-push $1 ran unexpected checks"
+  fi
+}
+push_check push-rust $'check --all-targets\ntest'
+push_check push-other $'types\ntests'
+
+# Explicit Cargo paths and CI must work even when the optional root is invalid.
+check_path() (
+  unset CI CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR CARGO_BUILD_BUILD_DIR
+  PATH="$push/bin:$PATH" env CLOWDER_CARGO_CACHE=relative "$@" "$push/scripts/check.sh" test packages/core
+)
+expect_rc "reject a relative Cargo cache root" 2 check_path
+expect_rc "CI ignores local Cargo cache" 0 check_path CI=1
+expect_rc "explicit Cargo target takes precedence" 0 check_path CARGO_TARGET_DIR="$tmp/explicit"
+expect_rc "explicit Cargo build directory takes precedence" 0 check_path CARGO_BUILD_BUILD_DIR="$tmp/build"
+
 # ---- secrets.sh ----
 mkdir -p "$tmp/nobin" "$tmp/fakebin"
 cat > "$tmp/fakebin/gitleaks" <<'EOF'

@@ -4809,6 +4809,19 @@ mod unit_tests {
             assert!(flags >= 0 && (flags & libc::FD_CLOEXEC) != 0);
         }
 
+        fn unused_object_fanout_prefix(workspace: &Path) -> String {
+            let objects_dir = workspace.join(".git/objects");
+            for raw in 0u8..=u8::MAX {
+                let prefix = format!("{raw:02x}");
+                match std::fs::symlink_metadata(objects_dir.join(&prefix)) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return prefix,
+                    Err(err) => panic!("stat objects/{prefix} failed: {err}"),
+                    Ok(_) => continue,
+                }
+            }
+            panic!("all 256 object fanout directories already exist");
+        }
+
         fn clean_git_stdout(dir: &Path, args: &[&str]) -> String {
             let output = Command::new("/usr/bin/git")
                 .env_clear()
@@ -4849,7 +4862,9 @@ mod unit_tests {
                 clean_git(&fx.workspace, &["commit", "-m", "init"]);
                 let ext_dir = fx.outside.join("ext-fan");
                 std::fs::create_dir_all(&ext_dir).unwrap();
-                symlink(&ext_dir, fx.workspace.join(".git/objects/ff")).unwrap();
+                let fanout_prefix = unused_object_fanout_prefix(&fx.workspace);
+                let fanout_path = fx.workspace.join(".git/objects").join(&fanout_prefix);
+                symlink(&ext_dir, &fanout_path).unwrap();
 
                 let resp = fx
                     .service()
