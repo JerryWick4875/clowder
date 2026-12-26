@@ -5280,6 +5280,12 @@ impl Store {
             let Some(reason) = status.reason else {
                 continue;
             };
+            // A replacement can finish sync before the old connection tears
+            // down. Seal its outstanding stops before advancing the fence,
+            // including on delegations that were already uncertain.
+            if generation > delegation.target_connection_generation {
+                converge_or_seal_unsettled_cancel_targets_tx(&tx, Some(&delegation.id), now)?;
+            }
             if delegation.state == DelegationState::Uncertain {
                 // Preserve a more specific existing uncertain reason and never
                 // append a duplicate verification_required event; only advance
@@ -6738,6 +6744,7 @@ impl Store {
     pub(crate) fn apply_late_chat_stop_ack(
         &self,
         ack: &ChatStopAck,
+        owner: Option<(&str, &str)>,
         now: i64,
     ) -> Result<Option<LateChatStopAckConvergence>, DelegationDbError> {
         if !validate_chat_stop_ack(ack) {
@@ -6783,6 +6790,13 @@ impl Store {
             return Ok(None);
         }
         let cancel_id = &cancel_ids[0];
+        // A handoff is bound to its original operation, even if a later
+        // retry now owns the only timed-out target for this same turn.
+        if let Some((expected_cancel, expected_target)) = owner
+            && (cancel_id != expected_cancel || delegation.id != expected_target)
+        {
+            return Ok(None);
+        }
         let Some(binding) = lookup_current_turn_binding_tx(&tx, &delegation, cancel_id, false)?
         else {
             return Ok(None);

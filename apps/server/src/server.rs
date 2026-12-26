@@ -14972,6 +14972,139 @@ mod daemon_connection_tests {
         }
     }
 
+    async fn check_sync_before_teardown(outcome: StopOutcome, already_uncertain: bool) {
+        let mut fixture = connection_fixture();
+        let env = &fixture.environment_id;
+        let id = "dlg_f225_sync_0123456789";
+        let child = "ses_f225_sync_c_0123456789";
+        let req = "creq_f225_sync_0123456789";
+        let cancel = "can_f225_sync_0123456789";
+        seed_unconfirmed_current_turn(
+            &fixture,
+            id,
+            "ses_f225_sync_p_0123456789",
+            child,
+            req,
+            cancel,
+            "idem-f225-sync",
+        );
+        let store = &fixture.state.store;
+        if already_uncertain {
+            store
+                .mark_delegation_lifecycle_uncertain(id, "target_disconnected", 102)
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(
+            late_ack_snapshot(&fixture, cancel, id, child)
+                .target_error
+                .as_deref(),
+            Some("cancel_unconfirmed")
+        );
+        let mut next = fixture.targets.connect(env).unwrap();
+        let generation = next.generation;
+        assert_eq!(generation, fixture.generation + 1);
+        let mut round = crate::delegation::DelegationSyncRound::new(
+            env.clone(),
+            generation,
+            store.delegation_sync_expected_cursors(env).unwrap(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        round.mark_final_request_sent();
+        let done = sync_done_for(
+            &fixture,
+            generation,
+            id,
+            clowder_protocol::DelegationSyncState::NeedsVerification,
+            Some(clowder_protocol::DelegationVerificationReason::DaemonRestarted),
+            true,
+        );
+        let mut updates = fixture.state.delegation_updates.subscribe();
+        let mut events = fixture.state.chat_events.subscribe();
+        crate::delegation::handle_delegation_sync_done(
+            &fixture.state,
+            env,
+            "alice",
+            generation,
+            &mut Some(round),
+            done,
+        );
+        assert_eq!(updates.try_recv().unwrap(), id);
+        let row = store.find_delegation_for_account(id, 1).unwrap().unwrap();
+        assert_eq!(row.target_connection_generation, generation);
+        assert_eq!(row.state, clowder_protocol::DelegationState::Uncertain);
+        let snapshot = late_ack_snapshot(&fixture, cancel, id, child);
+        assert_eq!(
+            store
+                .converge_delegations_on_connection_teardown(env, fixture.generation, 104)
+                .unwrap(),
+            0
+        );
+        assert_eq!(late_ack_snapshot(&fixture, cancel, id, child), snapshot);
+        let ack = chat_stop_ack_for_test(req, child, env, generation, "alice", outcome);
+        assert!(
+            !crate::delegation::handle_chat_stop_ack(
+                &fixture.state,
+                env,
+                "alice",
+                generation,
+                &next.stop_pending,
+                ack
+            )
+            .await
+        );
+        assert_eq!(late_ack_snapshot(&fixture, cancel, id, child), snapshot);
+        assert_eq!(snapshot.target_outcome, "unconfirmed");
+        assert_eq!(
+            snapshot.target_error.as_deref(),
+            Some("delegation_uncertain")
+        );
+        let marker: String = store.conn.lock().unwrap().query_row(
+            "SELECT payload FROM chat_events WHERE session_id=?1 AND request_id=?2 AND event_id=?3 AND kind='stop_failed'",
+            rusqlite::params![child, req, format!("cancel:{cancel}:stop_failed")], |row| row.get(0)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&marker).unwrap()["error"],
+            "target_unavailable"
+        );
+        assert!(
+            !store
+                .chat_session_detail(child, 1)
+                .unwrap()
+                .unwrap()
+                .stop_pending
+        );
+        assert!(updates.try_recv().is_err());
+        assert!(events.try_recv().is_err());
+        // The old cancellation must not block a fresh key. An uncertain
+        // delegation accepts the operation without dispatching a stop.
+        let (status, _) = call_takeover_http(fixture.state.clone(), browser_context(), id, 1).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = call_cancel_http(
+            fixture.state.clone(),
+            browser_context(),
+            id,
+            "idem-sync-retry",
+            "current_turn",
+            2,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["targets"][0]["error_code"], "delegation_uncertain");
+        assert!(next.stop_outbound.try_recv().is_err());
+        assert!(fixture.connection.stop_outbound.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn sync_before_teardown_fences_accepted_ack() {
+        check_sync_before_teardown(StopOutcome::Accepted, false).await;
+    }
+
+    #[tokio::test]
+    async fn sync_before_teardown_fences_rejection_on_uncertain_delegation() {
+        check_sync_before_teardown(StopOutcome::Failed, true).await;
+    }
+
     #[tokio::test]
     async fn late_chat_stop_ack_converges_unconfirmed_current_turn_and_ignores_stale_or_ordinary_stop()
      {
@@ -15251,7 +15384,7 @@ mod daemon_connection_tests {
                 fixture
                     .state
                     .store
-                    .apply_late_chat_stop_ack(&direct_ack, 200)
+                    .apply_late_chat_stop_ack(&direct_ack, None, 200)
                     .unwrap()
                     .is_none()
             );
@@ -15898,6 +16031,10 @@ mod daemon_connection_tests {
                     serde_json::to_string(ack).unwrap().into(),
                 )))
                 .unwrap();
+            self.wait_pong().await;
+        }
+
+        async fn wait_pong(&mut self) {
             self.incoming_tx
                 .send(Ok(Message::Text("ping".into())))
                 .unwrap();
@@ -15985,6 +16122,176 @@ mod daemon_connection_tests {
                 chat_events,
             }
         }
+
+        fn start_continuation(&mut self) {
+            let initial = self.child_req.clone();
+            // Reuse the fixture's synthetic active request as the continuation.
+            self.child_req.push_str("_next");
+            assert_eq!(
+                self.state
+                    .store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE chat_requests SET request_id=?1 WHERE request_id=?2",
+                        [&self.child_req, &initial]
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+
+        fn start_cancel(&self) -> tokio::task::JoinHandle<(StatusCode, serde_json::Value)> {
+            let state = self.state.clone();
+            let dlg = self.dlg_id.clone();
+            let key = self.idem_key.clone();
+            tokio::spawn(async move {
+                call_cancel_http(state, browser_context(), &dlg, &key, "current_turn", 2).await
+            })
+        }
+
+        async fn expect_stop(&mut self) {
+            let frame = tokio::time::timeout(Duration::from_secs(2), self.stop_outbound.recv())
+                .await
+                .expect("stop must dispatch")
+                .unwrap();
+            assert!(frame.payload.contains(&self.child_req));
+            assert_eq!(self.chat_events.try_recv().unwrap().kind, "stop_requested");
+        }
+
+        async fn pause_matched_reader(
+            &mut self,
+            outcome: StopOutcome,
+        ) -> crate::delegation::TestCompleteStopBackupHookHandle {
+            let hook =
+                crate::delegation::TestCompleteStopBackupHookHandle::install(&self.child_req);
+            self.incoming_tx
+                .send(Ok(Message::Text(
+                    serde_json::to_string(&self.ack(outcome)).unwrap().into(),
+                )))
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), hook.wait_entered())
+                .await
+                .expect("ACK matched the waiter");
+            hook
+        }
+
+        async fn resume_reader(
+            &mut self,
+            hook: crate::delegation::TestCompleteStopBackupHookHandle,
+        ) {
+            hook.release();
+            self.wait_pong().await;
+        }
+    }
+
+    async fn check_rejected_stop_retry(ordinary: bool, resume_after_timeout: bool, tag: &str) {
+        let mut h = setup_timeout_handoff_harness(tag).await;
+        let first = if ordinary {
+            h.start_continuation();
+            let state = h.state.clone();
+            let child = h.child_id.clone();
+            let generation = h.generation;
+            tokio::spawn(async move {
+                let uri = format!("https://test.local/api/sessions/{child}/stop")
+                    .parse()
+                    .unwrap();
+                read_response_json(
+                    stop_chat(
+                        State(state),
+                        Extension(browser_context()),
+                        AxumPath(child),
+                        browser_mutation_headers(Some(2)),
+                        uri,
+                        Ok(Json(StopChatPayload {
+                            connection_generation: generation,
+                        })),
+                    )
+                    .await,
+                )
+                .await
+            })
+        } else {
+            h.start_cancel()
+        };
+        h.expect_stop().await;
+        let hook = h.pause_matched_reader(StopOutcome::Failed).await;
+        let (status, body) = first.await.unwrap();
+        if ordinary {
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert_eq!(body["error"], "stop_failed");
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["status"], "failed");
+            assert_eq!(h.updates.try_recv().unwrap(), h.dlg_id);
+        }
+        assert_eq!(h.chat_events.try_recv().unwrap().kind, "stop_failed");
+        assert!(h.updates.try_recv().is_err());
+        h.idem_key.push_str("-retry");
+        let second = h.start_cancel();
+        h.expect_stop().await;
+        let id: String = h
+            .state
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT cancel_id FROM cancel_operations WHERE idempotency_key=?1",
+                [&h.idem_key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut hook = Some(hook);
+        if !resume_after_timeout {
+            let pending = h.snapshot(&id);
+            assert_eq!(pending.target_outcome, "pending");
+            h.resume_reader(hook.take().unwrap()).await;
+            assert_eq!(h.snapshot(&id), pending);
+            assert!(h.updates.try_recv().is_err());
+        }
+        let (status, body) = second.await.unwrap();
+        if ordinary {
+            assert_eq!(body["target_turn_kind"], "continuation_turn");
+        }
+        assert_eq!(body["targets"][0]["error_code"], "cancel_unconfirmed");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(h.updates.try_recv().unwrap(), h.dlg_id);
+        if let Some(hook) = hook {
+            let before = h.snapshot(&id);
+            h.resume_reader(hook).await;
+            assert_eq!(h.snapshot(&id), before);
+        }
+        assert_eq!(
+            h.snapshot(&id).target_error.as_deref(),
+            Some("cancel_unconfirmed")
+        );
+        assert!(h.chat_events.try_recv().is_err());
+        assert!(h.updates.try_recv().is_err());
+        h.send_ack_and_wait_pong(&h.ack(StopOutcome::Accepted))
+            .await;
+        assert_eq!(h.snapshot(&id).target_outcome, "cancelling");
+        assert_eq!(h.updates.try_recv().unwrap(), h.dlg_id);
+        assert!(h.updates.try_recv().is_err());
+        assert!(h.chat_events.try_recv().is_err());
+        assert!(h.stop_outbound.try_recv().is_err());
+        stop_timeout_handoff_harness(&mut h).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_cancel_backup_cannot_enter_retry_slot() {
+        check_rejected_stop_retry(false, false, "retry").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_stop_backup_cannot_enter_retry_slot() {
+        check_rejected_stop_retry(true, false, "ordinary").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejected_cancel_backup_cannot_settle_timed_out_retry() {
+        check_rejected_stop_retry(false, true, "closed").await;
     }
 
     async fn stop_timeout_handoff_harness(h: &mut TimeoutHandoffHarness) {
@@ -16139,9 +16446,9 @@ mod daemon_connection_tests {
             "complete_stop must have unregistered the waiter before backup pauses"
         );
 
-        // Timeout settlement completes while the reader is paused after a
-        // successful complete_stop but before retaining the ACK backup.
-        let late_ids = crate::delegation::settle_cancel_target_stage3(
+        // Observe the committed timeout before its owner applies the backup.
+        let convergence = crate::delegation::TestCancelLateConvergenceHookHandle::install(&dlg_id);
+        let settlement = crate::delegation::settle_cancel_target_stage3(
             &fixture.state,
             &cancel_id,
             &dlg_id,
@@ -16150,9 +16457,13 @@ mod daemon_connection_tests {
             ),
             Some(handoff),
             200,
-        )
-        .await
-        .expect("timeout settlement must complete");
+        );
+        tokio::pin!(settlement);
+        tokio::select! {
+            result = &mut settlement => panic!("settled before handoff: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(2), convergence.wait_entered()) => result.expect("handoff must start"),
+        }
+        let late_ids: Vec<_> = std::iter::from_fn(|| updates.try_recv().ok()).collect();
         assert!(late_ids.is_empty());
         let detail_before = fixture
             .state
@@ -16178,6 +16489,11 @@ mod daemon_connection_tests {
             "complete_stop must retain its in-flight waiter return value"
         );
 
+        assert!(updates.is_empty());
+        convergence.release();
+        let late_ids = settlement.await.expect("timeout settlement must complete");
+        assert_eq!(late_ids, std::slice::from_ref(&dlg_id));
+        crate::delegation::notify_cancel_settlement(&fixture.state, dlg_id.clone(), late_ids);
         let detail = fixture
             .state
             .store
@@ -16551,33 +16867,11 @@ mod daemon_connection_tests {
         SecondTargetUpdate,
     }
 
-    async fn run_handoff_late_persistence_failure_case(
-        trigger: LateConvergenceFailureTrigger,
-        tag: &str,
+    fn inject_late_failure(
+        h: &TimeoutHandoffHarness,
+        cancel_id: &str,
+        trigger: &LateConvergenceFailureTrigger,
     ) {
-        let mut h = setup_timeout_handoff_harness(tag).await;
-        let settlement_hook = crate::delegation::TestCancelSettlementHookHandle::install(&h.dlg_id);
-        let state_for_cancel = h.state.clone();
-        let dlg_for_task = h.dlg_id.clone();
-        let idem_for_task = h.idem_key.clone();
-        let cancel_task = tokio::spawn(async move {
-            call_cancel_http(
-                state_for_cancel,
-                browser_context(),
-                &dlg_for_task,
-                &idem_for_task,
-                "current_turn",
-                2,
-            )
-            .await
-        });
-        let stop_frame = tokio::time::timeout(Duration::from_secs(2), h.stop_outbound.recv())
-            .await
-            .expect("chat_stop must dispatch")
-            .expect("stop outbound open");
-        assert!(stop_frame.payload.contains(&h.child_req));
-        TimeoutHandoffHarness::wait_settlement_hook(&settlement_hook).await;
-        let cancel_id = h.cancel_id();
         let trigger_sql = match trigger {
             LateConvergenceFailureTrigger::StopFailedInsert => format!(
                 "CREATE TRIGGER fail_f225_late_stop_failed
@@ -16605,6 +16899,142 @@ mod daemon_connection_tests {
             .unwrap()
             .execute_batch(&trigger_sql)
             .unwrap();
+    }
+
+    async fn check_matched_timeout_handoff(
+        outcome: StopOutcome,
+        failure: Option<LateConvergenceFailureTrigger>,
+        tag: &str,
+    ) {
+        let mut h = setup_timeout_handoff_harness(tag).await;
+        let closed = crate::delegation::TestCancelSettlementHookHandle::install(&format!(
+            "matched-timeout:{}",
+            h.dlg_id
+        ));
+        let cancel = h.start_cancel();
+        h.expect_stop().await;
+        let id = h.cancel_id();
+        if let Some(trigger) = &failure {
+            inject_late_failure(&h, &id, trigger);
+        }
+        let hook = h.pause_matched_reader(outcome).await;
+        TimeoutHandoffHarness::wait_settlement_hook(&closed).await;
+        let before = h.snapshot(&id);
+        assert_eq!(before.target_error.as_deref(), Some("cancel_unconfirmed"));
+        assert!(h.updates.try_recv().is_err());
+        h.resume_reader(hook).await;
+        closed.release();
+        let (status, body) = tokio::time::timeout(Duration::from_secs(2), cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        if failure.is_some() {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(body["error"], "internal_error");
+            assert_eq!(h.snapshot(&id), before, "second transaction must roll back");
+            // The same trigger also rejects a genuinely independent late ACK.
+            let log = h._dir.path().join("late-ack.log");
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::ERROR)
+                .with_writer(std::fs::File::create(&log).unwrap())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            h.send_ack_and_wait_pong(&h.ack(outcome)).await;
+            let logged = std::fs::read_to_string(log).unwrap();
+            assert!(logged.contains("late_chat_stop_ack_persistence_failed"));
+            assert!(logged.contains("late_entry"));
+            assert!(!logged.contains("injected_"));
+            assert!(!logged.contains(&h.child_req));
+            assert!(!logged.contains(&id));
+            assert_eq!(h.snapshot(&id), before);
+        } else {
+            assert_eq!(h.updates.try_recv().unwrap(), h.dlg_id);
+            assert!(
+                h.updates.try_recv().is_err(),
+                "duplicate handoff notification"
+            );
+            if outcome == StopOutcome::Accepted {
+                assert_eq!(status, StatusCode::ACCEPTED);
+                assert_eq!(body["targets"][0]["outcome"], "cancelling");
+            } else {
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(body["targets"][0]["error_code"], "query_failed");
+                assert_eq!(h.chat_events.try_recv().unwrap().kind, "stop_failed");
+            }
+            let snapshot = h.snapshot(&id);
+            assert_eq!(
+                snapshot.chat_events,
+                before.chat_events + i64::from(outcome == StopOutcome::Failed)
+            );
+            h.send_ack_and_wait_pong(&h.ack(outcome)).await;
+            assert_eq!(h.snapshot(&id), snapshot);
+        }
+        assert!(h.updates.try_recv().is_err());
+        assert!(h.chat_events.try_recv().is_err());
+        assert!(h.stop_outbound.try_recv().is_err());
+        stop_timeout_handoff_harness(&mut h).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn matched_timeout_accepted_notifies_once() {
+        check_matched_timeout_handoff(StopOutcome::Accepted, None, "mta").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn matched_timeout_failed_notifies_once() {
+        check_matched_timeout_handoff(StopOutcome::Failed, None, "mtf").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn matched_timeout_stop_failed_insert_returns_500() {
+        check_matched_timeout_handoff(
+            StopOutcome::Failed,
+            Some(LateConvergenceFailureTrigger::StopFailedInsert),
+            "mti",
+        )
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn matched_timeout_target_update_returns_500() {
+        check_matched_timeout_handoff(
+            StopOutcome::Failed,
+            Some(LateConvergenceFailureTrigger::SecondTargetUpdate),
+            "mtu",
+        )
+        .await;
+    }
+
+    async fn run_handoff_late_persistence_failure_case(
+        trigger: LateConvergenceFailureTrigger,
+        tag: &str,
+    ) {
+        let mut h = setup_timeout_handoff_harness(tag).await;
+        let settlement_hook = crate::delegation::TestCancelSettlementHookHandle::install(&h.dlg_id);
+        let state_for_cancel = h.state.clone();
+        let dlg_for_task = h.dlg_id.clone();
+        let idem_for_task = h.idem_key.clone();
+        let cancel_task = tokio::spawn(async move {
+            call_cancel_http(
+                state_for_cancel,
+                browser_context(),
+                &dlg_for_task,
+                &idem_for_task,
+                "current_turn",
+                2,
+            )
+            .await
+        });
+        let stop_frame = tokio::time::timeout(Duration::from_secs(2), h.stop_outbound.recv())
+            .await
+            .expect("chat_stop must dispatch")
+            .expect("stop outbound open");
+        assert!(stop_frame.payload.contains(&h.child_req));
+        TimeoutHandoffHarness::wait_settlement_hook(&settlement_hook).await;
+        let cancel_id = h.cancel_id();
+        inject_late_failure(&h, &cancel_id, &trigger);
         let ack = h.ack(StopOutcome::Failed);
         h.send_ack_and_wait_pong(&ack).await;
         settlement_hook.release();
