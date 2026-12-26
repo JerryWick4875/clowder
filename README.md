@@ -16,7 +16,7 @@ deploy/install.sh --prefix "$HOME/clowder-$(git rev-parse HEAD)"
 
 安装器从当前提交用 `cargo build --locked --release` 和 `npm ci` 构建，在同一文件系统校验后一次发布 `bin/`、`web/`、`manifest.json` 和 `SHA256SUMS`。可指定空目录或尚不存在的目录，父目录须已存在。相同产物可复用，冲突会退出。当前协议为 1，Server 数据库为 v8，Daemon 聊天库为 v4。
 
-按[自用启动说明](docs/self-hosting.md)准备可信 HTTPS、在安装目录外初始化、登录并配对。升级时另装新目录，回退前停机并选回原程序和匹配的状态备份。安装器不注册服务或迁移数据库。
+按[自用启动说明](docs/self-hosting.md)准备可信 HTTPS、在安装目录外初始化、登录并配对。升级时另装新目录，回退前停机并选回原程序和匹配的状态备份。安装器不注册服务或迁移数据库。需要常驻时可分别启用 Server 和 Daemon 的 [systemd 用户服务](docs/self-hosting.md#systemd-用户服务)。
 
 ## Rust 后端
 
