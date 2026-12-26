@@ -388,6 +388,10 @@ async fn bot_first_submit_is_atomic_and_snapshot_does_not_drift_on_continue() {
     });
     let second_submit = next_submit(&mut daemon).await;
     assert_eq!(second_submit["session_id"], session_id);
+    assert_eq!(second_submit["directory"], snapshot["canonical_directory"]);
+    assert_eq!(second_submit["provider_id"], snapshot["provider_id"]);
+    assert_eq!(second_submit["model_id"], snapshot["model_id"]);
+    assert_eq!(second_submit["variant"], snapshot["variant"]);
     send(&mut daemon, json!({"type":"chat_ack","request_id":"req_bot_second_000001","environment_id":environment_id,"session_id":session_id,"ok":true})).await;
     let second = second_pending.await.unwrap();
     assert_eq!(second.status(), 202);
@@ -1144,10 +1148,9 @@ async fn bot_disabled_and_deleted_reject_new_submission_without_deleting_history
     send(&mut daemon, json!({"type":"target_response","request_id":probe["request_id"],"environment_id":probe["environment_id"],"action":"check_directory","ok":true,"instance_id":"opencode-work","directory":"/work","canonical_directory":"/real/work","models":[{"provider_id":"litellm","id":"glm--glm-5.4","name":"GLM","variants":["low"],"tools":true}],"interactions":[],"supports_interrupt":false})).await;
     let toctou = pending.await.unwrap();
     assert_eq!(toctou.status(), 409);
-    assert_eq!(
-        toctou.json::<Value>().await.unwrap()["error"],
-        "bot_version_conflict"
-    );
+    let toctou_body: Value = toctou.json().await.unwrap();
+    assert_eq!(toctou_body["error"], "bot_version_conflict");
+    assert_eq!(toctou_body["state"], "failed");
     assert_eq!(session_count(), sessions_before_toctou);
     assert_eq!(request_count(), requests_before_toctou);
 
