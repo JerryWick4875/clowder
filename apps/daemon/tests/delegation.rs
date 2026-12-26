@@ -85,6 +85,7 @@ struct FakeState {
     probe_models: Vec<ModelOption>,
     launch_count: usize,
     shutdown_count: usize,
+    shutdown_gate: Option<Arc<tokio::sync::Notify>>,
     create_count: usize,
     adopt_count: usize,
     open_count: usize,
@@ -130,6 +131,7 @@ impl Default for FakeState {
             }],
             launch_count: 0,
             shutdown_count: 0,
+            shutdown_gate: None,
             create_count: 0,
             adopt_count: 0,
             open_count: 0,
@@ -410,6 +412,11 @@ impl AgentAdapter for FakeAdapter {
 
     fn shutdown(&self) -> AdapterFuture<'_, ()> {
         Box::pin(async move {
+            let gate = self.state.lock().unwrap().shutdown_gate.clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
             self.exited.store(true, Ordering::SeqCst);
             self.state.lock().unwrap().shutdown_count += 1;
         })
@@ -467,10 +474,20 @@ impl AdapterFactory for FakeFactory {
 
     fn launch<'a>(
         &'a self,
-        _request: AdapterLaunchRequest<'a>,
+        request: AdapterLaunchRequest<'a>,
     ) -> AdapterFuture<'a, Result<Arc<dyn AgentAdapter>, AdapterError>> {
         let state = Arc::clone(&self.state);
         Box::pin(async move {
+            if self.tool_id == TOOL_CODEX
+                && let Some(session_id) = request.session_id
+            {
+                std::fs::create_dir_all(&request.def.root).unwrap();
+                let directory = codex_child_session_dir(request.def, session_id);
+                if !directory.exists() {
+                    std::fs::create_dir_all(&directory).unwrap();
+                    std::fs::write(directory.join("child.tmp"), b"temp").unwrap();
+                }
+            }
             state.lock().unwrap().launch_count += 1;
             Ok(Arc::new(FakeAdapter {
                 state,
@@ -2692,12 +2709,479 @@ async fn ordinary_chat_completes(h: &mut CleanupHarness, request_id: &str, sessi
 }
 
 #[tokio::test]
+async fn rollback_ownership_pending_insert_failure_preserves_active_session() {
+    assert_pending_insert_failure_preserves_session(false).await;
+}
+
+#[tokio::test]
+async fn rollback_ownership_pending_insert_failure_preserves_completed_session() {
+    assert_pending_insert_failure_preserves_session(true).await;
+}
+
+async fn assert_pending_insert_failure_preserves_session(completed: bool) {
+    let mut h = CleanupHarness::new(ProcessLifecyclePolicy::PerSession, TOOL_CODEX, 8, false).await;
+    let mut rx = h.delegation_rx.take().unwrap();
+    h.service
+        .spawn_submit(h.submit(DLG_A, CREQ_A, CSES_A, "first child"));
+    assert_eq!(
+        recv_type(&mut rx, DELEGATION_SUBMIT_ACK_TYPE).await["ok"],
+        true
+    );
+    assert_eq!(
+        recv_type(&mut rx, "delegation_event").await["event"]["kind"],
+        "status"
+    );
+    wait_for(
+        Duration::from_secs(5),
+        || h.fake.lock().unwrap().open_count == 1,
+        "first turn",
+    )
+    .await;
+
+    let (sender, native_id) = {
+        let st = h.fake.lock().unwrap();
+        (
+            st.turn_senders[0].clone(),
+            st.opened_turns[0].native_session_id.clone(),
+        )
+    };
+    if completed {
+        sender
+            .send(Ok(AdapterEvent::ExecutionSucceeded {
+                session_id: native_id.clone(),
+            }))
+            .unwrap();
+        assert_eq!(
+            recv_type(&mut rx, "delegation_event").await["event"]["state"],
+            "succeeded"
+        );
+    }
+    let marker = codex_child_session_dir(&h.def, CSES_A).join("history");
+    std::fs::write(&marker, b"existing history").unwrap();
+    let shutdowns_before = h.fake.lock().unwrap().shutdown_count;
+    let db = rusqlite::Connection::open(h.state_dir.join("chat.sqlite")).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER fail_pending_insert BEFORE INSERT ON chat_requests
+         WHEN NEW.request_id = '{CREQ_B}'
+         BEGIN SELECT RAISE(ABORT, 'injected_pending_insert_error'); END;"
+    ))
+    .unwrap();
+
+    h.service
+        .handle_submit(h.submit(DLG_B, CREQ_B, CSES_A, "second child"))
+        .await;
+
+    assert_eq!(
+        failure_ack_error(&recv_type(&mut rx, DELEGATION_SUBMIT_ACK_TYPE).await),
+        "query_failed"
+    );
+    let rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM chat_requests WHERE request_id = ?1",
+            [CREQ_B],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+    assert_eq!(h.service.active_child_count(), usize::from(!completed));
+    let (launches, adopts, shutdowns) = {
+        let st = h.fake.lock().unwrap();
+        (st.launch_count, st.adopt_count, st.shutdown_count)
+    };
+    assert_eq!((launches, adopts), (1, 0));
+    assert_eq!((shutdowns - shutdowns_before, marker.exists()), (0, true));
+    assert_eq!(std::fs::read(&marker).unwrap(), b"existing history");
+    if !completed {
+        sender
+            .send(Ok(AdapterEvent::ExecutionSucceeded {
+                session_id: native_id,
+            }))
+            .unwrap();
+        assert_eq!(
+            recv_type(&mut rx, "delegation_event").await["event"]["state"],
+            "succeeded"
+        );
+    }
+    h.service.disconnect().await;
+    h.chat.shutdown().await;
+}
+
+#[tokio::test]
+async fn rollback_ownership_failed_accept_keeps_preexisting_codex_directory_without_mapping() {
+    let h = CleanupHarness::new(ProcessLifecyclePolicy::PerSession, TOOL_CODEX, 1, true).await;
+    let directory = codex_child_session_dir(&h.def, CSES_A);
+    std::fs::create_dir_all(&directory).unwrap();
+    let history = directory.join("history");
+    std::fs::write(&history, b"existing history").unwrap();
+
+    h.service
+        .handle_submit(h.submit(DLG_A, CREQ_A, CSES_A, "reopen existing directory"))
+        .await;
+
+    let db = rusqlite::Connection::open(h.state_dir.join("chat.sqlite")).unwrap();
+    let (status, mappings): (String, i64) = db.query_row(
+        "SELECT status, (SELECT COUNT(*) FROM chat_sessions) FROM chat_requests WHERE request_id = ?1",
+        [CREQ_A],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!((status.as_str(), mappings), ("failed", 0));
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(
+            (
+                st.launch_count,
+                st.create_count,
+                st.open_count,
+                st.shutdown_count
+            ),
+            (1, 1, 0, 1)
+        );
+    }
+    assert_eq!(std::fs::read(&history).unwrap(), b"existing history");
+    h.chat.shutdown().await;
+    assert_eq!(h.fake.lock().unwrap().shutdown_count, 1);
+}
+
+#[tokio::test]
+async fn rollback_ownership_failed_accept_preserves_adapter_adopted_from_active_session() {
+    let mut h = CleanupHarness::new(ProcessLifecyclePolicy::PerSession, TOOL_CODEX, 8, false).await;
+    let mut rx = h.delegation_rx.take().unwrap();
+    h.service
+        .spawn_submit(h.submit(DLG_A, CREQ_A, CSES_A, "first child"));
+    assert_eq!(
+        recv_type(&mut rx, DELEGATION_SUBMIT_ACK_TYPE).await["ok"],
+        true
+    );
+    assert_eq!(
+        recv_type(&mut rx, "delegation_event").await["event"]["kind"],
+        "status"
+    );
+    wait_for(
+        Duration::from_secs(5),
+        || h.fake.lock().unwrap().open_count == 1,
+        "first turn",
+    )
+    .await;
+
+    let (tx, closed_rx) = mpsc::channel(1);
+    drop(closed_rx);
+    let second = Arc::new(DelegationService::new(
+        Arc::clone(&h.chat),
+        Some(SERVER_GEN),
+        tx,
+    ));
+    let mut submit = h.submit(DLG_B, CREQ_B, CSES_A, "adopt first session");
+    submit.allow_create_session = false;
+    second.handle_submit(submit).await;
+
+    let db = rusqlite::Connection::open(h.state_dir.join("chat.sqlite")).unwrap();
+    let (status, mappings): (String, i64) = db.query_row(
+        "SELECT status, (SELECT COUNT(*) FROM chat_sessions) FROM chat_requests WHERE request_id = ?1",
+        [CREQ_B],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!((status.as_str(), mappings), ("failed", 1));
+    assert_eq!(h.service.active_child_count(), 1);
+    let (sender, native_id) = {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(
+            (
+                st.launch_count,
+                st.adopt_count,
+                st.open_count,
+                st.shutdown_count
+            ),
+            (1, 1, 1, 0)
+        );
+        (
+            st.turn_senders[0].clone(),
+            st.opened_turns[0].native_session_id.clone(),
+        )
+    };
+    assert!(
+        codex_child_session_dir(&h.def, CSES_A)
+            .join("child.tmp")
+            .is_file()
+    );
+    sender
+        .send(Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: native_id,
+        }))
+        .unwrap();
+    assert_eq!(
+        recv_type(&mut rx, "delegation_event").await["event"]["state"],
+        "succeeded"
+    );
+    h.service.disconnect().await;
+    h.chat.shutdown().await;
+}
+
+#[tokio::test]
+async fn rollback_ownership_failed_accept_reaps_new_adapter_for_completed_session() {
+    let mut h = CleanupHarness::new(ProcessLifecyclePolicy::PerSession, TOOL_CODEX, 8, false).await;
+    let mut rx = h.delegation_rx.take().unwrap();
+    h.service
+        .spawn_submit(h.submit(DLG_A, CREQ_A, CSES_A, "first child"));
+    assert_eq!(
+        recv_type(&mut rx, DELEGATION_SUBMIT_ACK_TYPE).await["ok"],
+        true
+    );
+    assert_eq!(
+        recv_type(&mut rx, "delegation_event").await["event"]["kind"],
+        "status"
+    );
+    wait_for(
+        Duration::from_secs(5),
+        || h.fake.lock().unwrap().open_count == 1,
+        "first turn",
+    )
+    .await;
+    let (sender, native_id) = {
+        let st = h.fake.lock().unwrap();
+        (
+            st.turn_senders[0].clone(),
+            st.opened_turns[0].native_session_id.clone(),
+        )
+    };
+    sender
+        .send(Ok(AdapterEvent::ExecutionSucceeded {
+            session_id: native_id,
+        }))
+        .unwrap();
+    assert_eq!(
+        recv_type(&mut rx, "delegation_event").await["event"]["state"],
+        "succeeded"
+    );
+    h.service.disconnect().await;
+    assert_eq!(h.fake.lock().unwrap().shutdown_count, 1);
+    let marker = codex_child_session_dir(&h.def, CSES_A).join("child.tmp");
+
+    let (tx, closed_rx) = mpsc::channel(1);
+    drop(closed_rx);
+    let second = Arc::new(DelegationService::new(
+        Arc::clone(&h.chat),
+        Some(SERVER_GEN),
+        tx,
+    ));
+    let mut submit = h.submit(DLG_B, CREQ_B, CSES_A, "resume completed child");
+    submit.allow_create_session = false;
+    second.handle_submit(submit).await;
+
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!(
+            (
+                st.launch_count,
+                st.adopt_count,
+                st.open_count,
+                st.shutdown_count
+            ),
+            (2, 1, 1, 2)
+        );
+    }
+    assert_eq!(std::fs::read(&marker).unwrap(), b"temp");
+    h.chat.shutdown().await;
+    assert_eq!(h.fake.lock().unwrap().shutdown_count, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_write_lock_ack_failure_survives_disconnect() {
+    assert_write_lock_rollback_survives_disconnect(false).await;
+}
+
+#[tokio::test]
+async fn rollback_write_lock_status_failure_survives_disconnect() {
+    assert_write_lock_rollback_survives_disconnect(true).await;
+}
+
+async fn assert_write_lock_rollback_survives_disconnect(status_blocked: bool) {
+    let mut h = CleanupHarness::new(ProcessLifecyclePolicy::PerSession, TOOL_CODEX, 1, false).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    h.fake.lock().unwrap().shutdown_gate = Some(Arc::clone(&gate));
+    if !status_blocked {
+        h.delegation_tx
+            .try_send(Message::Text("backpressure-filler".into()))
+            .unwrap();
+    }
+    h.service
+        .spawn_submit(h.submit(DLG_A, CREQ_A, CSES_A, "write-locked rollback"));
+    let db = rusqlite::Connection::open(h.state_dir.join("chat.sqlite")).unwrap();
+    let request_status = || {
+        db.query_row(
+            "SELECT status FROM chat_requests WHERE request_id = ?1",
+            [CREQ_A],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+    };
+    wait_for(
+        Duration::from_secs(5),
+        || {
+            request_status().as_deref() == Some("accepted")
+                && h.service.active_child_count() == 1
+                && (h.service.pending_outbox_len() == 1) == status_blocked
+        },
+        "accepted child blocked on the bounded channel",
+    )
+    .await;
+    assert_eq!(h.delegation_tx.capacity(), 0);
+    let directory = codex_child_session_dir(&h.def, CSES_A);
+    assert!(directory.join("child.tmp").is_file());
+
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    drop(h.delegation_rx.take());
+    let disconnected_at = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(7), h.service.disconnect())
+        .await
+        .expect("disconnect remains bounded while SQLite and shutdown are blocked");
+    eprintln!(
+        "write-lock disconnect returned in {:?}",
+        disconnected_at.elapsed()
+    );
+    assert_eq!(request_status().as_deref(), Some("accepted"));
+    assert_eq!(h.fake.lock().unwrap().shutdown_count, 0);
+    wait_for(
+        Duration::from_secs(2),
+        || h.service.last_local_diagnostic() == Some("accept_rollback_failed"),
+        "persistence diagnostic before releasing async shutdown",
+    )
+    .await;
+    db.execute_batch("ROLLBACK").unwrap();
+
+    let stop = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert_eq!(stop.outcome, clowder_protocol::StopOutcome::NotActive);
+    assert!(!h.service.is_connected());
+    assert_eq!(h.service.active_child_count(), 0);
+    assert_eq!(h.service.pending_outbox_len(), 0);
+    let chat = Arc::clone(&h.chat);
+    let mut shutdown = tokio::spawn(async move { chat.shutdown().await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut shutdown)
+            .await
+            .is_err(),
+        "terminal shutdown must wait for the handed-off rollback"
+    );
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), shutdown)
+        .await
+        .expect("owned adapter shutdown after disconnect")
+        .unwrap();
+    assert!(
+        !directory.exists(),
+        "rollback must remove its Codex directory"
+    );
+    let st = h.fake.lock().unwrap();
+    assert_eq!(
+        (
+            st.launch_count,
+            st.open_count,
+            st.interrupt_count,
+            st.shutdown_count
+        ),
+        (1, 0, 0, 1)
+    );
+}
+
+const FAIL_ACCEPT_ROLLBACK_TRIGGER: &str = "CREATE TRIGGER fail_accept_rollback
+    BEFORE UPDATE ON chat_requests WHEN NEW.status = 'failed'
+    BEGIN SELECT RAISE(ABORT, 'injected_sqlite_error'); END;";
+
+#[tokio::test]
+async fn fail_accepted_child_still_tears_down_persession_adapter_and_records_diagnostic_on_sqlite_failure()
+ {
+    assert_ack_rollback_sqlite_failure(
+        ProcessLifecyclePolicy::PerSession,
+        FAIL_ACCEPT_ROLLBACK_TRIGGER,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fail_accepted_child_reports_ignored_sqlite_update() {
+    assert_ack_rollback_sqlite_failure(
+        ProcessLifecyclePolicy::PerSession,
+        "CREATE TRIGGER ignore_accept_rollback BEFORE UPDATE ON chat_requests
+         WHEN NEW.status = 'failed' BEGIN SELECT RAISE(IGNORE); END;",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fail_accepted_child_keeps_shared_adapter_on_sqlite_failure() {
+    assert_ack_rollback_sqlite_failure(
+        ProcessLifecyclePolicy::LongLivedShared,
+        FAIL_ACCEPT_ROLLBACK_TRIGGER,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fail_accepted_child_uses_acquired_resources_when_request_row_cannot_be_read() {
+    // SQLite accepts the BLOB in this TEXT column, so acceptance commits but
+    // rusqlite cannot decode the request row for rollback.
+    assert_ack_rollback_sqlite_failure(
+        ProcessLifecyclePolicy::PerSession,
+        "CREATE TRIGGER fail_accept_rollback_read AFTER UPDATE OF status ON chat_requests
+         WHEN NEW.status = 'accepted'
+         BEGIN UPDATE chat_requests SET text = X'FF' WHERE request_id = NEW.request_id; END;",
+    )
+    .await;
+}
+
+async fn assert_ack_rollback_sqlite_failure(policy: ProcessLifecyclePolicy, trigger: &str) {
+    let h = CleanupHarness::new(policy, TOOL_CODEX, 64, true).await;
+    let codex_dir = codex_child_session_dir(&h.def, CSES_A);
+    if policy == ProcessLifecyclePolicy::LongLivedShared {
+        std::fs::create_dir_all(&codex_dir).unwrap();
+    }
+    let db = rusqlite::Connection::open(h.state_dir.join("chat.sqlite")).unwrap();
+    db.execute_batch(trigger).unwrap();
+
+    // The receiver is already dropped. Acceptance commits before the ACK fails.
+    h.service
+        .handle_submit(h.submit(DLG_A, CREQ_A, CSES_A, "ack rollback SQLite failure"))
+        .await;
+
+    let status: String = db
+        .query_row(
+            "SELECT status FROM chat_requests WHERE request_id = ?1",
+            [CREQ_A],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "accepted", "the injection must prevent rollback");
+    assert!(!h.service.is_connected());
+    let stop = send_chat_stop_and_recv(&h.chat, CSES_A, CREQ_A, &h.account).await;
+    assert_eq!(stop.outcome, clowder_protocol::StopOutcome::NotActive);
+    assert_eq!(h.service.active_child_count(), 0);
+    assert_eq!(h.service.pending_outbox_len(), 0);
+
+    let per_session = policy == ProcessLifecyclePolicy::PerSession;
+    {
+        let st = h.fake.lock().unwrap();
+        assert_eq!((st.create_count, st.launch_count, st.open_count), (1, 1, 0));
+        assert_eq!(st.shutdown_count, usize::from(per_session));
+    }
+    assert_eq!(codex_dir.exists(), !per_session);
+    assert_eq!(
+        h.service.last_local_diagnostic(),
+        Some("accept_rollback_failed")
+    );
+
+    // Full shutdown calls shutdown on every cached adapter. A total of one
+    // proves the PerSession adapter was evicted and the shared one was kept.
+    h.chat.shutdown().await;
+    assert_eq!(h.fake.lock().unwrap().shutdown_count, 1);
+}
+
+#[tokio::test]
 async fn delegation_ack_outbound_failure_after_accept_cleans_per_session_resources() {
     let policy = ProcessLifecyclePolicy::PerSession;
     let mut h = CleanupHarness::new(policy, TOOL_CODEX, 64, true).await;
     let codex_dir = codex_child_session_dir(&h.def, CSES_A);
-    std::fs::create_dir_all(&codex_dir).unwrap();
-    std::fs::write(codex_dir.join("child.tmp"), b"temp").unwrap();
+    // A first Codex launch can create the instance root itself.
+    std::fs::remove_dir(h.def.root.join("sessions")).unwrap();
+    std::fs::remove_dir(&h.def.root).unwrap();
     let submit = h.submit(DLG_A, CREQ_A, CSES_A, "ack channel closed");
     // Receiver is already dropped: the success ACK outbound fails after the
     // request row has been committed as accepted.
@@ -3196,7 +3680,40 @@ mod wss_connection_tests {
         path
     }
 
-    fn spawn_connect(server_url: &str, ca_path: &Path, state_dir: &Path) -> Child {
+    struct ChildProcessGuard(Option<Child>);
+
+    impl ChildProcessGuard {
+        fn stop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for ChildProcessGuard {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    #[test]
+    fn wss_child_process_guard_kills_and_reaps_child_on_panic_unwind() {
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let result = std::panic::catch_unwind(move || {
+            let _guard = ChildProcessGuard(Some(child));
+            panic!("exercise WSS child cleanup during unwind");
+        });
+        assert!(result.is_err());
+        // SAFETY: Signal 0 only checks whether this child PID still exists.
+        let exists = unsafe { libc::kill(pid, 0) };
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!(exists, -1);
+        assert_eq!(errno, Some(libc::ESRCH));
+    }
+
+    fn spawn_connect(server_url: &str, ca_path: &Path, state_dir: &Path) -> ChildProcessGuard {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_clowder-daemon"));
         for key in [
             "CLOWDER_DAEMON_STATE_DIR",
@@ -3217,7 +3734,7 @@ mod wss_connection_tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        cmd.spawn().unwrap()
+        ChildProcessGuard(Some(cmd.spawn().unwrap()))
     }
 
     fn valid_reference(account: &str, project: &str) -> Value {
@@ -3404,8 +3921,7 @@ mod wss_connection_tests {
             "oversized frame must not produce any ACK/event"
         );
 
-        let _ = child.kill();
-        let _ = child.wait();
+        child.stop();
         // Re-check after process exit that no SQLite rows appeared later.
         let db = rusqlite::Connection::open(&db_path).unwrap();
         for table in ["chat_requests", "chat_sessions", "chat_outbound_events"] {
