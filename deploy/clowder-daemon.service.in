@@ -1,0 +1,22 @@
+[Unit]
+Description=Clowder Daemon
+AssertUser={uid}
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=exec
+UMask=0077
+WorkingDirectory={data}
+ExecStart=":{prefix}/bin/clowder-daemon" connect \
+    --server https://127.0.0.1:8443 --ca-cert "{data}/ca.pem" \
+    --state-dir "{data}/daemon-state" --instances "{data}/instances.json"
+Restart=on-failure
+# connect already retries transient outages and stops on permanent failures.
+RestartPreventExitStatus=1 2
+RestartSec=10
+KillMode=mixed
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

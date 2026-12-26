@@ -1,5 +1,5 @@
 import { Badge, Button, ChoiceSelect, Empty, Input } from '@clowder/ui'
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import styles from './App.module.css'
 import {
   TargetCapabilityMatrix,
@@ -378,11 +378,13 @@ export function TargetSelection({
   connection,
   onSessionExpired,
   onTargetChange,
+  renderDelegationPreview,
 }: {
   environments: TargetEnvironment[] | null
   csrfToken: string
   connection: 'connecting' | 'connected' | 'reconnecting'
   onSessionExpired: () => void
+  renderDelegationPreview?: (target: ChatTarget, tool: string) => ReactNode
   onTargetChange?: (target: ChatTarget | null) => void
 }) {
   const [selectedEnvironmentId, setSelectedEnvironmentId] = useState<string | null>(null)
@@ -707,9 +709,12 @@ export function TargetSelection({
   const activeModel = availableModels.find(
     (model) => modelSelectionValue(model) === selectedModel,
   )
+  // Delegation catalogs use an empty variant for unparameterized models.
+  // Direct chat still requires its default sentinel.
+  const implicitVariant = renderDelegationPreview ? '' : 'default'
   const resolvedVariant = activeModel
     ? activeModel.variants.length === 0
-      ? 'default'
+      ? implicitVariant
       : selectedVariant && activeModel.variants.includes(selectedVariant)
         ? selectedVariant
         : null
@@ -787,11 +792,13 @@ export function TargetSelection({
     validation.status !== 'validating'
 
   return (
-    <section className={styles.targetPanel} aria-label="发送前目标选择">
-      <div>
-        <h2>发送前选择目标</h2>
-        <p className={styles.note}>先选择设备、系统账号和 Agent 实例，再校验工作目录并选择模型。</p>
-      </div>
+    <section className={styles.targetPanel} aria-label={renderDelegationPreview ? '委派目标选择' : '发送前目标选择'}>
+      {!renderDelegationPreview && (
+        <div>
+          <h2>发送前选择目标</h2>
+          <p className={styles.note}>先选择设备、系统账号和 Agent 实例，再校验工作目录并选择模型。</p>
+        </div>
+      )}
       {connection === 'reconnecting' && (
         <p role="status" className={styles.notice}>
           实时连接已断开，目录状态可能过期；重连前请勿依赖当前选择。
@@ -922,7 +929,7 @@ export function TargetSelection({
               {`实际目录：「${visibleValidation.canonicalDirectory}」`}
             </span>
           </div>
-          {showCapabilityMatrix && visibleValidation.capabilities && selectedInstance && (
+          {!renderDelegationPreview && showCapabilityMatrix && visibleValidation.capabilities && selectedInstance && (
             <TargetCapabilityMatrix
               groups={[
                 {
@@ -1047,6 +1054,7 @@ export function TargetSelection({
           )}
         </details>
       )}
+      {sendTarget && selectedInstance && renderDelegationPreview?.(sendTarget, selectedInstance.tool)}
     </section>
   )
 }
