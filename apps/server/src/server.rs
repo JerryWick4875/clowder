@@ -2149,6 +2149,11 @@ async fn probe_target_common(
         state
             .targets
             .clear_instance_capabilities(&record.id, generation, input.instance_id);
+        tracing::info!(
+            environment_id = %record.id,
+            request_id = %response.request_id,
+            "discarding stale directory result generation"
+        );
         return Err(target_error_failure(error));
     }
     if capabilities_rejected {
@@ -2171,14 +2176,32 @@ async fn probe_target_common(
                 .targets
                 .clear_instance_capabilities(&record.id, generation, input.instance_id);
         }
-        return Err(target_response_failure(&response));
+        let failure = target_response_failure(&response);
+        tracing::info!(
+            environment_id = %record.id,
+            instance_id = %input.instance_id,
+            error = failure.code,
+            "target directory check rejected"
+        );
+        return Err(failure);
     }
-    let canonical_directory = match response
-        .canonical_directory
-        .clone()
-        .filter(|value| valid_canonical_directory(value))
-    {
-        Some(value) => value,
+    let canonical_directory = match response.canonical_directory.clone() {
+        Some(value) if valid_canonical_directory(&value) => value,
+        Some(_) => {
+            state
+                .targets
+                .clear_instance_capabilities(&record.id, generation, input.instance_id);
+            tracing::warn!(
+                environment_id = %record.id,
+                request_id = %response.request_id,
+                error = "canonical_directory_invalid",
+                "canonical directory binding rejected"
+            );
+            return Err(TargetProbeFailure {
+                status: StatusCode::BAD_GATEWAY,
+                code: "target_mismatch",
+            });
+        }
         None => {
             state
                 .targets
@@ -2189,10 +2212,16 @@ async fn probe_target_common(
             });
         }
     };
-    if validate_model_catalog(&response).is_err() {
+    if let Err(code) = validate_model_catalog(&response) {
         state
             .targets
             .clear_instance_capabilities(&record.id, generation, input.instance_id);
+        tracing::warn!(
+            environment_id = %record.id,
+            request_id = %response.request_id,
+            error = code,
+            "model catalog binding rejected"
+        );
         return Err(TargetProbeFailure {
             status: StatusCode::BAD_GATEWAY,
             code: "target_mismatch",
@@ -2457,15 +2486,6 @@ async fn check_target_directory(
     let instance_id = request.instance_id;
     let directory = request.directory;
     let expected_generation = request.connection_generation;
-    if !is_valid_instance_id(&instance_id) || expected_generation == 0 {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_target");
-    }
-    if directory.trim().is_empty()
-        || directory.chars().count() > 4096
-        || directory.chars().any(char::is_control)
-    {
-        return error_response(StatusCode::UNPROCESSABLE_ENTITY, "invalid_directory");
-    }
     let result = match probe_target_common(
         &state,
         &context,

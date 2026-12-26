@@ -1682,6 +1682,9 @@ async fn server_validates_instance_catalog_and_never_logs_raw_upstream_or_input_
         );
     }
     assert!(!logs.contains(&credential));
+    assert!(logs.contains("target directory check rejected"));
+    assert!(logs.contains("canonical directory binding rejected"));
+    assert!(logs.contains("model catalog binding rejected"));
 }
 
 #[tokio::test]
