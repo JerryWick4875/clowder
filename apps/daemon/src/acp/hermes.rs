@@ -4496,6 +4496,7 @@ struct BrokerUpstream {
 /// replaces the client `Authorization` header upstream, and closes its listener
 /// on stop/drop.
 pub struct HermesBroker {
+    listener: std::sync::Weak<TcpListener>,
     base_url: String,
     records: Arc<StdMutex<Vec<BrokerRecord>>>,
     stop: Option<oneshot::Sender<()>>,
@@ -4702,6 +4703,8 @@ impl HermesBroker {
         let records_for_task = Arc::clone(&records);
         let semaphore = Arc::new(Semaphore::new(BROKER_MAX_CONNECTIONS));
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let accepting = Arc::new(listener);
+        let listener = Arc::downgrade(&accepting);
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -4711,7 +4714,7 @@ impl HermesBroker {
                     joined = connections.join_next(), if !connections.is_empty() => {
                         let _ = joined;
                     }
-                    accepted = listener.accept() => {
+                    accepted = accepting.accept() => {
                         match accepted {
                             Ok((stream, _)) => {
                                 let permit = tokio::select! {
@@ -4738,6 +4741,7 @@ impl HermesBroker {
             while connections.join_next().await.is_some() {}
         });
         Ok(Self {
+            listener,
             base_url: format!("http://127.0.0.1:{port}"),
             records,
             stop: Some(stop_tx),
@@ -4756,10 +4760,23 @@ impl HermesBroker {
             .clone()
     }
 
-    pub async fn stop(mut self) {
+    fn request_stop(&mut self) {
         if let Some(stop) = self.stop.take() {
+            // A concurrent fork can retain the socket until exec. Closing
+            // just our descriptor leaves the broker reachable during that gap.
+            if let Some(listener) = self.listener.upgrade() {
+                use std::os::fd::AsRawFd;
+                // SAFETY: the Arc holds the listener open throughout shutdown.
+                unsafe {
+                    libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR);
+                }
+            }
             let _ = stop.send(());
         }
+    }
+
+    pub async fn stop(mut self) {
+        self.request_stop();
         if let Some(task) = self.task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
         }
@@ -4768,9 +4785,7 @@ impl HermesBroker {
 
 impl Drop for HermesBroker {
     fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
+        self.request_stop();
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -5213,6 +5228,25 @@ async fn handle_broker_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn broker_stop_disables_listener_while_an_inherited_descriptor_is_open() {
+        use std::os::fd::AsFd;
+
+        let broker = HermesBroker::start("http://127.0.0.1:9", "fixture", "placeholder")
+            .await
+            .unwrap();
+        let listener = broker.listener.upgrade().unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Model the descriptor inherited between fork and exec without
+        // forking a multithreaded test process.
+        let inherited = listener.as_fd().try_clone_to_owned().unwrap();
+        drop(listener);
+        broker.stop().await;
+        assert!(TcpStream::connect(addr).await.is_err());
+        drop(inherited);
+    }
 
     fn permission_request(id: &str) -> PermissionRequest {
         PermissionRequest {
