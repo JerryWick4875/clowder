@@ -4877,8 +4877,30 @@ async fn dispatch_and_maybe_wait(
 
     let mut updates = state.delegation_updates.subscribe();
     let now = auth::now_unix_secs();
-    let mut current = match state.targets.send_delegation_submit(submit).await {
-        Ok(ack) if ack.ok => {
+    let result = state
+        .targets
+        .send_delegation_submit_and_settle(submit, |ack| {
+            if ack.ok {
+                state.store.confirm_delegation_child_session(
+                    &delegation.id,
+                    &delegation.child_request_id,
+                    &delegation.reserved_child_session_id,
+                    delegation.target_connection_generation,
+                    now,
+                )
+            } else {
+                state.store.fail_delegation_submit(
+                    &delegation.id,
+                    &delegation.child_request_id,
+                    delegation.target_connection_generation,
+                    ack.error.as_deref().unwrap_or("target_unavailable"),
+                    now,
+                )
+            }
+        })
+        .await;
+    let mut current = match result {
+        Ok((ack, settled)) if ack.ok => {
             state.targets.set_capabilities(
                 &delegation.target_environment_id,
                 delegation.target_connection_generation,
@@ -4892,13 +4914,7 @@ async fn dispatch_and_maybe_wait(
                 &delegation.target_instance_id,
                 ack.supports_delegation,
             );
-            match state.store.confirm_delegation_child_session(
-                &delegation.id,
-                &delegation.child_request_id,
-                &delegation.reserved_child_session_id,
-                delegation.target_connection_generation,
-                now,
-            ) {
+            match settled {
                 Ok(updated) => updated,
                 Err(_) => state
                     .store
@@ -4912,18 +4928,8 @@ async fn dispatch_and_maybe_wait(
                     .unwrap_or(delegation),
             }
         }
-        Ok(ack) => {
-            let err_code = ack.error.as_deref().unwrap_or("target_unavailable");
-            let updated = state
-                .store
-                .fail_delegation_submit(
-                    &delegation.id,
-                    &delegation.child_request_id,
-                    delegation.target_connection_generation,
-                    err_code,
-                    now,
-                )
-                .unwrap_or(delegation);
+        Ok((_, settled)) => {
+            let updated = settled.unwrap_or(delegation);
             if let Ok(Some((delivered, chat_event))) = state
                 .store
                 .project_delegation_result_to_parent(&updated.id, now)

@@ -388,13 +388,20 @@ pub type GitPendingResponses = Arc<Mutex<HashMap<String, GitPendingRequest>>>;
 type GitPendingMap = GitPendingResponses;
 
 pub struct DelegationSubmitPendingRequest {
+    deadline: tokio::time::Instant,
     registration_id: String,
-    sender: oneshot::Sender<DelegationSubmitAck>,
+    sender: oneshot::Sender<(DelegationSubmitAck, oneshot::Sender<()>)>,
     expected_delegation_id: String,
     expected_child_session_id: String,
     expected_environment_id: String,
     expected_generation: u64,
     cancel: watch::Sender<bool>,
+}
+
+impl DelegationSubmitPendingRequest {
+    fn is_active(&self) -> bool {
+        !self.sender.is_closed() && tokio::time::Instant::now() < self.deadline
+    }
 }
 
 pub type DelegationSubmitPendingResponses =
@@ -2831,7 +2838,7 @@ impl TargetBroker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(child_request_id)
-            .is_some_and(|pending| !pending.sender.is_closed())
+            .is_some_and(DelegationSubmitPendingRequest::is_active)
     }
 
     pub fn complete_delegation_submit(
@@ -2839,31 +2846,54 @@ impl TargetBroker {
         pending: &DelegationSubmitPendingMap,
         ack: DelegationSubmitAck,
     ) -> bool {
+        self.route_delegation_submit_ack(pending, ack).is_some()
+    }
+
+    /// The reader must wait for settlement before consuming another frame.
+    /// Dropping the submit future also drops the signal, unblocking the reader.
+    pub(crate) fn route_delegation_submit_ack(
+        &self,
+        pending: &DelegationSubmitPendingMap,
+        ack: DelegationSubmitAck,
+    ) -> Option<oneshot::Receiver<()>> {
         if !validate_delegation_submit_ack(&ack) {
-            return false;
+            return None;
         }
         let _gate = self.lock_gate();
         let mut guard = pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let matches = guard.get(&ack.child_request_id).is_some_and(|entry| {
-            entry.expected_delegation_id == ack.delegation_id
-                && entry.expected_child_session_id == ack.child_session_id
-                && entry.expected_environment_id == ack.environment_id
-                && entry.expected_generation == ack.connection_generation
-        });
-        if !matches {
-            return false;
+        let entry = guard.get(&ack.child_request_id)?;
+        if entry.expected_delegation_id != ack.delegation_id
+            || entry.expected_child_session_id != ack.child_session_id
+            || entry.expected_environment_id != ack.environment_id
+            || entry.expected_generation != ack.connection_generation
+            || !entry.is_active()
+        {
+            return None;
         }
-        guard
-            .remove(&ack.child_request_id)
-            .is_some_and(|entry| entry.sender.send(ack).is_ok())
+        let entry = guard.remove(&ack.child_request_id)?;
+        let (settled, receipt) = oneshot::channel();
+        entry.sender.send((ack, settled)).ok()?;
+        Some(receipt)
     }
 
     pub async fn send_delegation_submit(
         &self,
         submit: DelegationSubmit,
     ) -> Result<DelegationSubmitAck, TargetError> {
+        self.send_delegation_submit_and_settle(submit, |_| ())
+            .await
+            .map(|(ack, ())| ack)
+    }
+
+    /// Settlement runs synchronously under the generation gate. It must not
+    /// re-enter the broker or depend on any subsequent Daemon traffic.
+    pub(crate) async fn send_delegation_submit_and_settle<T>(
+        &self,
+        submit: DelegationSubmit,
+        settle: impl FnOnce(&DelegationSubmitAck) -> T,
+    ) -> Result<(DelegationSubmitAck, T), TargetError> {
         if validate_delegation_submit(&submit).is_err() {
             return Err(TargetError::InvalidResponse);
         }
@@ -2872,7 +2902,7 @@ impl TargetBroker {
         let child_request_id = submit.child_request_id.clone();
         let (sender, mut receiver) = oneshot::channel();
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let (pending, registration_id) = {
+        let (pending, registration_id, deadline) = {
             let _gate = self.lock_gate();
             if self.presence.current_generation(&environment_id) != Some(expected_generation) {
                 return Err(TargetError::GenerationMismatch);
@@ -2895,9 +2925,11 @@ impl TargetBroker {
                 return Err(TargetError::Unavailable);
             }
             let registration_id = next_registration_id();
+            let deadline = tokio::time::Instant::now() + self.timeout;
             waiters.insert(
                 child_request_id.clone(),
                 DelegationSubmitPendingRequest {
+                    deadline,
                     registration_id: registration_id.clone(),
                     sender,
                     expected_delegation_id: submit.delegation_id.clone(),
@@ -2933,6 +2965,7 @@ impl TargetBroker {
             (
                 Arc::clone(&entry.delegation_submit_pending),
                 registration_id,
+                deadline,
             )
         };
         struct DelegationSubmitGuard {
@@ -2972,17 +3005,19 @@ impl TargetBroker {
             child_request_id,
             registration_id,
         };
-        match tokio::time::timeout(self.timeout, &mut receiver).await {
-            Ok(Ok(ack)) => {
-                if self.is_generation_current(&environment_id, expected_generation) {
-                    Ok(ack)
-                } else {
-                    Err(TargetError::GenerationMismatch)
-                }
-            }
-            Ok(Err(_)) => Err(TargetError::Unavailable),
-            Err(_) => Err(TargetError::Timeout),
-        }
+        let (ack, settled) = match tokio::time::timeout_at(deadline, &mut receiver).await {
+            Ok(result) => result.map_err(|_| TargetError::Unavailable)?,
+            // A timely ACK can win the gate between polling the receiver and
+            // the timer. Only the router checks arrival time, never the waiter.
+            Err(_) => self
+                .with_generation_gate(|| receiver.try_recv())
+                .map_err(|_| TargetError::Timeout)?,
+        };
+        let result = self
+            .with_generation_current(&environment_id, expected_generation, || settle(&ack))
+            .ok_or(TargetError::GenerationMismatch)?;
+        let _ = settled.send(());
+        Ok((ack, result))
     }
 
     pub(crate) fn is_delegation_cancel_active_locked(
@@ -4973,6 +5008,132 @@ mod generation_gate_tests {
     use crate::presence::Presence;
     use std::sync::{Arc, Barrier, mpsc};
     use std::time::Duration;
+
+    fn delegation_submit_pair(
+        env: &str,
+        generation: u64,
+    ) -> (DelegationSubmit, DelegationSubmitAck) {
+        let submit = DelegationSubmit {
+            message_type: clowder_protocol::DELEGATION_SUBMIT_TYPE.into(),
+            delegation_id: "dlg_0123456789abcdef01234567".into(),
+            child_request_id: "creq_0123456789abcdef0123456".into(),
+            child_session_id: "ses_child0123456789abcdef012".into(),
+            parent_session_id: "ses_parent0123456789abcdef01".into(),
+            environment_id: env.into(),
+            instance_id: "opencode-work".into(),
+            directory: "/workspace".into(),
+            expected_system_account: "devuser".into(),
+            connection_generation: generation,
+            allow_create_session: true,
+            provider_id: "provider".into(),
+            model_id: "model".into(),
+            variant: String::new(),
+            task_text: "Check tests".into(),
+            references: Vec::new(),
+        };
+        let ack = DelegationSubmitAck {
+            message_type: clowder_protocol::DELEGATION_SUBMIT_ACK_TYPE.into(),
+            delegation_id: submit.delegation_id.clone(),
+            child_request_id: submit.child_request_id.clone(),
+            child_session_id: submit.child_session_id.clone(),
+            environment_id: env.into(),
+            connection_generation: generation,
+            ok: true,
+            error: None,
+            interactions: Vec::new(),
+            supports_interrupt: true,
+            supports_delegation: true,
+        };
+        (submit, ack)
+    }
+
+    async fn route_before_waiter_resumes(elapsed: Duration, expect_accepted: bool) {
+        let broker = TargetBroker::with_timeout(Duration::from_secs(1), Arc::new(Presence::new()));
+        let env = "env_target0123456789";
+        let connection = broker.connect(env).unwrap();
+        let (submit, ack) = delegation_submit_pair(env, connection.generation);
+        let settled = std::cell::Cell::new(false);
+        let mut dispatch =
+            Box::pin(broker.send_delegation_submit_and_settle(submit, |_| settled.set(true)));
+        assert!(futures_util::poll!(&mut dispatch).is_pending());
+
+        // Route first, then resume the waiting task strictly after its deadline.
+        tokio::time::advance(elapsed).await;
+        let receipt =
+            broker.route_delegation_submit_ack(&connection.delegation_submit_pending, ack);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let result = dispatch.await;
+        if expect_accepted {
+            assert!(result.is_ok());
+            assert_eq!(receipt.unwrap().await, Ok(()));
+        } else {
+            assert_eq!(result.unwrap_err(), TargetError::Timeout);
+            assert!(receipt.is_none());
+        }
+        assert_eq!(settled.get(), expect_accepted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delegation_submit_ack_before_deadline_survives_late_waiter() {
+        route_before_waiter_resumes(Duration::from_millis(999), true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delegation_submit_ack_at_deadline_times_out() {
+        route_before_waiter_resumes(Duration::from_secs(1), false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delegation_submit_ack_after_deadline_times_out() {
+        route_before_waiter_resumes(Duration::from_secs(2), false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_timed_out_or_replaced_submit_cannot_settle_or_stall_the_reader() {
+        let broker = TargetBroker::with_timeout(Duration::from_secs(1), Arc::new(Presence::new()));
+        let env = "env_target0123456789";
+        let connection = broker.connect(env).unwrap();
+        let pending = &connection.delegation_submit_pending;
+        let (submit, ack) = delegation_submit_pair(env, connection.generation);
+        let dispatch = || {
+            Box::pin(
+                broker.send_delegation_submit_and_settle(submit.clone(), |_| {
+                    panic!("invalidated submit must not settle")
+                }),
+            )
+        };
+        let mut expired = dispatch();
+        assert!(futures_util::poll!(&mut expired).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(expired.await.unwrap_err(), TargetError::Timeout);
+        assert!(
+            broker
+                .route_delegation_submit_ack(pending, ack.clone())
+                .is_none()
+        );
+
+        // Deliver the ACK without letting the waiting task resume.
+        let mut cancelled = dispatch();
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        let mut receipt = broker
+            .route_delegation_submit_ack(pending, ack.clone())
+            .unwrap();
+        drop(cancelled);
+        assert_eq!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+
+        let mut replaced = dispatch();
+        assert!(futures_util::poll!(&mut replaced).is_pending());
+        let mut receipt = broker.route_delegation_submit_ack(pending, ack).unwrap();
+        let _replacement = broker.connect(env).unwrap();
+        assert_eq!(replaced.await.unwrap_err(), TargetError::GenerationMismatch);
+        assert_eq!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+    }
 
     #[test]
     fn event_critical_section_blocks_replacement_and_revocation() {
