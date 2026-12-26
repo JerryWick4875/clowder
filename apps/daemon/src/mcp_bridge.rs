@@ -520,10 +520,135 @@ pub const RUNTIME_REAPER_JOIN_BUDGET: Duration = Duration::from_millis(750);
 const RUNTIME_REAPER_DRAIN_GRACE: Duration = Duration::from_millis(250);
 const RUNTIME_REAPER_JOIN_POLL: Duration = Duration::from_millis(5);
 
+/// Fast-path slot count of the bounded lock-free handoff residual table
+/// (`LockFreeHandoffResiduals`): a fixed `[AtomicU64; 64]` slab with zero
+/// heap allocation.
+pub(super) const HANDOFF_FALLBACK_SLOTS: usize = 64;
+/// Default overflow slot count of the bounded lock-free handoff residual
+/// table: a fixed 8 KiB `Box<[AtomicU64]>` allocated once at construction
+/// (tests inject smaller capacities via `with_overflow_capacity`). Together
+/// with the fast path this yields the provable hard bound `64 + 1024`
+/// unconsumed residual entries (#204).
+pub(super) const HANDOFF_OVERFLOW_SLOTS: usize = 1024;
+
+/// Capacity / overflow observability of the bounded lock-free handoff
+/// residual table (#204). Pure capacities and counters: it never carries a
+/// path, pid list, capability or any other sensitive value, so its `Debug`
+/// output and the sanitized test-only warning formatter are safe to display.
+/// Shutdown paths export this struct in their reports and do NOT write a
+/// best-effort warning to stderr: a zero-timeout `poll` cannot guarantee that
+/// a subsequent write to a shared blocking fd 2 will not block under
+/// backpressure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandoffResidualMetrics {
+    /// Fixed fast-path slot count (`64`).
+    pub fast_capacity: usize,
+    /// Fixed overflow slot count (default `1024`; smaller in tests).
+    pub overflow_capacity: usize,
+    /// Slots currently holding an entry, including at most one credit
+    /// reserved by each concurrent `record` call still probing (plus, for a
+    /// single instruction window, a cleared slot whose `drain_into` caller
+    /// has swapped it out but not yet released its credit). Quiescent and
+    /// single-threaded snapshots are exact; under concurrency the metric is
+    /// a point-in-time count bounded by `stored entries + concurrent record
+    /// callers + transient concurrent drain callers`, and stored entries are
+    /// structurally capped at `fast_capacity + overflow_capacity`.
+    pub current_occupied: usize,
+    /// Monotonic high-water mark of `current_occupied` sampled at the end of
+    /// confirmation. Each sample raises the mark to at least the lesser of
+    /// its value and the table capacity. Competing updates can drop the
+    /// portion of a sample above capacity. The mark can miss entries drained
+    /// before sampling or include in-flight credits. Its upper bound is
+    /// capacity plus the historical maximum numbers of concurrent record and
+    /// drain callers (at most one in-flight credit each).
+    pub peak_occupied: usize,
+    /// Cumulative number of entries that claimed a slot in the overflow
+    /// table (never reset by draining). A rare concurrent duplicate that is
+    /// rolled back by the deterministic lowest-index rule may still be
+    /// counted here, while occupancy/capacity bounds remain exact.
+    pub overflow_entries_recorded: u64,
+    /// Cumulative number of `record` calls whose bounded full-table scan
+    /// proved a common-time-point saturated table of distinct keys that
+    /// excludes the requested key (never reset). Each event latches
+    /// `overflow_active` until the next `drain_into`, which surfaces it as
+    /// `ResidualReason::ReaperHandoffFailed`.
+    pub overflow_saturated_events: u64,
+    /// Cumulative number of `record` calls that exhausted the fixed eight
+    /// bounded attempts under sustained adversarial churn without proving a
+    /// saturated table (never reset). A contention bailout is an explicit
+    /// degradation, NOT a saturated event: it latches `overflow_active` so
+    /// the dropped entry is never silent.
+    pub overflow_contention_bailouts: u64,
+    /// Cumulative number of `record` calls that could not publish a record
+    /// safely because the 29-bit ownership-token reuse budget was exhausted
+    /// (never reset). A token-exhausted bailout is independent of saturation
+    /// and contention: it latches `overflow_active` to keep the dropped entry
+    /// observable until a safe full drain restores the token budget.
+    pub overflow_token_exhausted_events: u64,
+    /// Sticky failure latch: `true` from the first saturated, contention or
+    /// token-exhausted `record` until `drain_into` converts it into a
+    /// `ReaperHandoffFailed` residual.
+    pub overflow_active: bool,
+}
+
+impl Default for HandoffResidualMetrics {
+    fn default() -> Self {
+        Self {
+            fast_capacity: HANDOFF_FALLBACK_SLOTS,
+            overflow_capacity: HANDOFF_OVERFLOW_SLOTS,
+            current_occupied: 0,
+            peak_occupied: 0,
+            overflow_entries_recorded: 0,
+            overflow_saturated_events: 0,
+            overflow_contention_bailouts: 0,
+            overflow_token_exhausted_events: 0,
+            overflow_active: false,
+        }
+    }
+}
+
+impl HandoffResidualMetrics {
+    /// `true` once the table ever had to use its overflow region or
+    /// explicitly degraded a record to a saturation, contention or
+    /// token-exhausted failure. Observers (such as shutdown report consumers)
+    /// can surface this alongside `ReaperHandoffFailed`; shutdown paths only
+    /// export the metrics and never perform best-effort stderr writes.
+    pub fn overflow_observed(&self) -> bool {
+        self.overflow_entries_recorded > 0
+            || self.overflow_saturated_events > 0
+            || self.overflow_contention_bailouts > 0
+            || self.overflow_token_exhausted_events > 0
+    }
+}
+
+/// One-line sanitized test-only diagnostic text for handoff overflow (#204):
+/// numeric capacities / occupancy / overflow counters only, never a path, pid
+/// list, capability or token. Pure formatting: performs no I/O and is not
+/// written to stderr by shutdown paths; it exists only for unit test
+/// assertions about sanitized renderings of the metrics.
+#[cfg(test)]
+fn format_handoff_overflow_warning(metrics: &HandoffResidualMetrics) -> String {
+    format!(
+        "警告：本地 MCP bridge 无锁交接残量槽表发生过溢出（快路径容量={} 溢出容量={} 峰值占用={} 当前占用={} 溢出条目累计={} 饱和次数累计={} 竞争退让累计={} token 耗尽累计={} 溢出标记={}）。",
+        metrics.fast_capacity,
+        metrics.overflow_capacity,
+        metrics.peak_occupied,
+        metrics.current_occupied,
+        metrics.overflow_entries_recorded,
+        metrics.overflow_saturated_events,
+        metrics.overflow_contention_bailouts,
+        metrics.overflow_token_exhausted_events,
+        metrics.overflow_active
+    )
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BridgeShutdownReport {
     pub residual_pids: Vec<ResidualProcess>,
     pub runtime_cleanup_inconsistent: bool,
+    /// Capacity / overflow metrics of the host's bounded lock-free handoff
+    /// residual table (#204): counters only, never paths or credentials.
+    pub handoff_metrics: HandoffResidualMetrics,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -2710,60 +2835,442 @@ mod linux_impl {
         }
     }
 
-    /// Wait-free/lock-free fallback residual sink for strictly non-blocking
-    /// `Drop` paths when the shared `residuals` mutex is contended
-    /// (`TryLockError::WouldBlock`).
-    ///
-    /// - Fast path (first 64 distinct entries): wait-free `[AtomicU64; 64]` slab
-    ///   with zero heap allocation and zero overwriting of occupied slots.
-    /// - Overflow path (>64 distinct unconsumed entries): lock-free unbounded
-    ///   multi-block MPSC queue (`tokio::sync::mpsc::UnboundedSender<u64>`) with
-    ///   zero `Mutex::lock()` on the `record()` / `Drop` path and zero silent
-    ///   overwrites.
-    /// - Defensive `overflowed: AtomicBool`: set only if the overflow queue
-    ///   cannot accept an entry; ALWAYS read in `drain_into` and `snapshot_into`
-    ///   and surfaced as `ResidualReason::ReaperHandoffFailed`.
-    pub(super) const HANDOFF_FALLBACK_SLOTS: usize = 64;
-
-    struct OverflowReceiverState {
-        rx: tokio::sync::mpsc::UnboundedReceiver<u64>,
-        retained: Vec<u64>,
+    /// Result of claiming one slot in a fixed table range (stable probing
+    /// order, lowest global index first).
+    enum HandoffSlotClaim {
+        Inserted(usize),
+        Existing,
+        Full,
     }
 
+    /// Outcome of the bounded full-table scan and duplicate reclamation
+    /// (Astra revised plan B). The caller holds no reserved credit on entry;
+    /// the variants encode the exact post-call credit state.
+    enum HandoffFullScan {
+        /// The requested key was already stored; caller holds 0 credit.
+        Existing,
+        /// A higher-index duplicate slot was cleared with an exact-token CAS;
+        /// the cleared slot's credit was transferred directly to the caller
+        /// (caller now holds 1 credit). Carries the reclaimed slot index so
+        /// the final bounded wrap-up can preferably reuse it.
+        ClearedWithCredit(usize),
+        /// No admission: empty slot / changed low slot / failed CAS / failed
+        /// second collection. Caller holds 0 credit and must reserve one
+        /// before another normal attempt; carries an observed empty slot for
+        /// the final bounded wrap-up.
+        RetryNeedCredit { empty_slot: Option<usize> },
+        /// Two-pass collection proved a common time point with all scanned
+        /// slots occupied by distinct keys excluding the requested key; the
+        /// caller has re-reserved 1 credit and must publish a real saturation
+        /// event before releasing it.
+        FullDistinctWithCredit,
+    }
+
+    /// Internal failure classification for the mutually exclusive
+    /// cumulative counters in `HandoffResidualMetrics`.
+    enum HandoffFailureKind {
+        Saturated,
+        Contention,
+        TokenExhausted,
+    }
+
+    /// Packed slot layout: low 32 bits = pid, next 3 bits = reason tag
+    /// (1..=7), top 29 bits = per-record ownership token. The token is the
+    /// low 29 bits of the record's unique 64-bit `records_started` id. The
+    /// token lets a claimant only clear the exact record it observed; token
+    /// reuse is gated by the safe-token budget documented on the type.
+    const HANDOFF_KEY_BITS: u32 = 35;
+    const HANDOFF_KEY_MASK: u64 = (1u64 << HANDOFF_KEY_BITS) - 1;
+    const HANDOFF_TOKEN_BITS: u32 = 29;
+    const HANDOFF_TOKEN_MASK: u64 = (1u64 << HANDOFF_TOKEN_BITS) - 1;
+    /// 29-bit ownership-token reuse period (`2^29`). A publication whose id
+    /// is not within this period of the last safely drained id must not
+    /// reuse a low-29-bit token that a stale observer could still compare.
+    pub(super) const HANDOFF_TOKEN_PERIOD: u64 = 1u64 << HANDOFF_TOKEN_BITS;
+    /// Maximum supported fixed-table size used by the stack scratch space of
+    /// the full-table duplicate scan (production default is `64 + 1024`).
+    const HANDOFF_MAX_SLOTS: usize = HANDOFF_FALLBACK_SLOTS + HANDOFF_OVERFLOW_SLOTS;
+    /// Fixed stack hash-table size for full-table duplicate detection: 4096
+    /// buckets, all 12 bits used via `>> HANDOFF_DUP_HASH_SHIFT`.
+    pub(super) const HANDOFF_DUP_HASH_SLOTS: usize = 4096;
+    /// `64 - 12 = 52`: maps the top 12 bits of the 64-bit mixed key onto the
+    /// full `0..4096` bucket range (load factor `<= 1088 / 4096 = 26.56%`).
+    pub(super) const HANDOFF_DUP_HASH_SHIFT: u32 = 52;
+    /// Fixed upper bound on the bounded record main loop (plan B).
+    pub(super) const MAX_RECORD_ATTEMPTS: usize = 8;
+
+    // Test-only pause stages (all pause logic is `#[cfg(test)]`; production
+    // calls compile to empty inline no-ops with no allocation or waiting).
+    #[cfg(test)]
+    pub(super) const HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT: u8 = 0;
+    pub(super) const HANDOFF_STAGE_BEFORE_CONFIRM: u8 = 1;
+    pub(super) const HANDOFF_STAGE_BEFORE_FAILURE_PUBLISH: u8 = 2;
+    pub(super) const HANDOFF_STAGE_AFTER_RECLAIM_LOW_SLOT: u8 = 3;
+    pub(super) const HANDOFF_STAGE_BEFORE_RECLAIM_LAST_SLOT: u8 = 4;
+    pub(super) const HANDOFF_STAGE_BETWEEN_PROBE_AND_RESCAN: u8 = 5;
+    pub(super) const HANDOFF_STAGE_BEFORE_LAST_SLOT_CAS: u8 = 6;
+    pub(super) const HANDOFF_STAGE_AFTER_LOW_SLOT_VERIFY_BEFORE_CLEAR: u8 = 7;
+    pub(super) const HANDOFF_STAGE_BETWEEN_PASS1_AND_PASS2: u8 = 8;
+    pub(super) const HANDOFF_STAGE_AFTER_RECLAIM_CREDIT_RELEASE: u8 = 9;
+    pub(super) const HANDOFF_STAGE_BEFORE_FINAL_WRAPUP: u8 = 10;
+    pub(super) const HANDOFF_STAGE_DRAIN_PROGRESS: u8 = 11;
+    pub(super) const HANDOFF_STAGE_AFTER_RECLAIM_TRANSFER: u8 = 12;
+    pub(super) const HANDOFF_STAGE_BEFORE_PEAK_UPDATE: u8 = 13;
+    #[cfg(test)]
+    pub(super) const HANDOFF_STAGE_BEFORE_PROBE_CAS: u8 = 14;
+    pub(super) const HANDOFF_STAGE_FIRST_FINAL_REVIEW_SLOT: u8 = 15;
+    pub(super) const HANDOFF_STAGE_SECOND_FINAL_REVIEW_SLOT: u8 = 16;
+    #[cfg(test)]
+    pub(super) const HANDOFF_STAGE_BEFORE_FINAL_ADMISSION: u8 = 17;
+
+    #[cfg(test)]
+    mod handoff_test_pause {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        /// One armed pause request: matched by stage, optional occurrence
+        /// (attempt round / drain processed count), and optional thread tag.
+        /// Each request triggers at most once and is released independently,
+        /// so multiple writers and drains can be held at distinct points.
+        pub(crate) struct PauseRequest {
+            stage: u8,
+            occurrence: Option<u64>,
+            target_tag: Option<u32>,
+            triggered: AtomicBool,
+            gate: Mutex<bool>,
+            cvar: Condvar,
+        }
+
+        impl PauseRequest {
+            fn new(stage: u8, occurrence: Option<u64>, target_tag: Option<u32>) -> Self {
+                Self {
+                    stage,
+                    occurrence,
+                    target_tag,
+                    triggered: AtomicBool::new(false),
+                    gate: Mutex::new(false),
+                    cvar: Condvar::new(),
+                }
+            }
+
+            pub(crate) fn wait_reached(&self, timeout: Duration) -> bool {
+                let deadline = Instant::now() + timeout;
+                loop {
+                    if self.triggered.load(Ordering::Acquire) {
+                        return true;
+                    }
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+
+            pub(crate) fn release(&self) {
+                let mut released = self
+                    .gate
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *released = true;
+                self.cvar.notify_all();
+            }
+
+            fn wait_until_released(&self) {
+                let mut released = self
+                    .gate
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*released {
+                    released = self
+                        .cvar
+                        .wait(released)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
+        }
+
+        /// Test-only independent pause handle. Dropping a handle releases its
+        /// request so a panicking test cannot leave a worker thread parked.
+        pub(crate) struct TestPauseHandle {
+            request: Arc<PauseRequest>,
+        }
+
+        impl TestPauseHandle {
+            pub(crate) fn wait_reached(&self, timeout: Duration) -> bool {
+                self.request.wait_reached(timeout)
+            }
+
+            pub(crate) fn release(&self) {
+                self.request.release();
+            }
+        }
+
+        impl Drop for TestPauseHandle {
+            fn drop(&mut self) {
+                self.request.release();
+            }
+        }
+
+        /// Test-only controller: per-request independent handshake supporting
+        /// repeated rounds of the same stage, multiple concurrently paused
+        /// writers, same-key writers distinguished by thread tag, and
+        /// per-slot single-stepped drains. Never registered globally.
+        #[derive(Default)]
+        pub(crate) struct PauseController {
+            requests: Mutex<Vec<Arc<PauseRequest>>>,
+        }
+
+        impl PauseController {
+            pub(crate) fn arm(
+                &self,
+                stage: u8,
+                occurrence: Option<u64>,
+                target_tag: Option<u32>,
+            ) -> TestPauseHandle {
+                let request = Arc::new(PauseRequest::new(stage, occurrence, target_tag));
+                let mut requests = self
+                    .requests
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                requests.push(Arc::clone(&request));
+                TestPauseHandle { request }
+            }
+
+            pub(crate) fn trigger(&self, stage: u8, occurrence: u64, tag: u32) {
+                let request = {
+                    let requests = self
+                        .requests
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    requests.iter().find_map(|request| {
+                        if request.stage != stage
+                            || request.triggered.load(Ordering::Acquire)
+                            || request
+                                .occurrence
+                                .is_some_and(|expected| expected != occurrence)
+                            || request.target_tag.is_some_and(|expected| expected != tag)
+                        {
+                            return None;
+                        }
+                        if request
+                            .triggered
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            Some(Arc::clone(request))
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(request) = request {
+                    request.wait_until_released();
+                }
+            }
+
+            pub(crate) fn release_all(&self) {
+                let requests = self
+                    .requests
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for request in requests.iter() {
+                    request.release();
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    std::thread_local! {
+        static HANDOFF_TEST_PAUSE_TAG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_handoff_test_pause_tag(tag: u32) {
+        HANDOFF_TEST_PAUSE_TAG.with(|current| current.set(tag));
+    }
+
+    /// RAII guard that increments `records_finished` exactly once on every
+    /// normal or early return of `record` (fixed-size, allocation-free and
+    /// non-blocking; also covers unwinding, though `record` never panics).
+    struct HandoffRecordFinishedGuard<'a>(&'a AtomicU64);
+
+    impl Drop for HandoffRecordFinishedGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Bounded lock-free fallback residual sink for strictly non-blocking
+    /// `Drop` paths when the shared `residuals` mutex is contended
+    /// (`TryLockError::WouldBlock`) — #204 hard memory bound.
+    ///
+    /// Two fixed-capacity pure-atomic tables with a provable hard memory
+    /// bound (zero heap allocation and zero blocking locks after construction;
+    /// no unbounded channel, no growing `retained` buffer):
+    /// - Fast path (first 64 distinct entries): fixed `[AtomicU64; 64]` slab.
+    /// - Overflow path: fixed `Box<[AtomicU64]>` of `overflow_capacity` slots
+    ///   (default `1024`, 8 KiB) allocated once in `with_overflow_capacity`.
+    /// - Zero overwriting: every claim is `CAS(0 -> packed, SeqCst)` in stable
+    ///   global order (`0..64`, then `64..64 + overflow_capacity`); a
+    ///   non-zero slot is never overwritten with another non-zero value.
+    /// - Unified clearing: every real clear goes through `clear_slot_cas`
+    ///   (exact non-zero `expected -> 0` CAS) or `drain_slot_swap`
+    ///   (`swap(0, SeqCst)` in ascending global slot order). `drain_into` is a
+    ///   per-slot delivery, not an atomic whole-table clear.
+    /// - Ownership identity: each slot carries the full 64-bit `packed`
+    ///   `(pid, reason, 29-bit token)`; all clearance/reclaim paths compare
+    ///   the complete packed value, so a stale writer cannot clear a later
+    ///   round's same-key record that carries a different token.
+    /// - Same-key concurrency: publish, confirmation scans and clearing CAS
+    ///   operations are `SeqCst` (one single total order). Two concurrent
+    ///   same-key candidates cannot both miss each other; the lowest global
+    ///   slot index wins, higher copies self-rollback or are cleared by exact
+    ///   packed CAS. The replication dependency is acyclic by strictly
+    ///   decreasing slot index: a high copy is only removed while an observed
+    ///   lower same-key copy still exists (or was already delivered by a
+    ///   drain); a drain always visits slots in ascending global order and
+    ///   never caches an unverified lower-slot observation for deletion.
+    /// - Full-table duplicate reclamation: when a bounded probe finds every
+    ///   slot occupied, a fixed stack scan (`hash_indices[4096]` +
+    ///   `packed_vals[1088]`) looks for a higher-index duplicate, re-verifies
+    ///   the lower slot's complete packed value, and clears only the observed
+    ///   higher packed value via `clear_slot_cas`, transferring that slot's
+    ///   credit directly to the caller. `my_key` found during the scan is
+    ///   normal dedup (`Existing`), never saturation.
+    /// - True saturation (plan B): only when a full-table scan observes all
+    ///   scanned slots non-zero with distinct keys excluding `my_key`, and a
+    ///   second pass over the same slots observes the exact same complete
+    ///   packed values (common-time-point proof gated by the token budget),
+    ///   is `FullDistinctWithCredit` returned. That increments
+    ///   `overflow_saturated_events`, publishes the sticky `overflowed` latch
+    ///   before releasing the reserved credit, and surfaces later as
+    ///   `ReaperHandoffFailed`.
+    /// - Bounded progress (plan B): a `record` call executes at most
+    ///   `MAX_RECORD_ATTEMPTS = 8` bounded main rounds (each with bounded
+    ///   probes, at most one hash scan, and bounded confirmation), plus one
+    ///   fixed bounded final wrap-up. Including peak sampling, the production
+    ///   path uses at most `38C + 48` single-word atomic operations for `C`
+    ///   slots. Under continuous adversarial churn the
+    ///   call explicitly degrades: a contention bailout increments the
+    ///   independent `overflow_contention_bailouts` counter and latches the
+    ///   sticky marker. It is never reported as a real saturation event.
+    ///   `record` never waits for other writers/drains, never yields/sleeps
+    ///   and never recurses.
+    /// - Token safety budget: `records_started` supplies each record's unique
+    ///   64-bit id (low 29 bits = slot token); `records_finished` counts
+    ///   completed calls. Publication (and clearing with a possibly stale
+    ///   identity) is only allowed while `id - safe_token_base < 2^29`. A
+    ///   complete `drain_into` may advance `safe_token_base` to
+    ///   `records_started` only when `records_finished` read before draining
+    ///   equals `records_started` read after draining (no overlapping writer).
+    ///   When the token budget is exhausted, a bailout increments the
+    ///   independent `overflow_token_exhausted_events` counter and latches
+    ///   the sticky marker instead of risking token reuse; existing same-key
+    ///   records still deduplicate normally. The 64-bit counters still have a
+    ///   theoretical wrap boundary, disclosed in README/ADR/report.
+    /// - In-flight visibility: `has_any_nonblocking` reads
+    ///   `records_finished` before its observations and `records_started`
+    ///   after them; unequal counters conservatively return `true` even if a
+    ///   writer temporarily holds no credit during scan/reclaim, closing the
+    ///   released-credit visibility gap without waiting.
+    /// - Occupancy credit: `record` reserves one credit on entry; a claimed
+    ///   slot owns it; clearing releases or transfers it directly. Every call
+    ///   has at most one unassigned credit at a time, so
+    ///   `S <= current_occupied <= S + W + D` holds at every instruction
+    ///   boundary under non-wrapping counters (`S` physical slots, `W`
+    ///   active records, `D` active drains); `peak_occupied` is a historical
+    ///   maximum of published samples (can include in-flight credits, miss
+    ///   entries drained before sampling, or drop the contested portion of a
+    ///   sample above capacity).
+    /// - Fixed memory/progress boundary: slot data is 8704 B; the full-scan
+    ///   stack arrays total 16896 B (the whole compiled stack frame may be
+    ///   larger); worst-case hash collision probing is `1 + ... + C` =
+    ///   `C(C+1)/2` bucket probes per scan (592,416 at C=1088). `record`
+    ///   performs no heap allocation, no blocking lock and no I/O after
+    ///   construction; host/snapshot `Vec`s and existing `Drop` mutex-success
+    ///   paths are outside this fixed-table proof.
     pub(super) struct LockFreeHandoffResiduals {
         entries: [AtomicU64; HANDOFF_FALLBACK_SLOTS],
-        cursor: AtomicUsize,
-        overflow_tx: tokio::sync::mpsc::UnboundedSender<u64>,
-        overflow_rx: Mutex<OverflowReceiverState>,
-        overflow_pending: AtomicUsize,
+        overflow_entries: Box<[AtomicU64]>,
+        /// Test-only switch that makes the overflow table behave as
+        /// unavailable (fast path only), exercising the saturation branch
+        /// without filling `HANDOFF_OVERFLOW_SLOTS` slots.
+        #[cfg(test)]
+        overflow_closed_for_test: AtomicBool,
+        /// Test-only independent pause control (fully `#[cfg(test)]`).
+        #[cfg(test)]
+        pause_controller: handoff_test_pause::PauseController,
+        /// Monotonic unique 64-bit record id allocator; also the low-29-bit
+        /// slot ownership token source and in-flight start counter.
+        records_started: AtomicU64,
+        /// Monotonic count of completed `record` calls (in-flight guard).
+        records_finished: AtomicU64,
+        /// Safe token reuse base: only ids within `2^29` of this base may
+        /// publish; advanced only by a verified no-writer-overlap full drain.
+        safe_token_base: AtomicU64,
+        occupied_count: AtomicUsize,
+        peak_occupied: AtomicUsize,
+        overflow_entries_recorded: AtomicU64,
+        overflow_saturated_events: AtomicU64,
+        overflow_contention_bailouts: AtomicU64,
+        overflow_token_exhausted_events: AtomicU64,
         overflowed: AtomicBool,
     }
 
     impl LockFreeHandoffResiduals {
         pub(super) fn new() -> Self {
-            let (overflow_tx, overflow_rx) = tokio::sync::mpsc::unbounded_channel();
+            Self::with_overflow_capacity(HANDOFF_OVERFLOW_SLOTS)
+        }
+
+        /// Constructs the table with an explicit overflow capacity (tests
+        /// inject small values such as `0` / `16` / `64` to exercise the
+        /// hard bound). This is the only allocation of this type's lifetime.
+        pub(super) fn with_overflow_capacity(overflow_capacity: usize) -> Self {
+            assert!(
+                overflow_capacity <= HANDOFF_OVERFLOW_SLOTS,
+                "overflow capacity must fit the fixed 1088-slot stack scan limit"
+            );
             Self {
                 entries: std::array::from_fn(|_| AtomicU64::new(0)),
-                cursor: AtomicUsize::new(0),
-                overflow_tx,
-                overflow_rx: Mutex::new(OverflowReceiverState {
-                    rx: overflow_rx,
-                    retained: Vec::new(),
-                }),
-                overflow_pending: AtomicUsize::new(0),
+                overflow_entries: std::iter::repeat_with(|| AtomicU64::new(0))
+                    .take(overflow_capacity)
+                    .collect(),
+                #[cfg(test)]
+                overflow_closed_for_test: AtomicBool::new(false),
+                #[cfg(test)]
+                pause_controller: handoff_test_pause::PauseController::default(),
+                records_started: AtomicU64::new(0),
+                records_finished: AtomicU64::new(0),
+                safe_token_base: AtomicU64::new(0),
+                occupied_count: AtomicUsize::new(0),
+                peak_occupied: AtomicUsize::new(0),
+                overflow_entries_recorded: AtomicU64::new(0),
+                overflow_saturated_events: AtomicU64::new(0),
+                overflow_contention_bailouts: AtomicU64::new(0),
+                overflow_token_exhausted_events: AtomicU64::new(0),
                 overflowed: AtomicBool::new(false),
             }
         }
 
-        fn pack(pid: u32, reason: ResidualReason) -> u64 {
+        fn pack_key(pid: u32, reason: ResidualReason) -> u64 {
             ((reason.to_tag() as u64) << 32) | (pid as u64)
+        }
+
+        fn key_of(packed: u64) -> u64 {
+            packed & HANDOFF_KEY_MASK
+        }
+
+        fn pack_with_token(key: u64, id: u64) -> u64 {
+            ((id & HANDOFF_TOKEN_MASK) << HANDOFF_KEY_BITS) | key
         }
 
         fn unpack(packed: u64) -> Option<ResidualProcess> {
             if packed == 0 {
                 return None;
             }
-            let tag = (packed >> 32) as u32;
+            let tag = ((packed >> 32) & 0x7) as u32;
             let pid = (packed & 0xffff_ffff) as u32;
             ResidualReason::from_tag(tag).map(|reason| ResidualProcess { pid, reason })
         }
@@ -2777,118 +3284,689 @@ mod linux_impl {
             }
         }
 
-        pub(super) fn record(&self, pid: u32, reason: ResidualReason) {
-            let packed = Self::pack(pid, reason);
-            let start = self.cursor.fetch_add(1, Ordering::Relaxed) % HANDOFF_FALLBACK_SLOTS;
-            for offset in 0..HANDOFF_FALLBACK_SLOTS {
-                let idx = (start + offset) % HANDOFF_FALLBACK_SLOTS;
-                match self.entries[idx].compare_exchange(
+        #[inline(always)]
+        fn total_slots(&self) -> usize {
+            HANDOFF_FALLBACK_SLOTS + self.overflow_entries.len()
+        }
+
+        #[inline(always)]
+        fn slot(&self, global_index: usize) -> &AtomicU64 {
+            if global_index < HANDOFF_FALLBACK_SLOTS {
+                &self.entries[global_index]
+            } else {
+                &self.overflow_entries[global_index - HANDOFF_FALLBACK_SLOTS]
+            }
+        }
+
+        /// Confirms the packed key is absent across BOTH fixed tables. Uses
+        /// `SeqCst` loads so it participates in the same single total order as
+        /// the `SeqCst` publish/confirm operations.
+        fn contains_key(&self, key: u64) -> bool {
+            (0..self.total_slots())
+                .any(|index| Self::key_of(self.slot(index).load(Ordering::SeqCst)) == key)
+        }
+
+        #[inline(always)]
+        fn token_id_is_safe(&self, id: u64) -> bool {
+            id.wrapping_sub(self.safe_token_base.load(Ordering::SeqCst)) < HANDOFF_TOKEN_PERIOD
+        }
+
+        #[inline(always)]
+        fn maybe_pause_record_for_test(&self, stage: u8, occurrence: u64) {
+            #[cfg(test)]
+            {
+                let tag = HANDOFF_TEST_PAUSE_TAG.with(|current| current.get());
+                self.pause_controller.trigger(stage, occurrence, tag);
+            }
+            #[cfg(not(test))]
+            {
+                let _ = (stage, occurrence);
+            }
+        }
+
+        #[inline(always)]
+        fn maybe_pause_drain_for_test(&self, processed: usize) {
+            #[cfg(test)]
+            {
+                self.pause_controller
+                    .trigger(HANDOFF_STAGE_DRAIN_PROGRESS, processed as u64, 0);
+            }
+            #[cfg(not(test))]
+            {
+                let _ = (processed, HANDOFF_STAGE_DRAIN_PROGRESS);
+            }
+        }
+
+        /// Claims the first free slot in `[start, end)` using the stable global
+        /// order. A CAS failure that exposes the same key means the entry
+        /// already exists; any other occupied slot is skipped. Publish is
+        /// `SeqCst` and never overwrites a non-zero slot.
+        fn try_claim_range(
+            &self,
+            start: usize,
+            end: usize,
+            packed: u64,
+            attempt: u8,
+        ) -> HandoffSlotClaim {
+            let key = Self::key_of(packed);
+            let last_slot = self.total_slots().saturating_sub(1);
+            #[cfg(test)]
+            let mut skipped = 0usize;
+            for index in start..end {
+                #[cfg(test)]
+                self.maybe_pause_record_for_test(HANDOFF_STAGE_BEFORE_PROBE_CAS, index as u64);
+                if index == last_slot {
+                    self.maybe_pause_record_for_test(
+                        HANDOFF_STAGE_BEFORE_LAST_SLOT_CAS,
+                        attempt as u64,
+                    );
+                }
+                match self.slot(index).compare_exchange(
                     0,
                     packed,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
                 ) {
-                    Ok(_) => return,
-                    Err(existing) if existing == packed => return,
-                    Err(_) => {}
+                    Ok(_) => return HandoffSlotClaim::Inserted(index),
+                    Err(existing) if Self::key_of(existing) == key => {
+                        return HandoffSlotClaim::Existing;
+                    }
+                    Err(_) => {
+                        #[cfg(test)]
+                        {
+                            skipped += 1;
+                            if skipped == 1 {
+                                self.maybe_pause_record_for_test(
+                                    HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT,
+                                    attempt as u64,
+                                );
+                            }
+                        }
+                    }
                 }
             }
-            // Fast-path slab is full of distinct unconsumed entries: NEVER
-            // overwrite any occupied slot. Push into the lock-free unbounded
-            // MPSC block queue (zero Mutex::lock on sender/Drop path).
-            self.overflow_pending.fetch_add(1, Ordering::Release);
-            if self.overflow_tx.send(packed).is_err() {
-                self.overflow_pending.fetch_sub(1, Ordering::AcqRel);
-                self.overflowed.store(true, Ordering::Release);
+            HandoffSlotClaim::Full
+        }
+
+        /// The ONLY exact-CAS clear primitive: clears a non-zero expected
+        /// complete packed value to zero with `SeqCst` success/failure.
+        /// Returns the observed value on failure so reclamation can retain
+        /// an empty-slot candidate. All CAS clears go through here.
+        #[inline(always)]
+        fn clear_slot_cas(&self, index: usize, expected: u64) -> Result<u64, u64> {
+            debug_assert!(expected != 0);
+            self.slot(index)
+                .compare_exchange(expected, 0, Ordering::SeqCst, Ordering::SeqCst)
+        }
+
+        /// The ONLY drain clear primitive: an ascending-order per-slot
+        /// `swap(0, SeqCst)`, with an empty-slot fast load skip that does not
+        /// disturb the non-zero path. `drain_into` visits slots in ascending
+        /// global order (required by the replication-dependency proof).
+        #[inline(always)]
+        fn drain_slot_swap(&self, index: usize) -> u64 {
+            if self.slot(index).load(Ordering::SeqCst) == 0 {
+                return 0;
+            }
+            self.slot(index).swap(0, Ordering::SeqCst)
+        }
+
+        /// Post-insert duplicate resolution across the whole global order. The
+        /// lowest slot index wins: a claimant that sees a lower same-key record
+        /// rolls itself back with `CAS(own exact packed -> 0)`, and a claimant
+        /// that is the lowest removes higher same-key records with
+        /// `CAS(observed exact packed -> 0)`. The expected value includes the
+        /// record's ownership token, so a stale writer can only ever remove the
+        /// exact slot content it observed, never a later drain-and-rewrite of
+        /// the same key (whose token differs). Every successful CAS clearing a
+        /// slot releases exactly one credit; if our own slot is already gone,
+        /// whoever cleared it already released its credit and we return without
+        /// releasing again. No token-age early return: every successfully
+        /// published candidate must complete dedup responsibility.
+        ///
+        /// Ordering: publish in `try_claim_range`, every scan load here, and
+        /// every clearing CAS are `Ordering::SeqCst`. Suppose two concurrent
+        /// same-key candidates A (slot x) and B (slot y) both publish and then
+        /// scan. If neither scan observed the other's publication, in the
+        /// single `SeqCst` total order S we would have:
+        /// A.publish < A.scan < B.publish < B.scan < A.publish, a cycle.
+        /// Therefore at least one observes the other (unless the other was
+        /// already drained/cleared, in which case its credit was released and
+        /// one copy remains or was delivered).
+        fn confirm_claimed_slot(&self, index: usize, packed: u64, attempt: u8) {
+            // Count every successful overflow claim, even if another caller
+            // clears the candidate before confirmation begins.
+            if index >= HANDOFF_FALLBACK_SLOTS {
+                self.overflow_entries_recorded
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            self.maybe_pause_record_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, attempt as u64);
+            let my_key = Self::key_of(packed);
+            if self.slot(index).load(Ordering::SeqCst) != packed {
+                return;
+            }
+            for other in 0..self.total_slots() {
+                if other == index {
+                    continue;
+                }
+                let observed = self.slot(other).load(Ordering::SeqCst);
+                if observed == 0 || Self::key_of(observed) != my_key {
+                    continue;
+                }
+                if other < index {
+                    if self.clear_slot_cas(index, packed).is_ok() {
+                        self.release_credit();
+                    }
+                    return;
+                }
+                // Only clear a higher duplicate while our own exact record is
+                // still present; the CAS then removes only the exact observed
+                // record (same token), never a later rewrite.
+                if self.slot(index).load(Ordering::SeqCst) != packed {
+                    return;
+                }
+                if self.clear_slot_cas(other, observed).is_ok() {
+                    self.release_credit();
+                }
+            }
+            self.refresh_peak();
+        }
+
+        /// Bounded full-table scan: seek `my_key`, reclaim one higher-index
+        /// duplicate with a complete-packed low-slot re-verification, or prove
+        /// a common-time-point saturated table of distinct keys excluding
+        /// `my_key` with a mandatory second pass over the complete packed
+        /// values. Caller holds 0 credit on entry. Uses only fixed stack
+        /// arrays; no heap allocation and no unbounded loop.
+        fn scan_and_reclaim_or_verify_full(
+            &self,
+            my_key: u64,
+            scan_limit: usize,
+            attempt: u8,
+        ) -> HandoffFullScan {
+            debug_assert!(scan_limit <= HANDOFF_MAX_SLOTS);
+            debug_assert!(scan_limit <= self.total_slots());
+            let mut hash_indices = [0u16; HANDOFF_DUP_HASH_SLOTS];
+            let mut packed_vals = [0u64; HANDOFF_MAX_SLOTS];
+            for index in 0..scan_limit {
+                if index + 1 == scan_limit {
+                    self.maybe_pause_record_for_test(
+                        HANDOFF_STAGE_BEFORE_RECLAIM_LAST_SLOT,
+                        attempt as u64,
+                    );
+                }
+                let observed = self.slot(index).load(Ordering::SeqCst);
+                if index == 0 {
+                    self.maybe_pause_record_for_test(
+                        HANDOFF_STAGE_AFTER_RECLAIM_LOW_SLOT,
+                        attempt as u64,
+                    );
+                }
+                if observed == 0 {
+                    return HandoffFullScan::RetryNeedCredit {
+                        empty_slot: Some(index),
+                    };
+                }
+                let key = Self::key_of(observed);
+                if key == my_key {
+                    return HandoffFullScan::Existing;
+                }
+                packed_vals[index] = observed;
+                let mut bucket = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    >> HANDOFF_DUP_HASH_SHIFT) as usize
+                    & (HANDOFF_DUP_HASH_SLOTS - 1);
+                loop {
+                    let entry = hash_indices[bucket];
+                    if entry == 0 {
+                        hash_indices[bucket] = (index + 1) as u16;
+                        break;
+                    }
+                    let earlier = (entry - 1) as usize;
+                    debug_assert!(earlier < index);
+                    if Self::key_of(packed_vals[earlier]) == key {
+                        // Complete packed re-check of the lower slot before
+                        // clearing the higher observed duplicate: never use an
+                        // unverified cached lower-slot key/token.
+                        let earlier_now = self.slot(earlier).load(Ordering::SeqCst);
+                        if earlier_now != packed_vals[earlier] {
+                            return HandoffFullScan::RetryNeedCredit {
+                                empty_slot: (earlier_now == 0).then_some(earlier),
+                            };
+                        }
+                        self.maybe_pause_record_for_test(
+                            HANDOFF_STAGE_AFTER_LOW_SLOT_VERIFY_BEFORE_CLEAR,
+                            attempt as u64,
+                        );
+                        return match self.clear_slot_cas(index, observed) {
+                            Ok(_) => HandoffFullScan::ClearedWithCredit(index),
+                            Err(actual) => HandoffFullScan::RetryNeedCredit {
+                                empty_slot: (actual == 0).then_some(index),
+                            },
+                        };
+                    }
+                    bucket = (bucket + 1) & (HANDOFF_DUP_HASH_SLOTS - 1);
+                }
+            }
+            // Pass 1 saw a full scan range of distinct keys all != my_key.
+            // Reserve credit to escort visibility, then ALWAYS verify with a
+            // second pass of the complete packed values (Astra simplification:
+            // no clear_started/finished fast path counters).
+            self.occupied_count.fetch_add(1, Ordering::SeqCst);
+            self.maybe_pause_record_for_test(HANDOFF_STAGE_BETWEEN_PASS1_AND_PASS2, attempt as u64);
+            for (index, expected) in packed_vals.iter().take(scan_limit).enumerate() {
+                let observed = self.slot(index).load(Ordering::SeqCst);
+                if observed != *expected {
+                    self.release_credit();
+                    return HandoffFullScan::RetryNeedCredit {
+                        empty_slot: (observed == 0).then_some(index),
+                    };
+                }
+            }
+            HandoffFullScan::FullDistinctWithCredit
+        }
+
+        /// Follow duplicate removal toward lower slots. If a copy is cleared
+        /// before its load, its exact identity depended on a lower copy that
+        /// coexisted with it. That slot has yet to be read. Repeat down the
+        /// dependency chain until the review finds a copy or a drain has taken
+        /// one. Draining other keys does not affect this argument. A drain of
+        /// the target (even before the review, if a pending clear relied on
+        /// that copy) can end the chain in delivery instead of a table hit.
+        fn final_review_contains_key(&self, key: u64, stage: u8) -> bool {
+            (0..self.total_slots()).rev().any(|index| {
+                self.maybe_pause_record_for_test(stage, index as u64);
+                Self::key_of(self.slot(index).load(Ordering::SeqCst)) == key
+            })
+        }
+
+        /// Fixed bounded final wrap-up after the eighth main loop attempt
+        /// (never a ninth full reclaim/verify/retry round). Complete one
+        /// cross-table same-key review, use at most one observed empty /
+        /// reclaimed slot for one exact `0 -> packed` admission CAS, perform at
+        /// most one fixed same-key review after a failed CAS, and otherwise
+        /// explicitly bail out as contention.
+        fn finalize_record(
+            &self,
+            key: u64,
+            packed: u64,
+            mut credit_held: bool,
+            candidate_slot: Option<usize>,
+            attempt: u8,
+        ) {
+            self.maybe_pause_record_for_test(HANDOFF_STAGE_BEFORE_FINAL_WRAPUP, attempt as u64);
+            if self.final_review_contains_key(key, HANDOFF_STAGE_FIRST_FINAL_REVIEW_SLOT) {
+                if credit_held {
+                    self.release_credit();
+                }
+                return;
+            }
+            let Some(index) = candidate_slot else {
+                self.finish_record_failure(HandoffFailureKind::Contention, attempt, credit_held);
+                return;
+            };
+            #[cfg(test)]
+            self.maybe_pause_record_for_test(HANDOFF_STAGE_BEFORE_FINAL_ADMISSION, index as u64);
+            if !credit_held {
+                self.occupied_count.fetch_add(1, Ordering::SeqCst);
+                credit_held = true;
+            }
+            match self
+                .slot(index)
+                .compare_exchange(0, packed, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => {
+                    // Reserved/inherited credit transferred to the claimed slot.
+                    self.confirm_claimed_slot(index, packed, attempt);
+                }
+                Err(observed) if Self::key_of(observed) == key => {
+                    if credit_held {
+                        self.release_credit();
+                    }
+                }
+                Err(_) => {
+                    if self.final_review_contains_key(key, HANDOFF_STAGE_SECOND_FINAL_REVIEW_SLOT) {
+                        if credit_held {
+                            self.release_credit();
+                        }
+                        return;
+                    }
+                    self.finish_record_failure(
+                        HandoffFailureKind::Contention,
+                        attempt,
+                        credit_held,
+                    );
+                }
+            }
+        }
+
+        /// Publishes one mutually exclusive failure event in the mandated
+        /// order: cumulative counter update -> `overflowed.store(true, SeqCst)`
+        /// -> release any remaining reserved credit. `records_finished` is
+        /// incremented by the RAII guard after this returns.
+        #[inline(always)]
+        fn finish_record_failure(&self, kind: HandoffFailureKind, attempt: u8, credit_held: bool) {
+            self.maybe_pause_record_for_test(HANDOFF_STAGE_BEFORE_FAILURE_PUBLISH, attempt as u64);
+            match kind {
+                HandoffFailureKind::Saturated => {
+                    self.overflow_saturated_events
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                HandoffFailureKind::Contention => {
+                    self.overflow_contention_bailouts
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                HandoffFailureKind::TokenExhausted => {
+                    self.overflow_token_exhausted_events
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            self.overflowed.store(true, Ordering::SeqCst);
+            if credit_held {
+                self.release_credit();
+            }
+        }
+
+        /// Bounded record path (plan B): fixed at most `MAX_RECORD_ATTEMPTS`
+        /// main rounds plus one fixed bounded final wrap-up. Never waits,
+        /// never yields/sleeps, never recurses, never allocates.
+        pub(super) fn record(&self, pid: u32, reason: ResidualReason) {
+            let id = self.records_started.fetch_add(1, Ordering::SeqCst);
+            let _finished = HandoffRecordFinishedGuard(&self.records_finished);
+            self.record_with_id(pid, reason, id);
+        }
+
+        fn record_with_id(&self, pid: u32, reason: ResidualReason, id: u64) {
+            let key = Self::pack_key(pid, reason);
+            let packed = Self::pack_with_token(key, id);
+            self.occupied_count.fetch_add(1, Ordering::SeqCst);
+            if !self.token_id_is_safe(id) {
+                if self.contains_key(key) {
+                    self.release_credit();
+                    return;
+                }
+                self.finish_record_failure(HandoffFailureKind::TokenExhausted, 0, true);
+                return;
+            }
+            for attempt in 1..=MAX_RECORD_ATTEMPTS as u8 {
+                if self.contains_key(key) {
+                    self.release_credit();
+                    return;
+                }
+                match self.try_claim_range(0, HANDOFF_FALLBACK_SLOTS, packed, attempt) {
+                    HandoffSlotClaim::Inserted(index) => {
+                        self.confirm_claimed_slot(index, packed, attempt);
+                        return;
+                    }
+                    HandoffSlotClaim::Existing => {
+                        self.release_credit();
+                        return;
+                    }
+                    HandoffSlotClaim::Full => {}
+                }
+                let overflow_open = self.overflow_accepts_entries();
+                if overflow_open {
+                    match self.try_claim_range(
+                        HANDOFF_FALLBACK_SLOTS,
+                        self.total_slots(),
+                        packed,
+                        attempt,
+                    ) {
+                        HandoffSlotClaim::Inserted(index) => {
+                            self.confirm_claimed_slot(index, packed, attempt);
+                            return;
+                        }
+                        HandoffSlotClaim::Existing => {
+                            self.release_credit();
+                            return;
+                        }
+                        HandoffSlotClaim::Full => {}
+                    }
+                }
+                self.maybe_pause_record_for_test(
+                    HANDOFF_STAGE_BETWEEN_PROBE_AND_RESCAN,
+                    attempt as u64,
+                );
+                self.release_credit();
+                self.maybe_pause_record_for_test(
+                    HANDOFF_STAGE_AFTER_RECLAIM_CREDIT_RELEASE,
+                    attempt as u64,
+                );
+                let scan_limit = if overflow_open {
+                    self.total_slots()
+                } else {
+                    HANDOFF_FALLBACK_SLOTS
+                };
+                match self.scan_and_reclaim_or_verify_full(key, scan_limit, attempt) {
+                    HandoffFullScan::Existing => return,
+                    HandoffFullScan::FullDistinctWithCredit => {
+                        self.finish_record_failure(HandoffFailureKind::Saturated, attempt, true);
+                        return;
+                    }
+                    HandoffFullScan::ClearedWithCredit(index) => {
+                        self.maybe_pause_record_for_test(
+                            HANDOFF_STAGE_AFTER_RECLAIM_TRANSFER,
+                            attempt as u64,
+                        );
+                        if attempt == MAX_RECORD_ATTEMPTS as u8 {
+                            self.finalize_record(key, packed, true, Some(index), attempt);
+                            return;
+                        }
+                        // Credit inherited directly from the cleared slot.
+                        continue;
+                    }
+                    HandoffFullScan::RetryNeedCredit { empty_slot } => {
+                        if attempt == MAX_RECORD_ATTEMPTS as u8 {
+                            self.finalize_record(key, packed, false, empty_slot, attempt);
+                            return;
+                        }
+                        self.occupied_count.fetch_add(1, Ordering::SeqCst);
+                        continue;
+                    }
+                }
+            }
+            // Unreachable: every arm of the final (eighth) attempt returns.
+            // Kept as a defensive bounded bailout rather than a panic path.
+            self.finish_record_failure(
+                HandoffFailureKind::Contention,
+                MAX_RECORD_ATTEMPTS as u8,
+                false,
+            );
+        }
+
+        #[inline(always)]
+        fn release_credit(&self) {
+            self.occupied_count.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        #[inline(always)]
+        fn refresh_peak(&self) {
+            let now = self.occupied_count.load(Ordering::SeqCst);
+            let mut previous = self.peak_occupied.load(Ordering::SeqCst);
+            let capacity = self.total_slots();
+            // Every failed strong CAS observes a strictly higher peak. At
+            // most `capacity` attempts suffice to publish the sample or
+            // observe a peak at least as high as min(now, capacity).
+            for attempt in 1..=capacity {
+                if now <= previous {
+                    return;
+                }
+                self.maybe_pause_record_for_test(HANDOFF_STAGE_BEFORE_PEAK_UPDATE, attempt as u64);
+                match self.peak_occupied.compare_exchange(
+                    previous,
+                    now,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => return,
+                    Err(observed) if observed >= capacity => return,
+                    Err(observed) => previous = observed,
+                }
+            }
+        }
+
+        /// `true` when the overflow table may accept entries: it has at
+        /// least one slot and is not closed by a test.
+        #[inline(always)]
+        fn overflow_accepts_entries(&self) -> bool {
+            #[cfg(not(test))]
+            {
+                !self.overflow_entries.is_empty()
+            }
+            #[cfg(test)]
+            {
+                !self.overflow_entries.is_empty()
+                    && !self.overflow_closed_for_test.load(Ordering::Acquire)
             }
         }
 
         pub(super) fn has_any_nonblocking(&self) -> bool {
-            self.overflow_pending.load(Ordering::Acquire) > 0
-                || self.overflowed.load(Ordering::Acquire)
-                || self.entries.iter().any(|s| s.load(Ordering::Acquire) != 0)
+            // Read completed count BEFORE all observations and started count
+            // AFTER them: if they differ, a writer was in flight or entered
+            // and completed during observation, so conservatively report true
+            // even if occupancy credits were temporarily released during a
+            // scan/reclaim or all slots were drained meanwhile.
+            let finished_before = self.records_finished.load(Ordering::SeqCst);
+            if self.occupied_count.load(Ordering::SeqCst) > 0
+                || self.overflowed.load(Ordering::SeqCst)
+            {
+                return true;
+            }
+            if self.entries.iter().any(|s| s.load(Ordering::SeqCst) != 0)
+                || self
+                    .overflow_entries
+                    .iter()
+                    .any(|s| s.load(Ordering::SeqCst) != 0)
+            {
+                return true;
+            }
+            if self.overflowed.load(Ordering::SeqCst)
+                || self.occupied_count.load(Ordering::SeqCst) > 0
+            {
+                return true;
+            }
+            let started_after = self.records_started.load(Ordering::SeqCst);
+            finished_before != started_after
         }
 
         pub(super) fn drain_into(&self, out: &mut Vec<ResidualProcess>) {
-            for slot in &self.entries {
-                let packed = slot.swap(0, Ordering::AcqRel);
-                if let Some(item) = Self::unpack(packed) {
+            // `safe_token_base` may advance only when a complete full drain
+            // proves zero writer overlap: completed count read before draining
+            // equals started count read after draining all slots and the
+            // sticky marker. Snapshot never advances it.
+            let finished_before = self.records_finished.load(Ordering::SeqCst);
+            let mut processed = 0usize;
+            for index in 0..self.total_slots() {
+                let val = self.drain_slot_swap(index);
+                if let Some(item) = Self::unpack(val) {
+                    self.release_credit();
                     Self::push_unique(out, item);
                 }
+                processed += 1;
+                self.maybe_pause_drain_for_test(processed);
             }
-            let mut drained_overflow = 0usize;
-            {
-                let mut state = self
-                    .overflow_rx
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                for packed in state.retained.drain(..) {
-                    drained_overflow += 1;
-                    if let Some(item) = Self::unpack(packed) {
-                        Self::push_unique(out, item);
-                    }
-                }
-                while let Ok(packed) = state.rx.try_recv() {
-                    drained_overflow += 1;
-                    if let Some(item) = Self::unpack(packed) {
-                        Self::push_unique(out, item);
-                    }
-                }
+            if self.overflowed.swap(false, Ordering::SeqCst) {
+                Self::push_unique(out, Self::handoff_failed_marker());
             }
-            if drained_overflow > 0 {
-                self.overflow_pending
-                    .fetch_sub(drained_overflow, Ordering::AcqRel);
-            }
-            if self.overflowed.swap(false, Ordering::AcqRel) {
-                Self::push_unique(
-                    out,
-                    ResidualProcess {
-                        pid: std::process::id(),
-                        reason: ResidualReason::ReaperHandoffFailed,
-                    },
-                );
+            let started_after = self.records_started.load(Ordering::SeqCst);
+            if finished_before == started_after {
+                self.safe_token_base
+                    .fetch_max(started_after, Ordering::SeqCst);
             }
         }
 
         pub(super) fn snapshot_into(&self, out: &mut Vec<ResidualProcess>) {
             for slot in &self.entries {
-                let packed = slot.load(Ordering::Acquire);
-                if let Some(item) = Self::unpack(packed) {
+                if let Some(item) = Self::unpack(slot.load(Ordering::Acquire)) {
                     Self::push_unique(out, item);
                 }
             }
-            {
-                let mut state = self
-                    .overflow_rx
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                while let Ok(packed) = state.rx.try_recv() {
-                    state.retained.push(packed);
-                }
-                for &packed in &state.retained {
-                    if let Some(item) = Self::unpack(packed) {
-                        Self::push_unique(out, item);
-                    }
+            for slot in &self.overflow_entries {
+                if let Some(item) = Self::unpack(slot.load(Ordering::Acquire)) {
+                    Self::push_unique(out, item);
                 }
             }
             if self.overflowed.load(Ordering::Acquire) {
-                Self::push_unique(
-                    out,
-                    ResidualProcess {
-                        pid: std::process::id(),
-                        reason: ResidualReason::ReaperHandoffFailed,
-                    },
-                );
+                Self::push_unique(out, Self::handoff_failed_marker());
+            }
+        }
+
+        /// Non-blocking capacity / overflow observability (#204).
+        pub(super) fn metrics(&self) -> HandoffResidualMetrics {
+            HandoffResidualMetrics {
+                fast_capacity: HANDOFF_FALLBACK_SLOTS,
+                overflow_capacity: self.overflow_entries.len(),
+                current_occupied: self.occupied_count.load(Ordering::Acquire),
+                peak_occupied: self.peak_occupied.load(Ordering::Acquire),
+                overflow_entries_recorded: self.overflow_entries_recorded.load(Ordering::Acquire),
+                overflow_saturated_events: self.overflow_saturated_events.load(Ordering::Acquire),
+                overflow_contention_bailouts: self
+                    .overflow_contention_bailouts
+                    .load(Ordering::Acquire),
+                overflow_token_exhausted_events: self
+                    .overflow_token_exhausted_events
+                    .load(Ordering::Acquire),
+                overflow_active: self.overflowed.load(Ordering::Acquire),
+            }
+        }
+
+        #[inline(always)]
+        fn handoff_failed_marker() -> ResidualProcess {
+            ResidualProcess {
+                pid: std::process::id(),
+                reason: ResidualReason::ReaperHandoffFailed,
             }
         }
 
         #[cfg(test)]
         pub(super) fn close_overflow_for_test(&self) {
-            let mut state = self
-                .overflow_rx
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            state.rx.close();
+            self.overflow_closed_for_test.store(true, Ordering::Release);
+        }
+
+        #[cfg(test)]
+        pub(super) fn arm_record_pause_for_test(
+            &self,
+            stage: u8,
+            occurrence: Option<u64>,
+            target_tag: Option<u32>,
+        ) -> handoff_test_pause::TestPauseHandle {
+            self.pause_controller.arm(stage, occurrence, target_tag)
+        }
+
+        #[cfg(test)]
+        pub(super) fn arm_drain_pause_for_test(
+            &self,
+            processed: usize,
+        ) -> handoff_test_pause::TestPauseHandle {
+            self.pause_controller
+                .arm(HANDOFF_STAGE_DRAIN_PROGRESS, Some(processed as u64), None)
+        }
+
+        #[cfg(test)]
+        pub(super) fn release_all_test_pauses(&self) {
+            self.pause_controller.release_all();
+        }
+
+        #[cfg(test)]
+        pub(super) fn records_started_for_test(&self) -> u64 {
+            self.records_started.load(Ordering::SeqCst)
+        }
+
+        #[cfg(test)]
+        pub(super) fn safe_token_base_for_test(&self) -> u64 {
+            self.safe_token_base.load(Ordering::SeqCst)
+        }
+
+        /// Test-only counter fast-forward preserving the reachable start >=
+        /// finish invariant: adds the same delta to both counters, simulating
+        /// `delta` completed calls without touching slots or the safe base.
+        #[cfg(test)]
+        pub(super) fn advance_completed_records_for_test(&self, delta: u64) {
+            debug_assert!(
+                self.records_started.load(Ordering::SeqCst)
+                    >= self.records_finished.load(Ordering::SeqCst)
+            );
+            self.records_started.fetch_add(delta, Ordering::SeqCst);
+            self.records_finished.fetch_add(delta, Ordering::SeqCst);
         }
     }
 
@@ -4945,7 +6023,7 @@ mod linux_impl {
 
         /// Best-effort residual snapshot that never waits on the residuals
         /// mutex (`try_lock`): whatever the mutex does not yield right now is
-        /// read from the wait-free fallback ring instead. Used on bounded
+        /// read from the wait-free fallback table instead. Used on bounded
         /// exit paths right after a `ReaperHandoffFailed` was recorded via
         /// `record_residual_nonblocking`, which stores into exactly one of the
         /// two sinks, so the record is always observable here.
@@ -4957,6 +6035,13 @@ mod linux_impl {
             };
             self.handoff_fallback.snapshot_into(&mut out);
             out
+        }
+
+        /// Non-blocking capacity / overflow metrics of the bounded lock-free
+        /// handoff residual table shared with this worker's reaper (#204):
+        /// counters only, never paths or credentials.
+        pub fn handoff_residual_metrics(&self) -> HandoffResidualMetrics {
+            self.handoff_fallback.metrics()
         }
 
         /// `true` once the dedicated reaper thread has exited (or was already
@@ -6249,6 +7334,7 @@ mod linux_impl {
                         .unwrap_or_else(|poison| poison.into_inner())
                         .clone(),
                     runtime_cleanup_inconsistent: false,
+                    handoff_metrics: handoff_fallback.metrics(),
                 };
                 if let Some(tx) = drain_reply.take() {
                     let _ = tx.send(report);
@@ -7087,7 +8173,7 @@ mod linux_impl {
         }
 
         /// Returns a non-destructive snapshot of all currently recorded
-        /// residuals (merging the lock-free Drop fallback ring).
+        /// residuals (merging the bounded lock-free Drop fallback table).
         pub fn residual_snapshot(&self) -> Vec<ResidualProcess> {
             let mut out = self
                 .reaper_residuals
@@ -7096,6 +8182,13 @@ mod linux_impl {
                 .clone();
             self.handoff_fallback.snapshot_into(&mut out);
             out
+        }
+
+        /// Non-blocking capacity / overflow metrics of the bounded lock-free
+        /// handoff residual table shared with the `bridge-spawner-reaper`
+        /// (#204): counters only, never paths or credentials.
+        pub fn handoff_residual_metrics(&self) -> HandoffResidualMetrics {
+            self.handoff_fallback.metrics()
         }
 
         pub fn locked_binary_dev_ino(&self) -> (u64, u64) {
@@ -7547,9 +8640,12 @@ mod linux_impl {
         pub async fn shutdown(&self) -> BridgeShutdownReport {
             self.closed.store(true, Ordering::Release);
             if self.shutdown_completed.swap(true, Ordering::AcqRel) {
+                // Idempotent re-entry: return the current residual snapshot
+                // and the cumulative handoff metrics without repeating work.
                 return BridgeShutdownReport {
                     residual_pids: self.residual_snapshot(),
                     runtime_cleanup_inconsistent: false,
+                    handoff_metrics: self.handoff_fallback.metrics(),
                 };
             }
             self.reconcile_closed_grants();
@@ -7669,6 +8765,10 @@ mod linux_impl {
             // Merge all residuals (including any recorded by the reaper during
             // its final exit steps or by a bounded join timeout) BEFORE
             // deciding whether `runtime_instance.shutdown(...)` retains ledgers.
+            // Handoff-table metrics are captured right before this final
+            // drain so the report reflects the occupancy that produced the
+            // residuals; cumulative counters survive the drain anyway.
+            let handoff_metrics = self.handoff_fallback.metrics();
             {
                 let mut guard = self
                     .reaper_residuals
@@ -7711,6 +8811,7 @@ mod linux_impl {
                     });
                 }
             }
+            report.handoff_metrics = handoff_metrics;
             report
         }
     }
@@ -9318,6 +10419,10 @@ mod non_linux_impl {
             Vec::new()
         }
 
+        pub fn handoff_residual_metrics(&self) -> HandoffResidualMetrics {
+            HandoffResidualMetrics::default()
+        }
+
         pub(super) fn reaper_finished(&self) -> bool {
             true
         }
@@ -9380,6 +10485,10 @@ mod non_linux_impl {
 
         pub fn residual_snapshot(&self) -> Vec<ResidualProcess> {
             Vec::new()
+        }
+
+        pub fn handoff_residual_metrics(&self) -> HandoffResidualMetrics {
+            HandoffResidualMetrics::default()
         }
 
         pub fn spawn_owned_bridge(
@@ -9577,6 +10686,10 @@ pub struct RuntimeCleanupExitReport {
     /// timeout), `RuntimeCleanupFailed` (ledger cleanup error), or anything
     /// the reaper recorded. Never empty when `!reaper_stopped`.
     pub residuals: Vec<ResidualProcess>,
+    /// Capacity / overflow metrics of the dedicated reaper's bounded
+    /// lock-free handoff residual table (#204): counters only, never paths
+    /// or credentials. Default capacities when no reaper was spawned.
+    pub handoff_metrics: HandoffResidualMetrics,
 }
 
 /// Owns the connection-level `BridgeRuntimeInstance` plus its dedicated
@@ -9660,6 +10773,12 @@ impl BridgeRuntimeCleanupGuard {
             Some(joined) if reaper_stopped => joined.residual_snapshot(),
             _ => Vec::new(),
         };
+        // Captured while the worker (and its residual sinks) is still owned
+        // here, i.e. before a still-alive reaper moves to the lingering owner.
+        let handoff_metrics = worker
+            .as_ref()
+            .map(BridgeRuntimeCleanupWorker::handoff_residual_metrics)
+            .unwrap_or_default();
         let mut has_residuals =
             self.has_residuals.load(Ordering::Acquire) || !reaper_stopped || !residuals.is_empty();
         let runtime = self.runtime.take();
@@ -9692,6 +10811,7 @@ impl BridgeRuntimeCleanupGuard {
             reaper_stopped,
             ledger_retained,
             residuals,
+            handoff_metrics,
         }
     }
 }
@@ -9742,7 +10862,7 @@ pub(crate) mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::ffi::CStr;
-    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::process::{ChildStdin, ChildStdout};
     use std::sync::atomic::AtomicUsize;
 
@@ -9788,6 +10908,90 @@ pub(crate) mod tests {
             .expect("create 0700 tempdir in /tmp");
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
+    }
+
+    /// Auto-resuming guard for a controlled paused `drain_into` thread:
+    /// assertions may panic, but Drop releases all armed pause requests and
+    /// joins the thread so a failed test cannot leak a parked/spinning thread.
+    struct DrainPauseGuard {
+        fb: Arc<LockFreeHandoffResiduals>,
+        handle: Option<std::thread::JoinHandle<Vec<ResidualProcess>>>,
+    }
+
+    impl DrainPauseGuard {
+        fn spawn(fb: Arc<LockFreeHandoffResiduals>) -> Self {
+            let drain_fb = Arc::clone(&fb);
+            let handle = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                drain_fb.drain_into(&mut out);
+                out
+            });
+            Self {
+                fb,
+                handle: Some(handle),
+            }
+        }
+
+        fn join(mut self) -> Vec<ResidualProcess> {
+            self.handle
+                .take()
+                .expect("drain guard already joined")
+                .join()
+                .expect("drain thread must not panic")
+        }
+    }
+
+    impl Drop for DrainPauseGuard {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                self.fb.release_all_test_pauses();
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Auto-resuming guard for a controlled paused `record` thread. The
+    /// optional test-only thread tag gives same-key writers independent pause
+    /// identities.
+    struct RecordPauseGuard {
+        fb: Arc<LockFreeHandoffResiduals>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RecordPauseGuard {
+        fn spawn_tagged(
+            fb: Arc<LockFreeHandoffResiduals>,
+            pid: u32,
+            reason: ResidualReason,
+            tag: u32,
+        ) -> Self {
+            let record_fb = Arc::clone(&fb);
+            let handle = std::thread::spawn(move || {
+                set_handoff_test_pause_tag(tag);
+                record_fb.record(pid, reason);
+            });
+            Self {
+                fb,
+                handle: Some(handle),
+            }
+        }
+
+        fn join(mut self) {
+            self.handle
+                .take()
+                .expect("record guard already joined")
+                .join()
+                .expect("record thread must not panic");
+        }
+    }
+
+    impl Drop for RecordPauseGuard {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                self.fb.release_all_test_pauses();
+                let _ = handle.join();
+            }
+        }
     }
 
     fn make_dirent64_buf(names: &[&[u8]]) -> Vec<u8> {
@@ -15934,6 +17138,1532 @@ pub(crate) mod tests {
         }));
     }
 
+    /// #204 regression: the handoff table has a PROVABLE hard memory bound.
+    /// With `with_overflow_capacity(16)` (total `64 + 16 = 80`), 200 distinct
+    /// `(pid, reason)` entries plus re-recorded duplicates must never
+    /// overwrite an occupied slot, duplicates must never consume a slot or
+    /// count as saturation, repeated `snapshot_into` must be idempotent and
+    /// non-growing, and `drain_into` must clear the live state while the
+    /// cumulative metrics stay observable.
+    #[test]
+    fn handoff_residuals_hard_cap_never_overwrites_and_reports_saturation_metrics() {
+        // PIDs >= 2^24 can never collide with the `std::process::id()` marker
+        // (Linux `pid_max` <= 4_194_304), so the `+1` counts below are exact.
+        const PID_BASE: u32 = 16_000_000;
+        const OVERFLOW_CAP: usize = 16;
+        const HARD_CAP: usize = HANDOFF_FALLBACK_SLOTS + OVERFLOW_CAP;
+        let all_reasons = [
+            ResidualReason::UnreapedAfterSigkill,
+            ResidualReason::EchildStillAlive,
+            ResidualReason::WaitpidError,
+            ResidualReason::ReaperHandoffFailed,
+            ResidualReason::SignalFailed,
+            ResidualReason::AcquireRollbackFailed,
+            ResidualReason::RuntimeCleanupFailed,
+        ];
+        let self_pid = std::process::id();
+        let marker = ResidualProcess {
+            pid: self_pid,
+            reason: ResidualReason::ReaperHandoffFailed,
+        };
+
+        // --- Part 1: hard cap 64 + 16 = 80 with 200 distinct + 80 duplicates ---
+        let fb = LockFreeHandoffResiduals::with_overflow_capacity(OVERFLOW_CAP);
+        assert_eq!(
+            fb.metrics(),
+            HandoffResidualMetrics {
+                fast_capacity: HANDOFF_FALLBACK_SLOTS,
+                overflow_capacity: OVERFLOW_CAP,
+                ..HandoffResidualMetrics::default()
+            }
+        );
+        assert!(!fb.has_any_nonblocking());
+
+        let mut expected = Vec::with_capacity(HARD_CAP);
+        for i in 0..200u32 {
+            let pid = PID_BASE + i;
+            let reason = all_reasons[(i as usize) % all_reasons.len()];
+            fb.record(pid, reason);
+            if (i as usize) < HARD_CAP {
+                expected.push(ResidualProcess { pid, reason });
+            }
+        }
+        // Re-recording the first 80 entries must be deduplicated: no extra
+        // slot, no saturation event, no change in occupancy.
+        for item in &expected {
+            fb.record(item.pid, item.reason);
+        }
+
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, HARD_CAP, "{metrics:?}");
+        assert_eq!(metrics.peak_occupied, HARD_CAP, "{metrics:?}");
+        assert_eq!(metrics.overflow_entries_recorded, OVERFLOW_CAP as u64);
+        assert_eq!(
+            metrics.overflow_saturated_events, 120,
+            "the 120 over-cap distinct entries must each count one saturation event"
+        );
+        assert!(metrics.overflow_active);
+        assert!(fb.has_any_nonblocking());
+
+        // 10 idempotent snapshots: the 80 exact entries plus the
+        // `ReaperHandoffFailed` marker, never growing, never destructive.
+        for pass in 1..=10 {
+            let mut snap = Vec::new();
+            fb.snapshot_into(&mut snap);
+            assert_eq!(
+                snap.len(),
+                HARD_CAP + 1,
+                "snapshot pass {pass} must return exactly 80 entries + marker"
+            );
+            for item in &expected {
+                assert!(
+                    snap.contains(item),
+                    "snapshot pass {pass} missing {:?} (slot overwritten?)",
+                    item
+                );
+            }
+            assert!(
+                snap.contains(&marker),
+                "snapshot pass {pass} missing marker"
+            );
+        }
+        assert_eq!(fb.metrics().current_occupied, HARD_CAP);
+
+        let mut drained = Vec::new();
+        fb.drain_into(&mut drained);
+        assert_eq!(drained.len(), HARD_CAP + 1);
+        for item in &expected {
+            assert!(drained.contains(item), "drain missing {:?}", item);
+        }
+        assert!(drained.contains(&marker));
+        assert!(!fb.has_any_nonblocking());
+
+        // Live state cleared, cumulative history retained and observable.
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0);
+        assert!(!after.overflow_active);
+        assert_eq!(after.peak_occupied, HARD_CAP);
+        assert_eq!(after.overflow_entries_recorded, OVERFLOW_CAP as u64);
+        assert_eq!(after.overflow_saturated_events, 120);
+
+        // After the drain the table is fully reusable: a fresh distinct
+        // entry lands in the fast path with no overflow latch.
+        fb.record(PID_BASE + 999, ResidualReason::WaitpidError);
+        let reused = fb.metrics();
+        assert_eq!(reused.current_occupied, 1);
+        assert!(!reused.overflow_active);
+        assert_eq!(reused.overflow_entries_recorded, OVERFLOW_CAP as u64);
+        let mut reused_snap = Vec::new();
+        fb.snapshot_into(&mut reused_snap);
+        assert_eq!(
+            reused_snap,
+            vec![ResidualProcess {
+                pid: PID_BASE + 999,
+                reason: ResidualReason::WaitpidError,
+            }]
+        );
+
+        // --- Part 2: zero overflow capacity => fast path only (64) ---
+        let fb_fast_only = LockFreeHandoffResiduals::with_overflow_capacity(0);
+        assert_eq!(fb_fast_only.metrics().overflow_capacity, 0);
+        for i in 0..(HANDOFF_FALLBACK_SLOTS + 3) as u32 {
+            fb_fast_only.record(PID_BASE + 2_000 + i, ResidualReason::EchildStillAlive);
+        }
+        let fast_only = fb_fast_only.metrics();
+        assert_eq!(fast_only.current_occupied, HANDOFF_FALLBACK_SLOTS);
+        assert_eq!(fast_only.peak_occupied, HANDOFF_FALLBACK_SLOTS);
+        assert_eq!(fast_only.overflow_entries_recorded, 0);
+        assert_eq!(fast_only.overflow_saturated_events, 3);
+        assert!(fast_only.overflow_active);
+        let mut fast_only_snap = Vec::new();
+        fb_fast_only.snapshot_into(&mut fast_only_snap);
+        assert_eq!(fast_only_snap.len(), HANDOFF_FALLBACK_SLOTS + 1);
+        for i in 0..HANDOFF_FALLBACK_SLOTS as u32 {
+            assert!(fast_only_snap.contains(&ResidualProcess {
+                pid: PID_BASE + 2_000 + i,
+                reason: ResidualReason::EchildStillAlive,
+            }));
+        }
+        assert!(fast_only_snap.contains(&marker));
+    }
+
+    /// #204 regression: under sustained `residuals` mutex contention with a
+    /// stopped reaper (nothing drains), 8 threads hammering the `Drop`-path
+    /// `record_residual_nonblocking` 10,000 times (over-cap distinct PIDs
+    /// interleaved with repeated PIDs) must stay strictly bounded and
+    /// non-blocking: every thread finishes fast without panicking, the table
+    /// never exceeds `64 + cap` occupied slots, and the saturation surfaces
+    /// as an observable `ReaperHandoffFailed` on the next drain.
+    #[test]
+    fn handoff_residuals_sustained_mutex_contention_with_stopped_reaper_stays_bounded() {
+        const PID_BASE: u32 = 16_000_000;
+        const OVERFLOW_CAP: usize = 64;
+        const HARD_CAP: usize = HANDOFF_FALLBACK_SLOTS + OVERFLOW_CAP;
+        const THREADS: u32 = 8;
+        const CALLS_PER_THREAD: u32 = 1_250; // 10,000 recordings in total
+        let all_reasons = [
+            ResidualReason::UnreapedAfterSigkill,
+            ResidualReason::EchildStillAlive,
+            ResidualReason::WaitpidError,
+            ResidualReason::ReaperHandoffFailed,
+            ResidualReason::SignalFailed,
+            ResidualReason::AcquireRollbackFailed,
+            ResidualReason::RuntimeCleanupFailed,
+        ];
+
+        let residuals = Arc::new(Mutex::new(Vec::<ResidualProcess>::new()));
+        let fallback = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(
+            OVERFLOW_CAP,
+        ));
+
+        // Simulate a reaper that stopped without draining while the shared
+        // `residuals` mutex stays held: every recording must go lock-free.
+        let held = residuals.lock().unwrap();
+        let started = Instant::now();
+        let mut handles = Vec::with_capacity(THREADS as usize);
+        for t in 0..THREADS {
+            let r = Arc::clone(&residuals);
+            let f = Arc::clone(&fallback);
+            handles.push(std::thread::spawn(move || {
+                for j in 0..CALLS_PER_THREAD {
+                    let (pid, reason) = if j % 2 == 0 {
+                        // Over-cap distinct entries: 8 x 625 = 5,000 distinct.
+                        (
+                            PID_BASE + t * 2_000 + j,
+                            all_reasons[((t + j) as usize) % all_reasons.len()],
+                        )
+                    } else {
+                        // Repeated entries shared by every thread: 50 distinct.
+                        (
+                            PID_BASE + 20_000 + (j % 50),
+                            ResidualReason::ReaperHandoffFailed,
+                        )
+                    };
+                    record_residual_nonblocking(&r, &f, pid, reason);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("recording thread must not panic");
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            held.is_empty(),
+            "held mutex must have forced all 10,000 recordings onto the lock-free table"
+        );
+        drop(held);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "10,000 lock-free recordings must complete quickly, took {elapsed:?}"
+        );
+
+        let metrics = fallback.metrics();
+        assert!(
+            metrics.current_occupied <= HARD_CAP,
+            "hard cap violated: {metrics:?}"
+        );
+        assert_eq!(metrics.current_occupied, HARD_CAP, "{metrics:?}");
+        assert_eq!(metrics.overflow_entries_recorded, OVERFLOW_CAP as u64);
+        assert!(metrics.overflow_saturated_events > 0, "{metrics:?}");
+        assert!(
+            metrics.overflow_saturated_events <= 10_000 - HARD_CAP as u64,
+            "{metrics:?}"
+        );
+        assert!(metrics.overflow_active);
+        // Peak counts reserved credits too, so under 8 concurrent recorders
+        // it may exceed the stored-entry bound by at most one per thread.
+        assert!(
+            metrics.peak_occupied >= HARD_CAP
+                && metrics.peak_occupied <= HARD_CAP + THREADS as usize,
+            "{metrics:?}"
+        );
+        assert!(fallback.has_any_nonblocking());
+
+        // `snapshot_into` and `drain_into` deduplicate on output, so both
+        // yield the same set. Concurrent repeats of one `(pid, reason)` are
+        // resolved by the stable probe order + lowest-slot-wins rollback, and
+        // in any case the fixed table never breaks the hard cap or the output.
+        let mut snapshot = Vec::new();
+        fallback.snapshot_into(&mut snapshot);
+        assert!(
+            snapshot.len() >= 2 && snapshot.len() <= HARD_CAP + 1,
+            "{snapshot:?}"
+        );
+        let marker = ResidualProcess {
+            pid: std::process::id(),
+            reason: ResidualReason::ReaperHandoffFailed,
+        };
+        assert!(
+            snapshot.contains(&marker),
+            "saturation marker missing: {snapshot:?}"
+        );
+        assert!(snapshot.iter().all(|r| r == &marker || r.pid >= PID_BASE));
+
+        let mut drained = Vec::new();
+        fallback.drain_into(&mut drained);
+        assert_eq!(
+            drained.len(),
+            snapshot.len(),
+            "drain must export the snapshot set"
+        );
+        assert!(drained.contains(&marker));
+        let after = fallback.metrics();
+        assert_eq!(after.current_occupied, 0);
+        assert!(!after.overflow_active);
+        assert_eq!(after.peak_occupied, metrics.peak_occupied);
+        assert_eq!(
+            after.overflow_entries_recorded,
+            metrics.overflow_entries_recorded
+        );
+        assert_eq!(
+            after.overflow_saturated_events,
+            metrics.overflow_saturated_events
+        );
+    }
+
+    /// #204 observability: `HandoffResidualMetrics` and the derived one-line
+    /// shutdown warning carry numeric capacities / counters only — never a
+    /// `/`, path, pid list or credential — and the default report exposes
+    /// the production `64 + 1024` capacities with zeroed counters.
+    #[test]
+    fn handoff_residual_metrics_and_shutdown_warning_line_are_sanitized() {
+        let default = HandoffResidualMetrics::default();
+        assert_eq!(default.fast_capacity, 64);
+        assert_eq!(default.overflow_capacity, 1024);
+        assert_eq!(default.fast_capacity, HANDOFF_FALLBACK_SLOTS);
+        assert_eq!(default.overflow_capacity, HANDOFF_OVERFLOW_SLOTS);
+        assert_eq!(default.current_occupied, 0);
+        assert_eq!(default.peak_occupied, 0);
+        assert_eq!(default.overflow_entries_recorded, 0);
+        assert_eq!(default.overflow_saturated_events, 0);
+        assert_eq!(default.overflow_contention_bailouts, 0);
+        assert_eq!(default.overflow_token_exhausted_events, 0);
+        assert!(!default.overflow_active);
+        assert!(!default.overflow_observed());
+        assert!(!format!("{default:?}").contains('/'));
+
+        let report = BridgeShutdownReport::default();
+        assert_eq!(report.handoff_metrics, default);
+        assert!(!format!("{report:?}").contains('/'));
+
+        let overflowed = HandoffResidualMetrics {
+            current_occupied: 1088,
+            peak_occupied: 1088,
+            overflow_entries_recorded: 1024,
+            overflow_saturated_events: 7,
+            overflow_contention_bailouts: 3,
+            overflow_token_exhausted_events: 2,
+            overflow_active: true,
+            ..HandoffResidualMetrics::default()
+        };
+        assert!(overflowed.overflow_observed());
+        assert!(!format!("{overflowed:?}").contains('/'));
+        let line = format_handoff_overflow_warning(&overflowed);
+        assert_eq!(line.lines().count(), 1, "exactly one stderr line: {line}");
+        assert!(!line.contains('/'), "no path separator: {line}");
+        for needle in ["64", "1024", "1088", "7", "3", "2", "true"] {
+            assert!(line.contains(needle), "warning must carry {needle}: {line}");
+        }
+        // Only the overflow counters gate the warning, never the capacities.
+        assert!(
+            HandoffResidualMetrics {
+                overflow_entries_recorded: 1,
+                ..HandoffResidualMetrics::default()
+            }
+            .overflow_observed()
+        );
+        assert!(
+            HandoffResidualMetrics {
+                overflow_saturated_events: 1,
+                ..HandoffResidualMetrics::default()
+            }
+            .overflow_observed()
+        );
+        assert!(
+            HandoffResidualMetrics {
+                overflow_contention_bailouts: 1,
+                ..HandoffResidualMetrics::default()
+            }
+            .overflow_observed()
+        );
+        assert!(
+            HandoffResidualMetrics {
+                overflow_token_exhausted_events: 1,
+                ..HandoffResidualMetrics::default()
+            }
+            .overflow_observed()
+        );
+        assert!(
+            !HandoffResidualMetrics {
+                current_occupied: 1088,
+                peak_occupied: 1088,
+                overflow_active: true,
+                ..HandoffResidualMetrics::default()
+            }
+            .overflow_observed()
+        );
+    }
+
+    /// #204 production wiring: the dedicated runtime-cleanup reaper shares
+    /// its bounded handoff table with `BridgeRuntimeCleanupWorker`, whose
+    /// `handoff_residual_metrics()` exposes the default `64 + 1024` hard cap
+    /// and the saturation produced by a held-mutex burst; the sticky marker
+    /// surfaces as an observable `ReaperHandoffFailed` once the reaper
+    /// drains, while the cumulative counters stay exported afterwards.
+    #[test]
+    fn bridge_runtime_cleanup_worker_handoff_metrics_expose_default_caps_and_saturation() {
+        const PID_BASE: u32 = 16_000_000;
+        let hard_cap = HANDOFF_FALLBACK_SLOTS + HANDOFF_OVERFLOW_SLOTS;
+        let (handoff, mut worker) = BridgeRuntimeCleanupHandoff::spawn_dedicated().unwrap();
+        let initial = worker.handoff_residual_metrics();
+        assert_eq!(initial, HandoffResidualMetrics::default());
+        assert_eq!(initial.fast_capacity, 64);
+        assert_eq!(initial.overflow_capacity, 1024);
+
+        // Reaper stopped (never drains) + shared `residuals` mutex held:
+        // twice the hard cap in distinct entries must saturate at exactly
+        // `64 + 1024` occupied slots.
+        let held = worker.residuals.lock().unwrap();
+        for i in 0..(2 * hard_cap) as u32 {
+            record_residual_nonblocking(
+                &worker.residuals,
+                &worker.handoff_fallback,
+                PID_BASE + i,
+                ResidualReason::ReaperHandoffFailed,
+            );
+        }
+        let saturated = worker.handoff_residual_metrics();
+        assert_eq!(saturated.current_occupied, hard_cap, "{saturated:?}");
+        assert_eq!(saturated.peak_occupied, hard_cap, "{saturated:?}");
+        assert_eq!(
+            saturated.overflow_entries_recorded,
+            HANDOFF_OVERFLOW_SLOTS as u64
+        );
+        assert_eq!(
+            saturated.overflow_saturated_events, hard_cap as u64,
+            "{saturated:?}"
+        );
+        assert!(saturated.overflow_active);
+        assert!(saturated.overflow_observed());
+        assert!(held.is_empty());
+        // While the mutex stays held the reaper cannot drain, so the
+        // best-effort `try_residual_snapshot` (mutex `WouldBlock` => fallback
+        // table only) deterministically sees the whole saturated table.
+        let snapshot = worker.try_residual_snapshot();
+        assert_eq!(snapshot.len(), hard_cap + 1);
+        assert!(snapshot.iter().any(
+            |r| r.pid == std::process::id() && r.reason == ResidualReason::ReaperHandoffFailed
+        ));
+        drop(held);
+
+        // The healthy reaper drains the table on its next loop pass and then
+        // exits; after the bounded join there is no concurrent drainer left,
+        // so the exported set is exactly the drained table plus the marker.
+        assert_eq!(worker.stop_and_join(), RuntimeReaperStopOutcome::Joined);
+        drop(handoff);
+        let exported = worker.residual_snapshot();
+        assert_eq!(exported.len(), hard_cap + 1, "{exported:?}");
+        assert!(exported.iter().any(
+            |r| r.pid == std::process::id() && r.reason == ResidualReason::ReaperHandoffFailed
+        ));
+        let after = worker.handoff_residual_metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+        assert!(!after.overflow_active);
+        assert_eq!(after.peak_occupied, hard_cap);
+        assert_eq!(
+            after.overflow_entries_recorded,
+            HANDOFF_OVERFLOW_SLOTS as u64
+        );
+        assert_eq!(after.overflow_saturated_events, hard_cap as u64);
+        assert!(after.overflow_observed());
+    }
+
+    /// #204 M-B1 regression: repeating one entry on an EMPTY table with a
+    /// changing probe cursor used to consume the whole fixed table. The same
+    /// packed value must be deduplicated without consuming any extra slot.
+    #[test]
+    fn handoff_residuals_repeated_empty_table_deduplicates_without_consuming_capacity() {
+        let fb = LockFreeHandoffResiduals::with_overflow_capacity(4);
+        let item = ResidualProcess {
+            pid: 16_100_000,
+            reason: ResidualReason::UnreapedAfterSigkill,
+        };
+        for _ in 0..(HANDOFF_FALLBACK_SLOTS + 8) {
+            fb.record(item.pid, item.reason);
+        }
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 1, "{metrics:?}");
+        assert_eq!(metrics.peak_occupied, 1, "{metrics:?}");
+        assert_eq!(metrics.overflow_entries_recorded, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        assert!(!metrics.overflow_observed(), "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot, vec![item]);
+    }
+
+    /// #204 M-B1 regression: repeating existing entries on a HALF-FULL fast
+    /// table must deduplicate in place and never spill into free slots.
+    #[test]
+    fn handoff_residuals_repeated_half_full_table_stays_deduplicated() {
+        const FILL: usize = HANDOFF_FALLBACK_SLOTS / 2;
+        const PID_BASE: u32 = 16_110_000;
+        let fb = LockFreeHandoffResiduals::with_overflow_capacity(8);
+        let mut expected = Vec::with_capacity(FILL);
+        for i in 0..FILL as u32 {
+            let item = ResidualProcess {
+                pid: PID_BASE + i,
+                reason: ResidualReason::SignalFailed,
+            };
+            fb.record(item.pid, item.reason);
+            expected.push(item);
+        }
+        for _ in 0..4 {
+            for item in &expected {
+                fb.record(item.pid, item.reason);
+            }
+        }
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, FILL, "{metrics:?}");
+        assert_eq!(metrics.peak_occupied, FILL, "{metrics:?}");
+        assert_eq!(metrics.overflow_entries_recorded, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), FILL, "{snapshot:?}");
+        for item in &expected {
+            assert!(snapshot.contains(item), "snapshot missing {item:?}");
+        }
+    }
+
+    /// #204 M-B1 regression: repeating entries stored in a HALF-FULL overflow
+    /// table (fast path full of distinct entries) must confirm the existing
+    /// overflow entry instead of inserting a duplicate into a free slot.
+    #[test]
+    fn handoff_residuals_repeated_overflow_half_full_stays_deduplicated() {
+        const OVERFLOW_CAP: usize = 16;
+        const OVERFLOW_FILL: usize = OVERFLOW_CAP / 2;
+        const PID_BASE: u32 = 16_120_000;
+        let fb = LockFreeHandoffResiduals::with_overflow_capacity(OVERFLOW_CAP);
+        let mut expected = Vec::new();
+        for i in 0..HANDOFF_FALLBACK_SLOTS as u32 {
+            let item = ResidualProcess {
+                pid: PID_BASE + i,
+                reason: ResidualReason::EchildStillAlive,
+            };
+            fb.record(item.pid, item.reason);
+            expected.push(item);
+        }
+        let mut overflow_items = Vec::new();
+        for i in 0..OVERFLOW_FILL as u32 {
+            let item = ResidualProcess {
+                pid: PID_BASE + 10_000 + i,
+                reason: ResidualReason::WaitpidError,
+            };
+            fb.record(item.pid, item.reason);
+            expected.push(item.clone());
+            overflow_items.push(item);
+        }
+        for _ in 0..4 {
+            for item in &overflow_items {
+                fb.record(item.pid, item.reason);
+            }
+        }
+        let expected_total = HANDOFF_FALLBACK_SLOTS + OVERFLOW_FILL;
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, expected_total, "{metrics:?}");
+        assert_eq!(metrics.peak_occupied, expected_total, "{metrics:?}");
+        assert_eq!(
+            metrics.overflow_entries_recorded, OVERFLOW_FILL as u64,
+            "{metrics:?}"
+        );
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        assert!(metrics.overflow_observed(), "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), expected_total, "{snapshot:?}");
+        for item in &expected {
+            assert!(snapshot.contains(item), "snapshot missing {item:?}");
+        }
+    }
+
+    /// #204 M-B1 regression: concurrent `record` calls for the SAME key must
+    /// still deduplicate to exactly one slot (both on an empty fast table and
+    /// in a half-full overflow table behind a full fast table).
+    #[test]
+    fn handoff_residuals_concurrent_same_key_deduplicates_across_threads() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 32;
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+
+        // Fast path: empty table, all threads race on one packed value.
+        for _ in 0..ROUNDS {
+            let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(8));
+            let mut handles = Vec::with_capacity(THREADS);
+            for _ in 0..THREADS {
+                let fb = Arc::clone(&fb);
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    fb.record(16_200_000, ResidualReason::ReaperHandoffFailed);
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("record thread must not panic");
+            }
+            let metrics = fb.metrics();
+            assert_eq!(metrics.current_occupied, 1, "{metrics:?}");
+            assert_eq!(metrics.overflow_entries_recorded, 0, "{metrics:?}");
+            assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+            assert!(metrics.peak_occupied >= 1 && metrics.peak_occupied <= THREADS);
+            let mut snapshot = Vec::new();
+            fb.snapshot_into(&mut snapshot);
+            assert_eq!(
+                snapshot,
+                vec![ResidualProcess {
+                    pid: 16_200_000,
+                    reason: ResidualReason::ReaperHandoffFailed,
+                }]
+            );
+        }
+
+        // Overflow path: fast table full of 64 distinct entries; all threads
+        // race on one packed value in the overflow half.
+        for _ in 0..ROUNDS {
+            let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(16));
+            for i in 0..HANDOFF_FALLBACK_SLOTS as u32 {
+                fb.record(16_210_000 + i, ResidualReason::UnreapedAfterSigkill);
+            }
+            let mut handles = Vec::with_capacity(THREADS);
+            for _ in 0..THREADS {
+                let fb = Arc::clone(&fb);
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    fb.record(16_220_000, ResidualReason::SignalFailed);
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("record thread must not panic");
+            }
+            let metrics = fb.metrics();
+            assert_eq!(
+                metrics.current_occupied,
+                HANDOFF_FALLBACK_SLOTS + 1,
+                "{metrics:?}"
+            );
+            assert_eq!(metrics.overflow_entries_recorded, 1, "{metrics:?}");
+            assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+            let mut snapshot = Vec::new();
+            fb.snapshot_into(&mut snapshot);
+            assert_eq!(snapshot.len(), HANDOFF_FALLBACK_SLOTS + 1);
+            assert!(snapshot.contains(&ResidualProcess {
+                pid: 16_220_000,
+                reason: ResidualReason::SignalFailed,
+            }));
+        }
+    }
+
+    /// #204 M-B1 regression: when `drain_into` leaves a hole before an
+    /// existing entry (controlled pause), re-recording that existing entry
+    /// must find and deduplicate the still-present entry, not fill the hole
+    /// with a duplicate. Also verifies per-slot occupancy release while the
+    /// drain is paused and that the final drain leaves the table empty.
+    #[test]
+    fn handoff_residuals_repeated_after_drain_hole_reuses_no_extra_slot() {
+        const FILL: usize = 8;
+        const PID_BASE: u32 = 16_300_000;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(16));
+        let mut expected = Vec::new();
+        for i in 0..FILL as u32 {
+            let item = ResidualProcess {
+                pid: PID_BASE + i,
+                reason: ResidualReason::WaitpidError,
+            };
+            fb.record(item.pid, item.reason);
+            expected.push(item);
+        }
+        let drain_pause = fb.arm_drain_pause_for_test(1);
+        let drain_handle = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(
+            drain_pause.wait_reached(Duration::from_secs(2)),
+            "controlled drain must reach the pause point"
+        );
+        // Slot 0 (former entry 0) is now a hole; the other 7 entries remain.
+        assert_eq!(
+            fb.metrics().current_occupied,
+            FILL - 1,
+            "{:?}",
+            fb.metrics()
+        );
+        // Re-record entry 1, which sits AFTER the hole.
+        fb.record(expected[1].pid, expected[1].reason);
+        let paused_metrics = fb.metrics();
+        assert_eq!(
+            paused_metrics.current_occupied,
+            FILL - 1,
+            "repeating an existing entry after a drain hole must not consume a slot: {paused_metrics:?}"
+        );
+        assert_eq!(paused_metrics.peak_occupied, FILL, "{paused_metrics:?}");
+        assert_eq!(paused_metrics.overflow_saturated_events, 0);
+        drain_pause.release();
+        let drained = drain_handle.join();
+        assert_eq!(drained.len(), FILL, "{drained:?}");
+        for item in &expected {
+            assert!(drained.contains(item), "drain missing {item:?}");
+        }
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+        assert!(!after.overflow_active, "{after:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert!(snapshot.is_empty(), "{snapshot:?}");
+    }
+
+    /// #204 M-B2 regression: pause a drain mid-table, concurrently refill the
+    /// cleared slots, and assert occupancy/peak never double-count the old
+    /// and new generation of the same slots. Per-slot release bounds the
+    /// concurrent snapshot error to the table capacity plus at most one
+    /// in-flight `record` credit per concurrent writer; the final drain must
+    /// still return to zero.
+    #[test]
+    fn handoff_residuals_paused_drain_concurrent_refill_bounds_peak_and_drains_to_zero() {
+        const OVERFLOW_CAP: usize = 16;
+        const HARD_CAP: usize = HANDOFF_FALLBACK_SLOTS + OVERFLOW_CAP;
+        const PAUSE_AFTER: usize = 32;
+        const REFILL_THREADS: usize = 4;
+        const REFILL_PER_THREAD: usize = PAUSE_AFTER / REFILL_THREADS;
+        const PID_BASE: u32 = 16_400_000;
+
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(
+            OVERFLOW_CAP,
+        ));
+        let mut original = Vec::with_capacity(HARD_CAP);
+        for i in 0..HARD_CAP as u32 {
+            let item = ResidualProcess {
+                pid: PID_BASE + i,
+                reason: ResidualReason::EchildStillAlive,
+            };
+            fb.record(item.pid, item.reason);
+            original.push(item);
+        }
+        let initial = fb.metrics();
+        assert_eq!(initial.current_occupied, HARD_CAP, "{initial:?}");
+        assert_eq!(initial.peak_occupied, HARD_CAP, "{initial:?}");
+        assert_eq!(initial.overflow_entries_recorded, OVERFLOW_CAP as u64);
+
+        let drain_pause = fb.arm_drain_pause_for_test(PAUSE_AFTER);
+        let drain_handle = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(
+            drain_pause.wait_reached(Duration::from_secs(2)),
+            "controlled drain must reach the pause point"
+        );
+
+        // The drain has cleared PAUSE_AFTER slots but not yet returned. Fill
+        // those holes with a new generation of distinct entries.
+        let started = Arc::new(std::sync::Barrier::new(REFILL_THREADS));
+        let mut handles = Vec::with_capacity(REFILL_THREADS);
+        for t in 0..REFILL_THREADS {
+            let fb = Arc::clone(&fb);
+            let started = Arc::clone(&started);
+            handles.push(std::thread::spawn(move || {
+                started.wait();
+                for j in 0..REFILL_PER_THREAD {
+                    fb.record(
+                        PID_BASE + 50_000 + (t * REFILL_PER_THREAD + j) as u32,
+                        ResidualReason::SignalFailed,
+                    );
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("refill thread must not panic");
+        }
+        let during = fb.metrics();
+        assert_eq!(
+            during.current_occupied, HARD_CAP,
+            "drain must release each cleared slot before refill credits are added: {during:?}"
+        );
+        assert!(
+            during.peak_occupied >= HARD_CAP && during.peak_occupied <= HARD_CAP + REFILL_THREADS,
+            "peak must stay within capacity + concurrent in-flight writers: {during:?}"
+        );
+
+        drain_pause.release();
+        let drained_first = drain_handle.join();
+        assert_eq!(drained_first.len(), HARD_CAP, "{drained_first:?}");
+        for item in &original {
+            assert!(drained_first.contains(item), "drain missing {item:?}");
+        }
+        let after_first = fb.metrics();
+        assert_eq!(after_first.current_occupied, PAUSE_AFTER, "{after_first:?}");
+        assert!(after_first.peak_occupied <= HARD_CAP + REFILL_THREADS);
+
+        let mut drained_second = Vec::new();
+        fb.drain_into(&mut drained_second);
+        assert_eq!(drained_second.len(), PAUSE_AFTER, "{drained_second:?}");
+        for i in 0..PAUSE_AFTER as u32 {
+            let expected = ResidualProcess {
+                pid: PID_BASE + 50_000 + i,
+                reason: ResidualReason::SignalFailed,
+            };
+            assert!(
+                drained_second.contains(&expected),
+                "second drain missing {expected:?}"
+            );
+        }
+        let final_metrics = fb.metrics();
+        assert_eq!(final_metrics.current_occupied, 0, "{final_metrics:?}");
+        assert!(!final_metrics.overflow_active, "{final_metrics:?}");
+        assert!(final_metrics.peak_occupied <= HARD_CAP + REFILL_THREADS);
+    }
+
+    /// #204 M-B1a regression: last-free-slot same-key race. The fast table is
+    /// full and only the single overflow slot is free; A skips slot 0, the
+    /// paused drain frees slot 0, B claims slot 0 with key K, A claims the
+    /// last slot with the same K, and C records a distinct key Z while both K
+    /// candidates are unresolved. Z must be preserved, K must occupy exactly
+    /// one slot, and no saturation event may be reported.
+    #[test]
+    fn handoff_residuals_last_slot_same_key_race_preserves_other_key() {
+        const PID_BASE: u32 = 16_500_000;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        let mut expected = Vec::new();
+        for i in 0..HANDOFF_FALLBACK_SLOTS as u32 {
+            let item = ResidualProcess {
+                pid: PID_BASE + i,
+                reason: ResidualReason::EchildStillAlive,
+            };
+            fb.record(item.pid, item.reason);
+            expected.push(item);
+        }
+        let initial = fb.metrics();
+        assert_eq!(
+            initial.current_occupied, HANDOFF_FALLBACK_SLOTS,
+            "{initial:?}"
+        );
+        assert_eq!(initial.overflow_entries_recorded, 0);
+
+        let k = ResidualProcess {
+            pid: PID_BASE + 5_000,
+            reason: ResidualReason::SignalFailed,
+        };
+        let z = ResidualProcess {
+            pid: PID_BASE + 6_000,
+            reason: ResidualReason::WaitpidError,
+        };
+
+        // A pauses after skipping occupied slot 0 (first occupied fast slot).
+        let a_p3 =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT, Some(1), Some(11));
+        let a_handle = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, 11);
+        assert!(
+            a_p3.wait_reached(Duration::from_secs(2)),
+            "A must pause after skipping the first occupied slot"
+        );
+
+        // Drain clears slot 0 only, then pauses before touching the rest.
+        let drain_pause = fb.arm_drain_pause_for_test(1);
+        let drain_handle = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(
+            drain_pause.wait_reached(Duration::from_secs(2)),
+            "controlled drain must pause after clearing slot 0"
+        );
+
+        // B records K normally into the freed slot 0.
+        fb.record(k.pid, k.reason);
+
+        // A resumes, skips the remaining fast slots, claims the last free
+        // overflow slot with K, then pauses before post-insert confirmation.
+        let a_p6 = fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(11));
+        a_p3.release();
+        assert!(
+            a_p6.wait_reached(Duration::from_secs(2)),
+            "A must pause before confirming its duplicate candidate"
+        );
+
+        // C records a distinct key Z while both K candidates are present.
+        // Old implementation saturated here and lost Z.
+        fb.record(z.pid, z.reason);
+
+        // Finish A while the drain stays paused after slot 0.
+        a_p6.release();
+        a_handle.join();
+
+        let metrics = fb.metrics();
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        // A's transient duplicate overflow candidate plus Z both claimed the
+        // single overflow slot; the cumulative counter counts both claims.
+        assert_eq!(metrics.overflow_entries_recorded, 2, "{metrics:?}");
+
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        let mut expected_final = expected[1..].to_vec();
+        expected_final.push(k.clone());
+        expected_final.push(z.clone());
+        assert_eq!(
+            snapshot.len(),
+            expected_final.len(),
+            "unexpected snapshot: {snapshot:?}"
+        );
+        for item in &expected_final {
+            assert!(
+                snapshot.contains(item),
+                "snapshot missing {item:?}: {snapshot:?}"
+            );
+        }
+        assert!(
+            snapshot.contains(&z),
+            "Z must be preserved, not saturated away: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot
+                .iter()
+                .filter(|r| r.pid == k.pid && r.reason == k.reason)
+                .count(),
+            1,
+            "K must occupy exactly one slot: {snapshot:?}"
+        );
+
+        // Resume the paused drain: it continues from slot 1 and exports the
+        // original drained entry plus every entry still in slots 1..64 (Z
+        // included); B's K in slot 0 was written after the drain passed it and
+        // is exported by the next drain.
+        drain_pause.release();
+        let first_drain = drain_handle.join();
+        let mut expected_first_drain = expected.clone();
+        expected_first_drain.push(z.clone());
+        assert_eq!(
+            first_drain.len(),
+            expected_first_drain.len(),
+            "{first_drain:?}"
+        );
+        for item in &expected_first_drain {
+            assert!(
+                first_drain.contains(item),
+                "first drain missing {item:?}: {first_drain:?}"
+            );
+        }
+        let mut final_drain = Vec::new();
+        fb.drain_into(&mut final_drain);
+        assert_eq!(final_drain, vec![k.clone()], "{final_drain:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+        assert_eq!(after.overflow_saturated_events, 0, "{after:?}");
+        assert!(!after.overflow_active, "{after:?}");
+    }
+
+    /// #204 M-B1b regression: after an old writer's record was fully drained,
+    /// new writes of a different key Y into slot 0 and the same key X into
+    /// slot 1 must both survive when the stale writer resumes its duplicate
+    /// confirmation. It must not clear slot 1's new-round X.
+    #[test]
+    fn handoff_residuals_stale_confirmation_does_not_clear_new_round_record() {
+        const PID_BASE: u32 = 16_510_000;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(4));
+        let x = ResidualProcess {
+            pid: PID_BASE + 1,
+            reason: ResidualReason::UnreapedAfterSigkill,
+        };
+        let y = ResidualProcess {
+            pid: PID_BASE + 2,
+            reason: ResidualReason::SignalFailed,
+        };
+
+        let a_p6 = fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(12));
+        let a_handle = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), x.pid, x.reason, 12);
+        assert!(
+            a_p6.wait_reached(Duration::from_secs(2)),
+            "A must pause before confirming its claimed slot"
+        );
+
+        // Full drain takes the old X and returns.
+        let mut first_drain = Vec::new();
+        fb.drain_into(&mut first_drain);
+        assert_eq!(first_drain, vec![x.clone()], "{first_drain:?}");
+        assert_eq!(fb.metrics().current_occupied, 0, "{:?}", fb.metrics());
+
+        // New round: Y into the lowest free slot, independent X into the next.
+        fb.record(y.pid, y.reason);
+        fb.record(x.pid, x.reason);
+        let during = fb.metrics();
+        assert_eq!(during.current_occupied, 2, "{during:?}");
+        assert_eq!(during.overflow_saturated_events, 0, "{during:?}");
+        assert!(!during.overflow_active, "{during:?}");
+
+        a_p6.release();
+        a_handle.join();
+
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 2, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot, vec![y.clone(), x.clone()], "{snapshot:?}");
+
+        let mut final_drain = Vec::new();
+        fb.drain_into(&mut final_drain);
+        assert_eq!(final_drain, vec![y.clone(), x.clone()], "{final_drain:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+        assert_eq!(after.overflow_saturated_events, 0, "{after:?}");
+        assert!(!after.overflow_active, "{after:?}");
+    }
+
+    /// #204 M-B1b ABA regression: an old writer paused before confirming its
+    /// own slot is drained and replaced by a NEW record of the SAME key in the
+    /// same slot. Resuming the stale writer must neither clear the new record
+    /// nor release its credit twice; the exact key set, credit and final drain
+    /// stay intact.
+    #[test]
+    fn handoff_residuals_stale_writer_does_not_clear_replaced_same_slot_record() {
+        const PID_BASE: u32 = 16_515_000;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(4));
+        let x = ResidualProcess {
+            pid: PID_BASE + 1,
+            reason: ResidualReason::WaitpidError,
+        };
+
+        let a_p6 = fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(13));
+        let a_handle = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), x.pid, x.reason, 13);
+        assert!(
+            a_p6.wait_reached(Duration::from_secs(2)),
+            "A must pause before confirming its claimed slot"
+        );
+
+        let mut first_drain = Vec::new();
+        fb.drain_into(&mut first_drain);
+        assert_eq!(first_drain, vec![x.clone()], "{first_drain:?}");
+        assert_eq!(fb.metrics().current_occupied, 0);
+
+        // New round writes the same key into the same lowest free slot.
+        fb.record(x.pid, x.reason);
+        let during = fb.metrics();
+        assert_eq!(during.current_occupied, 1, "{during:?}");
+        assert_eq!(during.overflow_saturated_events, 0, "{during:?}");
+
+        a_p6.release();
+        a_handle.join();
+
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 1, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot, vec![x.clone()], "{snapshot:?}");
+        let mut final_drain = Vec::new();
+        fb.drain_into(&mut final_drain);
+        assert_eq!(final_drain, vec![x.clone()], "{final_drain:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+        assert_eq!(after.overflow_saturated_events, 0, "{after:?}");
+        assert!(!after.overflow_active, "{after:?}");
+    }
+
+    /// #204 S2 regression: a writer pauses after deciding on saturation while
+    /// still holding its credit; a drain clears the old slots/marker meanwhile.
+    /// `has_any_nonblocking` must stay `true` both while the writer holds its
+    /// credit and after it publishes the sticky marker and drops the credit,
+    /// and must return `false` only after the marker is drained.
+    #[test]
+    fn handoff_has_any_nonblocking_rechecks_saturation_marker_after_drain_race() {
+        const PID_BASE: u32 = 16_518_000;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        let mut all = Vec::new();
+        for i in 0..(HANDOFF_FALLBACK_SLOTS + 1) as u32 {
+            let item = ResidualProcess {
+                pid: PID_BASE + i,
+                reason: ResidualReason::EchildStillAlive,
+            };
+            fb.record(item.pid, item.reason);
+            all.push(item);
+        }
+        assert!(fb.has_any_nonblocking());
+
+        let publish_pause =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_FAILURE_PUBLISH, Some(1), Some(14));
+        let c = RecordPauseGuard::spawn_tagged(
+            Arc::clone(&fb),
+            PID_BASE + 9_000,
+            ResidualReason::SignalFailed,
+            14,
+        );
+        assert!(
+            publish_pause.wait_reached(Duration::from_secs(2)),
+            "saturating writer must pause before publishing the marker"
+        );
+
+        // Drain clears all old entries (and the old false marker) while the
+        // saturating writer still holds its reserved credit.
+        let mut drained = Vec::new();
+        fb.drain_into(&mut drained);
+        assert_eq!(drained.len(), all.len(), "{drained:?}");
+        for item in &all {
+            assert!(drained.contains(item), "drain missing {item:?}");
+        }
+        let mid = fb.metrics();
+        assert_eq!(mid.current_occupied, 1, "{mid:?}");
+        assert!(!mid.overflow_active, "{mid:?}");
+        assert!(
+            fb.has_any_nonblocking(),
+            "in-flight saturating writer credit must keep has_any true"
+        );
+
+        publish_pause.release();
+        c.join();
+        let after_publish = fb.metrics();
+        assert_eq!(after_publish.current_occupied, 0, "{after_publish:?}");
+        assert_eq!(
+            after_publish.overflow_saturated_events, 1,
+            "{after_publish:?}"
+        );
+        assert_eq!(
+            after_publish.overflow_contention_bailouts, 0,
+            "{after_publish:?}"
+        );
+        assert_eq!(
+            after_publish.overflow_token_exhausted_events, 0,
+            "{after_publish:?}"
+        );
+        assert!(after_publish.overflow_active, "{after_publish:?}");
+        assert!(
+            fb.has_any_nonblocking(),
+            "sticky saturation marker must be observed after credit release"
+        );
+        let mut marker_drain = Vec::new();
+        fb.drain_into(&mut marker_drain);
+        assert_eq!(marker_drain.len(), 1, "{marker_drain:?}");
+        assert_eq!(marker_drain[0].reason, ResidualReason::ReaperHandoffFailed);
+        assert!(!fb.has_any_nonblocking());
+        let final_metrics = fb.metrics();
+        assert_eq!(final_metrics.current_occupied, 0, "{final_metrics:?}");
+        assert!(!final_metrics.overflow_active, "{final_metrics:?}");
+        assert_eq!(
+            final_metrics.overflow_saturated_events, 1,
+            "{final_metrics:?}"
+        );
+        assert_eq!(
+            final_metrics.overflow_contention_bailouts, 0,
+            "{final_metrics:?}"
+        );
+        assert_eq!(
+            final_metrics.overflow_token_exhausted_events, 0,
+            "{final_metrics:?}"
+        );
+    }
+
+    /// #204 M-B3 regression: full production shutdown paths must stay bounded
+    /// even when fd 2 is a blocking pipe that has been filled completely
+    /// before shutdown is invoked. The parent fills the pipe (leaving one page
+    /// then racing a filler that waits for EAGAIN), so a hypothetical
+    /// `poll(POLLOUT, 0)` + `writev` warning path would block forever; the
+    /// child runs the real shutdown path with the read end never drained.
+    #[test]
+    fn handoff_shutdown_path_under_backpressured_stderr_stays_bounded() {
+        if std::env::var_os("CLOWDER_F204_STDERR_BACKPRESSURE_CHILD").is_some() {
+            let tmp = make_secure_tempdir();
+            let rt_dir = tmp.path().join("rt");
+            std::fs::create_dir(&rt_dir).unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let mut cfg = BridgeHostConfig::new(
+                "env_t204_bp",
+                "acct",
+                1,
+                std::env::current_exe().expect("current_exe"),
+            );
+            cfg.runtime_dir = Some(rt_dir);
+            let host = McpBridgeHost::new(cfg, Arc::new(FailClosedBridgeHandler)).expect("host");
+            // Hold the residuals mutex so the live reaper cannot drain the
+            // fallback table while we push it into the overflow region.
+            let held = host
+                .reaper_residuals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for i in 0..(HANDOFF_FALLBACK_SLOTS + 1) as u32 {
+                host.handoff_fallback
+                    .record(16_520_000 + i, ResidualReason::SignalFailed);
+            }
+            drop(held);
+            // Fill fd 2 completely through a SEPARATE non-blocking open file
+            // description (`/proc/self/fd/2`) without touching fd 2's shared
+            // blocking flags, and leave the read end undrained in the parent.
+            let alt_path = std::ffi::CString::new("/proc/self/fd/2").unwrap();
+            let alt_fd = unsafe {
+                libc::open(
+                    alt_path.as_ptr(),
+                    libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            assert!(alt_fd >= 0, "open /proc/self/fd/2 failed");
+            let full = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let full_thread = Arc::clone(&full);
+            let stop_thread = Arc::clone(&stop);
+            let filler = std::thread::spawn(move || {
+                let buf = [b'z'; 4096];
+                while !stop_thread.load(Ordering::Acquire) {
+                    let n = unsafe { libc::write(alt_fd, buf.as_ptr().cast(), buf.len()) };
+                    if n > 0 {
+                        continue;
+                    }
+                    let err = std::io::Error::last_os_error().raw_os_error();
+                    if err == Some(libc::EAGAIN) {
+                        full_thread.store(true, Ordering::Release);
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    if err == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                unsafe {
+                    libc::close(alt_fd);
+                }
+            });
+            let full_deadline = Instant::now() + Duration::from_secs(2);
+            while !full.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < full_deadline,
+                    "filler never filled fd 2 pipe"
+                );
+                std::thread::yield_now();
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("child tokio runtime");
+            let started = Instant::now();
+            let report = rt.block_on(async { host.shutdown().await });
+            stop.store(true, Ordering::Release);
+            let _ = filler.join();
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "bounded shutdown took {:?}",
+                started.elapsed()
+            );
+            assert!(
+                report.handoff_metrics.overflow_observed(),
+                "overflow metrics must still be exported: {:?}",
+                report.handoff_metrics
+            );
+            return;
+        }
+
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
+        let mut fds = [0i32; 2];
+        // SAFETY: valid pipe2 output buffer; CLOEXEC avoids leaking to others.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(
+            rc,
+            0,
+            "pipe2 must succeed: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: fresh fds owned here.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        // SAFETY: fresh fd owned here.
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let write_raw = write_fd.as_raw_fd();
+        // SAFETY: valid fd, F_GETPIPE_SZ takes an int arg.
+        let capacity = unsafe { libc::fcntl(write_raw, libc::F_GETPIPE_SZ, 0) };
+        assert!(capacity > 64, "unexpected pipe capacity {capacity}");
+        // SAFETY: valid fd.
+        let flags = unsafe { libc::fcntl(write_raw, libc::F_GETFL, 0) };
+        assert!(flags >= 0);
+        // SAFETY: valid fd and flag set.
+        assert_ne!(
+            unsafe { libc::fcntl(write_raw, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            -1
+        );
+        // Leave one page of writable space (poll(POLLOUT) reports writable),
+        // then the child filler races to make the pipe completely full while
+        // the shutdown path runs; the read end is never drained.
+        let target = capacity as usize - 4096;
+        let chunk = [b'x'; 4096];
+        let mut written = 0usize;
+        while written < target {
+            let want = (target - written).min(chunk.len());
+            // SAFETY: chunk pointer valid for `want` bytes.
+            let n = unsafe { libc::write(write_raw, chunk.as_ptr().cast(), want) };
+            if n > 0 {
+                written += n as usize;
+            } else if n == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+            {
+                continue;
+            } else if n == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                panic!(
+                    "prefill write failed at {written}/{target}: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+        // Restore blocking mode on the shared open file description.
+        // SAFETY: valid fd and flags.
+        assert_ne!(unsafe { libc::fcntl(write_raw, libc::F_SETFL, flags) }, -1);
+
+        let module = module_path!();
+        let relative = module.strip_prefix("clowder_daemon::").unwrap_or(module);
+        let test_name =
+            format!("{relative}::handoff_shutdown_path_under_backpressured_stderr_stays_bounded");
+        let mut command = std::process::Command::new(std::env::current_exe().expect("current_exe"));
+        command
+            .arg("--exact")
+            .arg(&test_name)
+            .arg("--nocapture")
+            .env("CLOWDER_F204_STDERR_BACKPRESSURE_CHILD", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::from(write_fd));
+        let mut child = command.spawn().expect("spawn backpressure child");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match child.try_wait().expect("try_wait child") {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "shutdown path blocked under backpressured stderr (child {} killed after 5s)",
+                        child.id()
+                    );
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        let output = child.wait_with_output().expect("collect child output");
+        let _ = read_fd;
+        assert!(
+            status.success(),
+            "child test failed: status={status:?} stdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "child must actually run the bounded shutdown test: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    /// #204 M-B3/T6 regression: real healthy shutdown paths write ZERO new
+    /// bytes to a writable stderr pipe while still constructing a genuine
+    /// overflow/saturation state and exporting the expected metrics. Both
+    /// `McpBridgeHost::shutdown().await` and
+    /// `BridgeRuntimeCleanupGuard::shutdown_now()` run in isolated Linux child
+    /// processes with an outer timeout/reliable reap; the parent reads the
+    /// pipe's actual new bytes and checks the child output marker.
+    #[test]
+    fn handoff_shutdown_paths_write_zero_bytes_to_writable_stderr() {
+        const CHILD_ENV: &str = "CLOWDER_F204_STDERR_WRITABLE_CHILD";
+        const PID_BASE: u32 = 16_530_000;
+        if let Some(mode) = std::env::var_os(CHILD_ENV) {
+            let tmp = make_secure_tempdir();
+            if mode == "host" {
+                let rt_dir = tmp.path().join("rt_host");
+                std::fs::create_dir(&rt_dir).unwrap();
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                }
+                let mut cfg = BridgeHostConfig::new(
+                    "env_t204_writable_host",
+                    "acct",
+                    1,
+                    std::env::current_exe().expect("current_exe"),
+                );
+                cfg.runtime_dir = Some(rt_dir);
+                let host =
+                    McpBridgeHost::new(cfg, Arc::new(FailClosedBridgeHandler)).expect("host");
+                let held = host
+                    .reaper_residuals
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for i in 0..(HANDOFF_FALLBACK_SLOTS + HANDOFF_OVERFLOW_SLOTS + 1) as u32 {
+                    host.handoff_fallback
+                        .record(PID_BASE + i, ResidualReason::SignalFailed);
+                }
+                drop(held);
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("child tokio runtime");
+                let started = Instant::now();
+                let report = rt.block_on(async { host.shutdown().await });
+                assert!(
+                    started.elapsed() < Duration::from_secs(3),
+                    "shutdown must stay bounded: {:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    report.handoff_metrics.overflow_observed(),
+                    "host shutdown must export overflow metrics: {:?}",
+                    report.handoff_metrics
+                );
+                assert!(
+                    report.handoff_metrics.overflow_saturated_events >= 1,
+                    "{:?}",
+                    report.handoff_metrics
+                );
+                println!(
+                    "overflow_observed={}",
+                    report.handoff_metrics.overflow_observed()
+                );
+                return;
+            }
+            assert_eq!(mode, "guard", "unexpected child mode: {mode:?}");
+            let rt_dir = tmp.path().join("rt_guard");
+            std::fs::create_dir(&rt_dir).unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&rt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let locked_exe = LockedBinary::current_exe().expect("lock current exe");
+            let inst = Arc::new(
+                BridgeRuntimeInstance::acquire(
+                    Some(&rt_dir),
+                    None,
+                    "env_t204_writable_guard",
+                    &locked_exe,
+                )
+                .expect("acquire runtime instance"),
+            );
+            let has_residuals = Arc::new(AtomicBool::new(false));
+            let mut guard = BridgeRuntimeCleanupGuard::new(Some(inst), has_residuals);
+            {
+                let worker = guard.worker.as_ref().expect("dedicated worker");
+                let held = worker
+                    .residuals
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for i in 0..(HANDOFF_FALLBACK_SLOTS + HANDOFF_OVERFLOW_SLOTS + 1) as u32 {
+                    record_residual_nonblocking(
+                        &worker.residuals,
+                        &worker.handoff_fallback,
+                        PID_BASE + i,
+                        ResidualReason::SignalFailed,
+                    );
+                }
+                assert!(held.is_empty());
+                drop(held);
+            }
+            let started = Instant::now();
+            let report = guard.shutdown_now();
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "shutdown_now must stay bounded: {:?}",
+                started.elapsed()
+            );
+            assert!(
+                report.handoff_metrics.overflow_observed(),
+                "shutdown_now must export overflow metrics: {:?}",
+                report.handoff_metrics
+            );
+            assert!(
+                report.handoff_metrics.overflow_saturated_events >= 1,
+                "{:?}",
+                report.handoff_metrics
+            );
+            println!(
+                "overflow_observed={}",
+                report.handoff_metrics.overflow_observed()
+            );
+            return;
+        }
+
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.blocking_lock();
+        let module = module_path!();
+        let relative = module.strip_prefix("clowder_daemon::").unwrap_or(module);
+        let test_name =
+            format!("{relative}::handoff_shutdown_paths_write_zero_bytes_to_writable_stderr");
+        for mode in ["host", "guard"] {
+            let mut fds = [0i32; 2];
+            // SAFETY: valid pipe2 output buffer; CLOEXEC avoids leaking to others.
+            let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+            assert_eq!(
+                rc,
+                0,
+                "pipe2 must succeed: {}",
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: fresh fds owned here.
+            let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            // SAFETY: fresh fd owned here.
+            let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            let mut command =
+                std::process::Command::new(std::env::current_exe().expect("current_exe"));
+            command
+                .arg("--exact")
+                .arg(&test_name)
+                .arg("--nocapture")
+                .env(CHILD_ENV, mode)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::from(write_fd));
+            let mut child = command.spawn().expect("spawn writable-stderr child");
+            // Drop the parent's `Command`/`Stdio` ownership so the parent's
+            // write end of the stderr pipe is closed; otherwise reading the
+            // pipe after the child exits would wait forever for EOF.
+            drop(command);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                match child.try_wait().expect("try_wait child") {
+                    Some(status) => break status,
+                    None if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!(
+                            "shutdown path blocked or timed out under writable stderr (mode {mode}, child {} killed after 10s)",
+                            child.id()
+                        );
+                    }
+                    None => std::thread::sleep(Duration::from_millis(20)),
+                }
+            };
+            let mut output = child.wait_with_output().expect("collect child output");
+            let mut new_stderr = Vec::new();
+            {
+                use std::io::Read;
+                let mut reader = std::fs::File::from(read_fd);
+                reader
+                    .read_to_end(&mut new_stderr)
+                    .expect("read stderr pipe");
+            }
+            assert!(
+                status.success(),
+                "child ({mode}) failed: status={status:?} stdout={}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("1 passed"),
+                "child ({mode}) must actually execute one test: {stdout}"
+            );
+            assert!(
+                stdout.contains("overflow_observed=true"),
+                "child ({mode}) must export overflow metrics: {stdout}"
+            );
+            output.stdout = Vec::new();
+            assert_eq!(
+                new_stderr.len(),
+                0,
+                "healthy shutdown path ({mode}) wrote bytes to stderr: {:?}",
+                String::from_utf8_lossy(&new_stderr)
+            );
+        }
+    }
+
     /// Non-blocking production residual sink regression:
     /// verifies that BOTH production ledger paths (`BridgeRuntimeInstance::acquire_with`
     /// `owner.json` write and `McpBridgeHost` `write_bridge_ledger_with_residuals`)
@@ -16085,5 +18815,2672 @@ pub(crate) mod tests {
             std::fs::read(expected_inst_path.join("owner.json")).unwrap(),
             b"foreign-owner"
         );
+    }
+    // -----------------------------------------------------------------------
+    // #204 Astra revised plan B regressions (deterministic interleavings)
+    // -----------------------------------------------------------------------
+
+    fn handoff_test_item(pid: u32, reason: ResidualReason) -> ResidualProcess {
+        ResidualProcess { pid, reason }
+    }
+
+    /// T1a / Astra P1: a stale full-table reclaimer that observed the old low
+    /// slot must re-verify its complete packed identity and never delete the
+    /// next round's unique record after a drain + rewrite.
+    #[test]
+    fn handoff_residuals_reclaim_stale_low_slot_does_not_delete_new_round_record() {
+        const PID_BASE: u32 = 17_000_000;
+        const TAG_C: u32 = 101;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        let old_x = handoff_test_item(PID_BASE + 1, ResidualReason::UnreapedAfterSigkill);
+        fb.record(old_x.pid, old_x.reason);
+        let mut old_fill = vec![old_x.clone()];
+        for i in 1..65u32 {
+            let item = handoff_test_item(PID_BASE + 1_000 + i, ResidualReason::EchildStillAlive);
+            fb.record(item.pid, item.reason);
+            old_fill.push(item);
+        }
+
+        let z = handoff_test_item(PID_BASE + 2_000, ResidualReason::WaitpidError);
+        let c_p1 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_AFTER_RECLAIM_LOW_SLOT,
+            Some(1),
+            Some(TAG_C),
+        );
+        let c = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_C);
+        assert!(
+            c_p1.wait_reached(Duration::from_secs(2)),
+            "C must pause after reading the old low slot"
+        );
+
+        let mut first_drain = Vec::new();
+        fb.drain_into(&mut first_drain);
+        assert_eq!(first_drain.len(), old_fill.len());
+        for item in &old_fill {
+            assert!(first_drain.contains(item), "first drain missing {item:?}");
+        }
+
+        let y = handoff_test_item(PID_BASE + 3_000, ResidualReason::SignalFailed);
+        let new_x = handoff_test_item(old_x.pid, old_x.reason);
+        fb.record(y.pid, y.reason);
+        fb.record(new_x.pid, new_x.reason);
+        assert_eq!(fb.metrics().current_occupied, 2, "{:?}", fb.metrics());
+
+        c_p1.release();
+        c.join();
+
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 3, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 3, "{snapshot:?}");
+        for item in [&y, &new_x, &z] {
+            assert!(snapshot.contains(item), "snapshot missing {item:?}");
+        }
+
+        let mut second_drain = Vec::new();
+        fb.drain_into(&mut second_drain);
+        assert_eq!(second_drain.len(), 3, "{second_drain:?}");
+        for item in [&y, &new_x, &z] {
+            assert!(second_drain.contains(item), "second drain missing {item:?}");
+        }
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+        assert!(!after.overflow_active, "{after:?}");
+    }
+
+    /// T1b: between the first low-slot observation and the exact low-slot
+    /// re-verification, drain and rebuild the low slot with a same-key record
+    /// carrying a new token and a same-key higher candidate; the stale scan
+    /// must re-verify the complete packed value and retry, never treating the
+    /// old low observation as proof to clear the new high candidate.
+    #[test]
+    fn handoff_residuals_reclaim_stale_low_slot_same_key_new_token_does_not_delete() {
+        const PID_BASE: u32 = 17_010_000;
+        const TAG_A0: u32 = 111;
+        const TAG_A2: u32 = 112;
+        const TAG_C: u32 = 113;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        let k = handoff_test_item(PID_BASE + 1, ResidualReason::EchildStillAlive);
+
+        // Round 0 duplicate construction: slot0 K(B0), slot64 K(A0).
+        let temp0 = handoff_test_item(PID_BASE + 2_000, ResidualReason::WaitpidError);
+        fb.record(temp0.pid, temp0.reason);
+        for i in 1..64u32 {
+            fb.record(PID_BASE + 3_000 + i, ResidualReason::SignalFailed);
+        }
+        let a0_p3 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT,
+            Some(1),
+            Some(TAG_A0),
+        );
+        let a0 = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_A0);
+        assert!(a0_p3.wait_reached(Duration::from_secs(2)));
+        let drain0_pause = fb.arm_drain_pause_for_test(1);
+        let drain0 = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain0_pause.wait_reached(Duration::from_secs(2)));
+        fb.record(k.pid, k.reason);
+        let a0_p6 =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(TAG_A0));
+        a0_p3.release();
+        assert!(a0_p6.wait_reached(Duration::from_secs(2)));
+        assert_eq!(fb.metrics().current_occupied, 65, "{:?}", fb.metrics());
+
+        let z = handoff_test_item(PID_BASE + 4_000, ResidualReason::WaitpidError);
+        let c_p2 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_BEFORE_RECLAIM_LAST_SLOT,
+            Some(1),
+            Some(TAG_C),
+        );
+        let c = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_C);
+        assert!(c_p2.wait_reached(Duration::from_secs(2)));
+
+        // Drain both rounds completely while C is paused before slot 64.
+        drain0_pause.release();
+        let drained_round0 = drain0.join();
+        assert_eq!(drained_round0.len(), 65, "{drained_round0:?}");
+        let mut leftover = Vec::new();
+        fb.drain_into(&mut leftover);
+        assert_eq!(leftover, vec![k.clone()], "{leftover:?}");
+        a0_p6.release();
+        a0.join();
+
+        // Round 1: rebuild slot0 K(B2 new token) and slot64 K(A2 new token).
+        let temp1 = handoff_test_item(PID_BASE + 5_000, ResidualReason::ReaperHandoffFailed);
+        fb.record(temp1.pid, temp1.reason);
+        let mut round1_others = Vec::new();
+        for i in 1..64u32 {
+            let item =
+                handoff_test_item(PID_BASE + 6_000 + i, ResidualReason::AcquireRollbackFailed);
+            fb.record(item.pid, item.reason);
+            round1_others.push(item);
+        }
+        let a2_p3 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT,
+            Some(1),
+            Some(TAG_A2),
+        );
+        let a2 = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_A2);
+        assert!(a2_p3.wait_reached(Duration::from_secs(2)));
+        let drain1_pause = fb.arm_drain_pause_for_test(1);
+        let drain1 = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain1_pause.wait_reached(Duration::from_secs(2)));
+        fb.record(k.pid, k.reason);
+        let a2_p6 =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(TAG_A2));
+        a2_p3.release();
+        assert!(a2_p6.wait_reached(Duration::from_secs(2)));
+
+        // C resumes with the stale low observation (round 0 K/B0 packed):
+        // low slot0 now holds K/B2 with a different token -> must retry.
+        let c_p4 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_BETWEEN_PROBE_AND_RESCAN,
+            Some(2),
+            Some(TAG_C),
+        );
+        c_p2.release();
+        assert!(c_p4.wait_reached(Duration::from_secs(2)));
+        let at_retry = fb.metrics();
+        assert_eq!(at_retry.current_occupied, 66, "{at_retry:?}");
+        assert_eq!(at_retry.overflow_saturated_events, 0, "{at_retry:?}");
+        assert_eq!(at_retry.overflow_contention_bailouts, 0, "{at_retry:?}");
+        assert_eq!(at_retry.overflow_token_exhausted_events, 0, "{at_retry:?}");
+        let mut during_retry = Vec::new();
+        fb.snapshot_into(&mut during_retry);
+        assert_eq!(
+            during_retry.len(),
+            64,
+            "stale scan must not have cleared the new high duplicate yet"
+        );
+
+        c_p4.release();
+        c.join();
+        a2_p6.release();
+        a2.join();
+
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 65, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 65, "{snapshot:?}");
+        assert!(snapshot.contains(&k), "K missing: {snapshot:?}");
+        assert!(snapshot.contains(&z), "Z missing: {snapshot:?}");
+        for item in &round1_others {
+            assert!(snapshot.contains(item), "snapshot missing {item:?}");
+        }
+
+        drain1_pause.release();
+        let drained_round1 = drain1.join();
+        assert_eq!(drained_round1.len(), 65, "{drained_round1:?}");
+        let mut final_drain = Vec::new();
+        fb.drain_into(&mut final_drain);
+        assert_eq!(final_drain, vec![k.clone()], "{final_drain:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+    }
+
+    /// T1c / Astra P7: after the low-slot re-check succeeded, a drain removes
+    /// the old table and the original high slot is rewritten with the same key
+    /// and a new token. The stale reclaimer's exact-packed CAS must fail, the
+    /// new record must survive, credit must not be released twice and the
+    /// writer must still make bounded progress.
+    #[test]
+    fn handoff_residuals_reclaim_high_slot_rewrite_after_low_verify_fails_exact_cas() {
+        const PID_BASE: u32 = 17_020_000;
+        const TAG_A: u32 = 121;
+        const TAG_C: u32 = 122;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        let k = handoff_test_item(PID_BASE + 1, ResidualReason::EchildStillAlive);
+
+        // Initial full table with duplicate K at slot0 and slot64.
+        let temp0 = handoff_test_item(PID_BASE + 2_000, ResidualReason::WaitpidError);
+        fb.record(temp0.pid, temp0.reason);
+        for i in 1..64u32 {
+            fb.record(PID_BASE + 3_000 + i, ResidualReason::SignalFailed);
+        }
+        let a_p3 =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT, Some(1), Some(TAG_A));
+        let a = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_A);
+        assert!(a_p3.wait_reached(Duration::from_secs(2)));
+        let drain0_pause = fb.arm_drain_pause_for_test(1);
+        let drain0 = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain0_pause.wait_reached(Duration::from_secs(2)));
+        fb.record(k.pid, k.reason);
+        let a_p6 = fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(TAG_A));
+        a_p3.release();
+        assert!(a_p6.wait_reached(Duration::from_secs(2)));
+
+        let z = handoff_test_item(PID_BASE + 4_000, ResidualReason::WaitpidError);
+        let c_p7 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_AFTER_LOW_SLOT_VERIFY_BEFORE_CLEAR,
+            Some(1),
+            Some(TAG_C),
+        );
+        let c = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_C);
+        assert!(c_p7.wait_reached(Duration::from_secs(2)));
+
+        // Drain all old records while C is paused after the low re-check.
+        drain0_pause.release();
+        let drained0 = drain0.join();
+        assert_eq!(drained0.len(), 65, "{drained0:?}");
+        let mut drained_rest = Vec::new();
+        fb.drain_into(&mut drained_rest);
+        assert_eq!(drained_rest, vec![k.clone()], "{drained_rest:?}");
+        a_p6.release();
+        a.join();
+
+        // Rewrite original high slot 64 with a same-key record of a new token.
+        let mut new_round = Vec::new();
+        for i in 0..64u32 {
+            let item =
+                handoff_test_item(PID_BASE + 5_000 + i, ResidualReason::AcquireRollbackFailed);
+            fb.record(item.pid, item.reason);
+            new_round.push(item);
+        }
+        fb.record(k.pid, k.reason);
+        assert_eq!(fb.metrics().current_occupied, 65, "{:?}", fb.metrics());
+
+        let c_p4 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_BETWEEN_PROBE_AND_RESCAN,
+            Some(2),
+            Some(TAG_C),
+        );
+        c_p7.release();
+        assert!(
+            c_p4.wait_reached(Duration::from_secs(2)),
+            "stale CAS must fail and C must retry into a bounded second attempt"
+        );
+        let mut after_stale = Vec::new();
+        fb.snapshot_into(&mut after_stale);
+        assert_eq!(after_stale.len(), 65, "{after_stale:?}");
+        assert!(after_stale.contains(&k), "rewritten K must survive");
+        let before_clear = fb.metrics();
+        assert_eq!(before_clear.current_occupied, 66, "{before_clear:?}");
+        assert_eq!(
+            before_clear.overflow_saturated_events, 0,
+            "{before_clear:?}"
+        );
+        assert_eq!(
+            before_clear.overflow_contention_bailouts, 0,
+            "{before_clear:?}"
+        );
+
+        // Free slot 0 for C's next attempt while it is paused before rescan.
+        let drain1_pause = fb.arm_drain_pause_for_test(1);
+        let drain1 = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain1_pause.wait_reached(Duration::from_secs(2)));
+        c_p4.release();
+        c.join();
+
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 65, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 65, "{snapshot:?}");
+        assert!(snapshot.contains(&k), "new-token K lost: {snapshot:?}");
+        assert!(snapshot.contains(&z), "Z not accepted: {snapshot:?}");
+        for item in &new_round[1..] {
+            assert!(snapshot.contains(item), "new-round key missing: {item:?}");
+        }
+
+        drain1_pause.release();
+        let drained1 = drain1.join();
+        assert_eq!(drained1.len(), 65, "{drained1:?}");
+        for item in &new_round {
+            assert!(
+                drained1.contains(item),
+                "drained1 missing new-round key: {item:?}"
+            );
+        }
+        assert!(drained1.contains(&k));
+        let mut final_drain = Vec::new();
+        fb.drain_into(&mut final_drain);
+        assert_eq!(final_drain, vec![z.clone()], "{final_drain:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+    }
+
+    /// T1d: three same-key candidates at indices 0, 63 and 64; the low slot
+    /// is drained after its re-verification, the middle high copy is cleared by
+    /// the reclaimer with exact-packed CAS and transferred credit, while the
+    /// other candidate confirmation completes and retains K. No silent key
+    /// loss and final credit returns to zero.
+    #[test]
+    fn handoff_residuals_three_level_duplicate_cleanup_preserves_delivery_and_credits() {
+        const PID_BASE: u32 = 17_030_000;
+        const TAG_P: u32 = 131;
+        const TAG_Q: u32 = 132;
+        const TAG_C: u32 = 133;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        let mut prefix_keys = Vec::new();
+        for i in 0..64u32 {
+            let item = handoff_test_item(PID_BASE + i, ResidualReason::EchildStillAlive);
+            fb.record(item.pid, item.reason);
+            prefix_keys.push(item);
+        }
+        let k = handoff_test_item(PID_BASE + 1_000, ResidualReason::SignalFailed);
+        // P skips slot 0 (first occupied slot) and pauses; Q scans every
+        // occupied fast slot and pauses immediately before the last-slot CAS.
+        let p_p3 =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT, Some(1), Some(TAG_P));
+        let p = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_P);
+        assert!(p_p3.wait_reached(Duration::from_secs(2)));
+        let q_p5 =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_LAST_SLOT_CAS, Some(1), Some(TAG_Q));
+        let q = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_Q);
+        assert!(q_p5.wait_reached(Duration::from_secs(2)));
+
+        // Drain the old prefix while both writers stay past slot 0, then
+        // rebuild: slot0 K low, slots1..62 distinct, slots63/64 free.
+        let mut old_drain = Vec::new();
+        fb.drain_into(&mut old_drain);
+        assert_eq!(old_drain.len(), 64, "{old_drain:?}");
+        fb.record(k.pid, k.reason);
+        let mut retained = Vec::new();
+        for i in 1..63u32 {
+            let item =
+                handoff_test_item(PID_BASE + 2_000 + i, ResidualReason::UnreapedAfterSigkill);
+            fb.record(item.pid, item.reason);
+            retained.push(item);
+        }
+        let p_p6 = fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(TAG_P));
+        p_p3.release();
+        assert!(p_p6.wait_reached(Duration::from_secs(2)));
+        let q_p6 = fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(TAG_Q));
+        q_p5.release();
+        assert!(q_p6.wait_reached(Duration::from_secs(2)));
+        assert_eq!(fb.metrics().current_occupied, 65, "{:?}", fb.metrics());
+
+        let z = handoff_test_item(PID_BASE + 4_000, ResidualReason::WaitpidError);
+        let c_p7 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_AFTER_LOW_SLOT_VERIFY_BEFORE_CLEAR,
+            Some(1),
+            Some(TAG_C),
+        );
+        let c = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_C);
+        assert!(c_p7.wait_reached(Duration::from_secs(2)));
+
+        // Drain the low K after the re-verification, then let C clear the
+        // middle high duplicate and record Z.
+        let drain_pause = fb.arm_drain_pause_for_test(1);
+        let drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain_pause.wait_reached(Duration::from_secs(2)));
+        c_p7.release();
+        c.join();
+        p_p6.release();
+        p.join();
+        q_p6.release();
+        q.join();
+
+        let mid = fb.metrics();
+        assert_eq!(mid.current_occupied, 64, "{mid:?}");
+        assert_eq!(mid.overflow_saturated_events, 0, "{mid:?}");
+        assert_eq!(mid.overflow_contention_bailouts, 0, "{mid:?}");
+        assert_eq!(mid.overflow_token_exhausted_events, 0, "{mid:?}");
+        assert!(!mid.overflow_active, "{mid:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 64, "{snapshot:?}");
+        assert!(snapshot.contains(&k), "retained K candidate missing");
+        assert!(snapshot.contains(&z), "Z missing");
+        for item in &retained {
+            assert!(snapshot.contains(item), "snapshot missing {item:?}");
+        }
+
+        drain_pause.release();
+        let drained = drain.join();
+        let mut final_drain = Vec::new();
+        fb.drain_into(&mut final_drain);
+        let mut delivered = Vec::new();
+        for item in drained.into_iter().chain(final_drain) {
+            if !delivered.contains(&item) {
+                delivered.push(item);
+            }
+        }
+        for item in &retained {
+            assert!(
+                delivered.contains(item),
+                "delivered missing retained {item:?}"
+            );
+        }
+        assert!(delivered.contains(&k), "delivered missing K");
+        assert!(delivered.contains(&z), "delivered missing Z");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+    }
+
+    /// T2 / Astra P2 + P5 + P6 + P7 + P11: exact stitched full-table
+    /// counterexample from the prior review. Slot 0 is overwritten, slot 1 is
+    /// drained and slot 64 changes from rolled-back duplicate to a new key
+    /// while the reclaimer scans; the two-pass exact-packed check must reject
+    /// the stitched full candidate, never saturate Z away, and retry into a
+    /// real hole.
+    #[test]
+    fn handoff_residuals_reclaim_stitched_full_table_does_not_saturate_distinct_key() {
+        const PID_BASE: u32 = 17_040_000;
+        const TAG_A: u32 = 141;
+        const TAG_V: u32 = 142;
+        const TAG_C: u32 = 143;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        let mut originals = Vec::new();
+        for i in 0..64u32 {
+            let item = handoff_test_item(PID_BASE + i, ResidualReason::UnreapedAfterSigkill);
+            fb.record(item.pid, item.reason);
+            originals.push(item);
+        }
+        let k = handoff_test_item(PID_BASE + 1_000, ResidualReason::SignalFailed);
+        let y = handoff_test_item(PID_BASE + 2_000, ResidualReason::WaitpidError);
+        let z = handoff_test_item(PID_BASE + 3_000, ResidualReason::EchildStillAlive);
+
+        let a_p3 =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT, Some(1), Some(TAG_A));
+        let a = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_A);
+        assert!(a_p3.wait_reached(Duration::from_secs(2)));
+
+        let v_p5 =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_LAST_SLOT_CAS, Some(1), Some(TAG_V));
+        let v = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), y.pid, y.reason, TAG_V);
+        assert!(v_p5.wait_reached(Duration::from_secs(2)));
+
+        let drain1_pause = fb.arm_drain_pause_for_test(1);
+        let drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain1_pause.wait_reached(Duration::from_secs(2)));
+
+        fb.record(k.pid, k.reason);
+        let a_p6 = fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(TAG_A));
+        a_p3.release();
+        assert!(a_p6.wait_reached(Duration::from_secs(2)));
+
+        let c_p2 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_BEFORE_RECLAIM_LAST_SLOT,
+            Some(1),
+            Some(TAG_C),
+        );
+        let c = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_C);
+        assert!(c_p2.wait_reached(Duration::from_secs(2)));
+
+        // Step 8: A rolls back its duplicate high slot 64.
+        a_p6.release();
+        a.join();
+        // Step 9: drain clears slot 1 and pauses again.
+        let drain2_pause = fb.arm_drain_pause_for_test(2);
+        drain1_pause.release();
+        assert!(drain2_pause.wait_reached(Duration::from_secs(2)));
+        // Step 10: V claims the freed last slot with Y.
+        v_p5.release();
+        v.join();
+        // Step 11: C resumes reading slot 64 -> two-pass mismatch on slot 1.
+        c_p2.release();
+        c.join();
+
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 65, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 65, "{snapshot:?}");
+        assert!(snapshot.contains(&k));
+        assert!(snapshot.contains(&y));
+        assert!(
+            snapshot.contains(&z),
+            "Z must not be lost to a false saturation"
+        );
+        for item in &originals[2..] {
+            assert!(snapshot.contains(item), "snapshot missing {item:?}");
+        }
+        assert_eq!(
+            snapshot.iter().filter(|r| **r == k).count(),
+            1,
+            "K must occupy exactly one slot"
+        );
+
+        drain2_pause.release();
+        let drained_first = drain.join();
+        assert_eq!(drained_first.len(), 65, "{drained_first:?}");
+        for item in &originals {
+            assert!(drained_first.contains(item), "drain missing {item:?}");
+        }
+        assert!(drained_first.contains(&y));
+        let mut drained_second = Vec::new();
+        fb.drain_into(&mut drained_second);
+        assert_eq!(drained_second.len(), 2, "{drained_second:?}");
+        assert!(drained_second.contains(&k));
+        assert!(drained_second.contains(&z));
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+    }
+
+    /// T2b / Astra P8: complete Pass 1 collection, then clear and rewrite the
+    /// table before Pass 2. The stale full candidate must be rejected; the
+    /// writer retries without saturation and later accepts Z only after a real
+    /// hole exists.
+    #[test]
+    fn handoff_residuals_reclaim_between_passes_rejects_stale_full_candidate() {
+        const PID_BASE: u32 = 17_050_000;
+        const TAG_W: u32 = 151;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        for i in 0..65u32 {
+            fb.record(PID_BASE + i, ResidualReason::EchildStillAlive);
+        }
+        let z = handoff_test_item(PID_BASE + 2_000, ResidualReason::WaitpidError);
+        let p8 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_BETWEEN_PASS1_AND_PASS2,
+            Some(1),
+            Some(TAG_W),
+        );
+        let w = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_W);
+        assert!(p8.wait_reached(Duration::from_secs(2)));
+        assert_eq!(fb.metrics().current_occupied, 66, "{:?}", fb.metrics());
+
+        let mut old = Vec::new();
+        fb.drain_into(&mut old);
+        assert_eq!(old.len(), 65);
+        let mut fresh = Vec::new();
+        for i in 0..65u32 {
+            let item = handoff_test_item(PID_BASE + 10_000 + i, ResidualReason::SignalFailed);
+            fb.record(item.pid, item.reason);
+            fresh.push(item);
+        }
+        let p4_2 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_BETWEEN_PROBE_AND_RESCAN,
+            Some(2),
+            Some(TAG_W),
+        );
+        p8.release();
+        assert!(p4_2.wait_reached(Duration::from_secs(2)));
+        let after_mismatch = fb.metrics();
+        assert_eq!(
+            after_mismatch.overflow_saturated_events, 0,
+            "{after_mismatch:?}"
+        );
+        assert_eq!(
+            after_mismatch.overflow_contention_bailouts, 0,
+            "{after_mismatch:?}"
+        );
+        assert_eq!(
+            after_mismatch.overflow_token_exhausted_events, 0,
+            "{after_mismatch:?}"
+        );
+        assert!(!after_mismatch.overflow_active, "{after_mismatch:?}");
+
+        let drain_pause = fb.arm_drain_pause_for_test(1);
+        let drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain_pause.wait_reached(Duration::from_secs(2)));
+        p4_2.release();
+        w.join();
+
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 65, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 65, "{snapshot:?}");
+        assert!(snapshot.contains(&z), "Z missing: {snapshot:?}");
+        for item in &fresh[1..] {
+            assert!(snapshot.contains(item), "snapshot missing {item:?}");
+        }
+
+        drain_pause.release();
+        let drained = drain.join();
+        assert_eq!(drained.len(), 65, "{drained:?}");
+        let mut final_drain = Vec::new();
+        fb.drain_into(&mut final_drain);
+        assert_eq!(final_drain, vec![z.clone()], "{final_drain:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+    }
+
+    /// T2c: stable full table: 65 distinct keys accepted, the 66th saturates
+    /// exactly once, re-recording existing keys never saturates, and no
+    /// contention or token-exhausted event occurs.
+    #[test]
+    fn handoff_residuals_stable_full_table_saturates_once_and_preserves_existing_keys() {
+        const PID_BASE: u32 = 17_060_000;
+        let fb = LockFreeHandoffResiduals::with_overflow_capacity(1);
+        let mut expected = Vec::new();
+        for i in 0..65u32 {
+            let item = handoff_test_item(PID_BASE + i, ResidualReason::EchildStillAlive);
+            fb.record(item.pid, item.reason);
+            expected.push(item);
+        }
+        let extra = handoff_test_item(PID_BASE + 1_000, ResidualReason::WaitpidError);
+        fb.record(extra.pid, extra.reason);
+        let saturated = fb.metrics();
+        assert_eq!(saturated.current_occupied, 65, "{saturated:?}");
+        assert_eq!(saturated.overflow_saturated_events, 1, "{saturated:?}");
+        assert_eq!(saturated.overflow_contention_bailouts, 0, "{saturated:?}");
+        assert_eq!(
+            saturated.overflow_token_exhausted_events, 0,
+            "{saturated:?}"
+        );
+        assert!(saturated.overflow_active, "{saturated:?}");
+
+        for item in &expected {
+            fb.record(item.pid, item.reason);
+        }
+        let after_dedup = fb.metrics();
+        assert_eq!(after_dedup.overflow_saturated_events, 1, "{after_dedup:?}");
+        assert_eq!(
+            after_dedup.overflow_contention_bailouts, 0,
+            "{after_dedup:?}"
+        );
+        assert_eq!(
+            after_dedup.overflow_token_exhausted_events, 0,
+            "{after_dedup:?}"
+        );
+        assert_eq!(after_dedup.current_occupied, 65, "{after_dedup:?}");
+
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 66, "{snapshot:?}");
+        for item in &expected {
+            assert!(snapshot.contains(item), "existing key lost: {item:?}");
+        }
+        assert!(snapshot.contains(&ResidualProcess {
+            pid: std::process::id(),
+            reason: ResidualReason::ReaperHandoffFailed,
+        }));
+
+        let mut drained = Vec::new();
+        fb.drain_into(&mut drained);
+        assert_eq!(drained.len(), 66, "{drained:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+        assert!(!after.overflow_active, "{after:?}");
+        assert_eq!(after.overflow_saturated_events, 1, "{after:?}");
+    }
+
+    /// T3a / Astra P3 + P11: same-key probe shadow on a NON-full table. W(K)
+    /// skips slot 0 and pauses; drain clears slot 0; W'(K) fills it; V fills
+    /// the last slot. W resumes into a full-looking probe but the scan must
+    /// find the already stored K and dedup with zero saturation/marker.
+    #[test]
+    fn handoff_residuals_same_key_probe_shadow_on_nonfull_table_never_saturates() {
+        const PID_BASE: u32 = 17_070_000;
+        const TAG_W: u32 = 171;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        let mut originals = Vec::new();
+        for i in 0..64u32 {
+            let item = handoff_test_item(PID_BASE + i, ResidualReason::UnreapedAfterSigkill);
+            fb.record(item.pid, item.reason);
+            originals.push(item);
+        }
+        let k = handoff_test_item(PID_BASE + 1_000, ResidualReason::SignalFailed);
+        let y = handoff_test_item(PID_BASE + 2_000, ResidualReason::WaitpidError);
+        let w_p3 =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT, Some(1), Some(TAG_W));
+        let w = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_W);
+        assert!(w_p3.wait_reached(Duration::from_secs(2)));
+
+        let drain_pause = fb.arm_drain_pause_for_test(1);
+        let drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain_pause.wait_reached(Duration::from_secs(2)));
+        fb.record(k.pid, k.reason);
+        fb.record(y.pid, y.reason);
+        // 65 stored slots + the still in-flight W's reserved credit.
+        assert_eq!(fb.metrics().current_occupied, 66, "{:?}", fb.metrics());
+
+        w_p3.release();
+        w.join();
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 65, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 65, "{snapshot:?}");
+        assert!(snapshot.contains(&k));
+        assert!(snapshot.contains(&y));
+        for item in &originals[1..] {
+            assert!(snapshot.contains(item));
+        }
+        assert_eq!(snapshot.iter().filter(|r| **r == k).count(), 1);
+
+        drain_pause.release();
+        let drained = drain.join();
+        assert_eq!(drained.len(), 65, "{drained:?}");
+        assert!(!drained.contains(&ResidualProcess {
+            pid: std::process::id(),
+            reason: ResidualReason::ReaperHandoffFailed,
+        }));
+        let mut tail = Vec::new();
+        fb.drain_into(&mut tail);
+        assert_eq!(tail, vec![k.clone()], "{tail:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+    }
+
+    /// T3b: GLM model L regression — initially full table, W(K) skips slot 0
+    /// after being paused, drain frees it, W'(K) stores K in slot 0, and W
+    /// resumes. W must discover the stored K and dedup, never saturate.
+    #[test]
+    fn handoff_residuals_same_key_probe_shadow_on_full_table_never_saturates() {
+        const PID_BASE: u32 = 17_080_000;
+        const TAG_W: u32 = 181;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        let mut originals = Vec::new();
+        for i in 0..65u32 {
+            let item = handoff_test_item(PID_BASE + i, ResidualReason::EchildStillAlive);
+            fb.record(item.pid, item.reason);
+            originals.push(item);
+        }
+        let k = handoff_test_item(PID_BASE + 1_000, ResidualReason::SignalFailed);
+        let w_p3 =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT, Some(1), Some(TAG_W));
+        let w = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_W);
+        assert!(w_p3.wait_reached(Duration::from_secs(2)));
+
+        let drain_pause = fb.arm_drain_pause_for_test(1);
+        let drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain_pause.wait_reached(Duration::from_secs(2)));
+        fb.record(k.pid, k.reason);
+        // 65 stored slots + the still in-flight W's reserved credit.
+        assert_eq!(fb.metrics().current_occupied, 66, "{:?}", fb.metrics());
+
+        w_p3.release();
+        w.join();
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 65, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 65, "{snapshot:?}");
+        assert!(snapshot.contains(&k));
+        for item in &originals[1..] {
+            assert!(snapshot.contains(item));
+        }
+
+        drain_pause.release();
+        let drained = drain.join();
+        assert_eq!(drained.len(), 65, "{drained:?}");
+        assert!(!drained.contains(&ResidualProcess {
+            pid: std::process::id(),
+            reason: ResidualReason::ReaperHandoffFailed,
+        }));
+        let mut tail = Vec::new();
+        fb.drain_into(&mut tail);
+        assert_eq!(tail, vec![k.clone()], "{tail:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+    }
+
+    /// T3c / Astra P12: on the eighth (final main-loop) attempt the scan sees
+    /// slot 0 empty before reaching K stored in slot 1. The bounded final
+    /// wrap-up must complete its cross-table same-key review, hit K and
+    /// return dedup success with zero failure metrics and no marker.
+    #[test]
+    fn handoff_residuals_eighth_round_empty_slot_before_same_key_hits_final_review() {
+        const PID_BASE: u32 = 17_090_000;
+        const TAG_W: u32 = 191;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        for i in 0..65u32 {
+            fb.record(PID_BASE + i, ResidualReason::ReaperHandoffFailed);
+        }
+        let k = handoff_test_item(PID_BASE + 1_000, ResidualReason::SignalFailed);
+        let mut p4s = Vec::new();
+        let mut p8s = Vec::new();
+        for round in 1..=8u64 {
+            p4s.push(fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BETWEEN_PROBE_AND_RESCAN,
+                Some(round),
+                Some(TAG_W),
+            ));
+            if round <= 7 {
+                p8s.push(fb.arm_record_pause_for_test(
+                    HANDOFF_STAGE_BETWEEN_PASS1_AND_PASS2,
+                    Some(round),
+                    Some(TAG_W),
+                ));
+            }
+        }
+        let w = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_W);
+        for round in 0..7usize {
+            assert!(p4s[round].wait_reached(Duration::from_secs(2)));
+            p4s[round].release();
+            assert!(p8s[round].wait_reached(Duration::from_secs(2)));
+            let mut discarded = Vec::new();
+            fb.drain_into(&mut discarded);
+            for i in 0..65u32 {
+                fb.record(
+                    PID_BASE + 100_000 + (round as u32) * 1_000 + i,
+                    ResidualReason::WaitpidError,
+                );
+            }
+            p8s[round].release();
+        }
+        assert!(p4s[7].wait_reached(Duration::from_secs(2)));
+
+        // Round 8: make the pre-scan state slot0 empty, slot1 == K.
+        let mut discarded = Vec::new();
+        fb.drain_into(&mut discarded);
+        let temp = handoff_test_item(PID_BASE + 2_000, ResidualReason::EchildStillAlive);
+        fb.record(temp.pid, temp.reason);
+        // temp lands in slot0; K then lands in slot1.
+        fb.record(k.pid, k.reason);
+        let drain_pause = fb.arm_drain_pause_for_test(1);
+        let drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain_pause.wait_reached(Duration::from_secs(2)));
+
+        let final_review =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_FINAL_WRAPUP, Some(8), Some(TAG_W));
+        p4s[7].release();
+        assert!(final_review.wait_reached(Duration::from_secs(2)));
+        let mut mid = Vec::new();
+        fb.snapshot_into(&mut mid);
+        assert_eq!(
+            mid,
+            vec![k.clone()],
+            "slot0 must be empty and K in slot1: {mid:?}"
+        );
+        let mid_metrics = fb.metrics();
+        assert_eq!(mid_metrics.overflow_saturated_events, 0, "{mid_metrics:?}");
+        assert_eq!(
+            mid_metrics.overflow_contention_bailouts, 0,
+            "{mid_metrics:?}"
+        );
+        assert_eq!(
+            mid_metrics.overflow_token_exhausted_events, 0,
+            "{mid_metrics:?}"
+        );
+        assert!(!mid_metrics.overflow_active, "{mid_metrics:?}");
+
+        final_review.release();
+        w.join();
+        let metrics = fb.metrics();
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot, vec![k.clone()], "{snapshot:?}");
+
+        drain_pause.release();
+        let drained = drain.join();
+        assert_eq!(drained.len(), 2, "{drained:?}");
+        assert!(drained.contains(&temp));
+        assert!(drained.contains(&k));
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+    }
+
+    /// T4a / Astra P4 + P11: pause after a full-table probe, drain frees a
+    /// slot, resume into the scan; W must observe the empty slot and retry to
+    /// store Z with zero failure events.
+    #[test]
+    fn handoff_residuals_probe_to_rescan_window_recovers_after_concurrent_drain_refill() {
+        const PID_BASE: u32 = 17_100_000;
+        const TAG_W: u32 = 201;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        for i in 0..65u32 {
+            fb.record(PID_BASE + i, ResidualReason::EchildStillAlive);
+        }
+        let z = handoff_test_item(PID_BASE + 1_000, ResidualReason::WaitpidError);
+        let p4 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_BETWEEN_PROBE_AND_RESCAN,
+            Some(1),
+            Some(TAG_W),
+        );
+        let w = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_W);
+        assert!(p4.wait_reached(Duration::from_secs(2)));
+        let drain_pause = fb.arm_drain_pause_for_test(1);
+        let drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain_pause.wait_reached(Duration::from_secs(2)));
+        p4.release();
+        w.join();
+
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 65, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 65, "{snapshot:?}");
+        assert!(snapshot.contains(&z));
+
+        drain_pause.release();
+        let drained = drain.join();
+        assert_eq!(drained.len(), 65, "{drained:?}");
+        let mut final_drain = Vec::new();
+        fb.drain_into(&mut final_drain);
+        assert_eq!(final_drain, vec![z.clone()], "{final_drain:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+    }
+
+    /// T4b / T5d / Astra P4+P8+P10: eight controlled rounds of full-table
+    /// churn must exhaust the fixed main-loop budget, take the bounded final
+    /// wrap-up and publish exactly ONE independent contention bailout (never
+    /// misreported as saturation or token exhaustion). While paused before
+    /// marker publication a drain clears existing keys; `has_any_nonblocking`
+    /// remains true from the in-flight writer and the sticky marker is still
+    /// delivered afterwards. Cumulative counters survive the drain.
+    #[test]
+    fn handoff_residuals_bounded_record_terminates_under_continuous_churn() {
+        const PID_BASE: u32 = 17_110_000;
+        const TAG_W: u32 = 211;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        for i in 0..65u32 {
+            fb.record(PID_BASE + i, ResidualReason::EchildStillAlive);
+        }
+        let z = handoff_test_item(PID_BASE + 1_000, ResidualReason::WaitpidError);
+        let mut p4s = Vec::new();
+        let mut p8s = Vec::new();
+        for round in 1..=8u64 {
+            p4s.push(fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BETWEEN_PROBE_AND_RESCAN,
+                Some(round),
+                Some(TAG_W),
+            ));
+            p8s.push(fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BETWEEN_PASS1_AND_PASS2,
+                Some(round),
+                Some(TAG_W),
+            ));
+        }
+        let p10 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_BEFORE_FAILURE_PUBLISH,
+            Some(8),
+            Some(TAG_W),
+        );
+        let w = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_W);
+        let mut last_fill = Vec::new();
+        for round in 0..8usize {
+            assert!(p4s[round].wait_reached(Duration::from_secs(2)));
+            p4s[round].release();
+            assert!(p8s[round].wait_reached(Duration::from_secs(2)));
+            let mut discarded = Vec::new();
+            fb.drain_into(&mut discarded);
+            last_fill = Vec::new();
+            for i in 0..65u32 {
+                let item = handoff_test_item(
+                    PID_BASE + 100_000 + (round as u32) * 1_000 + i,
+                    ResidualReason::SignalFailed,
+                );
+                fb.record(item.pid, item.reason);
+                last_fill.push(item);
+            }
+            p8s[round].release();
+        }
+        assert!(p10.wait_reached(Duration::from_secs(2)));
+        let before_marker = fb.metrics();
+        assert_eq!(
+            before_marker.overflow_saturated_events, 0,
+            "{before_marker:?}"
+        );
+        assert_eq!(
+            before_marker.overflow_contention_bailouts, 0,
+            "counter updates after the pre-publish pause: {before_marker:?}"
+        );
+        assert_eq!(before_marker.current_occupied, 65, "{before_marker:?}");
+        let mut pre_snapshot = Vec::new();
+        fb.snapshot_into(&mut pre_snapshot);
+        assert_eq!(pre_snapshot.len(), 65, "{pre_snapshot:?}");
+        for item in &last_fill {
+            assert!(
+                pre_snapshot.contains(item),
+                "existing key overwritten: {item:?}"
+            );
+        }
+
+        // Drain while the writer is paused before marker publication.
+        let mut drained_before_marker = Vec::new();
+        fb.drain_into(&mut drained_before_marker);
+        assert_eq!(drained_before_marker.len(), 65);
+        for item in &last_fill {
+            assert!(drained_before_marker.contains(item));
+        }
+        let empty_metrics = fb.metrics();
+        assert_eq!(empty_metrics.current_occupied, 0, "{empty_metrics:?}");
+        assert!(
+            fb.has_any_nonblocking(),
+            "in-flight writer must stay conservatively visible after its credit was released"
+        );
+
+        p10.release();
+        w.join();
+        let published = fb.metrics();
+        assert_eq!(published.current_occupied, 0, "{published:?}");
+        assert_eq!(published.overflow_saturated_events, 0, "{published:?}");
+        assert_eq!(published.overflow_contention_bailouts, 1, "{published:?}");
+        assert_eq!(
+            published.overflow_token_exhausted_events, 0,
+            "{published:?}"
+        );
+        assert!(published.overflow_active, "{published:?}");
+        assert!(published.overflow_observed());
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 1, "{snapshot:?}");
+        assert_eq!(snapshot[0].reason, ResidualReason::ReaperHandoffFailed);
+        assert!(fb.has_any_nonblocking());
+
+        let mut marker_drain = Vec::new();
+        fb.drain_into(&mut marker_drain);
+        assert_eq!(marker_drain.len(), 1, "{marker_drain:?}");
+        assert_eq!(marker_drain[0].reason, ResidualReason::ReaperHandoffFailed);
+        assert!(!fb.has_any_nonblocking());
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+        assert!(!after.overflow_active, "{after:?}");
+        assert_eq!(after.overflow_saturated_events, 0, "{after:?}");
+        assert_eq!(after.overflow_contention_bailouts, 1, "{after:?}");
+        assert_eq!(after.overflow_token_exhausted_events, 0, "{after:?}");
+    }
+
+    /// T4c: the eighth round reclaims a higher duplicate and transfers credit;
+    /// the fixed final wrap-up must reuse that freshly freed slot to admit Z
+    /// instead of bailing out just because the main-loop count reached eight.
+    #[test]
+    fn handoff_residuals_eighth_round_successful_reclaim_reuses_slot_in_final_wrapup() {
+        const PID_BASE: u32 = 17_120_000;
+        const TAG_W: u32 = 221;
+        const TAG_A: u32 = 222;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        for i in 0..65u32 {
+            fb.record(PID_BASE + i, ResidualReason::EchildStillAlive);
+        }
+        let z = handoff_test_item(PID_BASE + 1_000, ResidualReason::WaitpidError);
+        let k = handoff_test_item(PID_BASE + 2_000, ResidualReason::SignalFailed);
+        let mut p4s = Vec::new();
+        let mut p8s = Vec::new();
+        for round in 1..=8u64 {
+            p4s.push(fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BETWEEN_PROBE_AND_RESCAN,
+                Some(round),
+                Some(TAG_W),
+            ));
+            if round <= 7 {
+                p8s.push(fb.arm_record_pause_for_test(
+                    HANDOFF_STAGE_BETWEEN_PASS1_AND_PASS2,
+                    Some(round),
+                    Some(TAG_W),
+                ));
+            }
+        }
+        let w = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_W);
+        for round in 0..7usize {
+            assert!(p4s[round].wait_reached(Duration::from_secs(2)));
+            p4s[round].release();
+            assert!(p8s[round].wait_reached(Duration::from_secs(2)));
+            let mut discarded = Vec::new();
+            fb.drain_into(&mut discarded);
+            for i in 0..65u32 {
+                fb.record(
+                    PID_BASE + 100_000 + (round as u32) * 1_000 + i,
+                    ResidualReason::WaitpidError,
+                );
+            }
+            p8s[round].release();
+        }
+        assert!(p4s[7].wait_reached(Duration::from_secs(2)));
+
+        // Build a full table with duplicate K at slot0 and slot64.
+        let mut discarded = Vec::new();
+        fb.drain_into(&mut discarded);
+        let temp = handoff_test_item(PID_BASE + 3_000, ResidualReason::AcquireRollbackFailed);
+        fb.record(temp.pid, temp.reason);
+        let mut fillers = Vec::new();
+        for i in 1..64u32 {
+            let item =
+                handoff_test_item(PID_BASE + 200_000 + i, ResidualReason::UnreapedAfterSigkill);
+            fb.record(item.pid, item.reason);
+            fillers.push(item);
+        }
+        let a_p3 =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT, Some(1), Some(TAG_A));
+        let a = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_A);
+        assert!(a_p3.wait_reached(Duration::from_secs(2)));
+        let drain_pause = fb.arm_drain_pause_for_test(1);
+        let drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain_pause.wait_reached(Duration::from_secs(2)));
+        fb.record(k.pid, k.reason);
+        let a_p6 = fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(TAG_A));
+        a_p3.release();
+        assert!(a_p6.wait_reached(Duration::from_secs(2)));
+
+        let before_z = fb.metrics();
+        assert_eq!(before_z.overflow_entries_recorded, 9, "{before_z:?}");
+        p4s[7].release();
+        w.join();
+        let metrics = fb.metrics();
+        assert_eq!(
+            metrics.overflow_entries_recorded,
+            before_z.overflow_entries_recorded + 1,
+            "{metrics:?}"
+        );
+        assert_eq!(metrics.current_occupied, 65, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 65, "{snapshot:?}");
+        assert!(snapshot.contains(&k));
+        assert!(
+            snapshot.contains(&z),
+            "Z must reuse the eighth-round reclaimed slot"
+        );
+        for item in &fillers {
+            assert!(snapshot.contains(item));
+        }
+
+        a_p6.release();
+        a.join();
+        drain_pause.release();
+        let drained = drain.join();
+        assert_eq!(drained.len(), 65, "{drained:?}");
+        let mut final_drain = Vec::new();
+        fb.drain_into(&mut final_drain);
+        assert_eq!(final_drain, vec![k.clone()], "{final_drain:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+    }
+
+    /// An empty slot observed by pass 2 of round eight is a candidate for
+    /// the final admission CAS, even while the drain is still in progress.
+    #[test]
+    fn handoff_residuals_eighth_round_reuses_empty_slot_seen_in_second_pass() {
+        const PID_BASE: u32 = 17_140_000;
+        const TAG_W: u32 = 241;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        let mut fill_base = PID_BASE;
+        for i in 0..65u32 {
+            fb.record(fill_base + i, ResidualReason::SignalFailed);
+        }
+        let z = handoff_test_item(PID_BASE + 1_000, ResidualReason::WaitpidError);
+        let passes: Vec<_> = (1..=8)
+            .map(|round| {
+                fb.arm_record_pause_for_test(
+                    HANDOFF_STAGE_BETWEEN_PASS1_AND_PASS2,
+                    Some(round),
+                    Some(TAG_W),
+                )
+            })
+            .collect();
+        let w = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_W);
+        for pass in &passes[..7] {
+            assert!(pass.wait_reached(Duration::from_secs(2)));
+            fb.drain_into(&mut Vec::new());
+            fill_base += 65;
+            for i in 0..65u32 {
+                fb.record(fill_base + i, ResidualReason::SignalFailed);
+            }
+            pass.release();
+        }
+
+        assert!(passes[7].wait_reached(Duration::from_secs(2)));
+        let drain_pause = fb.arm_drain_pause_for_test(1);
+        let drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain_pause.wait_reached(Duration::from_secs(2)));
+        passes[7].release();
+        w.join();
+
+        let metrics = fb.metrics();
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert!(
+            snapshot.contains(&z),
+            "Z must occupy the freed slot: {metrics:?}"
+        );
+        assert_eq!(metrics.current_occupied, 65, "{metrics:?}");
+        assert_eq!(metrics.overflow_entries_recorded, 8, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+
+        drain_pause.release();
+        let drained = drain.join();
+        let expected: Vec<_> = (0..65u32)
+            .map(|i| handoff_test_item(fill_base + i, ResidualReason::SignalFailed))
+            .collect();
+        assert_eq!(drained, expected);
+        let mut final_drain = Vec::new();
+        fb.drain_into(&mut final_drain);
+        assert_eq!(final_drain, vec![z]);
+        assert!(!fb.has_any_nonblocking());
+        assert_eq!(fb.metrics().current_occupied, 0);
+    }
+
+    #[test]
+    fn handoff_residuals_eighth_round_reuses_empty_slot_seen_in_low_verify() {
+        check_eighth_round_reclaim_empty_slot(HANDOFF_STAGE_AFTER_RECLAIM_LOW_SLOT);
+    }
+
+    #[test]
+    fn handoff_residuals_eighth_round_reuses_empty_slot_seen_in_clear_cas() {
+        check_eighth_round_reclaim_empty_slot(HANDOFF_STAGE_AFTER_LOW_SLOT_VERIFY_BEFORE_CLEAR);
+    }
+
+    fn check_eighth_round_reclaim_empty_slot(reclaim_stage: u8) {
+        const PID_BASE: u32 = 17_160_000;
+        const TAG_Z: u32 = 261;
+        const TAG_A: u32 = 262;
+        const TIMEOUT: Duration = Duration::from_secs(2);
+
+        for table in [
+            LockFreeHandoffResiduals::new(),
+            LockFreeHandoffResiduals::with_overflow_capacity(1),
+        ] {
+            let fb = Arc::new(table);
+            let overflow_capacity = fb.metrics().overflow_capacity;
+            let capacity = HANDOFF_FALLBACK_SLOTS + overflow_capacity;
+            let fill = |base| {
+                for i in 0..capacity as u32 {
+                    fb.record(base + i, ResidualReason::EchildStillAlive);
+                }
+            };
+            fill(PID_BASE);
+            let z = handoff_test_item(PID_BASE + 1_000_000, ResidualReason::WaitpidError);
+            let k = handoff_test_item(z.pid + 1, ResidualReason::SignalFailed);
+            let temp = handoff_test_item(z.pid + 2, ResidualReason::AcquireRollbackFailed);
+
+            let passes: Vec<_> = (1..=7)
+                .map(|round| {
+                    fb.arm_record_pause_for_test(
+                        HANDOFF_STAGE_BETWEEN_PASS1_AND_PASS2,
+                        Some(round),
+                        Some(TAG_Z),
+                    )
+                })
+                .collect();
+            let before_rescan = fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BETWEEN_PROBE_AND_RESCAN,
+                Some(8),
+                Some(TAG_Z),
+            );
+            let reclaim = fb.arm_record_pause_for_test(reclaim_stage, Some(8), Some(TAG_Z));
+            let writer = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_Z);
+            for (round, pass) in passes.iter().enumerate() {
+                assert!(pass.wait_reached(TIMEOUT));
+                fb.drain_into(&mut Vec::new());
+                fill(PID_BASE + (round as u32 + 1) * 10_000);
+                pass.release();
+            }
+            assert!(before_rescan.wait_reached(TIMEOUT));
+
+            // A skips occupied slot 0. Refill it with K before A publishes
+            // the higher K at the first overflow slot and pauses for confirmation.
+            fb.drain_into(&mut Vec::new());
+            fb.record(temp.pid, temp.reason);
+            let fillers: Vec<_> = (1..capacity as u32)
+                .filter(|&i| i != HANDOFF_FALLBACK_SLOTS as u32)
+                .map(|i| {
+                    handoff_test_item(PID_BASE + 200_000 + i, ResidualReason::UnreapedAfterSigkill)
+                })
+                .collect();
+            for item in &fillers[..HANDOFF_FALLBACK_SLOTS - 1] {
+                fb.record(item.pid, item.reason);
+            }
+            let skip = fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT,
+                Some(1),
+                Some(TAG_A),
+            );
+            let confirm =
+                fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(TAG_A));
+            let a = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_A);
+            assert!(skip.wait_reached(TIMEOUT));
+            let temp_pause = fb.arm_drain_pause_for_test(1);
+            let temp_drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+            assert!(temp_pause.wait_reached(TIMEOUT));
+            fb.record(k.pid, k.reason);
+            skip.release();
+            assert!(confirm.wait_reached(TIMEOUT));
+            for item in &fillers[HANDOFF_FALLBACK_SLOTS - 1..] {
+                fb.record(item.pid, item.reason);
+            }
+            let before_z = fb.metrics();
+            // Z still holds its probe credit at the pre-rescan pause.
+            assert_eq!(before_z.current_occupied, capacity + 1, "{before_z:?}");
+            assert_eq!(
+                before_z.overflow_entries_recorded,
+                9 * overflow_capacity as u64
+            );
+            before_rescan.release();
+            assert!(reclaim.wait_reached(TIMEOUT));
+
+            let (previous_drain, final_item) =
+                if reclaim_stage == HANDOFF_STAGE_AFTER_RECLAIM_LOW_SLOT {
+                    // Z cached low K. The second drain removes it and stops
+                    // before reaching high K, so Z's exact low recheck reads zero.
+                    let low_pause = fb.arm_drain_pause_for_test(1);
+                    let low_drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+                    assert!(low_pause.wait_reached(TIMEOUT));
+                    reclaim.release();
+                    writer.join();
+                    assert_eighth_round_reclaim_admitted(
+                        &fb,
+                        &z,
+                        capacity,
+                        before_z.overflow_entries_recorded,
+                    );
+                    confirm.release();
+                    a.join();
+                    low_pause.release();
+                    (low_drain.join(), &z)
+                } else {
+                    // Z verified low K. A sees that copy and rolls back high
+                    // K before Z's exact high-slot CAS, so that CAS returns zero.
+                    confirm.release();
+                    a.join();
+                    reclaim.release();
+                    writer.join();
+                    assert_eighth_round_reclaim_admitted(
+                        &fb,
+                        &z,
+                        capacity,
+                        before_z.overflow_entries_recorded + 1,
+                    );
+                    (Vec::new(), &k)
+                };
+            temp_pause.release();
+            let mut delivered = previous_drain;
+            delivered.extend(temp_drain.join());
+            let mut final_drain = Vec::new();
+            fb.drain_into(&mut final_drain);
+            assert_eq!(final_drain, std::slice::from_ref(final_item));
+            delivered.extend(final_drain);
+
+            // In the low-slot schedule, one drain sees both copies of K
+            // and delivers K once. Check exact keys across all drain outputs.
+            assert_eq!(delivered.len(), capacity + 1);
+            for item in fillers.iter().chain([&k, &z, &temp]) {
+                assert_eq!(
+                    delivered
+                        .iter()
+                        .filter(|delivered| *delivered == item)
+                        .count(),
+                    1,
+                    "{item:?}"
+                );
+            }
+            assert!(!fb.has_any_nonblocking());
+            assert_eq!(fb.metrics().current_occupied, 0);
+        }
+    }
+
+    fn assert_eighth_round_reclaim_admitted(
+        fb: &LockFreeHandoffResiduals,
+        z: &ResidualProcess,
+        capacity: usize,
+        expected_overflow_records: u64,
+    ) {
+        let metrics = fb.metrics();
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert!(
+            snapshot.contains(z),
+            "Z must occupy the freed slot: {metrics:?}"
+        );
+        assert_eq!(metrics.current_occupied, capacity, "{metrics:?}");
+        assert_eq!(
+            metrics.overflow_entries_recorded, expected_overflow_records,
+            "{metrics:?}"
+        );
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+    }
+
+    #[test]
+    fn handoff_residuals_eighth_round_tracks_moving_key_without_candidate() {
+        check_eighth_round_moving_key(None, false);
+    }
+
+    #[test]
+    fn handoff_residuals_eighth_round_tracks_moving_key_with_low_verify_candidate() {
+        for after_failed_cas in [false, true] {
+            check_eighth_round_moving_key(
+                Some(HANDOFF_STAGE_AFTER_RECLAIM_LOW_SLOT),
+                after_failed_cas,
+            );
+        }
+    }
+
+    #[test]
+    fn handoff_residuals_eighth_round_tracks_moving_key_with_clear_cas_candidate() {
+        for after_failed_cas in [false, true] {
+            check_eighth_round_moving_key(
+                Some(HANDOFF_STAGE_AFTER_LOW_SLOT_VERIFY_BEFORE_CLEAR),
+                after_failed_cas,
+            );
+        }
+    }
+
+    fn check_eighth_round_moving_key(reclaim_stage: Option<u8>, after_failed_cas: bool) {
+        const TIMEOUT: Duration = Duration::from_secs(2);
+        const PID_BASE: u32 = 17_180_000;
+        const TAG_W: u32 = 271;
+        const TAG_K: u32 = 272;
+        const TAG_LOW: u32 = 273;
+        const TAG_HIGH: u32 = 274;
+
+        for overflow in [1, HANDOFF_OVERFLOW_SLOTS] {
+            let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(overflow));
+            let capacity = HANDOFF_FALLBACK_SLOTS + overflow;
+            let record = |item: &ResidualProcess| fb.record(item.pid, item.reason);
+            let fillers = |base, count| {
+                (0..count)
+                    .map(|i| handoff_test_item(base + i as u32, ResidualReason::SignalFailed))
+                    .collect::<Vec<_>>()
+            };
+            let assert_drained = |expected: &[ResidualProcess]| {
+                let mut out = Vec::new();
+                fb.drain_into(&mut out);
+                assert_eq!(out, expected);
+            };
+            let z = handoff_test_item(PID_BASE + 1_000_000, ResidualReason::WaitpidError);
+            let mut full = fillers(PID_BASE, capacity);
+            full.iter().for_each(record);
+            let passes: Vec<_> = (1..=8)
+                .map(|round| {
+                    fb.arm_record_pause_for_test(
+                        HANDOFF_STAGE_BETWEEN_PASS1_AND_PASS2,
+                        Some(round),
+                        Some(TAG_W),
+                    )
+                })
+                .collect();
+            let before_rescan = fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BETWEEN_PROBE_AND_RESCAN,
+                Some(8),
+                Some(TAG_W),
+            );
+            let final_review = fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BEFORE_FINAL_WRAPUP,
+                Some(8),
+                Some(TAG_W),
+            );
+            let w = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_W);
+            for (round, pass) in passes[..7].iter().enumerate() {
+                assert!(pass.wait_reached(TIMEOUT));
+                assert_drained(&full);
+                full = fillers(PID_BASE + (round as u32 + 1) * 10_000, capacity);
+                full.iter().for_each(record);
+                pass.release();
+            }
+            assert!(before_rescan.wait_reached(TIMEOUT));
+
+            let candidate = if let Some(stage) = reclaim_stage {
+                // Publish K at slot 4 after its probe missed K in slot 0.
+                let k = handoff_test_item(z.pid + 1, ResidualReason::EchildStillAlive);
+                let probe = fb.arm_record_pause_for_test(
+                    HANDOFF_STAGE_BEFORE_PROBE_CAS,
+                    Some(4),
+                    Some(TAG_K),
+                );
+                let confirm = fb.arm_record_pause_for_test(
+                    HANDOFF_STAGE_BEFORE_CONFIRM,
+                    Some(1),
+                    Some(TAG_K),
+                );
+                let a = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_K);
+                assert!(probe.wait_reached(TIMEOUT));
+                assert_drained(&full);
+                let mut distinct = fillers(PID_BASE + 200_000, capacity - 1);
+                distinct[0] = k.clone();
+                distinct[..4].iter().for_each(record);
+                probe.release();
+                assert!(confirm.wait_reached(TIMEOUT));
+                distinct[4..].iter().for_each(record);
+
+                let reclaim = fb.arm_record_pause_for_test(stage, Some(8), Some(TAG_W));
+                before_rescan.release();
+                assert!(reclaim.wait_reached(TIMEOUT));
+                if stage == HANDOFF_STAGE_AFTER_RECLAIM_LOW_SLOT {
+                    let pause = fb.arm_drain_pause_for_test(1);
+                    let drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+                    assert!(pause.wait_reached(TIMEOUT));
+                    reclaim.release();
+                    assert!(final_review.wait_reached(TIMEOUT));
+                    confirm.release();
+                    a.join();
+                    pause.release();
+                    assert_eq!(drain.join(), distinct);
+                    Some(0)
+                } else {
+                    confirm.release();
+                    a.join();
+                    reclaim.release();
+                    assert!(final_review.wait_reached(TIMEOUT));
+                    assert_drained(&distinct);
+                    Some(4)
+                }
+            } else {
+                // A changed nonzero in pass 2 produces no candidate.
+                before_rescan.release();
+                assert!(passes[7].wait_reached(TIMEOUT));
+                assert_drained(&full);
+                let replacement = handoff_test_item(z.pid + 2, ResidualReason::SignalFailed);
+                record(&replacement);
+                passes[7].release();
+                assert!(final_review.wait_reached(TIMEOUT));
+                assert_drained(&[replacement]);
+                None
+            };
+
+            let (low, high) = if candidate.is_some() { (1, 5) } else { (0, 1) };
+            let neighbours = fillers(PID_BASE + 300_000, high);
+            neighbours.iter().for_each(record);
+            let low_probe = fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BEFORE_PROBE_CAS,
+                Some(low as u64),
+                Some(TAG_LOW),
+            );
+            let high_probe = fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BEFORE_PROBE_CAS,
+                Some(high as u64),
+                Some(TAG_HIGH),
+            );
+            let low_writer =
+                RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_LOW);
+            let high_writer =
+                RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_HIGH);
+            assert!(low_probe.wait_reached(TIMEOUT));
+            assert!(high_probe.wait_reached(TIMEOUT));
+            let drain_pause = fb.arm_drain_pause_for_test(low + 1);
+            let drain = DrainPauseGuard::spawn(Arc::clone(&fb));
+            assert!(drain_pause.wait_reached(TIMEOUT));
+            let replacement = handoff_test_item(z.pid + 3, ResidualReason::SignalFailed);
+            if candidate == Some(0) {
+                record(&replacement);
+            }
+
+            let review_stage = if after_failed_cas {
+                let admission = fb.arm_record_pause_for_test(
+                    HANDOFF_STAGE_BEFORE_FINAL_ADMISSION,
+                    candidate.map(|index| index as u64),
+                    Some(TAG_W),
+                );
+                final_review.release();
+                assert!(admission.wait_reached(TIMEOUT));
+                high_probe.release();
+                high_writer.join();
+                let review = fb.arm_record_pause_for_test(
+                    HANDOFF_STAGE_SECOND_FINAL_REVIEW_SLOT,
+                    Some(high as u64),
+                    Some(TAG_W),
+                );
+                admission.release();
+                review
+            } else {
+                high_probe.release();
+                high_writer.join();
+                let review = fb.arm_record_pause_for_test(
+                    HANDOFF_STAGE_FIRST_FINAL_REVIEW_SLOT,
+                    Some(high as u64),
+                    Some(TAG_W),
+                );
+                final_review.release();
+                review
+            };
+            assert!(review_stage.wait_reached(TIMEOUT));
+            // Ascending review has already read the lower hole. Confirming
+            // the lower publication clears the high copy before its load.
+            low_probe.release();
+            low_writer.join();
+            review_stage.release();
+            w.join();
+
+            let metrics = fb.metrics();
+            assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+            assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+            assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+            assert!(!metrics.overflow_active, "{metrics:?}");
+            drain_pause.release();
+            assert_eq!(drain.join(), neighbours);
+            let mut expected = vec![z];
+            if candidate == Some(0) {
+                expected.insert(0, replacement);
+            }
+            assert_drained(&expected);
+            assert!(!fb.has_any_nonblocking());
+            assert_eq!(fb.metrics().current_occupied, 0);
+        }
+    }
+
+    #[test]
+    fn handoff_residuals_peak_sample_at_capacity_survives_competing_update() {
+        const PID_BASE: u32 = 17_150_000;
+        const TAG_A: u32 = 251;
+        const TAG_B: u32 = 252;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(0));
+        let capacity = HANDOFF_FALLBACK_SLOTS;
+        let reason = ResidualReason::WaitpidError;
+        for i in 0..capacity - 2 {
+            fb.record(PID_BASE + i as u32, reason);
+        }
+
+        let a_pause =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_PEAK_UPDATE, Some(1), Some(TAG_A));
+        let a = RecordPauseGuard::spawn_tagged(
+            Arc::clone(&fb),
+            PID_BASE + capacity as u32 - 2,
+            reason,
+            TAG_A,
+        );
+        assert!(a_pause.wait_reached(Duration::from_secs(2)));
+        let b_pause =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_PEAK_UPDATE, Some(1), Some(TAG_B));
+        let b = RecordPauseGuard::spawn_tagged(
+            Arc::clone(&fb),
+            PID_BASE + capacity as u32 - 1,
+            reason,
+            TAG_B,
+        );
+        assert!(b_pause.wait_reached(Duration::from_secs(2)));
+        assert_eq!(fb.metrics().current_occupied, capacity);
+        assert_eq!(fb.metrics().peak_occupied, capacity - 2);
+
+        // Both sampled against the same peak. Publish the smaller sample
+        // first so the capacity sample's first comparison must fail.
+        a_pause.release();
+        a.join();
+        assert_eq!(fb.metrics().peak_occupied, capacity - 1);
+        b_pause.release();
+        b.join();
+        assert_eq!(fb.metrics().peak_occupied, capacity);
+    }
+
+    /// T4d: six rounds of churn followed by release of the table leaves enough
+    /// budget for the seventh attempt to insert normally with zero failures.
+    #[test]
+    fn handoff_residuals_seventh_round_completes_after_six_rounds_of_churn() {
+        const PID_BASE: u32 = 17_130_000;
+        const TAG_W: u32 = 231;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        for i in 0..65u32 {
+            fb.record(PID_BASE + i, ResidualReason::EchildStillAlive);
+        }
+        let z = handoff_test_item(PID_BASE + 1_000, ResidualReason::WaitpidError);
+        let mut p4s = Vec::new();
+        let mut p8s = Vec::new();
+        for round in 1..=6u64 {
+            p4s.push(fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BETWEEN_PROBE_AND_RESCAN,
+                Some(round),
+                Some(TAG_W),
+            ));
+            p8s.push(fb.arm_record_pause_for_test(
+                HANDOFF_STAGE_BETWEEN_PASS1_AND_PASS2,
+                Some(round),
+                Some(TAG_W),
+            ));
+        }
+        let w = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_W);
+        for round in 0..6usize {
+            assert!(p4s[round].wait_reached(Duration::from_secs(2)));
+            p4s[round].release();
+            assert!(p8s[round].wait_reached(Duration::from_secs(2)));
+            let mut discarded = Vec::new();
+            fb.drain_into(&mut discarded);
+            let refill_count = if round == 5 { 64u32 } else { 65u32 };
+            for i in 0..refill_count {
+                fb.record(
+                    PID_BASE + 100_000 + (round as u32) * 1_000 + i,
+                    ResidualReason::SignalFailed,
+                );
+            }
+            p8s[round].release();
+        }
+        w.join();
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 65, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 65, "{snapshot:?}");
+        assert!(snapshot.contains(&z));
+        let mut drained = Vec::new();
+        fb.drain_into(&mut drained);
+        assert_eq!(drained.len(), 65, "{drained:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+    }
+
+    /// T5a / Astra P9: after a writer enters the reclaim scan it temporarily
+    /// releases its own credit. Even if a drain then empties the whole table,
+    /// `has_any_nonblocking` must remain true because the writer is still in
+    /// flight, and the writer must still make bounded progress afterwards.
+    #[test]
+    fn handoff_residuals_reclaim_credit_release_in_flight_remains_visible() {
+        const PID_BASE: u32 = 17_140_000;
+        const TAG_W: u32 = 241;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        for i in 0..65u32 {
+            fb.record(PID_BASE + i, ResidualReason::EchildStillAlive);
+        }
+        let z = handoff_test_item(PID_BASE + 1_000, ResidualReason::WaitpidError);
+        let p9 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_AFTER_RECLAIM_CREDIT_RELEASE,
+            Some(1),
+            Some(TAG_W),
+        );
+        let w = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_W);
+        assert!(p9.wait_reached(Duration::from_secs(2)));
+        assert_eq!(fb.metrics().current_occupied, 65, "{:?}", fb.metrics());
+
+        let mut drained = Vec::new();
+        fb.drain_into(&mut drained);
+        assert_eq!(drained.len(), 65);
+        let empty = fb.metrics();
+        assert_eq!(empty.current_occupied, 0, "{empty:?}");
+        assert!(!empty.overflow_active, "{empty:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert!(snapshot.is_empty(), "{snapshot:?}");
+        assert!(
+            fb.has_any_nonblocking(),
+            "in-flight writer must remain visible after releasing its credit"
+        );
+
+        p9.release();
+        w.join();
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 1, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut after_snap = Vec::new();
+        fb.snapshot_into(&mut after_snap);
+        assert_eq!(after_snap, vec![z.clone()], "{after_snap:?}");
+        let mut final_drain = Vec::new();
+        fb.drain_into(&mut final_drain);
+        assert_eq!(final_drain, vec![z.clone()], "{final_drain:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+        assert!(!fb.has_any_nonblocking());
+    }
+
+    /// T5b: when reclaim clears a duplicate, the cleared slot's credit is
+    /// transferred directly to the reclaimer (never a second reserved credit).
+    /// While paused after the transfer: physical slots `S` plus one in-flight
+    /// writer credit satisfies `S <= current_occupied <= S + W + D`.
+    #[test]
+    fn handoff_residuals_reclaim_credit_transfer_bounds_occupancy_and_drains_to_zero() {
+        const PID_BASE: u32 = 17_150_000;
+        const TAG_A: u32 = 251;
+        const TAG_W: u32 = 252;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        let k = handoff_test_item(PID_BASE + 1, ResidualReason::EchildStillAlive);
+        let temp = handoff_test_item(PID_BASE + 2_000, ResidualReason::WaitpidError);
+        fb.record(temp.pid, temp.reason);
+        let mut fillers = Vec::new();
+        for i in 1..64u32 {
+            let item = handoff_test_item(PID_BASE + 3_000 + i, ResidualReason::SignalFailed);
+            fb.record(item.pid, item.reason);
+            fillers.push(item);
+        }
+        let a_p3 =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT, Some(1), Some(TAG_A));
+        let a = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_A);
+        assert!(a_p3.wait_reached(Duration::from_secs(2)));
+        let drain_init_pause = fb.arm_drain_pause_for_test(1);
+        let drain_init = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain_init_pause.wait_reached(Duration::from_secs(2)));
+        fb.record(k.pid, k.reason);
+        let a_p6 = fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(TAG_A));
+        a_p3.release();
+        assert!(a_p6.wait_reached(Duration::from_secs(2)));
+
+        let z = handoff_test_item(PID_BASE + 4_000, ResidualReason::WaitpidError);
+        let transfer_pause = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_AFTER_RECLAIM_TRANSFER,
+            Some(1),
+            Some(TAG_W),
+        );
+        let w = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_W);
+        assert!(transfer_pause.wait_reached(Duration::from_secs(2)));
+        let mut snap = Vec::new();
+        fb.snapshot_into(&mut snap);
+        assert_eq!(snap.len(), 64, "{snap:?}");
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 65, "{metrics:?}");
+        let physical_slots = 64usize;
+        let active_writers = 1usize;
+        let active_drains = 1usize;
+        assert!(
+            physical_slots <= metrics.current_occupied
+                && metrics.current_occupied <= physical_slots + active_writers + active_drains,
+            "credit bound violated: {metrics:?}"
+        );
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+
+        transfer_pause.release();
+        w.join();
+        let after_w = fb.metrics();
+        assert_eq!(after_w.current_occupied, 65, "{after_w:?}");
+        let mut after_snap = Vec::new();
+        fb.snapshot_into(&mut after_snap);
+        assert_eq!(after_snap.len(), 65, "{after_snap:?}");
+        assert!(after_snap.contains(&z));
+        assert!(after_snap.contains(&k));
+        for item in &fillers {
+            assert!(after_snap.contains(item));
+        }
+
+        a_p6.release();
+        a.join();
+        drain_init_pause.release();
+        let drained = drain_init.join();
+        assert_eq!(drained.len(), 65, "{drained:?}");
+        let mut final_drain = Vec::new();
+        fb.drain_into(&mut final_drain);
+        assert_eq!(final_drain, vec![k.clone()], "{final_drain:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+    }
+
+    /// T5e (old M-B1a/D-B1 static dedup regression): advance the global
+    /// id/counter by `2^28` while a duplicate candidate K is published but
+    /// paused before confirmation. Confirmation must still complete dedup
+    /// responsibility and roll back the higher copy; no age-based early return
+    /// may leave two quiescent copies of K.
+    #[test]
+    fn handoff_residuals_large_token_age_does_not_leave_quiescent_duplicate() {
+        const PID_BASE: u32 = 17_160_000;
+        const TAG_A: u32 = 261;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        let x = handoff_test_item(PID_BASE + 1, ResidualReason::UnreapedAfterSigkill);
+        fb.record(x.pid, x.reason);
+        let k = handoff_test_item(PID_BASE + 2, ResidualReason::SignalFailed);
+        let a_p3 =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT, Some(1), Some(TAG_A));
+        let a = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_A);
+        assert!(a_p3.wait_reached(Duration::from_secs(2)));
+
+        let mut drained = Vec::new();
+        fb.drain_into(&mut drained);
+        assert_eq!(drained, vec![x.clone()], "{drained:?}");
+        fb.record(k.pid, k.reason);
+
+        let a_p6 = fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(TAG_A));
+        a_p3.release();
+        assert!(a_p6.wait_reached(Duration::from_secs(2)));
+        let before = fb.metrics();
+        assert_eq!(
+            before.current_occupied, 2,
+            "both K candidates published: {before:?}"
+        );
+
+        fb.advance_completed_records_for_test(1u64 << 28);
+        a_p6.release();
+        a.join();
+
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 1, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot, vec![k.clone()], "{snapshot:?}");
+        let mut final_drain = Vec::new();
+        fb.drain_into(&mut final_drain);
+        assert_eq!(final_drain, vec![k.clone()], "{final_drain:?}");
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+    }
+
+    /// T5f: near the `2^29` wrap a stale observer holds an old high-slot
+    /// packed identity; a new same-key publication whose low-29-bit token would
+    /// collide must be refused by the safe-token budget (token-exhausted
+    /// bailout) rather than letting a stale exact-packed CAS delete a unique
+    /// new-round record. The stale CAS fails against the empty slot and the
+    /// writer still finishes bounded progress.
+    #[test]
+    fn handoff_residuals_wrapped_token_publication_blocked_before_stale_cas_can_delete() {
+        const PID_BASE: u32 = 17_170_000;
+        const TAG_A: u32 = 271;
+        const TAG_C: u32 = 272;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        let k = handoff_test_item(PID_BASE + 1, ResidualReason::EchildStillAlive);
+        let temp = handoff_test_item(PID_BASE + 2_000, ResidualReason::WaitpidError);
+        fb.record(temp.pid, temp.reason);
+        let mut fillers = Vec::new();
+        for i in 1..64u32 {
+            let item = handoff_test_item(PID_BASE + 3_000 + i, ResidualReason::SignalFailed);
+            fb.record(item.pid, item.reason);
+            fillers.push(item);
+        }
+        let a_p3 =
+            fb.arm_record_pause_for_test(HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT, Some(1), Some(TAG_A));
+        let a_id = fb.records_started_for_test();
+        let a = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), k.pid, k.reason, TAG_A);
+        assert!(a_p3.wait_reached(Duration::from_secs(2)));
+        let drain_init_pause = fb.arm_drain_pause_for_test(1);
+        let drain_init = DrainPauseGuard::spawn(Arc::clone(&fb));
+        assert!(drain_init_pause.wait_reached(Duration::from_secs(2)));
+        fb.record(k.pid, k.reason);
+        let a_p6 = fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(TAG_A));
+        a_p3.release();
+        assert!(a_p6.wait_reached(Duration::from_secs(2)));
+
+        let z = handoff_test_item(PID_BASE + 4_000, ResidualReason::WaitpidError);
+        let c_p7 = fb.arm_record_pause_for_test(
+            HANDOFF_STAGE_AFTER_LOW_SLOT_VERIFY_BEFORE_CLEAR,
+            Some(1),
+            Some(TAG_C),
+        );
+        let c = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), z.pid, z.reason, TAG_C);
+        assert!(c_p7.wait_reached(Duration::from_secs(2)));
+
+        // Drain the complete table (all old K candidates) while C is paused
+        // holding the stale high-slot packed identity.
+        drain_init_pause.release();
+        let drained0 = drain_init.join();
+        assert_eq!(drained0.len(), 65, "{drained0:?}");
+        let mut leftover = Vec::new();
+        fb.drain_into(&mut leftover);
+        assert_eq!(leftover, vec![k.clone()], "{leftover:?}");
+        assert_eq!(fb.metrics().current_occupied, 0, "{:?}", fb.metrics());
+
+        // Fast-forward the completed-call counters so the next allocated id
+        // is exactly a_id + 2^29 (same low-29-bit token as the stale packed).
+        let started = fb.records_started_for_test();
+        let delta = (a_id + HANDOFF_TOKEN_PERIOD) - started;
+        assert!(delta > 0, "delta must be positive: {delta}");
+        fb.advance_completed_records_for_test(delta);
+
+        // Attempting to publish K with the colliding token must be refused
+        // without writing a slot that the stale CAS could match.
+        fb.record(k.pid, k.reason);
+        let exhausted = fb.metrics();
+        assert_eq!(
+            exhausted.overflow_token_exhausted_events, 1,
+            "{exhausted:?}"
+        );
+        assert_eq!(exhausted.overflow_saturated_events, 0, "{exhausted:?}");
+        assert_eq!(exhausted.overflow_contention_bailouts, 0, "{exhausted:?}");
+        assert!(exhausted.overflow_active, "{exhausted:?}");
+        let mut empty_snap = Vec::new();
+        fb.snapshot_into(&mut empty_snap);
+        assert_eq!(
+            empty_snap.len(),
+            1,
+            "only the sticky marker may appear, no wrapped K published: {empty_snap:?}"
+        );
+        assert_eq!(empty_snap[0].reason, ResidualReason::ReaperHandoffFailed);
+
+        // Resume the stale reclaimer: its exact-packed CAS against old slot64
+        // fails because no colliding record was published; it then retries
+        // within budget and records Z once.
+        c_p7.release();
+        c.join();
+        a_p6.release();
+        a.join();
+        let metrics = fb.metrics();
+        assert_eq!(metrics.overflow_token_exhausted_events, 1, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 2, "{snapshot:?}");
+        assert!(snapshot.contains(&z), "Z missing: {snapshot:?}");
+        assert!(snapshot.iter().all(|item| *item != k));
+        let mut drained = Vec::new();
+        fb.drain_into(&mut drained);
+        assert_eq!(drained.len(), 2, "{drained:?}");
+        assert!(drained.contains(&z));
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+        assert!(!after.overflow_active, "{after:?}");
+        for item in &fillers {
+            assert!(
+                !snapshot.contains(item),
+                "old filler unexpectedly present: {item:?}"
+            );
+        }
+    }
+
+    /// T5g: a complete drain while a writer is still active (paused) must NOT
+    /// advance the safe-token reuse base even though every slot is empty; a
+    /// later drain with no writer overlap does advance it.
+    #[test]
+    fn handoff_residuals_full_drain_with_paused_writer_does_not_advance_safe_base() {
+        const PID_BASE: u32 = 17_180_000;
+        const TAG_W: u32 = 281;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(4));
+        let x = handoff_test_item(PID_BASE + 1, ResidualReason::WaitpidError);
+        fb.record(x.pid, x.reason);
+        let initial_base = fb.safe_token_base_for_test();
+        assert_eq!(initial_base, 0);
+        let y = handoff_test_item(PID_BASE + 2, ResidualReason::SignalFailed);
+        let p6 = fb.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(TAG_W));
+        let w = RecordPauseGuard::spawn_tagged(Arc::clone(&fb), y.pid, y.reason, TAG_W);
+        assert!(p6.wait_reached(Duration::from_secs(2)));
+
+        let mut drained = Vec::new();
+        fb.drain_into(&mut drained);
+        assert_eq!(drained.len(), 2, "{drained:?}");
+        assert_eq!(
+            fb.safe_token_base_for_test(),
+            initial_base,
+            "active paused writer must block safe-token base advancement"
+        );
+
+        p6.release();
+        w.join();
+        let mut empty_drain = Vec::new();
+        fb.drain_into(&mut empty_drain);
+        assert!(empty_drain.is_empty(), "{empty_drain:?}");
+        let advanced = fb.safe_token_base_for_test();
+        assert_eq!(advanced, fb.records_started_for_test());
+        assert!(advanced > initial_base);
+
+        let z = handoff_test_item(PID_BASE + 3, ResidualReason::EchildStillAlive);
+        fb.record(z.pid, z.reason);
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot, vec![z.clone()], "{snapshot:?}");
+        fb.drain_into(&mut Vec::new());
+        assert_eq!(fb.metrics().current_occupied, 0);
+    }
+
+    /// T5h: after the token-reuse budget is exhausted (observable
+    /// token-exhausted bailout), a complete drain with no writer overlap
+    /// advances the safe base and restores token-safe admission.
+    #[test]
+    fn handoff_residuals_safe_drain_restores_token_budget_after_exhaustion() {
+        const PID_BASE: u32 = 17_190_000;
+        let fb = LockFreeHandoffResiduals::with_overflow_capacity(4);
+        fb.advance_completed_records_for_test(HANDOFF_TOKEN_PERIOD);
+        let k = handoff_test_item(PID_BASE + 1, ResidualReason::EchildStillAlive);
+        fb.record(k.pid, k.reason);
+        let exhausted = fb.metrics();
+        assert_eq!(
+            exhausted.overflow_token_exhausted_events, 1,
+            "{exhausted:?}"
+        );
+        assert_eq!(exhausted.overflow_saturated_events, 0, "{exhausted:?}");
+        assert_eq!(exhausted.overflow_contention_bailouts, 0, "{exhausted:?}");
+        assert!(exhausted.overflow_active, "{exhausted:?}");
+        assert_eq!(exhausted.current_occupied, 0, "{exhausted:?}");
+        let mut snap = Vec::new();
+        fb.snapshot_into(&mut snap);
+        assert_eq!(snap.len(), 1, "{snap:?}");
+
+        let mut drain_marker = Vec::new();
+        fb.drain_into(&mut drain_marker);
+        assert_eq!(drain_marker.len(), 1, "{drain_marker:?}");
+        assert_eq!(
+            fb.safe_token_base_for_test(),
+            fb.records_started_for_test(),
+            "safe drain must advance the base past all completed records"
+        );
+
+        fb.record(k.pid, k.reason);
+        let recovered = fb.metrics();
+        assert_eq!(
+            recovered.overflow_token_exhausted_events, 1,
+            "{recovered:?}"
+        );
+        assert_eq!(recovered.current_occupied, 1, "{recovered:?}");
+        assert!(!recovered.overflow_active, "{recovered:?}");
+        let mut snap_after = Vec::new();
+        fb.snapshot_into(&mut snap_after);
+        assert_eq!(snap_after, vec![k.clone()], "{snap_after:?}");
+        let mut drain_k = Vec::new();
+        fb.drain_into(&mut drain_k);
+        assert_eq!(drain_k, vec![k], "{drain_k:?}");
+        assert_eq!(fb.metrics().current_occupied, 0);
+    }
+
+    /// T5i: exhausted token budget without an overlapping full drain yields
+    /// an independent token-exhausted count, sticky marker, zero saturation /
+    /// contention false reports, and a credit-balanced drain.
+    #[test]
+    fn handoff_residuals_token_budget_exhaustion_reports_independent_degradation() {
+        const PID_BASE: u32 = 17_200_000;
+        let fb = LockFreeHandoffResiduals::with_overflow_capacity(4);
+        fb.advance_completed_records_for_test(HANDOFF_TOKEN_PERIOD);
+        let k = handoff_test_item(PID_BASE + 1, ResidualReason::SignalFailed);
+        fb.record(k.pid, k.reason);
+        let metrics = fb.metrics();
+        assert_eq!(metrics.overflow_token_exhausted_events, 1, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert!(metrics.overflow_active, "{metrics:?}");
+        assert!(metrics.overflow_observed());
+        assert_eq!(metrics.current_occupied, 0, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 1, "{snapshot:?}");
+        assert_eq!(snapshot[0].reason, ResidualReason::ReaperHandoffFailed);
+        let mut drained = Vec::new();
+        fb.drain_into(&mut drained);
+        assert_eq!(drained.len(), 1, "{drained:?}");
+        assert_eq!(drained[0].reason, ResidualReason::ReaperHandoffFailed);
+        assert!(!fb.has_any_nonblocking());
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+        assert!(!after.overflow_active, "{after:?}");
+        assert_eq!(after.overflow_token_exhausted_events, 1, "{after:?}");
+        assert_eq!(after.overflow_saturated_events, 0, "{after:?}");
+        assert_eq!(after.overflow_contention_bailouts, 0, "{after:?}");
+    }
+
+    /// T5j: while the token budget is exhausted, re-recording a key already
+    /// stored in the table still deduplicates normally with no failure event
+    /// and no extra occupancy.
+    #[test]
+    fn handoff_residuals_token_exhaustion_existing_key_still_deduplicates() {
+        const PID_BASE: u32 = 17_210_000;
+        let fb = LockFreeHandoffResiduals::with_overflow_capacity(4);
+        let k = handoff_test_item(PID_BASE + 1, ResidualReason::EchildStillAlive);
+        fb.record(k.pid, k.reason);
+        assert_eq!(fb.metrics().current_occupied, 1);
+        fb.advance_completed_records_for_test(HANDOFF_TOKEN_PERIOD);
+        fb.record(k.pid, k.reason);
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 1, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        assert!(!metrics.overflow_observed(), "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot, vec![k.clone()], "{snapshot:?}");
+        let mut drained = Vec::new();
+        fb.drain_into(&mut drained);
+        assert_eq!(drained, vec![k], "{drained:?}");
+        assert_eq!(fb.metrics().current_occupied, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // #204 Astra T7 pressure / per-round delivery / hash-collision model
+    // -----------------------------------------------------------------------
+
+    fn handoff_model_key(pid_base: u32, index: u32, reason: ResidualReason) -> ResidualProcess {
+        handoff_test_item(pid_base + index, reason)
+    }
+
+    /// Runs a round-based concurrent write + drain pressure model on a fixed
+    /// table capacity. Every round starts with an empty table; all keys are
+    /// re-recorded with new tokens (never credited to an earlier round's
+    /// delivery). After the round, the union of every concurrent drain output
+    /// plus the final synchronous drain must contain every key of that round
+    /// exactly at least once, with zero failures and zero sticky marker.
+    fn run_handoff_round_delivery_model(
+        overflow_cap: usize,
+        key_count: u32,
+        writer_threads: u32,
+        drainer_threads: u32,
+        rounds: usize,
+    ) {
+        const PID_BASE: u32 = 17_300_000;
+        let capacity = HANDOFF_FALLBACK_SLOTS + overflow_cap;
+        assert!(
+            key_count as usize <= capacity,
+            "round delivery model expects key universe <= capacity"
+        );
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(
+            overflow_cap,
+        ));
+        let reason = ResidualReason::EchildStillAlive;
+        let keys: Vec<ResidualProcess> = (0..key_count)
+            .map(|index| handoff_model_key(PID_BASE, index, reason))
+            .collect();
+        for round in 0..rounds {
+            assert!(
+                fb.metrics().current_occupied == 0,
+                "round {round} must start empty: {:?}",
+                fb.metrics()
+            );
+            let barrier = Arc::new(std::sync::Barrier::new(
+                (writer_threads + drainer_threads) as usize,
+            ));
+            let outputs = Arc::new(Mutex::new(Vec::<Vec<ResidualProcess>>::new()));
+            let mut writers = Vec::new();
+            for thread in 0..writer_threads {
+                let fb = Arc::clone(&fb);
+                let barrier = Arc::clone(&barrier);
+                let keys = keys.clone();
+                writers.push(std::thread::spawn(move || {
+                    set_handoff_test_pause_tag(0);
+                    barrier.wait();
+                    for (index, key) in keys.into_iter().enumerate() {
+                        if index as u32 % writer_threads != thread {
+                            continue;
+                        }
+                        fb.record(key.pid, key.reason);
+                    }
+                }));
+            }
+            let mut drainers = Vec::new();
+            for _ in 0..drainer_threads {
+                let fb = Arc::clone(&fb);
+                let barrier = Arc::clone(&barrier);
+                let outputs = Arc::clone(&outputs);
+                drainers.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..8 {
+                        let mut out = Vec::new();
+                        fb.drain_into(&mut out);
+                        outputs.lock().unwrap().push(out);
+                        std::thread::yield_now();
+                    }
+                }));
+            }
+            for writer in writers {
+                writer.join().expect("writer thread must not panic");
+            }
+            for drainer in drainers {
+                drainer.join().expect("drainer thread must not panic");
+            }
+            let mut final_drain = Vec::new();
+            fb.drain_into(&mut final_drain);
+            let mut delivered = Vec::new();
+            {
+                let mut recorded = outputs.lock().unwrap();
+                for out in recorded.drain(..).chain(std::iter::once(final_drain)) {
+                    for item in out {
+                        assert_ne!(
+                            item.reason,
+                            ResidualReason::ReaperHandoffFailed,
+                            "round {round} produced an unexpected failure marker"
+                        );
+                        if !delivered.contains(&item) {
+                            delivered.push(item);
+                        }
+                    }
+                }
+            }
+            for key in &keys {
+                assert!(
+                    delivered.contains(key),
+                    "round {round} lost key recorded in that round: {key:?}; delivered={delivered:?}"
+                );
+            }
+            let metrics = fb.metrics();
+            assert_eq!(metrics.current_occupied, 0, "round {round}: {metrics:?}");
+            assert_eq!(
+                metrics.overflow_saturated_events, 0,
+                "round {round}: {metrics:?}"
+            );
+            assert_eq!(
+                metrics.overflow_contention_bailouts, 0,
+                "round {round}: {metrics:?}"
+            );
+            assert_eq!(
+                metrics.overflow_token_exhausted_events, 0,
+                "round {round}: {metrics:?}"
+            );
+            assert!(!metrics.overflow_active, "round {round}: {metrics:?}");
+            assert!(
+                metrics.peak_occupied <= capacity + (writer_threads + drainer_threads) as usize,
+                "round {round} peak bound violated: {metrics:?}"
+            );
+            let mut snapshot = Vec::new();
+            fb.snapshot_into(&mut snapshot);
+            assert!(snapshot.is_empty(), "round {round}: {snapshot:?}");
+            assert!(!fb.has_any_nonblocking());
+        }
+    }
+
+    /// T7 small capacities 65 / 68 / 80: multi-key concurrent writers with a
+    /// concurrent drainer, repeated rounds reusing the same keys on each round.
+    #[test]
+    fn handoff_residuals_pressure_model_small_capacities_preserve_round_delivery() {
+        for overflow_cap in [1usize, 4, 16] {
+            let capacity = (HANDOFF_FALLBACK_SLOTS + overflow_cap) as u32;
+            run_handoff_round_delivery_model(overflow_cap, capacity, 4, 1, 3);
+        }
+    }
+
+    /// T7 default capacity 1088: concurrent multi-key writes + a single
+    /// drainer, with repeated rounds on the full production table capacity.
+    #[test]
+    fn handoff_residuals_pressure_model_default_capacity_preserves_round_delivery() {
+        run_handoff_round_delivery_model(
+            HANDOFF_OVERFLOW_SLOTS,
+            (HANDOFF_FALLBACK_SLOTS + HANDOFF_OVERFLOW_SLOTS) as u32,
+            8,
+            1,
+            2,
+        );
+    }
+
+    /// T7 multiple independent drainers: two concurrent `drain_into` threads
+    /// split ascending per-slot delivery while four writers record on a small
+    /// 80-slot table; every round's key set must be delivered, credit returns
+    /// to zero, and no failure marker appears.
+    #[test]
+    fn handoff_residuals_multiple_drainers_with_writers_preserve_delivery_and_credit() {
+        run_handoff_round_delivery_model(16, 80, 4, 2, 2);
+    }
+
+    /// T7 single-key high-frequency repetition with a concurrently running
+    /// drainer: same-key concurrency must stay deduplicated, produce zero
+    /// failure counters, and leave zero occupancy/credit at quiescence.
+    #[test]
+    fn handoff_residuals_single_key_high_frequency_with_concurrent_drainer_stays_deduplicated() {
+        const PID_BASE: u32 = 17_310_000;
+        const WRITERS: usize = 4;
+        const CALLS_PER_WRITER: usize = 250;
+        let fb = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(16));
+        let key = handoff_test_item(PID_BASE + 1, ResidualReason::WaitpidError);
+        let done = Arc::new(AtomicBool::new(false));
+        let outputs = Arc::new(Mutex::new(Vec::<Vec<ResidualProcess>>::new()));
+        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
+        let drainer_fb = Arc::clone(&fb);
+        let drainer_done = Arc::clone(&done);
+        let drainer_outputs = Arc::clone(&outputs);
+        let drainer = std::thread::spawn(move || {
+            while !drainer_done.load(Ordering::Acquire) {
+                let mut out = Vec::new();
+                drainer_fb.drain_into(&mut out);
+                drainer_outputs.lock().unwrap().push(out);
+                std::thread::yield_now();
+            }
+        });
+        let mut writers = Vec::new();
+        for _ in 0..WRITERS {
+            let fb = Arc::clone(&fb);
+            let barrier = Arc::clone(&barrier);
+            writers.push(std::thread::spawn(move || {
+                set_handoff_test_pause_tag(0);
+                barrier.wait();
+                for _ in 0..CALLS_PER_WRITER {
+                    fb.record(key.pid, key.reason);
+                }
+            }));
+        }
+        for writer in writers {
+            writer.join().expect("same-key writer must not panic");
+        }
+        done.store(true, Ordering::Release);
+        drainer.join().expect("drainer must not panic");
+        let mut final_drain = Vec::new();
+        fb.drain_into(&mut final_drain);
+        let mut delivered = Vec::new();
+        {
+            let mut recorded = outputs.lock().unwrap();
+            for out in recorded.drain(..).chain(std::iter::once(final_drain)) {
+                for item in out {
+                    assert_ne!(item.reason, ResidualReason::ReaperHandoffFailed);
+                    if !delivered.contains(&item) {
+                        delivered.push(item);
+                    }
+                }
+            }
+        }
+        assert!(
+            delivered.contains(&key),
+            "high-frequency key was never delivered"
+        );
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, 0, "{metrics:?}");
+        assert!(
+            metrics.peak_occupied >= 1 && metrics.peak_occupied <= 1 + WRITERS + 1,
+            "peak must stay within one physical slot plus in-flight writer/drain credits: {metrics:?}"
+        );
+        assert_eq!(metrics.overflow_entries_recorded, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_saturated_events, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(!metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert!(snapshot.is_empty(), "{snapshot:?}");
+    }
+
+    /// T7 key universe > capacity: stable sequential oversubscription keeps the
+    /// first `capacity` keys, saturates exactly the over-cap entries (no
+    /// overwrites), exports the sticky marker, and reports zero contention/token
+    /// exhaustion.
+    #[test]
+    fn handoff_residuals_key_universe_over_capacity_reports_observable_saturation_without_overwrite()
+     {
+        const PID_BASE: u32 = 17_320_000;
+        const OVERFLOW_CAP: usize = 4;
+        const CAPACITY: usize = HANDOFF_FALLBACK_SLOTS + OVERFLOW_CAP;
+        const EXTRA: usize = 10;
+        let fb = LockFreeHandoffResiduals::with_overflow_capacity(OVERFLOW_CAP);
+        let mut expected_stored = Vec::new();
+        for i in 0..(CAPACITY + EXTRA) as u32 {
+            let key = handoff_test_item(PID_BASE + i, ResidualReason::SignalFailed);
+            fb.record(key.pid, key.reason);
+            if expected_stored.len() < CAPACITY {
+                expected_stored.push(key);
+            }
+        }
+        let metrics = fb.metrics();
+        assert_eq!(metrics.current_occupied, CAPACITY, "{metrics:?}");
+        assert_eq!(metrics.peak_occupied, CAPACITY, "{metrics:?}");
+        assert_eq!(
+            metrics.overflow_entries_recorded, OVERFLOW_CAP as u64,
+            "{metrics:?}"
+        );
+        assert_eq!(
+            metrics.overflow_saturated_events, EXTRA as u64,
+            "{metrics:?}"
+        );
+        assert_eq!(metrics.overflow_contention_bailouts, 0, "{metrics:?}");
+        assert_eq!(metrics.overflow_token_exhausted_events, 0, "{metrics:?}");
+        assert!(metrics.overflow_active, "{metrics:?}");
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), CAPACITY + 1, "{snapshot:?}");
+        for key in &expected_stored {
+            assert!(snapshot.contains(key), "stored key overwritten: {key:?}");
+        }
+        assert!(snapshot.contains(&ResidualProcess {
+            pid: std::process::id(),
+            reason: ResidualReason::ReaperHandoffFailed,
+        }));
+        let mut drained = Vec::new();
+        fb.drain_into(&mut drained);
+        assert_eq!(drained.len(), CAPACITY + 1, "{drained:?}");
+        for key in &expected_stored {
+            assert!(drained.contains(key));
+        }
+        let after = fb.metrics();
+        assert_eq!(after.current_occupied, 0, "{after:?}");
+        assert!(!after.overflow_active, "{after:?}");
+        assert_eq!(after.overflow_saturated_events, EXTRA as u64, "{after:?}");
+        assert_eq!(after.overflow_contention_bailouts, 0, "{after:?}");
+        assert_eq!(after.overflow_token_exhausted_events, 0, "{after:?}");
+    }
+
+    fn handoff_hash_bucket_for_key(key: u64) -> usize {
+        ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> HANDOFF_DUP_HASH_SHIFT) as usize)
+            & (HANDOFF_DUP_HASH_SLOTS - 1)
+    }
+
+    fn handoff_colliding_pids(reason: ResidualReason, count: usize) -> Vec<u32> {
+        let tag = reason.to_tag() as u64;
+        const BUCKET: usize = 0;
+        let mut pids = Vec::with_capacity(count);
+        let mut pid = 1_000_000u32;
+        while pids.len() < count {
+            let key = (tag << 32) | pid as u64;
+            if handoff_hash_bucket_for_key(key) == BUCKET {
+                pids.push(pid);
+            }
+            pid = pid.wrapping_add(1);
+            assert!(pid != 0, "exhausted pid space searching for colliding keys");
+        }
+        pids
+    }
+
+    /// T7 all 1088 keys in the same initial 4096-bucket hash chain:
+    /// - default-capacity table fills all 1088 distinct keys with zero
+    ///   saturation; the 1089th same-bucket key saturates exactly once;
+    /// - re-recording existing keys never adds saturation;
+    /// - duplicate reclamation / full-scan double verification exercises the
+    ///   full collision chain on a 65-slot table and accepts Z without losing K.
+    #[test]
+    fn handoff_residuals_all_1088_keys_same_hash_bucket_chain_handles_saturation_and_duplicates() {
+        let reason = ResidualReason::UnreapedAfterSigkill;
+        let pids = handoff_colliding_pids(reason, 66);
+        let bucket = handoff_hash_bucket_for_key((reason.to_tag() as u64) << 32 | pids[0] as u64);
+        for pid in &pids {
+            assert_eq!(
+                handoff_hash_bucket_for_key((reason.to_tag() as u64) << 32 | *pid as u64),
+                bucket
+            );
+        }
+        // Find enough colliding keys for the default 1088-capacity table:
+        // reuse any tag/pid pairs in the same bucket. Scanning all tags and a
+        // dense pid range gives ~4096 buckets uniformly; collect 1091 for the
+        // default table when the first scan was short.
+        let mut colliding: Vec<(u32, ResidualReason)> = Vec::new();
+        let reasons = [
+            ResidualReason::UnreapedAfterSigkill,
+            ResidualReason::EchildStillAlive,
+            ResidualReason::WaitpidError,
+            ResidualReason::ReaperHandoffFailed,
+            ResidualReason::SignalFailed,
+            ResidualReason::AcquireRollbackFailed,
+            ResidualReason::RuntimeCleanupFailed,
+        ];
+        let marker_pid = std::process::id();
+        'search: for pid_delta in 0..2_000_000u32 {
+            let pid = 3_000_000u32.wrapping_add(pid_delta);
+            for candidate_reason in reasons {
+                // Keep the real failure marker distinct from synthetic keys.
+                if pid == marker_pid && candidate_reason == ResidualReason::ReaperHandoffFailed {
+                    continue;
+                }
+                let key = ((candidate_reason.to_tag() as u64) << 32) | pid as u64;
+                if handoff_hash_bucket_for_key(key) == bucket {
+                    colliding.push((pid, candidate_reason));
+                    if colliding.len() >= 1091 {
+                        break 'search;
+                    }
+                }
+            }
+        }
+        assert_eq!(colliding.len(), 1091, "must collect 1091 same-bucket keys");
+
+        let fb = LockFreeHandoffResiduals::new();
+        let mut stored = Vec::new();
+        for (pid, reason) in &colliding[..1088] {
+            fb.record(*pid, *reason);
+            stored.push(handoff_test_item(*pid, *reason));
+        }
+        let full = fb.metrics();
+        assert_eq!(full.current_occupied, 1088, "{full:?}");
+        assert_eq!(full.overflow_entries_recorded, 1024, "{full:?}");
+        assert_eq!(full.overflow_saturated_events, 0, "{full:?}");
+        let (extra_pid, extra_reason) = colliding[1088];
+        fb.record(extra_pid, extra_reason);
+        let saturated = fb.metrics();
+        assert_eq!(saturated.current_occupied, 1088, "{saturated:?}");
+        assert_eq!(saturated.overflow_saturated_events, 1, "{saturated:?}");
+        assert_eq!(saturated.overflow_contention_bailouts, 0, "{saturated:?}");
+        assert_eq!(
+            saturated.overflow_token_exhausted_events, 0,
+            "{saturated:?}"
+        );
+        assert!(saturated.overflow_active, "{saturated:?}");
+        for (pid, reason) in &colliding[..1088] {
+            fb.record(*pid, *reason);
+        }
+        assert_eq!(fb.metrics().overflow_saturated_events, 1);
+        let mut snapshot = Vec::new();
+        fb.snapshot_into(&mut snapshot);
+        assert_eq!(snapshot.len(), 1089, "{snapshot:?}");
+        for key in &stored {
+            assert!(snapshot.contains(key));
+        }
+        let mut drained = Vec::new();
+        fb.drain_into(&mut drained);
+        assert_eq!(drained.len(), 1089, "{drained:?}");
+        assert_eq!(fb.metrics().current_occupied, 0);
+
+        // Collision-chain duplicate reclamation on a 65-slot table where every
+        // filler/key hashes to the same initial bucket.
+        let k = handoff_test_item(pids[0], reason);
+        let z = handoff_test_item(pids[65], reason);
+        let fb2 = Arc::new(LockFreeHandoffResiduals::with_overflow_capacity(1));
+        let temp = handoff_test_item(pids[1], reason);
+        fb2.record(temp.pid, temp.reason);
+        let mut fillers = Vec::new();
+        for pid in &pids[2..65] {
+            let item = handoff_test_item(*pid, reason);
+            fb2.record(item.pid, item.reason);
+            fillers.push(item);
+        }
+        let tag_a = 331;
+        let a_p3 = fb2.arm_record_pause_for_test(
+            HANDOFF_STAGE_AFTER_SKIP_FIRST_SLOT,
+            Some(1),
+            Some(tag_a),
+        );
+        let a = RecordPauseGuard::spawn_tagged(Arc::clone(&fb2), k.pid, k.reason, tag_a);
+        assert!(a_p3.wait_reached(Duration::from_secs(2)));
+        let drain_pause = fb2.arm_drain_pause_for_test(1);
+        let drain = DrainPauseGuard::spawn(Arc::clone(&fb2));
+        assert!(drain_pause.wait_reached(Duration::from_secs(2)));
+        fb2.record(k.pid, k.reason);
+        let a_p6 =
+            fb2.arm_record_pause_for_test(HANDOFF_STAGE_BEFORE_CONFIRM, Some(1), Some(tag_a));
+        a_p3.release();
+        assert!(a_p6.wait_reached(Duration::from_secs(2)));
+        assert_eq!(fb2.metrics().current_occupied, 65, "{:?}", fb2.metrics());
+
+        fb2.record(z.pid, z.reason);
+        let metrics2 = fb2.metrics();
+        assert_eq!(metrics2.current_occupied, 65, "{metrics2:?}");
+        assert_eq!(metrics2.overflow_saturated_events, 0, "{metrics2:?}");
+        assert_eq!(metrics2.overflow_contention_bailouts, 0, "{metrics2:?}");
+        assert_eq!(metrics2.overflow_token_exhausted_events, 0, "{metrics2:?}");
+        assert!(!metrics2.overflow_active, "{metrics2:?}");
+        let mut snap2 = Vec::new();
+        fb2.snapshot_into(&mut snap2);
+        assert_eq!(snap2.len(), 65, "{snap2:?}");
+        assert!(snap2.contains(&k));
+        assert!(snap2.contains(&z));
+        for filler in &fillers {
+            assert!(snap2.contains(filler));
+        }
+        a_p6.release();
+        a.join();
+        drain_pause.release();
+        let drained2 = drain.join();
+        assert_eq!(drained2.len(), 65, "{drained2:?}");
+        let mut final2 = Vec::new();
+        fb2.drain_into(&mut final2);
+        assert_eq!(final2, vec![k.clone()], "{final2:?}");
+        assert_eq!(fb2.metrics().current_occupied, 0);
     }
 }
