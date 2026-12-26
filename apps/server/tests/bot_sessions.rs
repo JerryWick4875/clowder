@@ -102,6 +102,20 @@ async fn next_target(ws: &mut WsStream) -> Value {
     }
 }
 
+async fn answer_probe(daemon: &mut WsStream, probe: &Value, canonical: &str) {
+    assert_eq!(probe["action"], "check_directory");
+    assert_eq!(probe["expected_system_account"], "alice");
+    send(
+        daemon,
+        json!({
+            "type":"target_response","request_id":probe["request_id"],"environment_id":probe["environment_id"],"action":"check_directory","ok":true,
+            "instance_id":"opencode-work","directory":"/work","canonical_directory":canonical,
+            "models":[{"provider_id":"litellm","id":"glm--glm-5.4","name":"GLM","variants":["low"],"tools":true}],"interactions":[],"supports_interrupt":false
+        }),
+    )
+    .await;
+}
+
 async fn next_submit(ws: &mut WsStream) -> Value {
     loop {
         let value = timeout(Duration::from_secs(3), receive(ws))
@@ -223,15 +237,7 @@ async fn submit_bot_new(
             .unwrap()
     });
     let probe = next_target(daemon).await;
-    send(
-        daemon,
-        json!({
-            "type":"target_response","request_id":probe["request_id"],"environment_id":probe["environment_id"],"action":"check_directory","ok":true,
-            "instance_id":"opencode-work","directory":"/work","canonical_directory":"/real/work",
-            "models":[{"provider_id":"litellm","id":"glm--glm-5.4","name":"GLM","variants":["low"],"tools":true}],"interactions":[],"supports_interrupt":false
-        }),
-    )
-    .await;
+    answer_probe(daemon, &probe, "/real/work").await;
     let submit = next_submit(daemon).await;
     let session_id = submit["session_id"].as_str().unwrap().to_owned();
     send(
@@ -278,6 +284,8 @@ async fn submit_bot_recent(
             .await
             .unwrap()
     });
+    let probe = next_target(daemon).await;
+    answer_probe(daemon, &probe, "/real/work").await;
     let submit = next_submit(daemon).await;
     let submit_session_id = submit["session_id"].as_str().unwrap().to_owned();
     send(
@@ -386,6 +394,8 @@ async fn bot_first_submit_is_atomic_and_snapshot_does_not_drift_on_continue() {
             .await
             .unwrap()
     });
+    let probe = next_target(&mut daemon).await;
+    answer_probe(&mut daemon, &probe, "/real/work").await;
     let second_submit = next_submit(&mut daemon).await;
     assert_eq!(second_submit["session_id"], session_id);
     assert_eq!(second_submit["directory"], snapshot["canonical_directory"]);
@@ -418,6 +428,8 @@ async fn bot_first_submit_is_atomic_and_snapshot_does_not_drift_on_continue() {
             .await
             .unwrap()
     });
+    let probe = next_target(&mut daemon).await;
+    answer_probe(&mut daemon, &probe, "/real/work").await;
     let idem_submit = next_submit(&mut daemon).await;
     assert_eq!(idem_submit["session_id"], session_id);
     send(&mut daemon, json!({"type":"chat_ack","request_id":"req_bot_idempotent_1","environment_id":environment_id,"session_id":session_id,"ok":true})).await;
@@ -1222,4 +1234,410 @@ async fn bot_disabled_and_deleted_reject_new_submission_without_deleting_history
         environment_revoke.json::<Value>().await.unwrap(),
         json!({"error":"environment_revoked","state":"failed"})
     );
+}
+
+struct BotFixture {
+    fixture: Fixture,
+    server: TestServer,
+    client: reqwest::Client,
+    cookie: String,
+    csrf: String,
+    credential: String,
+    daemon: WsStream,
+    bot: Value,
+}
+
+impl BotFixture {
+    async fn paired() -> Self {
+        let fixture = Fixture::new();
+        let server = fixture.start();
+        let client = fixture.client();
+        let (cookie, csrf, _) =
+            login_ok(&server, &client, &fixture.username, &fixture.password).await;
+        let (environment, credential) = pair_with_daemon(&server, &client, &cookie, &csrf).await;
+        let mut daemon = daemon_ws_connect(&server, &fixture.ca.ca_der, &credential).await;
+        assert_eq!(receive(&mut daemon).await["type"], "daemon_ready");
+        let bot = create_bot(
+            &server,
+            &client,
+            &cookie,
+            &csrf,
+            &mut daemon,
+            &environment,
+            1,
+            "ops",
+        )
+        .await;
+        Self {
+            fixture,
+            server,
+            client,
+            cookie,
+            csrf,
+            credential,
+            daemon,
+            bot,
+        }
+    }
+
+    async fn reconnect(&mut self) -> u64 {
+        self.daemon =
+            daemon_ws_connect(&self.server, &self.fixture.ca.ca_der, &self.credential).await;
+        let ready = receive(&mut self.daemon).await;
+        assert_eq!(ready["type"], "daemon_ready");
+        ready["connection_generation"].as_u64().unwrap()
+    }
+
+    async fn new_session(&mut self) -> Value {
+        let (response, _) = submit_bot_new(
+            &self.server,
+            &self.client,
+            &self.cookie,
+            &self.csrf,
+            &mut self.daemon,
+            self.bot["id"].as_str().unwrap(),
+            "req_reconnect_new_0001",
+            "start",
+        )
+        .await;
+        assert_eq!(response["request"]["state"], "accepted");
+        response["session"].clone()
+    }
+
+    fn submit(&self, body: Value) -> tokio::task::JoinHandle<reqwest::Response> {
+        let request = self
+            .client
+            .post(self.server.url("/api/sessions"))
+            .header("Cookie", &self.cookie)
+            .header("X-CSRF-Token", &self.csrf)
+            .header("Origin", self.server.origin())
+            .json(&body);
+        tokio::spawn(async move { request.send().await.unwrap() })
+    }
+
+    fn start_new(&self) -> tokio::task::JoinHandle<reqwest::Response> {
+        self.submit(json!({"request_id":"req_reconnect_new_0001","bot_id":self.bot["id"],"choice":"new_session","text":"start"}))
+    }
+
+    fn assert_counts(&self, expected: i64) {
+        let db = Connection::open(&self.fixture.db).unwrap();
+        let counts: (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM chat_sessions), (SELECT COUNT(*) FROM chat_requests)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (expected, expected));
+    }
+}
+
+#[tokio::test]
+async fn bot_new_after_daemon_reconnect() {
+    let mut setup = BotFixture::paired().await;
+    setup.reconnect().await;
+    let session = setup.new_session().await;
+    assert_eq!(session["bot_snapshot"]["connection_generation"], 2);
+    assert_eq!(session["bot_snapshot"]["canonical_directory"], "/real/work");
+    assert_eq!(session["bot_id"], setup.bot["id"]);
+}
+
+#[tokio::test]
+async fn recent_session_after_reconnect() {
+    let mut setup = BotFixture::paired().await;
+    let first = setup.new_session().await;
+    setup.reconnect().await;
+    let (response, submit) = submit_bot_recent(
+        &setup.server,
+        &setup.client,
+        &setup.cookie,
+        &setup.csrf,
+        &mut setup.daemon,
+        setup.bot["id"].as_str().unwrap(),
+        "req_reconnect_recent_01",
+        None,
+        "next",
+    )
+    .await;
+    assert_eq!(submit["session_id"], first["id"]);
+    assert_eq!(response["session"]["bot_snapshot"], first["bot_snapshot"]);
+    assert_eq!(
+        response["session"]["bot_snapshot"]["connection_generation"],
+        1
+    );
+}
+
+async fn rejection(pending: tokio::task::JoinHandle<reqwest::Response>, status: u16, error: &str) {
+    let response = timeout(Duration::from_secs(3), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), status);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":error, "state":"failed"})
+    );
+}
+
+#[tokio::test]
+async fn same_generation_changed_target_denied() {
+    let mut setup = BotFixture::paired().await;
+    let first = setup.new_session().await;
+    setup.server.stop();
+    setup.server = setup.fixture.start();
+    assert_eq!(setup.reconnect().await, 1);
+    for body in [
+        json!({"request_id":"req_changed_new_0001","bot_id":setup.bot["id"],"choice":"new_session","text":"start"}),
+        json!({"request_id":"req_changed_sid_0001","session_id":first["id"],"text":"next"}),
+    ] {
+        let pending = setup.submit(body);
+        let probe = next_target(&mut setup.daemon).await;
+        answer_probe(&mut setup.daemon, &probe, "/changed").await;
+        rejection(pending, 502, "target_mismatch").await;
+        setup.assert_counts(1);
+    }
+}
+
+#[tokio::test]
+async fn generation_changes_during_probe() {
+    let mut setup = BotFixture::paired().await;
+    let pending = setup.start_new();
+    let _probe = next_target(&mut setup.daemon).await;
+    assert_eq!(setup.reconnect().await, 2);
+    rejection(pending, 409, "target_generation_mismatch").await;
+    setup.assert_counts(0);
+}
+
+#[tokio::test]
+async fn revoked_target_is_rejected() {
+    let mut setup = BotFixture::paired().await;
+    let pending = setup.start_new();
+    let probe = next_target(&mut setup.daemon).await;
+    let environment = probe["environment_id"].as_str().unwrap();
+    let revoked = setup
+        .client
+        .post(
+            setup
+                .server
+                .url(&format!("/api/environments/{environment}/revoke")),
+        )
+        .header("Cookie", &setup.cookie)
+        .header("X-CSRF-Token", &setup.csrf)
+        .header("Origin", setup.server.origin())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), 200);
+    rejection(pending, 409, "environment_revoked").await;
+    setup.assert_counts(0);
+}
+
+#[tokio::test]
+async fn explicit_old_generation_denied() {
+    let mut setup = BotFixture::paired().await;
+    let session = setup.new_session().await;
+    assert_eq!(setup.reconnect().await, 2);
+    let new = setup.submit(json!({"request_id":"req_explicit_new_001","bot_id":setup.bot["id"],"choice":"new_session","connection_generation":2,"text":"start"}));
+    rejection(new, 400, "invalid_request").await;
+    for body in [
+        json!({"bot_id":setup.bot["id"],"choice":"recent_session","connection_generation":1,"request_id":"req_explicit_old_001","text":"old"}),
+        json!({"session_id":session["id"],"connection_generation":1,"request_id":"req_explicit_sid_001","text":"old"}),
+    ] {
+        rejection(setup.submit(body), 409, "target_generation_mismatch").await;
+    }
+    setup.assert_counts(1);
+}
+
+#[tokio::test]
+async fn existing_request_not_redispatched() {
+    let mut setup = BotFixture::paired().await;
+    let first = setup.new_session().await;
+    setup.reconnect().await;
+    let response = timeout(Duration::from_secs(3), setup.start_new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 202);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["session"]["bot_snapshot"],
+        first["bot_snapshot"]
+    );
+    setup.assert_counts(1);
+    assert!(
+        timeout(Duration::from_millis(150), async {
+            loop {
+                let frame = receive(&mut setup.daemon).await;
+                if matches!(
+                    frame["type"].as_str(),
+                    Some("target_request" | "chat_submit")
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn paired_account_change_during_probe_prevents_commit() {
+    let mut setup = BotFixture::paired().await;
+    let pending = setup.start_new();
+    let probe = next_target(&mut setup.daemon).await;
+    Connection::open(&setup.fixture.db)
+        .unwrap()
+        .execute(
+            "UPDATE environment_identities SET system_account = 'bob'",
+            [],
+        )
+        .unwrap();
+    answer_probe(&mut setup.daemon, &probe, "/real/work").await;
+    rejection(pending, 409, "environment_unavailable").await;
+    setup.assert_counts(0);
+}
+
+#[tokio::test]
+async fn changed_snapshot_during_probe_prevents_continuation() {
+    let mut setup = BotFixture::paired().await;
+    let first = setup.new_session().await;
+    let pending = setup.submit(
+        json!({"request_id":"req_changed_snapshot_1","session_id":first["id"],"text":"next"}),
+    );
+    let probe = next_target(&mut setup.daemon).await;
+    Connection::open(&setup.fixture.db)
+        .unwrap()
+        .execute(
+            "UPDATE chat_sessions SET bot_snapshot = json_set(bot_snapshot, '$.version', 2)",
+            [],
+        )
+        .unwrap();
+    answer_probe(&mut setup.daemon, &probe, "/real/work").await;
+    rejection(pending, 409, "bot_session_invalid").await;
+    setup.assert_counts(1);
+}
+
+#[tokio::test]
+async fn concurrent_bot_continuation_returns_uncertain_without_resending() {
+    let mut setup = BotFixture::paired().await;
+    let session = setup.new_session().await;
+    assert_eq!(setup.reconnect().await, 2);
+    let request_id = "req_parallel_bot_0001";
+    let body = json!({"session_id":session["id"],"request_id":request_id,"text":"next"});
+    let first = setup.submit(body.clone());
+    let first_probe = next_target(&mut setup.daemon).await;
+    let concurrent = setup.submit(body);
+    let second_probe = next_target(&mut setup.daemon).await;
+
+    answer_probe(&mut setup.daemon, &first_probe, "/real/work").await;
+    assert_eq!(
+        next_submit(&mut setup.daemon).await["request_id"],
+        request_id
+    );
+    first.abort();
+    let _ = first.await;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let state: Value = setup
+                .client
+                .get(setup.server.url(&format!("/api/requests/{request_id}")))
+                .header("Cookie", &setup.cookie)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if state["request"]["state"] == "uncertain" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("cancelled request did not become uncertain");
+
+    answer_probe(&mut setup.daemon, &second_probe, "/real/work").await;
+    let response = tokio::select! {
+        response = concurrent => response.unwrap(),
+        _ = next_submit(&mut setup.daemon) => panic!("concurrent Bot request dispatched twice"),
+    };
+    assert_eq!(response.status(), 409);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":"request_uncertain","state":"uncertain"})
+    );
+}
+
+#[tokio::test]
+async fn bot_continuation_requires_valid_authorization_at_transaction_start() {
+    let mut setup = BotFixture::paired().await;
+    let session = setup.new_session().await;
+    assert_eq!(setup.reconnect().await, 2);
+    let issued = setup
+        .client
+        .post(setup.server.url("/api/tokens"))
+        .header("Cookie", &setup.cookie)
+        .header("X-CSRF-Token", &setup.csrf)
+        .header("Origin", setup.server.origin())
+        .json(&json!({"name":"bot submit","scopes":["write_sessions","bot"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issued.status(), 201);
+    let issued: Value = issued.json().await.unwrap();
+    let request = setup
+        .client
+        .post(setup.server.url("/api/sessions"))
+        .bearer_auth(issued["secret"].as_str().unwrap())
+        .json(
+            &json!({"session_id":session["id"],"request_id":"req_bot_expiry_0001","text":"next"}),
+        );
+    let pending = tokio::spawn(async move { request.send().await.unwrap() });
+    let probe = next_target(&mut setup.daemon).await;
+
+    // Hold the writer across the expiry boundary, below SQLite's busy timeout.
+    let mut db = Connection::open(&setup.fixture.db).unwrap();
+    let writer = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let token_id = issued["token"]["id"].as_str().unwrap();
+    assert_eq!(
+        writer
+            .execute(
+                "UPDATE external_tokens SET expires_at = unixepoch() + 2 WHERE id = ?1",
+                [token_id]
+            )
+            .unwrap(),
+        1
+    );
+    answer_probe(&mut setup.daemon, &probe, "/real/work").await;
+    timeout(Duration::from_secs(3), async {
+        while writer
+            .query_row(
+                "SELECT expires_at > unixepoch() FROM external_tokens WHERE id = ?1",
+                [token_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    writer.commit().unwrap();
+
+    let response = tokio::select! {
+        response = pending => response.unwrap(),
+        _ = next_submit(&mut setup.daemon) => panic!("expired Bot request dispatched"),
+    };
+    assert_eq!(response.status(), 401);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"],
+        "unauthenticated"
+    );
+    setup.assert_counts(1);
 }

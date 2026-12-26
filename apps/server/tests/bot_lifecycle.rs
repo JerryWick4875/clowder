@@ -384,6 +384,9 @@ async fn submit_bot_recent(
         "/api/sessions".to_owned(),
         body,
     );
+    let probe = next_target(daemon).await;
+    assert_eq!(probe["directory"], "/work");
+    answer_target_ok(daemon, &probe, environment_id, default_models()).await;
     let submit = next_submit(daemon).await;
     assert_eq!(submit["session_id"], session_id);
     send(
@@ -418,6 +421,9 @@ async fn submit_session_only(
         "/api/sessions".to_owned(),
         body,
     );
+    let probe = next_target(daemon).await;
+    assert_eq!(probe["directory"], "/work");
+    answer_target_ok(daemon, &probe, environment_id, default_models()).await;
     let submit = next_submit(daemon).await;
     assert_eq!(submit["session_id"], session_id);
     send(
