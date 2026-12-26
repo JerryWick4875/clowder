@@ -2374,6 +2374,7 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
         )
         .await;
     let done_unprobed = recv_type(&mut rx1, "chat_sync_done").await;
+    assert!(done_unprobed["sessions"][0].get("capabilities").is_none());
     assert_eq!(done_unprobed["sessions"][0]["state"], "synced");
     assert!(
         done_unprobed["sessions"][0]
@@ -2383,7 +2384,7 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
     assert!(
         done_unprobed["sessions"][0]
             .get("supports_interrupt")
-            .is_none_or(|v| v == &json!(false))
+            .is_none()
     );
 
     // 2. Attach generation 3 and run normal target probing via TargetRegistry
@@ -2435,6 +2436,10 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
         .await;
     let done_probed = recv_type(&mut rx2, "chat_sync_done").await;
     assert_eq!(
+        done_probed["sessions"][0]["capabilities"]["supports_interrupt"]["state"],
+        "supported"
+    );
+    assert_eq!(
         done_probed["sessions"][0]["interactions"],
         json!(["permission", "question"])
     );
@@ -2481,6 +2486,10 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
         )
         .await;
     let done_non_interruptible = recv_type(&mut rx3, "chat_sync_done").await;
+    assert_eq!(
+        done_non_interruptible["sessions"][0]["capabilities"]["supports_interrupt"]["state"],
+        "unsupported"
+    );
     assert!(
         done_non_interruptible["sessions"][0]
             .get("interactions")
@@ -2553,6 +2562,7 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
         )
         .await;
     let done_after_fail = recv_type(&mut rx4, "chat_sync_done").await;
+    assert!(done_after_fail["sessions"][0].get("capabilities").is_none());
     assert!(
         done_after_fail["sessions"][0]
             .get("interactions")
@@ -2561,7 +2571,7 @@ async fn reconnect_sync_reports_probed_capabilities_and_fails_closed_when_unconf
     assert!(
         done_after_fail["sessions"][0]
             .get("supports_interrupt")
-            .is_none_or(|v| v == &json!(false))
+            .is_none()
     );
 
     running.chat.shutdown().await;

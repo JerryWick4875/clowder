@@ -1438,7 +1438,7 @@ impl TargetBroker {
         generation: u64,
         instance_id: &str,
         interactions: Vec<String>,
-        supports_interrupt: bool,
+        supports_interrupt: impl Into<Option<bool>>,
     ) {
         let _gate = self.lock_gate();
         let mut connections = self
@@ -1456,7 +1456,7 @@ impl TargetBroker {
                 return;
             }
             record.interactions = interactions;
-            record.supports_interrupt = Some(supports_interrupt);
+            record.supports_interrupt = supports_interrupt.into();
         }
     }
 

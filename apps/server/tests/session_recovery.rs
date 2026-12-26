@@ -1472,6 +1472,10 @@ async fn synced_without_snapshot_keeps_recovery_until_request_is_verified() {
     let verified = wait_latest(&setup, 1).await;
     assert_eq!(verified["needs_verification"], json!(true));
     assert_eq!(verified["verification_reason"], json!("history_incomplete"));
+    assert_eq!(
+        verified["target_capabilities"]["interrupt_capability"],
+        "unknown"
+    );
     assert_eq!(verified["continuation_available"], json!(true));
     assert_eq!(verified["continuation_unavailable_reason"], Value::Null);
 
@@ -1893,6 +1897,68 @@ async fn server_sync_rebinds_pending_interaction_and_capabilities_without_revert
 }
 
 #[tokio::test]
+async fn idle_reconnect_distinguishes_missing_interrupt_declaration_from_explicit_false() {
+    let mut setup = setup(&["permission"], true).await;
+    let terminal = json!({
+        "type": "chat_event",
+        "request_id": setup.request_id,
+        "environment_id": setup.env_id,
+        "session_id": setup.session_id,
+        "event_id": format!("{}:1", setup.request_id),
+        "daemon_seq": 1,
+        "event": {"kind": "terminal", "status": "succeeded", "error": null}
+    });
+    send_daemon(&mut setup.daemon, terminal.clone()).await;
+    next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+
+    for (declaration, expected) in [
+        (None, "unknown"),
+        (Some(false), "unsupported"),
+        (Some(true), "supported"),
+        (None, "unknown"),
+    ] {
+        setup.daemon = daemon_connect(&setup.server, &setup.fixture, &setup.credential).await;
+        let sync = next_daemon_type(&mut setup.daemon, "chat_sync_request").await;
+        let generation = sync["connection_generation"].as_u64().unwrap();
+        assert!(generation > setup.generation);
+        setup.generation = generation;
+        assert_eq!(sync["sessions"][0]["session_id"], setup.session_id);
+        assert!(sync["sessions"][0]["active_request_id"].is_null());
+        let mut status = json!({"session_id": setup.session_id, "state": "synced"});
+        if let Some(supported) = declaration {
+            status["supports_interrupt"] = json!(supported);
+        }
+        send_daemon(
+            &mut setup.daemon,
+            json!({
+                "type": "chat_sync_done",
+                "environment_id": setup.env_id,
+                "connection_generation": generation,
+                "expected_system_account": "alice",
+                "sessions": [status]
+            }),
+        )
+        .await;
+        // The duplicate ACK fences sync processing on this socket. Reading
+        // immediately could observe the new generation's initial unknown.
+        send_daemon(&mut setup.daemon, terminal.clone()).await;
+        next_daemon_type(&mut setup.daemon, "chat_event_ack").await;
+        let snapshot = detail(&setup).await;
+        assert_eq!(snapshot["latest_seq"], 1);
+        assert_eq!(snapshot["needs_verification"], false);
+        let caps = &snapshot["target_capabilities"];
+        assert_eq!(
+            caps["interrupt_capability"], expected,
+            "generation {generation}"
+        );
+        assert_eq!(caps["supports_interrupt"], declaration == Some(true));
+        if declaration.is_none() {
+            assert_eq!(caps["capabilities"], Value::Null);
+        }
+    }
+}
+
+#[tokio::test]
 async fn server_sync_clears_cached_capabilities_when_reconnect_reports_empty_capabilities() {
     // Start with full capabilities (permission + question + supports_interrupt=true)
     // and an active pending permission so both stop and interaction reply are testable.
@@ -1955,6 +2021,10 @@ async fn server_sync_clears_cached_capabilities_when_reconnect_reports_empty_cap
     let cleared = detail(&setup).await;
     assert_eq!(cleared["target_capabilities"]["interactions"], json!([]));
     assert_eq!(
+        cleared["target_capabilities"]["interrupt_capability"],
+        "unsupported"
+    );
+    assert_eq!(
         cleared["target_capabilities"]["supports_interrupt"],
         json!(false)
     );
@@ -1995,8 +2065,11 @@ async fn server_sync_clears_cached_capabilities_when_reconnect_reports_empty_cap
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Now sync reports empty capabilities / supports_interrupt=false (also
-    // simulating an older Daemon omitting those optional fields).
+    // An unprobed sync must revoke stale support without declaring false.
+    assert_eq!(
+        detail(&setup).await["target_capabilities"]["interrupt_capability"],
+        "supported"
+    );
     send_daemon(
         &mut setup.daemon,
         json!({
@@ -2022,6 +2095,10 @@ async fn server_sync_clears_cached_capabilities_when_reconnect_reports_empty_cap
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let after_empty = detail(&setup).await;
+    assert_eq!(
+        after_empty["target_capabilities"]["interrupt_capability"],
+        "unknown"
+    );
     assert_eq!(
         after_empty["target_capabilities"]["interactions"],
         json!([])
