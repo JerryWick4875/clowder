@@ -6688,7 +6688,7 @@ pub(crate) mod test_control_sync {
 mod control_sync_tests {
     use super::{Store, test_control_sync::*};
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -6815,56 +6815,49 @@ mod control_sync_tests {
     #[test]
     fn hook_guard_drop_cancels_and_reclaims_worker_on_panic() {
         let (_dir, store) = seeded_plain_stop_store();
-        let captured_gate: Arc<Mutex<Option<Arc<ControlHookGate>>>> = Arc::new(Mutex::new(None));
-        let captured_sig: Arc<Mutex<Option<WorkerExitSignal>>> = Arc::new(Mutex::new(None));
-        let captured_join: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
-
-        let gate_slot = Arc::clone(&captured_gate);
-        let sig_slot = Arc::clone(&captured_sig);
-        let join_slot = Arc::clone(&captured_join);
-        let store_for_panic = Arc::clone(&store);
-
-        let started = Instant::now();
-        let panic_result = catch_unwind(AssertUnwindSafe(move || {
-            let mut guard = ControlHookResetGuard::install(&store_for_panic, HOOK_RELEASE_TIMEOUT);
-            *gate_slot.lock().unwrap() = Some(guard.gate());
-            let (sig, mark) = guard.attach_worker();
-            *sig_slot.lock().unwrap() = Some(sig);
-            let worker_store = Arc::clone(&store_for_panic);
-            let join = thread::spawn(move || {
-                let _mark = mark;
-                let _ = worker_store.begin_chat_stop_with_controller(
+        let mut guard = ControlHookResetGuard::install(&store, HOOK_RELEASE_TIMEOUT);
+        let gate = guard.gate();
+        let (sig, mark) = guard.attach_worker();
+        let worker_store = Arc::clone(&store);
+        let worker = thread::spawn(move || {
+            let _mark = mark;
+            worker_store
+                .begin_chat_stop_with_controller(
                     "ses_sync_plain_0123456789ab",
                     "req_sync_plain_0123456789ab",
                     1,
                     None,
                     20,
                     None,
-                );
-            });
-            *join_slot.lock().unwrap() = Some(join);
-            assert!(guard.wait_entered(HOOK_ENTER_TIMEOUT).is_ok());
-            // Simulate test assertion panic while worker is blocked on the 2s hook.
+                )
+                .unwrap()
+        });
+        guard.wait_entered(HOOK_ENTER_TIMEOUT).unwrap();
+        assert!(!sig.is_done());
+
+        // Time panic and cleanup only. Worker startup has its own bounded wait above.
+        let started = Instant::now();
+        let panic_result = catch_unwind(AssertUnwindSafe(move || {
+            let _guard = guard;
             panic!("simulated test failure");
         }));
         let elapsed = started.elapsed();
+        let reclaimed = sig.is_done();
 
-        assert!(panic_result.is_err(), "expected simulated test panic");
+        assert_eq!(
+            panic_result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"simulated test failure")
+        );
+        assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Cancelled));
+        assert!(reclaimed, "Drop must reclaim worker before returning");
         assert!(
             elapsed < Duration::from_millis(500),
             "Drop must cancel immediately (<500ms) instead of waiting 2s, took {elapsed:?}"
         );
-        let gate = captured_gate.lock().unwrap().clone().unwrap();
-        let sig = captured_sig.lock().unwrap().clone().unwrap();
-        assert_eq!(gate.last_outcome(), Some(HookWaitOutcome::Cancelled));
-        assert!(sig.is_done(), "Drop must reclaim worker before returning");
-        captured_join
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap()
-            .join()
-            .unwrap();
+        assert!(matches!(
+            worker.join().unwrap(),
+            super::BeginChatStopResult::Created(_)
+        ));
 
         // Subsequent control write must run immediately without touching cleared hook.
         let followup = store
