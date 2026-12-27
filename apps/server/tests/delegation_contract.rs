@@ -2122,7 +2122,7 @@ async fn delegation_call_rejects_forged_parent_session_binding() {
 // =========================================================================
 #[test]
 fn delegation_child_session_creation_and_continuation_verify_snapshot_and_env_identity() {
-    let fixture = Fixture::new();
+    let fixture = DatabaseFixture::new();
     seed_account_and_env(&fixture.db, 1, "alice", "env_parent_012345", "owner_os");
     seed_account_and_env(&fixture.db, 1, "alice", "env_target_012345", "dev_os");
     seed_parent_session(
@@ -2256,7 +2256,7 @@ fn delegation_child_session_creation_and_continuation_verify_snapshot_and_env_id
 // =========================================================================
 #[test]
 fn delegation_cross_table_binding_rejects_forged_account_parent_root_and_child() {
-    let fixture = Fixture::new();
+    let fixture = DatabaseFixture::new();
     seed_account_and_env(&fixture.db, 1, "alice", "env_a_0123456789", "alice_os");
     seed_account_and_env(&fixture.db, 2, "bob", "env_b_0123456789", "bob_os");
     seed_parent_session(
@@ -3681,7 +3681,7 @@ async fn delegation_references_layered_wrappers_and_persistence_canonicalization
 // =========================================================================
 #[test]
 fn delegation_ddl_checks_and_code_validation_reject_bad_charset_control_chars_and_hex() {
-    let fixture = Fixture::new();
+    let fixture = DatabaseFixture::new();
     seed_account_and_env(&fixture.db, 1, "alice", "env_chk_0123456789", "dev_os");
     seed_parent_session(
         &fixture.db,
@@ -3988,7 +3988,7 @@ fn delegation_cancel_scope_unified_enum_rejects_current_turn_on_wire_and_forbids
     );
 
     // DDL cancel_operations.scope allows current_turn|child|tree and rejects tree_node.
-    let fixture = Fixture::new();
+    let fixture = DatabaseFixture::new();
     seed_account_and_env(&fixture.db, 1, "alice", "env_c_0123456789", "dev_os");
     seed_parent_session(
         &fixture.db,
@@ -4065,7 +4065,7 @@ fn delegation_cancel_scope_unified_enum_rejects_current_turn_on_wire_and_forbids
 // =========================================================================
 #[test]
 fn delegation_restart_converges_lifecycle_and_delivery_uncertain_distinctly_without_replay() {
-    let fixture = Fixture::new();
+    let fixture = DatabaseFixture::new();
     seed_account_and_env(&fixture.db, 1, "alice", "env_rec_0123456789", "dev_os");
     seed_parent_session(
         &fixture.db,
@@ -4361,7 +4361,7 @@ async fn delegation_sync_wait_timeout_returns_bounded_uncertain_handle() {
 // =========================================================================
 #[test]
 fn delegation_stale_generation_and_late_events_do_not_regress_terminal() {
-    let fixture = Fixture::new();
+    let fixture = DatabaseFixture::new();
     seed_account_and_env(&fixture.db, 1, "alice", "env_late_012345678", "dev_os");
     seed_parent_session(
         &fixture.db,
@@ -4814,7 +4814,7 @@ fn assert_foreign_key_check_empty(conn: &Connection) {
 #[test]
 fn delegation_cascade_delete_parent_delegation_removes_subtree_and_children_without_touching_chat_sessions()
  {
-    let fixture = Fixture::new();
+    let fixture = DatabaseFixture::new();
     seed_full_depth_3_topology(&fixture.db);
     let mut conn = Connection::open(&fixture.db).unwrap();
     conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
@@ -4861,7 +4861,7 @@ fn delegation_cascade_delete_parent_delegation_removes_subtree_and_children_with
 #[test]
 fn delegation_cascade_delete_confirmed_child_session_removes_delegation_subtree_without_reverse_session_cascade()
  {
-    let fixture = Fixture::new();
+    let fixture = DatabaseFixture::new();
     seed_full_depth_3_topology(&fixture.db);
     let mut conn = Connection::open(&fixture.db).unwrap();
     conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
@@ -4913,7 +4913,7 @@ fn delegation_cascade_delete_confirmed_child_session_removes_delegation_subtree_
 #[test]
 fn delegation_cascade_delete_account_cleans_all_5_tables_including_nested_and_materialized_supplements()
  {
-    let fixture = Fixture::new();
+    let fixture = DatabaseFixture::new();
     seed_full_depth_3_topology(&fixture.db);
     let mut conn = Connection::open(&fixture.db).unwrap();
     conn.execute("PRAGMA foreign_keys = ON;", []).unwrap();
@@ -6622,7 +6622,7 @@ fn confirm_and_terminal_succeeded(
 
 #[test]
 fn restart_preserves_uncertain_without_replay() {
-    let fixture = Fixture::new();
+    let fixture = DatabaseFixture::new();
     let env = "env_recvp_0123456789";
     seed_account_and_env(&fixture.db, 1, "alice", env, "dev_os");
     let parent = "ses_recvp_parent_0123456789ab";
@@ -7420,7 +7420,7 @@ fn late_event_frame(
 
 #[test]
 fn late_event_no_regression() {
-    let fixture = Fixture::new();
+    let fixture = DatabaseFixture::new();
     let env = "env_late108_0123456789";
     seed_account_and_env(&fixture.db, 1, "alice", env, "dev_os");
     let parent_late = "ses_late108_parent_0123456789";
@@ -8618,7 +8618,7 @@ async fn delegation_sync_round_ws_conservative_generation_and_empty_expected() {
 
 #[test]
 fn delegation_sync_expected_cursors_rotates_after_512_without_starvation() {
-    let fixture = Fixture::new();
+    let fixture = DatabaseFixture::new();
     let env = "env_rot_0123456789abcd";
     seed_account_and_env(&fixture.db, 1, "alice", env, "dev_os");
     let parent_count = 129usize;
