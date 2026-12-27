@@ -2822,12 +2822,14 @@ function useHistoryScroll(sessionId: string | null) {
 }
 
 function TargetHeader({
+  narrow,
   session,
   target,
   botMode = false,
   children,
   pending,
 }: {
+  narrow: boolean
   session: ChatSession | null
   target: ChatTarget | null
   /** Labels the new-session composer while the Bot entry replaces the target selection. */
@@ -2842,6 +2844,20 @@ function TargetHeader({
   const provider = session?.provider_id ?? target?.model.provider_id
   const model = session?.model_id ?? target?.model.id
   const variant = session?.variant ?? target?.model.variant
+  const compact = narrow && Boolean(session)
+  const targetLine = directory && (
+    <div className={styles.targetLine}>
+      <span className={styles.directoryPath}>
+        <Folder aria-hidden />
+        {`「${directory}」`}
+      </span>
+      <span>
+        <Cpu aria-hidden />
+        {provider} / {model}
+        {variant && variant !== 'default' && ` · 思考强度 ${variant}`}
+      </span>
+    </div>
+  )
   return (
     <header className={styles.chatHeader} tabIndex={0} aria-label="当前目标">
       <div className={styles.targetInfo}>
@@ -2855,22 +2871,11 @@ function TargetHeader({
                 ? 'Bot 会话'
                 : '新会话'}
         </h1>
-        {directory && (
-          <div className={styles.targetLine}>
-            <span className={styles.directoryPath}>
-              <Folder aria-hidden />
-              {`「${directory}」`}
-            </span>
-            <span>
-              <Cpu aria-hidden />
-              {provider} / {model}
-              {variant && variant !== 'default' && ` · 思考强度 ${variant}`}
-            </span>
-          </div>
-        )}
+        {!compact && targetLine}
         {session && (
           <details key={session.id} className={styles.identifiers}>
             <summary>会话详情</summary>
+            {compact && targetLine}
             <code>会话　{session.id}</code>
             <code>环境　{session.environment_id}</code>
             <span>{`模型：${session.provider_id} / ${session.model_id} / ${session.variant}`}</span>
@@ -5982,6 +5987,12 @@ export function Chat({
   }
 
   const nav = useChatNavigation(viewport)
+  const jumpButton = reading && (
+    <Button onClick={jumpToEnd}>
+      <ArrowDown aria-hidden />
+      回到底部
+    </Button>
+  )
   const filesPanelOpen = showFiles && activeSessionId !== null
   const diffPanelOpen = showDiff && activeSessionId !== null
   const delegationsPanelOpen = showDelegations && activeSessionId !== null
@@ -6114,9 +6125,10 @@ export function Chat({
       className={`${styles.chatGrid} ${filesPanelOpen || diffPanelOpen || delegationsPanelOpen ? styles.chatGridWithFiles : ''}`}
       aria-label="对话"
     >
-      {nav.navigation(sessionList, Boolean(botPanel && onBotEntryChange))}
+      {nav.navigation(sessionList, Boolean(botPanel && onBotEntryChange), jumpButton)}
       <div className={styles.conversation}>
         <TargetHeader
+          narrow={nav.narrow}
           pending={Boolean(activeSessionId)}
           session={activeSession}
           target={activeSessionId ? null : target}
@@ -6717,14 +6729,7 @@ export function Chat({
             )}
           </div>
         </div>
-        {reading && (
-          <div className={styles.jump}>
-            <Button onClick={jumpToEnd}>
-              <ArrowDown aria-hidden />
-              回到底部
-            </Button>
-          </div>
-        )}
+        {!nav.narrow && reading && <div className={styles.jump}>{jumpButton}</div>}
         <div ref={composerRef} className={styles.composer}>
           <Textarea
             label="消息"

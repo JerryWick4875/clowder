@@ -19,9 +19,20 @@ export type BotPanel = ReactElement<BotSessionPickerProps>
 
 type Panel = 'sessions' | 'bots'
 
-export function useChatNavigation(viewport: RefObject<HTMLDivElement | null>) {
+export function useNarrowLayout() {
   const [media] = useState(() => window.matchMedia?.('(max-width: 52rem)'))
-  const [narrow, setNarrow] = useState(media?.matches)
+  const [narrow, setNarrow] = useState(media?.matches ?? false)
+  useEffect(() => {
+    if (!media) return
+    const resize = () => setNarrow(media.matches)
+    media.addEventListener('change', resize)
+    return () => media.removeEventListener('change', resize)
+  }, [media])
+  return narrow
+}
+
+export function useChatNavigation(viewport: RefObject<HTMLDivElement | null>) {
+  const narrow = useNarrowLayout()
   const [panel, setPanel] = useState<Panel | null>(null)
   const scroll = useRef(0)
   const trigger = useRef<HTMLButtonElement | null>(null)
@@ -45,16 +56,9 @@ export function useChatNavigation(viewport: RefObject<HTMLDivElement | null>) {
     setPanel(null)
   }
 
-  useEffect(() => {
-    function resize() {
-      setNarrow(media?.matches)
-      close()
-    }
-    media?.addEventListener('change', resize)
-    return () => media?.removeEventListener('change', resize)
-  }, [media])
+  useLayoutEffect(close, [narrow])
 
-  function navigation(list: ReactNode, hasBots: boolean) {
+  function navigation(list: ReactNode, hasBots: boolean, jump: ReactNode) {
     if (!narrow) return list
     return (
       <nav className={styles.mobileNav} aria-label="对话导航">
@@ -68,6 +72,7 @@ export function useChatNavigation(viewport: RefObject<HTMLDivElement | null>) {
             Bot
           </Button>
         )}
+        {jump}
         {panel === 'sessions' && (
           <NavigationDialog title="切换会话" close={cancel}>
             {list}
