@@ -46,7 +46,7 @@ use futures_util::{SinkExt, StreamExt};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::net::TcpListener;
+use tokio::net::TcpSocket;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -5061,18 +5061,31 @@ async fn delegation_wss_inbound_3149824_and_3149825() {
 // =========================================================================
 #[tokio::test]
 async fn delegation_wss_daemon_inbound_3149824_and_3149825() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    use std::cell::Cell;
+    use std::io::ErrorKind;
+    use tokio_tungstenite::tungstenite::{Error, error::CapacityError};
+
+    assert_eq!(DAEMON_WS_MAX_MESSAGE_BYTES, 3_149_824);
+    // Exercise backpressure even on loopback, where the send buffer may fit a whole frame.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_send_buffer_size(64 * 1024).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(2).unwrap();
     let addr = listener.local_addr().unwrap();
 
-    let server_task = tokio::spawn(async move {
+    let server_stage = Cell::new("accept generation 1");
+    let client_stage = Cell::new("handshake generation 1");
+    let server = async {
         // Connection 1: send exact 3,149,824 B, expect pong, then send 3,149,825 B.
         let (stream1, _) = listener.accept().await.unwrap();
         let server_cfg = WebSocketConfig::default()
             .max_message_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES + 1024))
             .max_frame_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES + 1024));
+        server_stage.set("handshake generation 1");
         let mut ws1 = tokio_tungstenite::accept_async_with_config(stream1, Some(server_cfg))
             .await
             .unwrap();
+        server_stage.set("send daemon_ready generation 1");
         ws1.send(WsMessage::Text(
             json!({"type": "daemon_ready", "protocol": 1, "environment_id": "env_g2", "connection_generation": 1})
                 .to_string()
@@ -5081,17 +5094,29 @@ async fn delegation_wss_daemon_inbound_3149824_and_3149825() {
         .await
         .unwrap();
         let exact = "x".repeat(DAEMON_WS_MAX_MESSAGE_BYTES);
+        server_stage.set("send 3,149,824 bytes");
         ws1.send(WsMessage::Text(exact.into())).await.unwrap();
+        server_stage.set("receive pong_ok");
         let pong = ws1.next().await.unwrap().unwrap().into_text().unwrap();
         assert_eq!(pong, "pong_ok");
         let over = "y".repeat(DAEMON_WS_MAX_MESSAGE_BYTES + 1);
-        let _ = ws1.send(WsMessage::Text(over.into())).await;
+        server_stage.set("send 3,149,825 bytes");
+        // The peer may drop the socket before the entire payload is flushed.
+        match ws1.send(WsMessage::Text(over.into())).await {
+            Ok(()) => {}
+            Err(Error::Io(e))
+                if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) => {}
+            Err(e) => panic!("unexpected error sending oversized frame: {e}"),
+        }
 
         // Connection 2 (reconnect): send daemon_ready with generation G + 1 = 2.
+        server_stage.set("accept generation 2");
         let (stream2, _) = listener.accept().await.unwrap();
+        server_stage.set("handshake generation 2");
         let mut ws2 = tokio_tungstenite::accept_async_with_config(stream2, Some(server_cfg))
             .await
             .unwrap();
+        server_stage.set("send daemon_ready generation 2");
         ws2.send(WsMessage::Text(
             json!({"type": "daemon_ready", "protocol": 1, "environment_id": "env_g2", "connection_generation": 2})
                 .to_string()
@@ -5099,45 +5124,72 @@ async fn delegation_wss_daemon_inbound_3149824_and_3149825() {
         ))
         .await
         .unwrap();
+        server_stage.set("done");
+    };
+
+    let client = async {
+        // Client mirrors apps/daemon/src/connection.rs WebSocketConfig exactly.
+        let daemon_cfg = WebSocketConfig::default()
+            .max_message_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES))
+            .max_frame_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES));
+        let url = format!("ws://{addr}");
+        let (mut client1, _) =
+            tokio_tungstenite::connect_async_with_config(&url, Some(daemon_cfg), false)
+                .await
+                .unwrap();
+        client_stage.set("receive daemon_ready generation 1");
+        let ready1: DaemonReady =
+            serde_json::from_str(&client1.next().await.unwrap().unwrap().into_text().unwrap())
+                .unwrap();
+        assert_eq!(ready1.connection_generation, Some(1));
+
+        // Exact 3,149,824 B received cleanly by Daemon config!
+        client_stage.set("receive 3,149,824 bytes");
+        let msg_exact = client1.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(msg_exact.len(), DAEMON_WS_MAX_MESSAGE_BYTES);
+        client_stage.set("send pong_ok");
+        client1
+            .send(WsMessage::Text("pong_ok".into()))
+            .await
+            .unwrap();
+
+        // 3,149,825 B triggers capacity error on Daemon inbound!
+        client_stage.set("reject 3,149,825 bytes");
+        let Some(Err(Error::Capacity(CapacityError::MessageTooLong { size, max_size }))) =
+            client1.next().await
+        else {
+            panic!("expected a capacity error for the oversized inbound frame");
+        };
+        assert_eq!((size, max_size), (3_149_825, 3_149_824));
+        // The frame header alone can trigger rejection. Release the unread payload
+        // so the server can finish its write and accept the reconnect.
+        drop(client1);
+
+        // Reconnect receives generation G + 1 = 2.
+        client_stage.set("handshake generation 2");
+        let (mut client2, _) =
+            tokio_tungstenite::connect_async_with_config(&url, Some(daemon_cfg), false)
+                .await
+                .unwrap();
+        client_stage.set("receive daemon_ready generation 2");
+        let ready2: DaemonReady =
+            serde_json::from_str(&client2.next().await.unwrap().unwrap().into_text().unwrap())
+                .unwrap();
+        assert_eq!(ready2.connection_generation, Some(2));
+        client_stage.set("done");
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "WebSocket timeout: server: {}, client: {}",
+            server_stage.get(),
+            client_stage.get()
+        )
     });
-
-    // Client mirrors apps/daemon/src/connection.rs WebSocketConfig exactly.
-    let daemon_cfg = WebSocketConfig::default()
-        .max_message_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES))
-        .max_frame_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES));
-    let url = format!("ws://{addr}");
-    let (mut client1, _) =
-        tokio_tungstenite::connect_async_with_config(&url, Some(daemon_cfg), false)
-            .await
-            .unwrap();
-    let ready1: DaemonReady =
-        serde_json::from_str(&client1.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
-    assert_eq!(ready1.connection_generation, Some(1));
-
-    // Exact 3,149,824 B received cleanly by Daemon config!
-    let msg_exact = client1.next().await.unwrap().unwrap().into_text().unwrap();
-    assert_eq!(msg_exact.len(), DAEMON_WS_MAX_MESSAGE_BYTES);
-    client1
-        .send(WsMessage::Text("pong_ok".into()))
-        .await
-        .unwrap();
-
-    // 3,149,825 B triggers capacity error on Daemon inbound!
-    let over_res = client1.next().await.unwrap();
-    assert!(
-        over_res.is_err(),
-        "Daemon WebSocketConfig must reject 3,149,825 B inbound frame"
-    );
-
-    // Reconnect receives generation G + 1 = 2.
-    let (mut client2, _) =
-        tokio_tungstenite::connect_async_with_config(&url, Some(daemon_cfg), false)
-            .await
-            .unwrap();
-    let ready2: DaemonReady =
-        serde_json::from_str(&client2.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
-    assert_eq!(ready2.connection_generation, Some(2));
-    server_task.await.unwrap();
 }
 
 // =========================================================================
