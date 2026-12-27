@@ -30,8 +30,11 @@ use tokio::net::{TcpListener, TcpStream};
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
-const FAKE_HERMES: &str = r#"#!/usr/bin/env python3
-import json
+// A concurrent fork can keep the script open for writing until exec, even
+// with CLOEXEC. Execute the installed interpreter and read the script as data.
+const PYTHON: &str = "/usr/bin/python3";
+const FAKE_SCRIPT: &str = "fake-hermes-acp";
+const FAKE_HERMES: &str = r#"import json
 import os
 import pathlib
 import signal
@@ -502,10 +505,8 @@ fn temp_workdir() -> TempDir {
 
 fn write_fake(dir: &Path, scenario: &Value) -> (PathBuf, PathBuf) {
     std::fs::create_dir_all(dir).unwrap();
-    let script = dir.join("fake-hermes-acp");
+    let script = dir.join(FAKE_SCRIPT);
     std::fs::write(&script, FAKE_HERMES).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(
         dir.join("fake-scenario.json"),
         serde_json::to_vec(scenario).unwrap(),
@@ -526,8 +527,9 @@ fn read_log(path: &Path) -> Vec<Value> {
 
 fn spawn_fake_client_with_capacity(dir: &Path, scenario: &Value, capacity: usize) -> AcpClient {
     let (script, _) = write_fake(dir, scenario);
-    let mut cmd = Command::new(&script);
-    cmd.env_clear()
+    let mut cmd = Command::new(PYTHON);
+    cmd.arg(&script)
+        .env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env("HOME", dir)
         .env("TMPDIR", dir);
@@ -549,7 +551,7 @@ struct Fixture {
     workspace: PathBuf,
     other_workspace: PathBuf,
     root: PathBuf,
-    binary: PathBuf,
+    script: PathBuf,
     installs_source: PathBuf,
     log_path: PathBuf,
     report_path: PathBuf,
@@ -591,8 +593,8 @@ fn make_fixture(scenario: &Value) -> Fixture {
     let def = InstanceDef {
         id,
         tool: "hermes".into(),
-        binary: script.clone(),
-        args: Vec::new(),
+        binary: PYTHON.into(),
+        args: vec![script.to_str().unwrap().to_owned()],
         env_allowlist: Vec::new(),
         config_sources: vec![
             ConfigSource {
@@ -621,7 +623,7 @@ fn make_fixture(scenario: &Value) -> Fixture {
         workspace,
         other_workspace,
         root,
-        binary: script,
+        script,
         installs_source,
         log_path,
         report_path,
@@ -632,7 +634,7 @@ fn make_fixture(scenario: &Value) -> Fixture {
 }
 
 fn write_scenario(fixture: &Fixture, scenario: &Value) {
-    let fake_dir = fixture.binary.parent().unwrap();
+    let fake_dir = fixture.script.parent().unwrap();
     std::fs::write(
         fake_dir.join("fake-scenario.json"),
         serde_json::to_vec(scenario).unwrap(),
@@ -849,6 +851,16 @@ async fn acp_non_object_json_is_safe_incomplete() {
         AcpError::Incomplete(AcpIncompleteReason::NonObjectFrame)
     );
     assert!(client.is_closed());
+    let _ = client.shutdown().await;
+}
+
+#[tokio::test]
+async fn acp_fixture_starts_while_script_writer_is_still_open() {
+    let work = temp_workdir();
+    // Model a concurrent child holding a copy of the script writer until exec.
+    let _writer = std::fs::File::create(work.path().join(FAKE_SCRIPT)).unwrap();
+    let client = spawn_fake_client(work.path(), &json!({}));
+    assert!(client.initialize().await.unwrap().load_session);
     let _ = client.shutdown().await;
 }
 
