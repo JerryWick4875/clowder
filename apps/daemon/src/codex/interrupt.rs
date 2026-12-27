@@ -1803,7 +1803,7 @@ mod tests {
         }
     }
 
-    /// Spawn a real `sleep` child with a cleared environment whose `HOME`
+    /// Spawn a real waiting child with a cleared environment whose `HOME`
     /// lives under the returned temp dir, so only `owned_roots` can
     /// attribute it (`proc_has_controlled_env`); synthetic entries carry no
     /// environ. Returns the guard (kills and reaps on drop), the root and
@@ -1811,17 +1811,45 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn spawn_controlled_env_orphan() -> (EnvChildGuard, tempfile::TempDir, ProcEntry) {
         let env_root = tempfile::tempdir().expect("controlled env root");
-        let child = EnvChildGuard(
-            std::process::Command::new("sleep")
-                .arg("60")
+        let ready = env_root.path().join("ready");
+        // The same child reports readiness and waits. No second exec or grandchild.
+        let mut child = EnvChildGuard(
+            std::process::Command::new("bash")
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    r#": > "$1" || exit 1; read -r -t 60"#,
+                    "fixture",
+                ])
+                .arg(&ready)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", env_root.path().join("home"))
-                .stdin(std::process::Stdio::null())
+                .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .expect("spawn controlled env orphan"),
+        );
+        // Wait for the fixture itself, never for a successful attribution.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.0.try_wait().expect("check fixture status") {
+                panic!("fixture exited before observation: {status}");
+            }
+            if ready.try_exists().expect("check fixture readiness") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture did not report readiness"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            ready.is_file(),
+            "child must be ready before taking the snapshot"
         );
         let entry = read_proc_entry(child.0.id()).expect("controlled env orphan stat");
         (child, env_root, entry)
