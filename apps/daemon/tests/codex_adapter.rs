@@ -11302,24 +11302,12 @@ async fn codex_adapter_recovery_and_rollback_executor_failure_recovers() {
                     recovery_fail.to_string_lossy().to_string(),
                 ),
                 ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-la1".to_owned()),
-                (
-                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_2",
-                    evidence
-                        .path()
-                        .join("fail-rollback-la")
-                        .to_string_lossy()
-                        .to_string(),
-                ),
-                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2", "clw-la1".to_owned()),
             ],
         );
         return;
     }
     let recovery_fail = PathBuf::from(
         std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("recovery fail file"),
-    );
-    let rollback_fail = PathBuf::from(
-        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE_2").expect("rollback fail file"),
     );
     let work = TempDir::new().unwrap();
     let (_auth_source, auth) = make_auth_file(&work);
@@ -11349,7 +11337,19 @@ async fn codex_adapter_recovery_and_rollback_executor_failure_recovers() {
                     .unwrap();
                 let _kill_guard = KillPidOnDrop { pid };
                 let evidence = arm_rollback_retry_gate();
-                std::fs::write(&rollback_fail, b"100000\n").unwrap();
+                // Count failures without synchronous fixture file I/O during cancellation.
+                // SAFETY: the preloaded fixture owns this unsigned int in the calling
+                // thread's TLS. This current-thread runtime stays on that thread.
+                let remaining_failures = unsafe {
+                    libc::dlsym(
+                        libc::RTLD_DEFAULT,
+                        c"clowder_test_pthread_fail_remaining".as_ptr(),
+                    )
+                    .cast::<std::cell::Cell<libc::c_uint>>()
+                    .as_ref()
+                }
+                .expect("rollback fault counter must be available");
+                remaining_failures.set(100_000);
                 let started = Instant::now();
                 launch_task.abort();
                 let cancelled = launch_task.await.expect_err("launch task must be cancelled");
@@ -11360,9 +11360,10 @@ async fn codex_adapter_recovery_and_rollback_executor_failure_recovers() {
                     "cancellation with rollback scheduling failure must stay bounded; elapsed={:?}",
                     started.elapsed()
                 );
-                assert!(
-                    fail_file_count(&rollback_fail) < 100000,
-                    "rollback/recovery scheduling failures must consume injections"
+                assert_eq!(
+                    remaining_failures.get(),
+                    99_998,
+                    "dedicated rollback and Tokio blocking worker creation must both fail"
                 );
                 // Count the retry rendezvous against the original cleanup budget.
                 let deadline = Instant::now() + Duration::from_secs(4);
@@ -11374,7 +11375,7 @@ async fn codex_adapter_recovery_and_rollback_executor_failure_recovers() {
                     "scheduling failure must retain the unconfirmed session directory"
                 );
                 assert!(pid_alive(pid), "unstarted rollback must retain the version child");
-                std::fs::remove_file(&rollback_fail).unwrap();
+                remaining_failures.set(0);
                 std::fs::write(evidence.join("gate-release"), b"go").unwrap();
                 wait_for_condition(remaining(), || {
                     !pid_alive(pid) && !session_root.exists()
