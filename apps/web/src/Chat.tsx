@@ -454,6 +454,7 @@ interface SubmissionFeedback {
   requestId: string
   message: string
   retry?: RetryRecord
+  inFlight?: PendingSubmission
 }
 
 interface ErrorInfo {
@@ -1894,7 +1895,7 @@ function referenceStaleness(
  * is keyed by logical target and normally holds a handful of entries; the cap
  * keeps a long-lived tab bounded even when sessions and drafts churn. The
  * least recently updated targets are dropped first, except for the protected
- * ones (`referenceProtection`): targets a draft or a restorable submission
+ * ones (`referenceProtection`): targets a draft, pending or restorable submission
  * still references — dropping those would silently turn a stale draft
  * reference sendable again — plus, per open panel, the reference it offers
  * and the target of its latest read (bounded by one of each per panel kind),
@@ -1914,7 +1915,7 @@ export const MAX_REFERENCE_OBSERVATIONS = 64
  * no panel read in between (one failed submission per digest), so even a
  * handful is far beyond real use; the cap only guards against unbounded
  * growth. Past it the oldest identities are dropped first, except for the
- * ones a draft still carries or a panel currently offers to add (see
+ * ones a draft, pending submission, retry or panel still depends on (see
  * `applyReferenceRejection`): dropping those would silently turn the stale
  * reference sendable again, exactly like the per-target bound above. What
  * is dropped may be a refusal that arrived while a panel read of the target
@@ -1999,20 +2000,11 @@ function draftReferenceIdentities(drafts: Record<string, DraftEntry>): Set<strin
 }
 
 /**
- * References the composers' one-click "恢复上次提交文本" can put back into a
- * draft: those of every submission whose retry record is still offered
- * (`RetryRecord`), not only the active composer's — switching sessions keeps
- * the other records, and the user can switch back and restore one without a
- * read in between. Bounded by `MAX_DRAFT_REFERENCES` per record; a record
- * cleared by a confirmation or replaced by a new submission drops out with
- * its feedback.
+ * A submission can restore its original references even after a draft edit.
+ * Keep one snapshot per composer from dispatch through retry or confirmation.
  */
 function restorableReferences(feedback: Record<string, SubmissionFeedback>): ChatReference[] {
-  const references: ChatReference[] = []
-  for (const entry of Object.values(feedback)) {
-    references.push(...(entry.retry?.references ?? []))
-  }
-  return references
+  return Object.values(feedback).flatMap(entry => entry.retry?.references ?? entry.inFlight?.references ?? [])
 }
 
 /** What a panel can put into a draft without another read: its current candidate and the target of its latest read. */
@@ -2250,7 +2242,14 @@ export function overtakenReferenceReads(
   recorded: ReferenceTargetEntry & { identity: string; readToken: number },
   reads: ReadonlyMap<string, ReferenceReadEntry>,
 ): ReadonlySet<string> {
-  const evicted = evictedReferenceRejections(previous, next, recorded)
+  return overtakenReferenceTargets(evictedReferenceRejections(previous, next, recorded), reads)
+}
+
+/** Share one eviction snapshot between pending reads and already delivered verdicts. */
+export function overtakenReferenceTargets(
+  evicted: ReturnType<typeof evictedReferenceRejections>,
+  reads: ReadonlyMap<string, ReferenceReadEntry>,
+): ReadonlySet<string> {
   const overtaken = new Set<string>()
   for (const [key, read] of reads) {
     if (evicted.get(key)?.some((item) => item.readToken >= read.token)) overtaken.add(key)
@@ -2262,7 +2261,7 @@ export function overtakenReferenceReads(
  * Flags the stored panel verdicts that the refusals evicted by a write
  * overtake, the counterpart of `overtakenReferenceReads` for reads that have
  * already ended: a `usable` verdict delivered for a read (`readToken`) that
- * started no earlier than an evicted refusal of its target, and whose digest
+ * started no later than an evicted refusal of its target, and whose digest
  * is the refused one (`identityDigest`), can no longer be matched against
  * the refusals that arrived while that read was in flight — the read has
  * ended, so its verdict cannot be flagged on arrival — and is marked
@@ -3803,8 +3802,18 @@ export function Chat({
   showDelegationsRef.current = showDelegations
   const draftsRef = useRef(drafts)
   draftsRef.current = drafts
+  // A refusal or panel verdict in the same batch must see the handoff to retry
+  // immediately, even if React has not rendered either submission state yet.
   const feedbackRef = useRef(feedback)
-  feedbackRef.current = feedback
+  const writeFeedback = useCallback((key: string, value?: SubmissionFeedback) => {
+    const current = feedbackRef.current
+    if (current[key] === value) return
+    const next = { ...current }
+    if (value) next[key] = value
+    else delete next[key]
+    feedbackRef.current = next
+    setFeedback(next)
+  }, [])
   const detailRef = useRef<ChatDetail | null>(null)
   detailRef.current = detail
   const sessionsRef = useRef<ChatSession[] | null>(null)
@@ -3896,8 +3905,8 @@ export function Chat({
   const activeError = feedback[submissionKey]?.message ?? ''
   const activeRetry = feedback[submissionKey]?.retry
   const currentRetryBinding = activeSessionId ?? bindingKey
-  // The retry promise ("same draft, same request ID") covers the normalized
-  // references too: editing the reference list is a draft change.
+  // A re-read may restore the exact same references. Reuse the request ID
+  // only for a matching uncertain or submitting record, regardless of edits.
   function matchingRetry(text: string, references: ChatReference[]) {
     return activeRetry &&
       activeRetry.text === text &&
@@ -4071,12 +4080,7 @@ export function Chat({
         activeSessionIdRef.current === null &&
         pending.epoch === selectionEpoch.current &&
         currentSubmissionKey.current === key
-      setFeedback((current) => {
-        if (current[key]?.requestId !== requestId) return current
-        const next = { ...current }
-        delete next[key]
-        return next
-      })
+      if (feedbackRef.current[key]?.requestId === requestId) writeFeedback(key)
       setDrafts((current) => {
         const entry = current[source]
         if (!entry || entry.targetKey !== owner) return current
@@ -4091,10 +4095,10 @@ export function Chat({
       })
       return { pending, entering }
     },
-    [],
+    [writeFeedback],
   )
 
-  /** Protection from eviction for a write happening now (see `referenceProtection`): the ledger's candidates and read targets against the latest rendered drafts and feedback. */
+  /** Evaluate each eviction against the current ledger, rendered drafts and synchronous feedback. */
   const protectionNow = useCallback(
     () => referenceProtection(ledgerRef.current, draftsRef.current, feedbackRef.current),
     [],
@@ -4195,10 +4199,9 @@ export function Chat({
       // flight overtakes that read: its late verdict will be stored as
       // overtaken and lift nothing. Marking is idempotent; a read that
       // already ended is no longer registered.
-      for (const [key, read] of ledger.reads) {
-        if (!read.overtaken && evicted.get(key)?.some((item) => item.readToken >= read.token)) {
-          read.overtaken = true
-        }
+      for (const key of overtakenReferenceTargets(evicted, ledger.reads)) {
+        const read = ledger.reads.get(key)
+        if (read) read.overtaken = true
       }
       // ... and so does one that arrived no earlier than a read whose verdict
       // is already stored: that verdict is flagged overtaken in place, before
@@ -5195,10 +5198,8 @@ export function Chat({
       const retry = kind
         ? { requestId, text, kind, bindingKey: startBindingKey, references, excerpt: Boolean(excerpt) }
         : undefined
-      setFeedback((current) => ({
-        ...current,
-        [startSubmissionKey]: { requestId, message, retry },
-      }))
+      if (references.length && feedbackRef.current[startSubmissionKey]?.inFlight !== pending) return
+      writeFeedback(startSubmissionKey, { requestId, message, retry })
     }
     /**
      * A definitive Server verdict against a submitted reference (stale digest,
@@ -5245,12 +5246,9 @@ export function Chat({
     }
     setSendingKeys((current) => ({ ...current, [startSubmissionKey]: true }))
     if (!manualRetry) {
-      setFeedback((current) => {
-        if (!current[startSubmissionKey]) return current
-        const next = { ...current }
-        delete next[startSubmissionKey]
-        return next
-      })
+      writeFeedback(startSubmissionKey, references.length
+        ? { requestId, message: '', inFlight: pending }
+        : undefined)
     }
     if (startEpoch === selectionEpoch.current) setNotice('')
     // Mark the draft as owned by this submission target without changing its
@@ -5467,6 +5465,8 @@ export function Chat({
       report('提交结果不确定：无法连接服务器，消息可能已提交。', 'uncertain')
       if (excerpt && activeSessionIdRef.current === startSessionId) setDetailReload(value => value + 1)
     } finally {
+      // Early exits (e.g. 401) release only this attempt, never a retry or its replacement.
+      if (feedbackRef.current[startSubmissionKey]?.inFlight === pending) writeFeedback(startSubmissionKey)
       activity.refresh()
       setSendingKeys((current) => {
         const next = { ...current }

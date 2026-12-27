@@ -12,6 +12,8 @@ import {
   evictedReferenceRejections,
   overtakeReferenceObservations,
   overtakenReferenceReads,
+  overtakenReferenceTargets,
+  referenceProtection,
   type ChatEventMessage,
   type ReferenceObservation,
   type ReferenceRejections,
@@ -8196,4 +8198,218 @@ test('excerpt_preview_lines：文件空行、CRLF、末尾换行及差异都从�
   expect(diff.textContent).toBe('diff --git a/a.txt b/a.txt\n+A_DIFF\n')
   expect(screen.getByRole('spinbutton', { name: '结束行', description: /预览行号.*2 行.*补丁/ })).toBeTruthy()
   expect(post).not.toHaveBeenCalled()
+})
+
+test.each([
+  ['分步，容量内', 63, 'late'],
+  ['分步，容量溢出', 64, 'late'],
+  ['同批，先写判定', 64, 'read-first'],
+  ['同批，先收到提交结果', 64, 'post-first'],
+  ['仅恢复记录', 64, 'retry'],
+  ['仅草稿', 64, 'draft'],
+] as const)('引用容量保护：%s，旧版本不能再次发送，更新后使用新请求 ID', async (_, count, order) => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const pending = deferred<Response>()
+  const lastRead = deferred<Response>()
+  const { fetchMock, reads } = scriptedReferenceFetch((_init, body) => {
+    posts.push(body)
+    if (posts.length === 1 && order !== 'draft') return pending.promise
+  }, undefined, [DIGEST_A, DIGEST_C])
+  const denied = Array.from({ length: count - 2 }, (_, i) => ({
+    ...refTreeNode(`denied-${i}.txt`), readable: false, error: 'permission_denied',
+  }))
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://localhost')
+    if (url.pathname === '/api/session-activity') return json(200, { items: [] })
+    if (url.pathname.endsWith('/clw_ses_b/files/tree')) {
+      return json(200, fileEnvelope('tree', '', 'clw_ses_b', 7, {
+        nodes: [refTreeNode('b.txt'), ...denied, refTreeNode('last.txt')],
+      }))
+    }
+    if (url.pathname.endsWith('/clw_ses_b/files/read') && url.searchParams.get('path') === 'last.txt') {
+      return lastRead.promise
+    }
+    return fetchMock(input, init)
+  })
+  render(<Chat {...props} />)
+  const panelA = await openSessionAWithFiles(user)
+  const fileA = await within(panelA).findByRole('treeitem', { name: 'a.txt' })
+  await user.click(fileA)
+  await user.click(await within(panelA).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '保留已提交的引用')
+  const settle = () => pending.resolve(json(409, { error: 'request_timeout', state: 'uncertain' }))
+  if (order !== 'draft') {
+    await user.click(sendButton())
+    expect(posts).toHaveLength(1)
+    expectFreshRequest(posts, 0, [fileReference('a.txt', DIGEST_A)])
+  }
+  await user.click(fileA)
+  expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
+  if (order !== 'draft') {
+    await user.click(screen.getByRole('button', { name: '移除引用 a.txt' }))
+    if (order === 'retry') {
+      settle()
+      expect(await screen.findByRole('button', { name: '恢复上次提交文本' })).toBeTruthy()
+    }
+  }
+
+  // Replace the panel target with a completed read, then overflow the table.
+  await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
+  const tree = await screen.findByRole('tree', { name: '工作区文件树' })
+  await user.click(await within(tree).findByRole('treeitem', { name: 'b.txt' }))
+  expect(await screen.findByText('CONTENT_OF_b.txt')).toBeTruthy()
+  for (const { path } of denied) {
+    fireEvent.click(tree.querySelector(`button[data-path="${path}"]`)!)
+  }
+  expect(screen.getByText(denied.at(-1)!.path, { selector: 'code' })).toBeTruthy()
+  await user.click(within(tree).getByRole('treeitem', { name: 'last.txt' }))
+  const observe = () => lastRead.resolve(json(200, fileEnvelope('read', 'last.txt', 'clw_ses_b', 7, {
+    content: 'LAST_TARGET', digest: DIGEST_D,
+  })))
+  if (order === 'post-first') await deliverInOneBatch(settle, observe)
+  else if (order === 'read-first') await deliverInOneBatch(observe, settle)
+  else {
+    observe()
+    expect(await screen.findByText('LAST_TARGET')).toBeTruthy()
+    if (order === 'late') await deliverInOneBatch(settle)
+  }
+  expect(screen.getByText('LAST_TARGET')).toBeTruthy()
+
+  await user.click(screen.getByRole('button', { name: /会话甲的问题/ }))
+  if (order !== 'draft') await user.click(await screen.findByRole('button', { name: '恢复上次提交文本' }))
+  expect(textbox).toHaveProperty('value', '保留已提交的引用')
+  const action = screen.getByRole('button', { name: order === 'draft' ? '发送' : '重试提交' })
+  const previous = order === 'draft' ? 0 : 1
+  await user.click(action)
+  expect(posts).toHaveLength(previous)
+  await user.click(textbox)
+  await user.keyboard('{Enter}')
+  expect(posts).toHaveLength(previous)
+  expect(action).toHaveProperty('disabled', true)
+  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+  expect(reads).toEqual([DIGEST_A, DIGEST_C])
+
+  await user.click(await screen.findByRole('treeitem', { name: 'a.txt' }))
+  expect(await screen.findByText('CONTENT_3')).toBeTruthy()
+  expect(action).toHaveProperty('disabled', true)
+  await user.click(screen.getByRole('button', { name: '更新草稿引用' }))
+  expect(screen.queryByText(/已失效/)).toBeNull()
+  await user.click(sendButton())
+  expect(posts).toHaveLength(previous + 1)
+  expectFreshRequest(posts, previous, [fileReference('a.txt', DIGEST_C)])
+  expect(posts[previous]).toMatchObject({ text: '保留已提交的引用', session_id: 'clw_ses_a' })
+})
+
+test.each([
+  ['uncertain', 'request_timeout', '重试提交'],
+  ['submitting', 'request_in_flight', '继续提交'],
+])('恢复 %s 的原引用并重读相同摘要，保留请求 ID，确认后移除恢复入口', async (state, error, label) => {
+  const user = userEvent.setup()
+  const posts: Record<string, unknown>[] = []
+  const pending = deferred<Response>()
+  const { fetchMock, reads } = scriptedReferenceFetch((_init, body) => {
+    posts.push(body)
+    if (posts.length === 1) return pending.promise
+  }, undefined, [DIGEST_A])
+  vi.stubGlobal('fetch', fetchMock)
+  render(<Chat {...props} />)
+  const panel = await openSessionAWithFiles(user)
+  const file = await within(panel).findByRole('treeitem', { name: 'a.txt' })
+  await user.click(file)
+  await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
+  const textbox = screen.getByRole('textbox', { name: '消息' })
+  await user.type(textbox, '同版本')
+  await user.click(sendButton())
+  await user.click(screen.getByRole('button', { name: '移除引用 a.txt' }))
+  pending.resolve(json(409, { state, error }))
+  await user.click(await screen.findByRole('button', { name: '恢复上次提交文本' }))
+  await user.click(file)
+  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+  expect(reads).toEqual([DIGEST_A, DIGEST_A])
+  expect(posts).toHaveLength(1)
+  await user.click(screen.getByRole('button', { name: label }))
+  expect(posts).toHaveLength(2)
+  expect(posts[1]).toEqual(posts[0])
+  await waitFor(() => expect(textbox).toHaveProperty('value', ''))
+  expect(screen.queryByRole('button', { name: '恢复上次提交文本' })).toBeNull()
+})
+
+const FILE_A_IDENTITY = JSON.stringify([
+  'file', 'a.txt', '', '', DIGEST_A, 'alice', 'clw_ses_a', 'env_laptop_alice', 'opencode-work', 'alice', 7, '/work/project',
+])
+
+test('无面板保护时，草稿、在途请求和恢复记录分别保留目标及被拒版本，释放后再次超限会淘汰两者', () => {
+  const panels = { candidates: new Map(), panelTargets: new Map() }
+  const sessionId = 'clw_ses_a'
+  const key = JSON.stringify([sessionId, 'file', 'a.txt', ''])
+  const identity = FILE_A_IDENTITY
+  const draft = {
+    text: '草稿', targetKey: sessionId, version: 1,
+    references: [{ ...fileReference('a.txt', DIGEST_A), kind: 'file' as const }],
+  }
+  const feedback = { message: '', requestId: 'req_a' }
+  const request = { ...draft, requestId: feedback.requestId, bindingKey: sessionId }
+  const retry = { ...request, kind: 'uncertain' as const }
+  const inFlight = { ...request, sessionId, submissionKey: 'a', epoch: 1 }
+  const released = referenceProtection(panels, {}, { a: feedback })
+  expect(released).toEqual({ targets: new Set(), identities: new Set() })
+  for (const protectedBy of [
+    referenceProtection(panels, { a: draft }, {}),
+    referenceProtection(panels, {}, { a: { ...feedback, inFlight } }),
+    referenceProtection(panels, {}, { a: { ...feedback, retry } }),
+  ]) {
+    expect(protectedBy.targets).toEqual(new Set([key]))
+    expect(protectedBy.identities).toEqual(new Set([identity]))
+    const target = { sessionId, path: 'a.txt', kind: 'file', diffScope: null } as const
+    const observation = { ...target, status: 'usable', digest: DIGEST_C } as const
+    let verdicts = applyReferenceObservation({}, observation)
+    for (let i = 0; i < 64; i++) {
+      verdicts = applyReferenceObservation(verdicts, { ...observation, path: String(i) }, protectedBy.targets)
+    }
+    expect(Object.keys(verdicts)).toHaveLength(64)
+    expect(verdicts[key]).toEqual(observation)
+    verdicts = applyReferenceObservation(verdicts, { ...observation, path: 'next' }, released.targets)
+    expect(verdicts[key]).toBeUndefined()
+
+    const refusal = { ...target, reason: 'request_conflict', readToken: 1, identity }
+    let rejections = applyReferenceRejection({}, refusal)
+    for (let i = 0; i < 8; i++) {
+      rejections = applyReferenceRejection(rejections, { ...refusal, identity: String(i) },
+        protectedBy.targets, protectedBy.identities)
+    }
+    expect(rejections[key]?.rejected).toHaveLength(8)
+    expect(rejections[key]?.rejected[0]?.identity).toBe(identity)
+    rejections = applyReferenceRejection(rejections, { ...refusal, identity: 'next' },
+      released.targets, released.identities)
+    expect(rejections[key]?.rejected.some(item => item.identity === identity)).toBe(false)
+  }
+})
+
+test('同目标的在途读取与已送达判定只受读取开始后被淘汰的拒绝影响，已送达还须摘要相同', () => {
+  const target = { kind: 'file', sessionId: 'clw_ses_a', path: 'a.txt', diffScope: null } as const
+  const key = JSON.stringify([target.sessionId, 'file', target.path, ''])
+  const other = JSON.stringify(['clw_ses_b', 'file', target.path, ''])
+  const identity = FILE_A_IDENTITY
+  const evicted = new Map([[key, [{ identity, readToken: 2 }]]])
+  const verdict = { ...target, status: 'usable', digest: DIGEST_A } as const
+  for (const token of [1, 2, 3]) {
+    const reads = new Map([[key, { token }], [other, { token }]])
+    expect(overtakenReferenceTargets(evicted, reads)).toEqual(new Set(token === 3 ? [] : [key]))
+    expect(overtakenReferenceTargets(new Map(), reads)).toEqual(new Set())
+    const observed = { [key]: { ...verdict, readToken: token } }
+    const result = overtakeReferenceObservations(observed, evicted)
+    if (token === 3) expect(result).toBe(observed)
+    else expect(result[key]).toEqual({ ...observed[key], overtaken: true })
+  }
+  for (const entry of [
+    verdict, { ...verdict, readToken: 2, digest: DIGEST_B },
+    { ...verdict, readToken: 2, overtaken: true } as const,
+    { ...target, status: 'unusable', reason: 'permission_denied' } as const,
+  ]) {
+    const observed = { [key]: entry }
+    expect(overtakeReferenceObservations(observed, evicted)).toBe(observed)
+  }
 })
