@@ -97,6 +97,34 @@ fn wait_for_pid_gone(pid: u32, timeout: Duration) -> bool {
     !proc_exists(pid)
 }
 
+fn assert_live_bridge_ledger(pid: u32, path: &Path) {
+    let ledger: BridgeLedger = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(ledger.bridge.pid, pid);
+    assert_eq!(ledger.bridge.starttime_ticks, read_proc_starttime(pid));
+}
+
+async fn assert_bridge_reaped(pid: u32, ledger: &Path, timeout: Duration) {
+    // The reaper can win waitpid and still be unlinking the ledger when
+    // revoke returns. Both observations must fit the same cleanup budget.
+    let deadline = Instant::now() + timeout;
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    for (name, path) in [("process", proc_dir.as_path()), ("ledger", ledger)] {
+        loop {
+            let exists = path.try_exists().unwrap();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "bridge {pid} {name} cleanup not confirmed within {timeout:?}"
+            );
+            if !exists {
+                break;
+            }
+            tokio::time::sleep(remaining.min(Duration::from_millis(10))).await;
+        }
+    }
+    assert!(!proc_is_zombie(pid));
+}
+
 fn read_proc_starttime(pid: u32) -> u64 {
     let raw = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     let (_, after) = raw.rsplit_once(')').unwrap();
@@ -829,19 +857,19 @@ async fn mcp_bridge_multi_parent_isolation_and_context_immutability() {
     assert_eq!(payload_a["connection_generation"], 11);
 
     // Revoke A -> A exits & its ledger disappears, while B keeps working.
-    let ledger_a_path = rt_dir
+    let instance_dir = rt_dir
         .join(sha256_hex_12("env_t07"))
-        .join(host.runtime_instance().inst_dir_name())
-        .join(grant_a.ledger_name());
+        .join(host.runtime_instance().inst_dir_name());
+    let ledger_a_path = instance_dir.join(grant_a.ledger_name());
+    let ledger_b_path = instance_dir.join(grant_b.ledger_name());
     let pid_a = grant_a.child_pid();
-    assert!(ledger_a_path.exists());
+    assert_live_bridge_ledger(pid_a, &ledger_a_path);
+    assert_live_bridge_ledger(grant_b.child_pid(), &ledger_b_path);
 
     host.revoke_bridge(grant_a.bridge_id()).await.unwrap();
-    assert!(wait_for_pid_gone(pid_a, Duration::from_secs(2)));
-    assert!(
-        !ledger_a_path.exists(),
-        "ledger A must be removed after revoke"
-    );
+    assert!(!grant_a.is_active());
+    assert_bridge_reaped(pid_a, &ledger_a_path, Duration::from_secs(2)).await;
+    assert_live_bridge_ledger(grant_b.child_pid(), &ledger_b_path);
 
     send_mcp_line(
         &mut stdin_b,
@@ -855,6 +883,8 @@ async fn mcp_bridge_multi_parent_isolation_and_context_immutability() {
 
     let rep = host.shutdown().await;
     assert!(rep.residual_pids.is_empty());
+    assert!(!rep.runtime_cleanup_inconsistent);
+    assert!(!instance_dir.try_exists().unwrap());
 }
 
 // ===========================================================================
@@ -1391,17 +1421,18 @@ async fn mcp_bridge_shutdown_deadlines_cancel_panic_drop_and_reaper_handoff() {
             })
             .unwrap();
         let pid = grant.child_pid();
-        let ledger_path = rt
+        let instance_dir = rt
             .join(sha256_hex_12("env_t11b"))
-            .join(host.runtime_instance().inst_dir_name())
-            .join(grant.ledger_name());
+            .join(host.runtime_instance().inst_dir_name());
+        let ledger_path = instance_dir.join(grant.ledger_name());
+        assert_live_bridge_ledger(pid, &ledger_path);
 
         let (mut stdin, stdout) = grant.take_stdio().unwrap();
         let mut reader = BufReader::new(stdout);
         send_mcp_line(&mut stdin, &json!({"jsonrpc":"2.0","id":1,"method":"ping"}));
         let _ = read_mcp_line(&mut reader);
 
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) }, 0);
 
         let t0 = Instant::now();
         host.revoke_bridge(grant.bridge_id()).await.unwrap();
@@ -1410,12 +1441,13 @@ async fn mcp_bridge_shutdown_deadlines_cancel_panic_drop_and_reaper_handoff() {
             "Path B escalation took {:?}",
             t0.elapsed()
         );
-        assert!(wait_for_pid_gone(pid, Duration::from_millis(500)));
-        assert!(!proc_is_zombie(pid));
-        assert!(!ledger_path.exists());
+        assert!(!grant.is_active());
+        assert_bridge_reaped(pid, &ledger_path, Duration::from_millis(500)).await;
 
         let report = host.shutdown().await;
         assert!(report.residual_pids.is_empty());
+        assert!(!report.runtime_cleanup_inconsistent);
+        assert!(!instance_dir.try_exists().unwrap());
     }
 
     // 3. Path C future cancel & 4. Path C panic/drop: O(1) non-blocking Drop (<20ms), reaper cleans PID & ledger.
@@ -1432,10 +1464,11 @@ async fn mcp_bridge_shutdown_deadlines_cancel_panic_drop_and_reaper_handoff() {
             })
             .unwrap();
         let pid_cancel = g_cancel.child_pid();
-        let ledger_cancel = rt
+        let instance_dir = rt
             .join(sha256_hex_12("env_t11c"))
-            .join(host.runtime_instance().inst_dir_name())
-            .join(g_cancel.ledger_name());
+            .join(host.runtime_instance().inst_dir_name());
+        let ledger_cancel = instance_dir.join(g_cancel.ledger_name());
+        assert_live_bridge_ledger(pid_cancel, &ledger_cancel);
         let task_cancel = tokio::spawn(async move {
             let _held = g_cancel;
             std::future::pending::<()>().await;
@@ -1443,16 +1476,12 @@ async fn mcp_bridge_shutdown_deadlines_cancel_panic_drop_and_reaper_handoff() {
         tokio::time::sleep(Duration::from_millis(40)).await;
         let t_drop = Instant::now();
         task_cancel.abort();
-        let _ = task_cancel.await;
+        assert!(task_cancel.await.unwrap_err().is_cancelled());
         assert!(
             t_drop.elapsed() < Duration::from_millis(50),
             "cancel Drop must be non-blocking"
         );
-        assert!(wait_for_pid_gone(pid_cancel, Duration::from_secs(2)));
-        assert!(
-            !ledger_cancel.exists(),
-            "reaper must clean ledger after cancel Drop"
-        );
+        assert_bridge_reaped(pid_cancel, &ledger_cancel, Duration::from_secs(2)).await;
 
         // 3b. Task panic/drop
         let g_panic = host
@@ -1461,24 +1490,20 @@ async fn mcp_bridge_shutdown_deadlines_cancel_panic_drop_and_reaper_handoff() {
             })
             .unwrap();
         let pid_panic = g_panic.child_pid();
-        let ledger_panic = rt
-            .join(sha256_hex_12("env_t11c"))
-            .join(host.runtime_instance().inst_dir_name())
-            .join(g_panic.ledger_name());
+        let ledger_panic = instance_dir.join(g_panic.ledger_name());
+        assert_live_bridge_ledger(pid_panic, &ledger_panic);
         let task_panic = tokio::spawn(async move {
             let _held = g_panic;
             panic!("intentional test panic");
         });
         let join_err = task_panic.await.unwrap_err();
         assert!(join_err.is_panic());
-        assert!(wait_for_pid_gone(pid_panic, Duration::from_secs(2)));
-        assert!(
-            !ledger_panic.exists(),
-            "reaper must clean ledger after panic Drop"
-        );
+        assert_bridge_reaped(pid_panic, &ledger_panic, Duration::from_secs(2)).await;
 
         let report = host.shutdown().await;
         assert!(report.residual_pids.is_empty());
+        assert!(!report.runtime_cleanup_inconsistent);
+        assert!(!instance_dir.try_exists().unwrap());
     }
 }
 
