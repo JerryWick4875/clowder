@@ -6,6 +6,8 @@
 
 全仓检查需要 Node.js 24.15 或更高的 24.x 版本、npm 11、Rust 稳定版（支持 2024 edition）、Clippy 和 rustfmt。使用 rustup 时可运行 `rustup toolchain install stable --component clippy,rustfmt`。如果当前终端尚未识别新安装的 Cargo，在 Linux 或 macOS 上可运行 `. "$HOME/.cargo/env"`。在根目录运行 `just setup` 安装项目依赖与钩子，`just check` 检查所有应用和共享包。
 
+Server 的许多测试都会初始化独立账号。工作区仅在 Cargo 测试配置中为 `argon2` 开启编译优化，保留原有账号校验参数。首次测试需要编译这个优化版本，后续可复用。常规开发构建和发布构建沿用原配置。
+
 推送前，Lefthook 并行检查 Rust 和其余单元。每组逐个单元执行类型检查和测试，避免两个 Cargo 进程争用同一构建目录。任一检查失败都会阻止推送。可用 `lefthook run pre-push` 在本地复现。合并前仍须通过完整 CI。
 
 ### 多工作树共用 Cargo 缓存（可选）
