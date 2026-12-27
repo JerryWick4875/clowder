@@ -4346,7 +4346,8 @@ mod probe_concurrency_tests {
         let work = TempDir::new().unwrap();
         let directory = dir_text(&work);
         let control = Arc::new(ControlledControl::default());
-        let registry = build_registry(&work, &["a", "b"], Arc::clone(&control));
+        let instances = ["a", "b"];
+        let registry = build_registry(&work, &instances, Arc::clone(&control));
         let coordinator = Arc::new(TargetProbeCoordinator::new(registry.instance_count()));
         let (outbound, mut rx) = mpsc::channel(64);
         let (conn_tx, conn_rx) = watch::channel(false);
@@ -4366,14 +4367,25 @@ mod probe_concurrency_tests {
         });
         let mut peak = 0usize;
         for index in 0..300usize {
+            let slot = index % instances.len();
+            let instance = instances[slot];
+            // ActiveRequestGuard unregisters the request before dropping its permits.
+            // Only this loop dispatches, so available capacity cannot be taken by a peer.
             loop {
                 let snapshot = coordinator.metrics();
-                if snapshot.active_requests < 4 {
+                let permits = coordinator.available_permits();
+                if snapshot.active_requests < 4
+                    && permits.check_admit_available > 0
+                    && permits.instance_admit_available[slot] > 0
+                {
                     break;
                 }
+                assert!(
+                    Instant::now() < deadline,
+                    "pressure request {index} admission stalled: {snapshot:?} {permits:?}"
+                );
                 tokio::task::yield_now().await;
             }
-            let instance = if index % 2 == 0 { "a" } else { "b" };
             assert!(
                 coordinator.dispatch(
                     Arc::clone(&registry),
