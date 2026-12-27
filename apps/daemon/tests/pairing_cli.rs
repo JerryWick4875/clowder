@@ -4307,6 +4307,7 @@ def spawn_children():
          "    open(marker,'w').write('sigterm')\n"
          "    time.sleep(120)\n"
          "signal.signal(signal.SIGTERM, handler)\n"
+         "open(marker + '.ready', 'x').close()\n"
          "while True: time.sleep(1)\n",
          SIGTERM_MARKER],
         env=os.environ.copy(), start_new_session=True,
@@ -4390,9 +4391,10 @@ for line in sys.stdin:
             .to_string(),
         ));
     }
+    let startup_deadline = Instant::now() + Duration::from_secs(10);
     wait_until(
         &stub,
-        Duration::from_secs(10),
+        startup_deadline.saturating_duration_since(Instant::now()),
         || {
             hermes_pids_files.iter().all(|path| {
                 std::fs::read_to_string(path)
@@ -4421,6 +4423,22 @@ for line in sys.stdin:
         all_pids.push(pid);
     }
     kill_guard.set(all_pids.clone());
+    // Popen can publish a PID while the gateway still inherits SIG_IGN.
+    // Keep the PID guard armed if handler setup times out.
+    wait_until(
+        &stub,
+        startup_deadline.saturating_duration_since(Instant::now()),
+        || {
+            sigterm_markers
+                .iter()
+                .all(|path| path.with_added_extension("ready").exists())
+        },
+        "both concurrent Hermes gateways installed SIGTERM handlers",
+    )
+    .await;
+    for marker in &sigterm_markers {
+        assert!(!marker.exists(), "unexpected SIGTERM before cancellation");
+    }
     for pid in &all_pids {
         assert!(process_running(*pid), "fixture pid {pid} should be running");
     }
