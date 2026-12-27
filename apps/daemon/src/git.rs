@@ -626,6 +626,7 @@ mod linux_git {
         metadata_pinned: PinnedAllowedRoot,
         commondir_pinned: PinnedAllowedRoot,
         workspace_fd: OwnedFd,
+        workspace_watch: WorkspaceWatch,
         workspace_dev: u64,
         workspace_ino: u64,
         gitdir_fd: OwnedFd,
@@ -642,6 +643,81 @@ mod linux_git {
         gitdir_config: ScannedFileSnapshot,
         gitdir_worktree_config: ScannedFileSnapshot,
         shadow: ShadowGitDir,
+    }
+
+    /// Keep one event queue for the entire request, including all Git subprocesses.
+    /// Never drain it: a move remains relevant even after the directory returns.
+    struct WorkspaceWatch(OwnedFd);
+
+    impl WorkspaceWatch {
+        fn start(
+            workspace: BorrowedFd<'_>,
+            path: &Path,
+            deadline: Instant,
+            cancelled: &AtomicBool,
+        ) -> Result<Self, GitOpError> {
+            // SAFETY: no pointers, and a successful call returns a fresh descriptor.
+            let raw = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+            if raw < 0 {
+                return Err(GitOpError::GitFailed);
+            }
+            // SAFETY: ownership of this new descriptor is transferred exactly once.
+            let queue = Self(unsafe { OwnedFd::from_raw_fd(raw) });
+            let mut dir = dup_cloexec_min3(workspace)?;
+            // Ascend from the pinned inode, never opening an ancestor by its pathname.
+            // Watch before stepping up. The process root itself cannot be renamed.
+            for _ in path.ancestors().skip(1) {
+                if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return Err(GitOpError::Timeout);
+                }
+                let link = CString::new(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+                    .expect("numeric descriptor");
+                // SAFETY: both descriptors and the NUL-terminated name remain live.
+                let wd = unsafe {
+                    libc::inotify_add_watch(
+                        queue.0.as_raw_fd(),
+                        link.as_ptr(),
+                        libc::IN_ONLYDIR | libc::IN_MOVE_SELF | libc::IN_DELETE_SELF,
+                    )
+                };
+                if wd < 0 {
+                    return Err(GitOpError::GitFailed);
+                }
+                // SAFETY: the parent name is static and dir is still open.
+                let parent = unsafe {
+                    libc::openat(
+                        dir.as_raw_fd(),
+                        c"..".as_ptr(),
+                        libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if parent < 0 {
+                    return Err(GitOpError::InvalidDirectory);
+                }
+                // SAFETY: openat returned a new descriptor, owned only by dir.
+                dir = unsafe { OwnedFd::from_raw_fd(parent) };
+            }
+            Ok(queue)
+        }
+
+        fn poll_fd(&self) -> libc::pollfd {
+            libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }
+        }
+
+        fn verify(&self) -> Result<(), GitOpError> {
+            let mut fd = self.poll_fd();
+            // SAFETY: fd is a single writable pollfd backed by a live descriptor.
+            match unsafe { libc::poll(&mut fd, 1, 0) } {
+                0 => Ok(()),
+                -1 => Err(GitOpError::GitFailed),
+                // Also reject lost watches, queue overflow and unmount notifications.
+                _ => Err(GitOpError::InvalidDirectory),
+            }
+        }
     }
 
     impl ValidatedGitRepo {
@@ -816,7 +892,7 @@ mod linux_git {
                 &self.gitdir_worktree_config,
                 GitOpError::GitConfigForbidden,
             )?;
-            Ok(())
+            self.workspace_watch.verify()
         }
     }
 
@@ -2109,6 +2185,8 @@ mod linux_git {
             return Err(GitOpError::NotAGitRepository);
         };
 
+        let workspace_watch =
+            WorkspaceWatch::start(workspace_fd.as_fd(), canonical_root, deadline, cancelled)?;
         match dot_git_st.st_mode & libc::S_IFMT {
             libc::S_IFLNK => Err(GitOpError::SymlinkNotAllowed),
             libc::S_IFDIR => {
@@ -2189,6 +2267,7 @@ mod linux_git {
                     commondir_pinned: metadata_pinned.clone(),
                     metadata_pinned,
                     workspace_fd,
+                    workspace_watch,
                     workspace_dev: workspace_st.st_dev,
                     workspace_ino: workspace_st.st_ino,
                     gitdir_fd,
@@ -2347,6 +2426,7 @@ mod linux_git {
                     metadata_pinned,
                     commondir_pinned,
                     workspace_fd,
+                    workspace_watch,
                     workspace_dev: workspace_st.st_dev,
                     workspace_ino: workspace_st.st_ino,
                     gitdir_fd,
@@ -2593,8 +2673,9 @@ mod linux_git {
                     events: libc::POLLIN,
                     revents: 0,
                 },
+                repo.workspace_watch.poll_fd(),
             ];
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, remaining_ms.max(1)) };
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, remaining_ms.max(1)) };
             if rc < 0 {
                 let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 if err == libc::EINTR {
@@ -2602,6 +2683,13 @@ mod linux_git {
                 }
                 guard.kill_group_and_wait();
                 return Err(GitOpError::GitFailed);
+            }
+
+            if fds[2].revents != 0 {
+                guard.kill_group_and_wait();
+                // Preserve more specific errors for persistent changes.
+                repo.reverify_before_exec(cancelled)?;
+                return Err(GitOpError::InvalidDirectory);
             }
 
             if !stdout_eof && fds[0].revents != 0 {
@@ -4466,6 +4554,63 @@ mod unit_tests {
                     scope: Some(scope),
                 }
             }
+        }
+
+        #[tokio::test]
+        async fn workspace_continuity_required_for_status() {
+            check_workspace_continuity(true, false, 4096).await;
+        }
+
+        #[tokio::test]
+        async fn workspace_continuity_required_for_diff() {
+            check_workspace_continuity(false, false, 4096).await;
+        }
+
+        #[tokio::test]
+        async fn workspace_continuity_required_for_truncated_diff_after_parent_move() {
+            check_workspace_continuity(false, true, 16).await;
+        }
+
+        async fn check_workspace_continuity(status: bool, parent: bool, limit: usize) {
+            let _guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK
+                .lock()
+                .await;
+            let fx = UnitGitFixture::new("nested/workspace");
+            clean_git(&fx.workspace, &["init", "-b", "main"]);
+            std::fs::write(fx.workspace.join("a.txt"), "first\n").unwrap();
+            clean_git(&fx.workspace, &["add", "a.txt"]);
+            std::fs::write(fx.workspace.join("a.txt"), "second\n").unwrap();
+            let request = |id| {
+                if status {
+                    fx.status_req(id)
+                } else {
+                    fx.diff_req(id, GitDiffScope::Unstaged, "a.txt")
+                }
+            };
+            let stable = fx.service().with_max_diff_bytes(limit);
+            let before = stable.handle(request("git_stable_before"), Some(1)).await;
+            assert!(before.ok && validate_git_response(&before));
+            assert_eq!(before.truncated, limit == 16);
+
+            let dir = if parent {
+                fx.workspace.parent().unwrap().to_owned()
+            } else {
+                fx.workspace.clone()
+            };
+            let moved = dir.with_file_name("relocated");
+            let service = fx
+                .service()
+                .with_max_diff_bytes(limit)
+                .with_after_reverify_hook(Arc::new(move || {
+                    std::fs::rename(&dir, &moved).unwrap();
+                    std::fs::rename(&moved, &dir).unwrap();
+                }));
+            let response = service.handle(request("git_directory_move"), Some(1)).await;
+            assert!(validate_git_response(&response));
+            assert_eq!(response.error.as_deref(), Some("invalid_directory"));
+            assert!(!response.ok && response.content.is_none() && response.digest.is_none());
+            let after = stable.handle(request("git_stable_after"), Some(1)).await;
+            assert!(after.ok && validate_git_response(&after));
         }
 
         #[tokio::test]
