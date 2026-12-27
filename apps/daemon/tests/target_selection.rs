@@ -8272,8 +8272,10 @@ mod stdio_write_boundary_tests {
         }
     }
 
+    const REAP_BUDGET: Duration = Duration::from_secs(4);
+
     async fn wait_reaped(pid: i32, what: &str) {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + REAP_BUDGET;
         while !process_dead(pid) {
             assert!(Instant::now() < deadline, "{what}: pid {pid} not reaped");
             sleep(Duration::from_millis(5)).await;
@@ -8352,8 +8354,22 @@ with open(READY, 'w', encoding='utf-8') as handle:
             ticks.load(Ordering::SeqCst) >= 3,
             "single-thread runtime did not stay responsive during blocked notification"
         );
+        // The OS can report death while the transport is still publishing the stop.
+        // Require both observations within the original budget, before shutdown.
+        let cleanup_started = Instant::now();
         wait_reaped(pid, "notification stalled child").await;
-        assert!(client.process_exited());
+        loop {
+            // A second read could see Stopping after the first already saw exit.
+            let exited = client.process_exited();
+            assert!(
+                cleanup_started.elapsed() < REAP_BUDGET,
+                "notification did not publish process exit within {REAP_BUDGET:?}"
+            );
+            if exited {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
         assert!(
             timeout(Duration::from_secs(1), client.shutdown())
                 .await
