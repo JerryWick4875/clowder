@@ -7659,6 +7659,7 @@ __attribute__((constructor)) static void init_real_syscall(void) {
 }
 static _Thread_local int reader_clock_count;
 static _Thread_local int reader_jump_active;
+static _Thread_local int reader_jump_after_wait;
 static _Thread_local long long reader_jump_ns;
 static atomic_int unlink_delay_consumed;
 static atomic_int waitpid_hold_consumed;
@@ -7857,7 +7858,8 @@ int clock_gettime(clockid_t clk, struct timespec *ts) {
                     const char *jump_env = getenv("CLOWDER_TEST_CLOCK_JUMP_NS");
                     if (jump_env != NULL) {
                         reader_jump_ns = atoll(jump_env);
-                        reader_jump_active = 1;
+                        reader_jump_after_wait = getenv("CLOWDER_TEST_CLOCK_AFTER_WAIT") != NULL;
+                        reader_jump_active = !reader_jump_after_wait;
                     }
                 }
             }
@@ -7886,6 +7888,13 @@ long syscall(long number, ...) {
     va_end(ap);
     long result = real_syscall(number, a1, a2, a3, a4, a5, a6);
     if (number == SYS_futex) {
+        // Do not shift the absolute kernel deadline of recv_timeout. Advance
+        // the checker clock only when a real timed wait has just finished.
+        if (reader_jump_after_wait && result == -1 && errno == ETIMEDOUT &&
+            ((a2 & FUTEX_CMD_MASK) == FUTEX_WAIT_BITSET || (a2 & FUTEX_CMD_MASK) == FUTEX_WAIT)) {
+            reader_jump_after_wait = 0;
+            reader_jump_active = 1;
+        }
         maybe_hold_futex_after_wait(result, a2);
     }
     return result;
@@ -10790,6 +10799,7 @@ async fn codex_adapter_version_timeout_with_detached_group_stdout_exits_reader()
                     "clowder-vcheck".to_owned(),
                 ),
                 ("CLOWDER_TEST_CLOCK_PAUSE_COUNT", "1".to_owned()),
+                ("CLOWDER_TEST_CLOCK_AFTER_WAIT", "1".to_owned()),
                 ("CLOWDER_TEST_CLOCK_JUMP_NS", "10000000000".to_owned()),
             ],
         );
@@ -10852,7 +10862,7 @@ async fn codex_adapter_version_timeout_with_detached_group_stdout_exits_reader()
         "injected clock jump must have fired on the version-check thread"
     );
     assert!(
-        matches!(&error, AdapterError::StartFailed(detail) if detail.contains("timed out")),
+        matches!(&error, AdapterError::StartFailed(detail) if detail.contains("version output timed out")),
         "unexpected version timeout error: {error:?}"
     );
     wait_for_condition(Duration::from_millis(500), || {
