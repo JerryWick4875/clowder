@@ -359,6 +359,23 @@ pub fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+/// For storage tests only. Use Fixture for CLI, login, network or filesystem behavior.
+pub struct DatabaseFixture {
+    _dir: tempfile::TempDir,
+    pub db: PathBuf,
+}
+
+impl DatabaseFixture {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("clowder.db");
+        let (store, _) = clowder_server::db::Store::open_for_init(&db).unwrap();
+        // Only the owner identity matters here. The placeholder cannot authenticate.
+        store.create_initial_account("alice", "hash", 1).unwrap();
+        Self { _dir: dir, db }
+    }
+}
+
 pub struct Fixture {
     pub dir: tempfile::TempDir,
     pub db: PathBuf,
