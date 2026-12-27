@@ -106,10 +106,42 @@ pub fn init_account(db: &Path, username: &str, password: &str) {
     let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
-        "init failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
+        "init failed: {} {} stderr={}",
+        init_directory_status(db),
+        output.status,
         String::from_utf8_lossy(&output.stderr)
+            .replace(db.to_string_lossy().as_ref(), "[database]")
     );
+}
+
+fn init_directory_status(db: &Path) -> String {
+    let dir = db
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match std::fs::metadata(dir) {
+        Err(err) => return format!("directory_error={:?}", err.kind()),
+        Ok(meta) if !meta.is_dir() => return "directory=not_directory".to_owned(),
+        Ok(_) => {}
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{Resource, getrlimit};
+        let capacity = match rustix::fs::statvfs(dir) {
+            Ok(stats) => format!(
+                "available_bytes={} available_inodes={}",
+                stats.f_bavail.saturating_mul(stats.f_frsize),
+                stats.f_favail
+            ),
+            Err(err) => format!("statvfs_errno={}", err.raw_os_error()),
+        };
+        let limit = getrlimit(Resource::Fsize)
+            .current
+            .map_or_else(|| "unlimited".to_owned(), |n| n.to_string());
+        format!("directory=present {capacity} file_limit_bytes={limit}")
+    }
+    #[cfg(not(target_os = "linux"))]
+    "directory=present".to_owned()
 }
 
 pub fn write_web_fixture(dir: &Path) {

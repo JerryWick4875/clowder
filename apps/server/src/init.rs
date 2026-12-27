@@ -17,8 +17,8 @@ pub fn run_init(args: InitArgs) -> Result<(), CliError> {
     let hash = hash_password(&password).map_err(CliError::runtime)?;
     drop(password);
 
-    let (store, freshly_initialized) =
-        Store::open_for_init(&args.database).map_err(|err| map_store_error(&args.database, err))?;
+    let (store, freshly_initialized) = Store::open_for_init(&args.database)
+        .map_err(|err| map_store_error(&args.database, "open_for_init", err))?;
     #[cfg(unix)]
     if freshly_initialized {
         use std::os::unix::fs::PermissionsExt;
@@ -31,13 +31,13 @@ pub fn run_init(args: InitArgs) -> Result<(), CliError> {
             StoreError::AlreadyInitialized => CliError::runtime(
                 "数据库已初始化账号，不会覆盖已有账号。如需重置，请备份后删除数据库文件并重新运行 clowder-server init。",
             ),
-            other => map_store_error(&args.database, other),
+            other => map_store_error(&args.database, "create_initial_account", other),
         })?;
     println!("已初始化本机账号 {username}。");
     Ok(())
 }
 
-fn map_store_error(path: &Path, err: StoreError) -> CliError {
+fn map_store_error(path: &Path, stage: &'static str, err: StoreError) -> CliError {
     match err {
         StoreError::AlreadyInitialized => CliError::runtime(
             "数据库已初始化账号，不会覆盖已有账号。如需重置，请备份后删除数据库文件并重新运行 clowder-server init。",
@@ -56,7 +56,17 @@ fn map_store_error(path: &Path, err: StoreError) -> CliError {
         StoreError::UnsafePath(reason) => {
             CliError::runtime(crate::db::unsafe_path_message(path, &reason))
         }
-        other => CliError::runtime(format!("无法读写数据库 {}：{other}", path.display())),
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(ref failure, _)) => {
+            CliError::runtime(format!(
+                "无法读写数据库 {}：{err} (stage={stage} sqlite_extended_code={})",
+                path.display(),
+                failure.extended_code
+            ))
+        }
+        other => CliError::runtime(format!(
+            "无法读写数据库 {}：{other} (stage={stage})",
+            path.display()
+        )),
     }
 }
 

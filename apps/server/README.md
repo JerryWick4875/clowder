@@ -247,4 +247,8 @@ just check apps/server
 cargo test --locked -p clowder-server
 ```
 
+`init` 遇到数据库读写错误时，标准错误会标明阶段。`open_for_init` 包括创建或打开数据库、建表与校验，`create_initial_account` 表示写入内置账号。SQLite 返回错误码时还会显示 `sqlite_extended_code`。例如，`778` 表示写入失败（`SQLITE_IOERR_WRITE`），仅凭这个值无法判断磁盘是否已满。
+
+Server 集成测试需要可写的本地临时目录，文件系统须支持硬链接，且有足够的空间、可用 inode 和单文件大小额度来写入数据库及回滚日志。公共测试辅助函数在 `init` 失败后记录目录状态，Linux 下还会采集当时的可用字节、可用 inode 与进程单文件大小上限。限制单个子进程的文件大小也能触发写入失败。排查时请保留首次错误与这些数值，再分别使用默认临时目录和独立的 `TMPDIR` 运行 `cargo test --locked -p clowder-server --test target_selection` 做对照。事后剩余空间和重跑成功都无法说明首次失败的原因。
+
 集成测试会启动真实的 `clowder-server` 子进程，使用临时 SQLite、临时 CA/证书、临时 Web 目录和测试账号，覆盖首次初始化与 Unicode 计数规则、密码不落盘明文、schema 版本保护、单一当前 v6 schema 且无额外数据库文件、旧 v5/v4/v1/无关/结构不匹配/符号链接数据库原样拒绝、当前 v6 主文件叠加未 checkpoint 的 WAL 更高版本时保持主文件、`-wal`/`-shm` 文件及权限原样拒绝、静态根目录与数据库/私钥重叠及符号链接别名、默认回环与 `0.0.0.0`、证书错误、未登录拒绝、统一登录错误、限流、存储故障 5xx/1011 与退出撤销失败、会话过期、退出撤销打开的 WebSocket、重启持久化、日志脱敏、静态文件路径穿越/符号链接逃逸，以及配对邀请的创建/认领/批准/拒绝/过期/并发竞争/一次性消费、候选与目录 WSS 推送、两个独立浏览器会话同见目录、旧连接关闭不覆盖重连状态、独立凭据撤销、认领凭证与原邀请代码/跨会话隔离、离线/已撤销不可调度、WSS 静默断开检测、旧代次关闭不影响新代次、首次/重连目录快照和秘密不出现在日志、列表与 URL；`session_recovery` 还覆盖事件游标有界分页与 `after_seq`/`before_seq` 连续补齐、跨账号与非法游标/上下界拒绝、长会话中详情事件页之外的待办/停止/活跃状态一致性、首浏览器断开后后台继续与第二登录恢复历史/待办/续聊沿用同一会话，以及重启收敛、重连同步去重与精确事件 ACK、低序号缺口补发、快照终态事务恢复、能力刷新清零与待核对降级。`token_auth` 还覆盖一次性 secret 与摘要落库、owner scope 交集、全权快照、mint 防提权、Bearer/Cookie 互斥、CSRF、逐路由 allow/deny、Daemon/device confirm 隔离、撤销立即生效且 accepted 不降级、多账号隔离、active 上限、格式轮换不可绕过的限流和并发创建/撤销竞态。Server lib 测试另枚举完整注册路由的 scope/拒绝策略，并以真实 Store/handler/Broker 和确定性 barrier 驱动撤销与 stop、交互回复、新发送，断言撤销先提交时返回 401、不落控制状态且无 Daemon 出站。
