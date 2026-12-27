@@ -6759,6 +6759,14 @@ mod control_sync_tests {
     #[test]
     fn hook_timeout_does_not_leak_worker() {
         let (_dir, store) = seeded_plain_stop_store();
+        // Keep the real stop transaction but isolate the worker deadline from disk
+        // flush latency on this test's private connection.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA synchronous = OFF;")
+            .unwrap();
         let mut guard = ControlHookResetGuard::install(&store, TEST_SHORT_HOOK_TIMEOUT);
         let gate = guard.gate();
         let (sig, mark) = guard.attach_worker();
@@ -6784,7 +6792,11 @@ mod control_sync_tests {
             "worker must exit automatically after short hook timeout"
         );
         let elapsed = started.elapsed();
-        let _ = join.join().unwrap();
+        assert!(matches!(
+            join.join().unwrap(),
+            super::BeginChatStopResult::Created(_)
+        ));
+        assert!(elapsed >= TEST_SHORT_HOOK_TIMEOUT);
         assert!(
             elapsed < Duration::from_secs(1),
             "expected short timeout exit <1s, took {elapsed:?}"
