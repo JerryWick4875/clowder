@@ -11,3 +11,7 @@ publish = false
 [workspace.dependencies]
 clowder-offline = { path = "packages/offline" }
 clowder-protocol = { path = "packages/protocol" }
+
+# Keep real account initialization affordable across isolated server tests.
+[profile.test.package.argon2]
+opt-level = 3
