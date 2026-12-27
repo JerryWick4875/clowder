@@ -2339,9 +2339,8 @@ async fn bridge_shutdown_report_exposes_handoff_metrics_without_sensitive_paths(
         HandoffResidualMetrics::default()
     );
     let report = host.shutdown().await;
-    // The reaper thread has exited (joined) before asserting idle state:
-    // checking right after construction can conservatively observe
-    // WouldBlock while the live reaper briefly holds `reaper_residuals`.
+    // Check the joined state here. Live idle cancellation is covered by
+    // the production run_connect and controlled reaper poll regressions.
     assert!(!host.has_pending_work_or_residuals_nonblocking());
     assert!(report.residual_pids.is_empty());
     assert!(!report.runtime_cleanup_inconsistent);

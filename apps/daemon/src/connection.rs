@@ -1046,6 +1046,14 @@ mod bridge_runtime_cleanup_guard_tests {
                 .expect("acquire idle"),
         );
         let inst_idle_name = inst_idle.inst_dir_name().to_owned();
+        let env_idle_entries: Vec<_> = std::fs::read_dir(&rt_idle)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(env_idle_entries.len(), 1);
+        let inst_idle_path = env_idle_entries[0].join(&inst_idle_name);
+        assert!(inst_idle_path.join("owner.json").is_file());
+        assert!(inst_idle_path.join("instance.lock").is_file());
         let has_res_idle = Arc::new(AtomicBool::new(false));
         {
             let _rt_guard = BridgeRuntimeCleanupGuard::new(
@@ -1067,11 +1075,6 @@ mod bridge_runtime_cleanup_guard_tests {
             // Drop both guards simulating cancelled `connect_once` + `run_connect`.
         }
         assert!(!has_res_idle.load(Ordering::Acquire));
-        let env_idle_entries: Vec<_> = std::fs::read_dir(&rt_idle)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        let inst_idle_path = env_idle_entries[0].join(&inst_idle_name);
         let idle_deadline = std::time::Instant::now() + Duration::from_secs(2);
         while inst_idle_path.exists() && std::time::Instant::now() < idle_deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;

@@ -2924,6 +2924,9 @@ mod linux_impl {
     pub(super) const HANDOFF_STAGE_BEFORE_FINAL_ADMISSION: u8 = 17;
 
     #[cfg(test)]
+    pub(super) const HANDOFF_STAGE_REAPER_POLL: u8 = 18;
+
+    #[cfg(test)]
     mod handoff_test_pause {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Condvar, Mutex};
@@ -3846,6 +3849,14 @@ mod linux_impl {
             }
             let started_after = self.records_started.load(Ordering::SeqCst);
             finished_before != started_after
+        }
+
+        // Only a complete drain with no overlapping writers advances the base.
+        // A new or concurrent writer therefore keeps polling enabled until
+        // its record has been covered by such a drain (assuming no u64 wrap).
+        fn needs_periodic_drain(&self) -> bool {
+            self.safe_token_base.load(Ordering::SeqCst)
+                != self.records_started.load(Ordering::SeqCst)
         }
 
         pub(super) fn drain_into(&self, out: &mut Vec<ResidualProcess>) {
@@ -7258,8 +7269,9 @@ mod linux_impl {
         let mut last_poll = Instant::now();
 
         loop {
-            // Merge any lock-free fallback residuals recorded under mutex contention.
-            {
+            // Taking the mutex for an idle poll makes cancellation conservatively
+            // retain an empty runtime. Shutdown and final drains stay unconditional.
+            if handoff_fallback.needs_periodic_drain() {
                 let mut guard = residuals
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
@@ -7361,6 +7373,10 @@ mod linux_impl {
                 wait
             };
 
+            #[cfg(test)]
+            handoff_fallback
+                .pause_controller
+                .trigger(HANDOFF_STAGE_REAPER_POLL, 0, 0);
             let cmd_opt = match rx.recv_timeout(wait_timeout) {
                 Ok(cmd) => Some(cmd),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -16090,6 +16106,69 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn idle_reaper_poll_keeps_cancellation_clean_but_delivers_contended_residuals() {
+        let _iso_guard = PROCESS_ISOLATED_TEST_LOCK.lock().await;
+        let tmp = make_secure_tempdir();
+        let rt = tmp.path().join("runtime");
+        let mut cfg =
+            BridgeHostConfig::new("env_idle", "acct", 1, std::env::current_exe().unwrap());
+        cfg.runtime_dir = Some(rt.clone());
+        let host = McpBridgeHost::new(cfg, Arc::new(FailClosedBridgeHandler)).unwrap();
+        let path = rt
+            .join(&sha256_hex(b"env_idle")[..12])
+            .join(host.runtime_instance().inst_dir_name());
+        let fallback = &host.handoff_fallback;
+        let pause_poll =
+            || fallback.arm_record_pause_for_test(HANDOFF_STAGE_REAPER_POLL, None, None);
+        let first = pause_poll();
+        assert!(first.wait_reached(Duration::from_secs(2)));
+
+        // Stop at the first slot of a merge (while the mutex is held), or at the
+        // next poll if there was nothing to merge. Never sample between polls.
+        let merge = fallback.arm_drain_pause_for_test(1);
+        let next = pause_poll();
+        first.release();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !merge.wait_reached(Duration::ZERO) && !next.wait_reached(Duration::ZERO) {
+            assert!(Instant::now() < deadline, "reaper did not poll");
+            std::thread::yield_now();
+        }
+        assert!(!host.has_pending_work_or_residuals_nonblocking());
+        assert!(next.wait_reached(Duration::ZERO));
+        assert!(host.residual_snapshot().is_empty());
+
+        // Genuine contention remains conservative, even before a residual exists.
+        let item = ResidualProcess {
+            pid: std::process::id(),
+            reason: ResidualReason::ReaperHandoffFailed,
+        };
+        {
+            let held = host.reaper_residuals.lock().unwrap();
+            assert!(host.has_pending_work_or_residuals_nonblocking());
+            assert!(held.is_empty());
+            record_residual_nonblocking(&host.reaper_residuals, fallback, item.pid, item.reason);
+        }
+        assert!(host.has_pending_work_or_residuals_nonblocking());
+        let delivered = pause_poll();
+        next.release();
+        assert!(merge.wait_reached(Duration::from_secs(2)));
+        merge.release();
+        assert!(delivered.wait_reached(Duration::from_secs(2)));
+        assert_eq!(host.handoff_residual_metrics().current_occupied, 0);
+        assert_eq!(host.residual_snapshot(), std::slice::from_ref(&item));
+        assert!(host.has_pending_work_or_residuals_nonblocking());
+        delivered.release();
+
+        let report = host.shutdown().await;
+        assert_eq!(report.residual_pids, [item]);
+        assert!(!report.runtime_cleanup_inconsistent);
+        drop(host);
+        assert!(path.join("owner.json").is_file());
+        assert!(path.join("instance.lock").is_file());
+        assert_flocks_reacquirable(&path);
+    }
+
+    #[tokio::test]
     async fn b3_1_runtime_cleanup_guard_drop_never_runs_sync_shutdown_and_supports_handoff() {
         // Real `BridgeRuntimeInstance`s (both flocks) + `McpBridgeHost`, and the
         // production `BridgeRuntimeCleanupGuard::drop` path feeds the
@@ -18720,6 +18799,7 @@ pub(crate) mod tests {
             host.residual_snapshot().contains(&expected_residual),
             "host.residual_snapshot() must observe RuntimeCleanupFailed"
         );
+        assert!(host.has_pending_work_or_residuals_nonblocking());
         let report = host.shutdown().await;
         assert!(
             report.residual_pids.contains(&expected_residual),
