@@ -3794,6 +3794,20 @@ test('完整文件与完整差异可加入已有会话草稿并发送到续聊�
   expect(posts).toHaveLength(2)
 })
 
+// Start before the triggering click or key so a delayed retry is on this
+// clock too. Drive user-event and Testing Library's zero-delay timers first.
+async function observeSendWindow(interact: () => Promise<void>) {
+  vi.useFakeTimers()
+  try {
+    vi.setTimerTickMode('nextTimerAsync')
+    await interact()
+    vi.setTimerTickMode('manual')
+    await act(async () => vi.advanceTimersByTimeAsync(300))
+  } finally {
+    vi.useRealTimers()
+  }
+}
+
 test('刷新后内容截断或失去权限立即把草稿引用标失效并阻止发送（Enter 与按钮都不发送）；移除失效引用后恢复发送且不带引用', async () => {
   const user = userEvent.setup()
   const posts: Record<string, unknown>[] = []
@@ -3845,23 +3859,24 @@ test('刷新后内容截断或失去权限立即把草稿引用标失效并阻�
   await user.type(textbox, '引用失效测试')
   expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false)
 
-  // Re-reading a.txt now returns a truncated body: the draft reference is stale at once.
-  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
-  expect(await within(panel).findByText('TRUNCATED_PART')).toBeTruthy()
-  const list = screen.getByRole('list', { name: '草稿引用' })
-  const stale = within(list).getByText('已失效 · 内容已变化')
-  expect(stale.closest('li')?.getAttribute('data-stale')).toBe('true')
-  // The concrete reason is text inside the list item and linked to the badge,
-  // so screen readers announce it instead of only the tooltip.
-  const staleDetail = within(list).getByText('文件或差异内容已截断，不再是完整结果。')
-  expect(stale.closest('[aria-describedby]')?.getAttribute('aria-describedby')).toBe(staleDetail.id)
-  expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
-  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
-  expect(screen.getByText('有引用已失效（内容、权限或连接代次已变化），请移除或刷新面板后更新引用再发送。')).toBeTruthy()
-  // Enter in the composer (not on the focused tree item) must not send.
-  await user.click(textbox)
-  await user.keyboard('{Enter}')
-  await new Promise((done) => setTimeout(done, 300))
+  await observeSendWindow(async () => {
+    // Re-reading a.txt now returns a truncated body: the draft reference is stale at once.
+    await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+    expect(await within(panel).findByText('TRUNCATED_PART')).toBeTruthy()
+    const list = screen.getByRole('list', { name: '草稿引用' })
+    const stale = within(list).getByText('已失效 · 内容已变化')
+    expect(stale.closest('li')?.getAttribute('data-stale')).toBe('true')
+    // The concrete reason is text inside the list item and linked to the badge,
+    // so screen readers announce it instead of only the tooltip.
+    const staleDetail = within(list).getByText('文件或差异内容已截断，不再是完整结果。')
+    expect(stale.closest('[aria-describedby]')?.getAttribute('aria-describedby')).toBe(staleDetail.id)
+    expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+    expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+    expect(screen.getByText('有引用已失效（内容、权限或连接代次已变化），请移除或刷新面板后更新引用再发送。')).toBeTruthy()
+    // Enter in the composer (not on the focused tree item) must not send.
+    await user.click(textbox)
+    await user.keyboard('{Enter}')
+  })
   expect(posts).toHaveLength(0)
 
   // A fresh, complete re-read with a different digest is offered as an update.
@@ -3903,14 +3918,15 @@ test('连接代次变化立即把草稿引用标失效（无需刷新面板）�
   await user.type(textbox, '代次变化测试')
   expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false)
 
-  // The directory pushes a new generation: the reference is stale immediately,
-  // even though the user has not touched the panel.
-  rerender(<Chat {...props} environments={[{ ...environments[0]!, connection_generation: 8 }]} />)
-  expect(await screen.findByText('已失效 · 代次已变化')).toBeTruthy()
-  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
-  expect(screen.getByText('有引用已失效（内容、权限或连接代次已变化），请移除或刷新面板后更新引用再发送。')).toBeTruthy()
-  await user.keyboard('{Enter}')
-  await new Promise((done) => setTimeout(done, 300))
+  await observeSendWindow(async () => {
+    // The directory pushes a new generation: the reference is stale immediately,
+    // even though the user has not touched the panel.
+    rerender(<Chat {...props} environments={[{ ...environments[0]!, connection_generation: 8 }]} />)
+    expect(await screen.findByText('已失效 · 代次已变化')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+    expect(screen.getByText('有引用已失效（内容、权限或连接代次已变化），请移除或刷新面板后更新引用再发送。')).toBeTruthy()
+    await user.keyboard('{Enter}')
+  })
   expect(posts).toHaveLength(0)
   await waitFor(() =>
     expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/files/tree?expected_generation=8'))).toBe(true),
@@ -4163,14 +4179,15 @@ test('原请求引用绑定旧连接代次时禁止按原请求 ID 重试并提�
       environments={[{ ...environments[0]!, connection_generation: 8 }]}
     />,
   )
-  await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
-  expect(await screen.findByText('旧代次引用消息')).toBeTruthy()
-  const retryButton = screen.getByRole('button', { name: '按原请求 ID 重试' })
-  expect(retryButton).toHaveProperty('disabled', true)
-  expect(screen.getByText(/该请求的引用绑定旧连接代次/)).toBeTruthy()
-  expect(screen.getByText(/会使用新的请求 ID/)).toBeTruthy()
-  await user.click(retryButton)
-  await new Promise((done) => setTimeout(done, 300))
+  await observeSendWindow(async () => {
+    await user.click(await screen.findByRole('button', { name: /会话甲的问题/ }))
+    expect(await screen.findByText('旧代次引用消息')).toBeTruthy()
+    const retryButton = screen.getByRole('button', { name: '按原请求 ID 重试' })
+    expect(retryButton).toHaveProperty('disabled', true)
+    expect(screen.getByText(/该请求的引用绑定旧连接代次/)).toBeTruthy()
+    expect(screen.getByText(/会使用新的请求 ID/)).toBeTruthy()
+    await user.click(retryButton)
+  })
   expect(posts).toHaveLength(0)
 })
 
@@ -4201,24 +4218,24 @@ test.each([
     await user.click(await within(panel).findByRole('button', { name: '加入草稿引用' }))
     const textbox = screen.getByRole('textbox', { name: '消息' })
     await user.type(textbox, '错误码测试')
-    await user.click(screen.getByRole('button', { name: '发送' }))
-    const alert = await screen.findByRole('alert')
-    expect(alert.textContent).toContain(message)
-    expect(textbox).toHaveProperty('value', '错误码测试')
-    expect(within(screen.getByRole('list', { name: '草稿引用' })).getByText('文件 a.txt')).toBeTruthy()
-    if (stale) {
-      // A definitive verdict against the reference marks it stale and blocks
-      // the next send until it is updated or removed.
-      expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
-      expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
-      await user.keyboard('{Enter}')
-    } else {
-      // Permission / capability / query failures say nothing about the
-      // content: the reference stays as is and the user decides what to do.
-      expect(screen.queryByText(/已失效/)).toBeNull()
-    }
-    // Never auto-sent: nothing leaves without an explicit user action.
-    await new Promise((done) => setTimeout(done, 300))
+    await observeSendWindow(async () => {
+      await user.click(screen.getByRole('button', { name: '发送' }))
+      const alert = await screen.findByRole('alert')
+      expect(alert.textContent).toContain(message)
+      expect(textbox).toHaveProperty('value', '错误码测试')
+      expect(within(screen.getByRole('list', { name: '草稿引用' })).getByText('文件 a.txt')).toBeTruthy()
+      if (stale) {
+        // A definitive verdict against the reference marks it stale and blocks
+        // the next send until it is updated or removed.
+        expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+        expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+        await user.keyboard('{Enter}')
+      } else {
+        // Permission / capability / query failures say nothing about the
+        // content: the reference stays as is and the user decides what to do.
+        expect(screen.queryByText(/已失效/)).toBeNull()
+      }
+    })
     expect(posts).toHaveLength(1)
     expect(posts[0]?.references).toEqual([fileReference('a.txt', DIGEST_A)])
   },
@@ -4267,14 +4284,14 @@ test.each([
 
     const textbox = screen.getByRole('textbox', { name: '消息' })
     await user.type(textbox, '无引用的错误码测试')
-    await user.click(screen.getByRole('button', { name: '发送' }))
-    const alert = await screen.findByRole('alert')
-    expect(alert.textContent).toBe(`上一次提交：${reason} 消息未提交，请保留输入后重试。`)
-    expect(alert.textContent).not.toContain('引用')
-    expect(textbox).toHaveProperty('value', '无引用的错误码测试')
-    expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
-    // Never auto-sent: nothing leaves without an explicit user action.
-    await new Promise((done) => setTimeout(done, 300))
+    await observeSendWindow(async () => {
+      await user.click(screen.getByRole('button', { name: '发送' }))
+      const alert = await screen.findByRole('alert')
+      expect(alert.textContent).toBe(`上一次提交：${reason} 消息未提交，请保留输入后重试。`)
+      expect(alert.textContent).not.toContain('引用')
+      expect(textbox).toHaveProperty('value', '无引用的错误码测试')
+      expect(screen.queryByRole('list', { name: '草稿引用' })).toBeNull()
+    })
     expect(posts).toHaveLength(1)
     expect(posts[0]).not.toHaveProperty('references')
   },
@@ -4444,46 +4461,47 @@ test('面板把草稿引用判失效后，手动重试旧请求（旧摘要）�
   const textbox = screen.getByRole('textbox', { name: '消息' })
   await user.type(textbox, '当前草稿')
 
-  // The draft still carries D1, so the retried request's verdict covers it.
-  await user.click(screen.getByRole('button', { name: '按原请求 ID 重试' }))
-  await waitFor(() => expect(posts).toHaveLength(1))
-  expect(posts[0]?.references).toEqual([persisted])
-  expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
-  expect(screen.getByText('服务端核对未通过：内容、会话绑定或连接代次与引用不一致。')).toBeTruthy()
-  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+  await observeSendWindow(async () => {
+    // The draft still carries D1, so the retried request's verdict covers it.
+    await user.click(screen.getByRole('button', { name: '按原请求 ID 重试' }))
+    await waitFor(() => expect(posts).toHaveLength(1))
+    expect(posts[0]?.references).toEqual([persisted])
+    expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
+    expect(screen.getByText('服务端核对未通过：内容、会话绑定或连接代次与引用不一致。')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
 
-  // The panel re-reads D2 and the draft is updated to it: fresh again.
-  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
-  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
-  await user.click(await within(panel).findByRole('button', { name: '更新草稿引用' }))
-  expect(screen.queryByText(/已失效/)).toBeNull()
+    // The panel re-reads D2 and the draft is updated to it: fresh again.
+    await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+    expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+    await user.click(await within(panel).findByRole('button', { name: '更新草稿引用' }))
+    expect(screen.queryByText(/已失效/)).toBeNull()
 
-  // The panel re-reads D3: the draft's D2 is stale by the panel verdict.
-  await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
-  expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
-  expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
-  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
-  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+    // The panel re-reads D3: the draft's D2 is stale by the panel verdict.
+    await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
+    expect(await within(panel).findByText('CONTENT_3')).toBeTruthy()
+    expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
+    expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
 
-  // Retrying the old request replays D1 once more. That verdict is about D1,
-  // which the draft no longer carries: it must not replace the panel's D3
-  // verdict, which is what keeps the draft's D2 stale and send blocked.
-  await user.click(screen.getByRole('button', { name: '按原请求 ID 重试' }))
-  await waitFor(() => expect(posts).toHaveLength(2))
-  expect(posts[1]?.references).toEqual([persisted])
-  // The retry control is re-enabled only after the verdict was processed.
-  await waitFor(() =>
-    expect(screen.getByRole('button', { name: '按原请求 ID 重试' })).toHaveProperty('disabled', false),
-  )
-  expect(screen.getByText(/请求标识与已有内容不一致/)).toBeTruthy()
-  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
-  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
-  expect(screen.queryByText('服务端核对未通过：内容、会话绑定或连接代次与引用不一致。')).toBeNull()
-  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
-  // Enter in the composer (not on the focused retry control) must not send.
-  await user.click(textbox)
-  await user.keyboard('{Enter}')
-  await new Promise((done) => setTimeout(done, 300))
+    // Retrying the old request replays D1 once more. That verdict is about D1,
+    // which the draft no longer carries: it must not replace the panel's D3
+    // verdict, which is what keeps the draft's D2 stale and send blocked.
+    await user.click(screen.getByRole('button', { name: '按原请求 ID 重试' }))
+    await waitFor(() => expect(posts).toHaveLength(2))
+    expect(posts[1]?.references).toEqual([persisted])
+    // The retry control is re-enabled only after the verdict was processed.
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '按原请求 ID 重试' })).toHaveProperty('disabled', false),
+    )
+    expect(screen.getByText(/请求标识与已有内容不一致/)).toBeTruthy()
+    expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+    expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+    expect(screen.queryByText('服务端核对未通过：内容、会话绑定或连接代次与引用不一致。')).toBeNull()
+    expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+    // Enter in the composer (not on the focused retry control) must not send.
+    await user.click(textbox)
+    await user.keyboard('{Enter}')
+  })
   expect(posts).toHaveLength(2)
   expect(textbox).toHaveProperty('value', '当前草稿')
 
@@ -5050,6 +5068,19 @@ test('在途读取关联淘汰（纯函数）：读取发起后到达、且被�
   expect(overtakenReferenceReads(table, next, overflow, inFlight('b.txt', 3))).toEqual(new Set())
 })
 
+// Unreadable rows report synchronously on click. Batch only the intermediate
+// renders: switching away from the previous preview and crossing the capacity
+// boundary each get their own render. The final pending read stays separate.
+function observeDeniedFiles(tree: HTMLElement, paths: string[]) {
+  const activate = (path: string) =>
+    fireEvent.click(tree.querySelector<HTMLButtonElement>(`button[role="treeitem"][data-path="${path}"]`)!)
+  activate(paths[0]!)
+  act(() => {
+    for (const path of paths.slice(1, -1)) activate(path)
+  })
+  activate(paths.at(-1)!)
+}
+
 test('观察表淘汰不影响草稿引用：草稿引用被面板判失效后再观察 64 个其他目标仍禁用按钮与 Enter、不发请求；重新添加有效引用后恢复发送', async () => {
   const user = userEvent.setup()
   const posts: Record<string, unknown>[] = []
@@ -5093,26 +5124,25 @@ test('观察表淘汰不影响草稿引用：草稿引用被面板判失效后�
   await user.type(textbox, '淘汰测试')
   expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false)
 
-  // The panel re-reads a.txt with a new digest: the draft's D1 is stale.
-  await user.click(within(tree).getByRole('treeitem', { name: 'a.txt' }))
-  expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
-  expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
-  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+  await observeSendWindow(async () => {
+    // The panel re-reads a.txt with a new digest: the draft's D1 is stale.
+    await user.click(within(tree).getByRole('treeitem', { name: 'a.txt' }))
+    expect(await within(panel).findByText('CONTENT_2')).toBeTruthy()
+    expect(await screen.findByText('已失效 · 内容已变化')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
 
-  // 64 other targets overflow the table; a.txt is the oldest entry and would
-  // be evicted if verdicts for draft references were not kept.
-  for (const path of others) {
-    fireEvent.click(tree.querySelector<HTMLButtonElement>(`button[role="treeitem"][data-path="${path}"]`)!)
-  }
-  await waitFor(() => expect(within(panel).getByRole('alert').textContent).toContain('没有权限读取该项'))
-  expect(within(panel).getByText('f64.txt', { selector: 'code' })).toBeTruthy()
-  expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
-  expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
-  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
-  // Enter in the composer (not on the focused tree item) must not send.
-  await user.click(textbox)
-  await user.keyboard('{Enter}')
-  await new Promise((done) => setTimeout(done, 300))
+    // 64 other targets overflow the table; a.txt is the oldest entry and would
+    // be evicted if verdicts for draft references were not kept.
+    observeDeniedFiles(tree, others)
+    await waitFor(() => expect(within(panel).getByRole('alert').textContent).toContain('没有权限读取该项'))
+    expect(within(panel).getByText('f64.txt', { selector: 'code' })).toBeTruthy()
+    expect(screen.getByText('已失效 · 内容已变化')).toBeTruthy()
+    expect(screen.getByText('文件或差异内容已变化，与加入草稿时的摘要不一致。')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', true)
+    // Enter in the composer (not on the focused tree item) must not send.
+    await user.click(textbox)
+    await user.keyboard('{Enter}')
+  })
   expect(posts).toHaveLength(0)
   expect(textbox).toHaveProperty('value', '淘汰测试')
 
@@ -7686,9 +7716,7 @@ test('移除草稿引用后切换到其他会话观察 64 个目标，「恢复�
   await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
   const panelB = await screen.findByRole('complementary', { name: '文件面板' })
   const treeB = await within(panelB).findByRole('tree', { name: '工作区文件树' })
-  for (const path of others) {
-    fireEvent.click(treeB.querySelector<HTMLButtonElement>(`button[role="treeitem"][data-path="${path}"]`)!)
-  }
+  observeDeniedFiles(treeB, others)
   await waitFor(() => expect(within(panelB).getByRole('alert').textContent).toContain('没有权限读取该项'))
 
   // Back in session A, restoring the submission puts D_B back: still stale
@@ -8260,9 +8288,7 @@ test.each([
   const tree = await screen.findByRole('tree', { name: '工作区文件树' })
   await user.click(await within(tree).findByRole('treeitem', { name: 'b.txt' }))
   expect(await screen.findByText('CONTENT_OF_b.txt')).toBeTruthy()
-  for (const { path } of denied) {
-    fireEvent.click(tree.querySelector(`button[data-path="${path}"]`)!)
-  }
+  observeDeniedFiles(tree, denied.map(({ path }) => path))
   expect(screen.getByText(denied.at(-1)!.path, { selector: 'code' })).toBeTruthy()
   await user.click(within(tree).getByRole('treeitem', { name: 'last.txt' }))
   const observe = () => lastRead.resolve(json(200, fileEnvelope('read', 'last.txt', 'clw_ses_b', 7, {
