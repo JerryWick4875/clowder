@@ -245,16 +245,8 @@ test('bot_management_renders_loading_empty_and_error', async () => {
   expect(screen.queryByText('服务暂时不可用，无法加载 Bot 列表，请稍后重试。')).toBeNull()
 })
 
-test('bot_management_creates_bot_from_trimmed_target_payload', async () => {
-  const user = userEvent.setup()
-  let stored: unknown[] = []
-  let createMode:
-    | 'ok'
-    | 'invalid_name'
-    | 'invalid_prompt'
-    | 'name_taken'
-    | 'unauthenticated' = 'ok'
-  const calls = installFetch((url, init) => {
+function installCreateApi(stored: Bot[], create: (init: RequestInit) => Response) {
+  return installFetch((url, init) => {
     if (url === '/api/bots' && (init?.method ?? 'GET') === 'GET') {
       return json(200, { bots: stored })
     }
@@ -264,34 +256,30 @@ test('bot_management_creates_bot_from_trimmed_target_payload', async () => {
       expect(init.credentials).toBe('same-origin')
       expect(new Headers(init.headers).get('X-CSRF-Token')).toBe(CSRF)
       expect(new Headers(init.headers).get('Content-Type')).toBe('application/json')
-      switch (createMode) {
-        case 'invalid_name':
-          return json(422, { error: 'invalid_name' })
-        case 'invalid_prompt':
-          return json(422, { error: 'invalid_prompt' })
-        case 'name_taken':
-          return json(409, { error: 'name_taken' })
-        case 'unauthenticated':
-          return json(401, { error: 'unauthenticated' })
-        default: {
-          const body = JSON.parse(String(init.body)) as Record<string, unknown>
-          const bot = botRecord({
-            id: 'bot_new',
-            name: body.name as string,
-            prompt: body.prompt as string,
-            version: 1,
-            created_at: 1700000010,
-            updated_at: 1700000010,
-          })
-          stored = [bot]
-          return json(201, { bot })
-        }
-      }
+      return create(init)
     }
     throw new Error('unexpected request ' + url)
   })
+}
 
-  const page = renderPage()
+test('bot_management_creates_bot_from_trimmed_target_payload', async () => {
+  const user = userEvent.setup()
+  const stored: Bot[] = []
+  const calls = installCreateApi(stored, (init) => {
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>
+    const bot = botRecord({
+      id: 'bot_new',
+      name: body.name as string,
+      prompt: body.prompt as string,
+      version: 1,
+      created_at: 1700000010,
+      updated_at: 1700000010,
+    })
+    stored.push(bot)
+    return json(201, { bot })
+  })
+
+  renderPage()
   await screen.findByText('暂无 Bot')
   await user.click(screen.getByRole('button', { name: '新建 Bot' }))
   const editor = screen.getByRole('region', { name: '创建 Bot' })
@@ -337,6 +325,20 @@ test('bot_management_creates_bot_from_trimmed_target_payload', async () => {
   expect(screen.getByText('启用')).toBeTruthy()
   expect(screen.queryByRole('alert')).toBeNull()
 
+  await user.click(screen.getByRole('button', { name: '新建 Bot' }))
+  const nextEditor = within(screen.getByRole('region', { name: '创建 Bot' }))
+  expect(nextEditor.getByLabelText('名称')).toHaveProperty('value', '')
+  expect(nextEditor.getByLabelText('提示词')).toHaveProperty('value', '')
+  expectDisabled(nextEditor.getByRole('button', { name: '创建 Bot' }))
+})
+
+test('bot_management_keeps_create_draft_across_errors_and_session_expiry', async () => {
+  const user = userEvent.setup()
+  let failure = json(422, { error: 'invalid_name' })
+  installCreateApi([botRecord({ id: 'bot_new', version: 1 })], () => failure)
+  const page = renderPage()
+  await screen.findByText('bot_new')
+
   // Field errors keep the submitted values so the user can fix and retry.
   await user.click(screen.getByRole('button', { name: '新建 Bot' }))
   const retryEditor = screen.getByRole('region', { name: '创建 Bot' })
@@ -345,24 +347,23 @@ test('bot_management_creates_bot_from_trimmed_target_payload', async () => {
   await user.type(retryName, ' bad name ')
   await selectTarget(user, '/work/ops')
   await user.type(within(retryEditor).getByLabelText('提示词'), '再试一次')
-  createMode = 'invalid_name'
   await clickWhenEnabled(user, retrySubmit)
   expect(await screen.findByText(/名称无效：需为 1–128 个字符/)).toBeTruthy()
   expect(retryName).toHaveProperty('value', ' bad name ')
   expect(within(retryEditor).getByLabelText('提示词')).toHaveProperty('value', '再试一次')
 
-  createMode = 'invalid_prompt'
+  failure = json(422, { error: 'invalid_prompt' })
   await clickWhenEnabled(user, retrySubmit)
   expect(await screen.findByText(/提示词无效/)).toBeTruthy()
 
-  createMode = 'name_taken'
+  failure = json(409, { error: 'name_taken' })
   await user.clear(retryName)
   await user.type(retryName, '运维助手')
   await clickWhenEnabled(user, retrySubmit)
   expect(await screen.findByText(/名称已被其他 Bot 占用/)).toBeTruthy()
   expect(retryName).toHaveProperty('value', '运维助手')
 
-  createMode = 'unauthenticated'
+  failure = json(401, { error: 'unauthenticated' })
   await clickWhenEnabled(user, retrySubmit)
   await waitFor(() => expect(page.onSessionExpired).toHaveBeenCalledTimes(1))
   expect(within(retryEditor).getByLabelText('提示词')).toHaveProperty('value', '再试一次')
