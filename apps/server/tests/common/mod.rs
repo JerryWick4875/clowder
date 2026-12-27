@@ -525,11 +525,18 @@ pub async fn ws_connect(
 }
 
 pub async fn ws_receive_json(stream: &mut WsStream) -> serde_json::Value {
+    ws_receive_json_with_frame_timeout(stream, Duration::from_secs(3)).await
+}
+
+pub async fn ws_receive_json_with_frame_timeout(
+    stream: &mut WsStream,
+    frame_timeout: Duration,
+) -> serde_json::Value {
     use futures_util::SinkExt;
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::Message;
     loop {
-        let frame = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        let frame = tokio::time::timeout(frame_timeout, stream.next())
             .await
             .expect("websocket frame timeout")
             .expect("websocket stream ended")
