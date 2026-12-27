@@ -3142,33 +3142,60 @@ async fn hermes_loopback_broker_strips_queries_from_rejected_request_records() {
 
 #[tokio::test]
 async fn hermes_loopback_broker_rebinds_preferred_port_for_restart() {
-    let placeholder = "clowder-hermes-restart-token-0123456789abcdef";
-    let first = HermesBroker::start("http://127.0.0.1:9", "real-key-marker", placeholder)
-        .await
-        .unwrap();
-    let base_url = first.base_url().to_owned();
-    let port: u16 = base_url
-        .strip_prefix("http://127.0.0.1:")
-        .expect("loopback broker URL")
-        .parse()
-        .unwrap();
-    first.stop().await;
-    assert!(
-        TcpStream::connect(base_url.trim_start_matches("http://"))
+    async fn assert_serving(broker: &HermesBroker) {
+        let probe = broker_client_request_expecting_early_reject(
+            broker.base_url(),
+            "GET",
+            "/models",
+            &[],
+            b"",
+        );
+        let (status, _, _) = tokio::time::timeout(Duration::from_secs(3), probe)
             .await
-            .is_err(),
-        "first broker listener must be closed before rebinding"
+            .expect("broker must respond");
+        assert_eq!(status, 401);
+        assert_eq!(broker.records().len(), 1);
+    }
+
+    let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let origin = format!("http://{}", upstream.local_addr().unwrap());
+
+    // Keep the port out of concurrent bind(0) allocations across stop/start.
+    // This socket never listens. SO_REUSEADDR permits an explicit broker bind.
+    let reservation = tokio::net::TcpSocket::new_v4().unwrap();
+    reservation.set_reuseaddr(true).unwrap();
+    reservation.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let addr = reservation.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let start = || {
+        HermesBroker::start_with_preferred_port(
+            &origin,
+            "fixture-upstream",
+            "fixture-session",
+            Some(addr.port()),
+        )
+    };
+    let first = start().await.unwrap();
+    assert_eq!(first.base_url(), base_url);
+    assert_serving(&first).await;
+
+    // A second fixture must fall back while the original listener is active.
+    let concurrent = start().await.unwrap();
+    assert_ne!(concurrent.base_url(), base_url);
+    first.stop().await;
+    assert_eq!(
+        TcpStream::connect(addr)
+            .await
+            .expect_err("first broker listener must be closed before rebinding")
+            .kind(),
+        std::io::ErrorKind::ConnectionRefused
     );
-    let second = HermesBroker::start_with_preferred_port(
-        "http://127.0.0.1:9",
-        "real-key-marker",
-        placeholder,
-        Some(port),
-    )
-    .await
-    .unwrap();
+    let second = start().await.unwrap();
     assert_eq!(second.base_url(), base_url);
+    assert_serving(&second).await;
+    assert_serving(&concurrent).await;
     second.stop().await;
+    concurrent.stop().await;
 }
 
 // ---- real Hermes test (ignored; requires real hermes-acp + LITELLM env) ------------------
