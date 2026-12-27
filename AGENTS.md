@@ -29,6 +29,7 @@ just graph-explore "<问题或符号>"  # 优先用它查代码结构/调用链/
 - 新需求先对照 `docs/brief.md`；方向未明确时先探索，首次确定或实质变更产品方向须维护者确认，Agent 只提建议、不自行修改
 - 小改动符合 `docs/agents/git-workflow.md` 的条件（可不建 issue）时，直接建分支提 PR
 - 其他改动先建 GitHub Issue；跨会话的需求先写 spec，再拆分成 ticket；spec 在「问题描述」中说明服务的产品目标
+- 新增或改写测试前，先查已有覆盖，按 [测试分层](CODING_STANDARDS.md#测试分层) 选择能证明风险的最轻方式
 - 实现：TDD（提 PR 前本地压缩为 1 个提交）→ `just check` →（行为改动）草稿 PR + `run-and-prove` 证据提交 → 双维度评审 → 复审至 PASS → 验收 / 合并
 
 ## 完成条件
