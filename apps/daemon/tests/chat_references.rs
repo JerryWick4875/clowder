@@ -112,6 +112,7 @@ fn submit_with_references(
     references: Vec<ChatReference>,
 ) -> ChatSubmit {
     ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: request_id.into(),

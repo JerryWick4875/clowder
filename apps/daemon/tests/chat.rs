@@ -76,6 +76,7 @@ fn submit_with_allow(
     allow_create_session: bool,
 ) -> ChatSubmit {
     ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: request_id.into(),
@@ -2032,6 +2033,7 @@ if launch == 1:
     let req = "req_codex_chat_stop_1";
     let session = "clw_ses_codex_stop";
     let submit = ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: req.into(),
@@ -2115,6 +2117,7 @@ if launch == 1:
         "clw_ses_codex_recover"
     };
     let second = ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: second_req.into(),
@@ -2340,6 +2343,7 @@ if launch == 1:
     let req = "req_hermes_chat_stop_1";
     let session = "clw_ses_hermes_stop";
     let submit = ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: req.into(),
@@ -2440,6 +2444,7 @@ if launch == 1:
         "clw_ses_hermes_recover"
     };
     let second = ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: second_req.into(),

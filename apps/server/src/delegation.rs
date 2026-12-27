@@ -2507,6 +2507,7 @@ async fn materialize_next_queued_supplement(state: AppState, delegation_id: Stri
         };
 
         let submit = ChatSubmit {
+            delegation_generation: Some(claimed.live_generation),
             bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.to_owned(),
             request_id: claimed.materialized_request_id.clone(),
@@ -2523,19 +2524,37 @@ async fn materialize_next_queued_supplement(state: AppState, delegation_id: Stri
             references: Vec::new(),
         };
 
-        let result = state
+        let target = &claimed.delegation.target_environment_id;
+        let result = match state
             .targets
-            .submit_chat(
-                &claimed.delegation.target_environment_id,
-                claimed.live_generation,
-                &claimed.delegation.target_system_account,
-                submit,
-            )
-            .await;
+            .daemon_capabilities(target, claimed.live_generation)
+        {
+            Ok(caps) if !caps.delegation_supplement => Ok(None),
+            Ok(_) => state
+                .targets
+                .submit_chat(
+                    target,
+                    claimed.live_generation,
+                    &claimed.delegation.target_system_account,
+                    submit,
+                )
+                .await
+                .map(|(_, ack)| Some(ack)),
+            Err(error) => Err(error),
+        };
         let settle_now = auth::now_unix_secs();
 
         let settled = match result {
-            Ok((_generation, ack)) if ack.ok => {
+            Ok(None) => state.store.settle_dispatching_supplement_failed(
+                &claimed.queue_id,
+                &claimed.materialized_request_id,
+                claimed.delegation.account_id,
+                &claimed.attempt_id,
+                "tool_unavailable",
+                "target_unavailable",
+                settle_now,
+            ),
+            Ok(Some(ack)) if ack.ok => {
                 if ack.session_id == claimed.child_session_id {
                     state.store.settle_dispatching_supplement_materialized(
                         &claimed.queue_id,
@@ -2557,7 +2576,7 @@ async fn materialize_next_queued_supplement(state: AppState, delegation_id: Stri
                     )
                 }
             }
-            Ok((_generation, ack)) => {
+            Ok(Some(ack)) => {
                 let chat_code = classify_chat_error(ack.error.as_deref());
                 if matches!(chat_code, "request_in_progress" | "request_unverified") {
                     state.store.settle_dispatching_supplement_uncertain(

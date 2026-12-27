@@ -166,9 +166,10 @@ fn daemon_upgrade_request(
         authorization,
     );
     let capabilities = HeaderValue::from_str(&format!(
-        "{}, {}",
+        "{}, {}, {}",
         clowder_protocol::DAEMON_CAPABILITY_CHAT_REFERENCES,
-        clowder_protocol::DAEMON_CAPABILITY_BOT_PROMPT
+        clowder_protocol::DAEMON_CAPABILITY_BOT_PROMPT,
+        clowder_protocol::DAEMON_CAPABILITY_DELEGATION_SUPPLEMENT
     ))
     .map_err(|_| ConnectFailure::Protocol)?;
     request.headers_mut().insert(
@@ -903,7 +904,7 @@ mod chat_reference_tests {
                 .headers()
                 .get(clowder_protocol::DAEMON_CAPABILITIES_HEADER)
                 .and_then(|value| value.to_str().ok()),
-            Some("chat_references, bot_prompt")
+            Some("chat_references, bot_prompt, delegation_supplement")
         );
         assert!(request.headers().contains_key("authorization"));
     }

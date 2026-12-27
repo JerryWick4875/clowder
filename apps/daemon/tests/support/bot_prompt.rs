@@ -14,6 +14,7 @@ pub async fn exercise(def: InstanceDef, project: &Path, model: &str, variant: &s
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     let account = current_system_account().unwrap();
     let mut submit = ChatSubmit {
+        delegation_generation: None,
         bot_prompt: Some("责".repeat(1366)),
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_bot_prompt_too_long".into(),
