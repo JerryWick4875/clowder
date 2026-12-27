@@ -8432,15 +8432,24 @@ time.sleep(120)
         .expect("dispatcher rejection write must fail closed");
         let elapsed = started.elapsed();
         heartbeat.abort();
+        let budget = Duration::from_millis(1600);
         assert!(
-            elapsed >= Duration::from_millis(180) && elapsed < Duration::from_millis(1600),
-            "probe rejection budget not honored: {elapsed:?}"
+            elapsed >= Duration::from_millis(180) && elapsed < budget,
+            "dispatcher rejection budget not honored: {elapsed:?}"
         );
         assert!(
             ticks.load(Ordering::SeqCst) >= 3,
             "single-thread runtime did not stay responsive during blocked rejection response"
         );
-        assert!(client.process_exited());
+        // The OS can report death before the transport publishes the completed reap.
+        // Observe both within the same budget, before shutdown can drive cleanup.
+        while started.elapsed() < budget && !client.process_exited() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            client.process_exited() && started.elapsed() < budget,
+            "dispatcher did not publish process exit within {budget:?}"
+        );
         assert!(
             timeout(Duration::from_secs(1), client.shutdown())
                 .await
