@@ -1935,33 +1935,47 @@ fn mcp_child_environment_has_no_opencode_or_provider_credentials() {
 #[test]
 fn mcp_sigterm_then_sigkill_scans_full_process_tree() {
     use clowder_daemon::adapter::{cleanup_mcp_processes, mcp_location_marker};
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
     use std::process::{Command, Stdio};
     use std::time::Duration;
+    use tempfile::NamedTempFile;
 
     let work = TempDir::new().unwrap();
     let instance = format!("mcp-cleanup-test-{}", std::process::id());
     let location = "/workspace/cleanup-location-a";
     let other_location = "/workspace/cleanup-location-b";
-    let make_tree = |name: &str| -> (std::path::PathBuf, std::path::PathBuf) {
-        let pid_file = work.path().join(format!("{name}.pid"));
-        let script = work.path().join(format!("{name}-tree.sh"));
-        // The leader and its `setsid` child ignore SIGTERM, and the child lives
-        // in its own process group like OpenCode's MCP children (V04 #8).
-        let body = format!(
-            "#!/bin/sh\ntrap '' TERM\nsetsid sh -c 'trap \"\" TERM; sleep 30' &\necho $! > '{}'\nsleep 30\n",
-            pid_file.display()
-        );
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        (script, pid_file)
+    // Keep a writer open through spawn to reproduce a concurrent fork holding
+    // a copy of the write descriptor before it execs (Linux ETXTBSY).
+    let write_script = |body: &str| {
+        let mut script = NamedTempFile::new_in(work.path()).unwrap();
+        script.write_all(body.as_bytes()).unwrap();
+        script
     };
-    let (script_a, pid_file_a) = make_tree("location-a");
-    let (script_b, _pid_file_b) = make_tree("location-b");
+    let script_command = |script: &NamedTempFile, pid_file: &Path| {
+        // Only the interpreter is executed. The freshly written script is data.
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg(script.path())
+            .arg(pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    };
+    // The leader and its `setsid` child ignore SIGTERM, and the child lives
+    // in its own process group like OpenCode's MCP children (V04 #8).
+    let tree_script = write_script(
+        r#"trap '' TERM
+setsid sh -c 'trap "" TERM; sleep 30' &
+echo $! > "$1"
+sleep 30
+"#,
+    );
     let wait_pid = |pid_file: &std::path::Path| -> u32 {
         for _ in 0..200 {
             if let Ok(text) = std::fs::read_to_string(pid_file)
-                && let Ok(pid) = text.trim().parse::<u32>()
+                && let Some(line) = text.strip_suffix('\n')
+                && let Ok(pid) = line.parse::<u32>()
             {
                 return pid;
             }
@@ -1969,30 +1983,22 @@ fn mcp_sigterm_then_sigkill_scans_full_process_tree() {
         }
         panic!("pid file was not written: {}", pid_file.display());
     };
-    let spawn_tree = |script: &std::path::Path, server: &str, loc: &str| {
-        Command::new(script)
+    let spawn_tree = |pid_file: &Path, loc: &str| {
+        script_command(&tree_script, pid_file)
             .env("CLOWDER_MCP_INSTANCE", &instance)
             .env("CLOWDER_MCP_LOCATION", mcp_location_marker(loc))
-            .env("CLOWDER_MCP_SERVER", server)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .env("CLOWDER_MCP_SERVER", "tree")
             .spawn()
             .unwrap()
     };
-    let mut tree_a = spawn_tree(&script_a, "tree", location);
+    let pid_file_a = work.path().join("location-a.pid");
+    let pid_file_b = work.path().join("location-b.pid");
+    let mut tree_a = spawn_tree(&pid_file_a, location);
     let leader_a = tree_a.id();
     let child_a = wait_pid(&pid_file_a);
-    let mut tree_b = Command::new(&script_b)
-        .env("CLOWDER_MCP_INSTANCE", &instance)
-        .env("CLOWDER_MCP_LOCATION", mcp_location_marker(other_location))
-        .env("CLOWDER_MCP_SERVER", "tree")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut tree_b = spawn_tree(&pid_file_b, other_location);
     let leader_b = tree_b.id();
+    let child_b = wait_pid(&pid_file_b);
     let mut bystander = Command::new("sleep")
         .arg("30")
         .stdin(Stdio::null())
@@ -2028,6 +2034,7 @@ fn mcp_sigterm_then_sigkill_scans_full_process_tree() {
     assert!(report.matched.contains(&leader_a));
     assert!(report.matched.contains(&child_a));
     assert!(!report.matched.contains(&leader_b));
+    assert!(!report.matched.contains(&child_b));
     assert!(report.sigterm_sent >= 3);
     assert!(
         report.sigkill_sent >= 2,
@@ -2045,42 +2052,32 @@ fn mcp_sigterm_then_sigkill_scans_full_process_tree() {
         pid_alive(leader_b),
         "location B's same-named server must survive location A's cleanup"
     );
+    assert!(pid_alive(child_b));
     assert!(pid_alive(bystander.id()));
 
     // S1: a matched process that inherited a pgid whose leader is NOT in the
     // tree is signalled by pid only; the unmatched group leader stays alive.
     let guarded_pid_file = work.path().join("guarded.pid");
-    let leader_script = work.path().join("unmatched-pgid-leader.sh");
-    let leader_body = format!(
-        "#!/bin/sh\nsetsid sh -c 'CLOWDER_MCP_INSTANCE={instance} CLOWDER_MCP_LOCATION={marker} CLOWDER_MCP_SERVER=guarded sleep 30 & echo $! > {pid_file}; sleep 30'\n",
+    // Publish the PID only once the child has exec'd with its MCP markers.
+    let guarded_script = write_script(r#"echo "$$" > "$1"; exec sleep 30"#);
+    // Both execs keep the Child handle attached to the actual group leader.
+    // The shell must reap the tagged child before becoming the idle leader.
+    let leader_script = write_script(&format!(
+        r#"exec setsid sh -c '
+CLOWDER_MCP_INSTANCE={instance} CLOWDER_MCP_LOCATION={marker} CLOWDER_MCP_SERVER=guarded /bin/sh "$2" "$1" &
+wait "$!"
+exec sleep 30
+' sh "$1" "$2"
+"#,
         marker = mcp_location_marker(location),
-        pid_file = guarded_pid_file.display()
-    );
-    std::fs::write(&leader_script, leader_body).unwrap();
-    std::fs::set_permissions(&leader_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut pgid_leader = Command::new(&leader_script)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+    ));
+    let mut pgid_leader = script_command(&leader_script, &guarded_pid_file)
+        .arg(guarded_script.path())
         .spawn()
         .unwrap();
-    for _ in 0..200 {
-        if guarded_pid_file.exists()
-            && std::fs::read_to_string(&guarded_pid_file)
-                .unwrap()
-                .trim()
-                .parse::<u32>()
-                .is_ok()
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let matched_child: u32 = std::fs::read_to_string(&guarded_pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let matched_child = wait_pid(&guarded_pid_file);
+    let guarded_group = unsafe { libc::getpgid(matched_child as libc::pid_t) };
+    assert_eq!(guarded_group, pgid_leader.id() as libc::pid_t);
     let report = cleanup_mcp_processes(
         &instance,
         Some(location),
@@ -2094,16 +2091,20 @@ fn mcp_sigterm_then_sigkill_scans_full_process_tree() {
         pid_alive(pgid_leader.id()),
         "an unmatched pgid leader must never be signalled through its group"
     );
-    let _ = pgid_leader.kill();
-    let _ = pgid_leader.wait();
+    assert!(pgid_leader.try_wait().unwrap().is_none());
+    pgid_leader.kill().unwrap();
+    pgid_leader.wait().unwrap();
+    assert!(!pid_alive(pgid_leader.id()));
 
     // Whole-instance cleanup (shutdown path) removes every location for the
     // same instance: location B's tree goes away now.
     let report = cleanup_mcp_processes(&instance, None, None, Duration::from_millis(500));
     assert!(report.matched.contains(&leader_b), "{report:?}");
+    assert!(report.matched.contains(&child_b), "{report:?}");
     assert!(report.residual.is_empty());
     let _ = tree_b.wait();
     assert!(!pid_alive(leader_b));
+    assert!(!pid_alive(child_b));
     let _ = bystander.kill();
     let _ = bystander.wait();
 }
