@@ -1020,6 +1020,18 @@ async fn connect_rejects_invalid_credentials_and_insecure_identity_files() {
     );
 }
 
+// Dropping Child alone leaves a reconnecting daemon alive if an assertion panics.
+struct ReapOnDrop<'a>(&'a mut Child);
+
+impl Drop for ReapOnDrop<'_> {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connection() {
     let dir = tempfile::tempdir().unwrap();
@@ -1030,9 +1042,10 @@ async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connectio
 
     let (mut child, _stdin) =
         spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
+    let guard = ReapOnDrop(&mut child);
     wait_until_with_child(
         &stub,
-        Some(&mut child),
+        Some(guard.0),
         Duration::from_secs(10),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 1,
         "first websocket connection",
@@ -1043,7 +1056,7 @@ async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connectio
     // heartbeat round trips before the server goes silent.
     wait_until_with_child(
         &stub,
-        Some(&mut child),
+        Some(guard.0),
         Duration::from_secs(10),
         || stub.state.ws_pongs.load(Ordering::SeqCst) >= 2,
         "two pong heartbeat round trips",
@@ -1060,7 +1073,7 @@ async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connectio
     stub.state.mute.store(1, Ordering::SeqCst);
     wait_until_with_child(
         &stub,
-        Some(&mut child),
+        Some(guard.0),
         Duration::from_secs(8),
         || stub.state.ws_subscribed.load(Ordering::SeqCst) >= 2,
         "daemon reconnect after silent server timeout",
@@ -1081,7 +1094,15 @@ async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connectio
     }
 
     stub.send_control(WsControl::Close(4403, "environment_revoked"));
-    let output = wait_child(child, Duration::from_secs(10)).await;
+    wait_until(
+        &stub,
+        Duration::from_secs(10),
+        || guard.0.try_wait().unwrap().is_some(),
+        "daemon exit after Close(4403) on the reconnected websocket",
+    )
+    .await;
+    drop(guard);
+    let output = child.wait_with_output().unwrap();
     assert_ne!(output.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1089,6 +1110,15 @@ async fn connect_detects_silent_server_and_reconnects_while_pong_keeps_connectio
         assert!(!stdout.contains(secret));
         assert!(!stderr.contains(secret));
     }
+    assert!(
+        stderr.contains("已被撤销，停止连接"),
+        "expected revocation to stop the daemon"
+    );
+    assert_eq!(
+        stub.state.ws_connections.load(Ordering::SeqCst),
+        2,
+        "revoked daemon must not reconnect again"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
