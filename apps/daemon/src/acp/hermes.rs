@@ -5268,7 +5268,9 @@ mod tests {
     async fn broker_stop_disables_listener_while_an_inherited_descriptor_is_open() {
         use std::os::fd::AsFd;
 
-        let broker = HermesBroker::start("http://127.0.0.1:9", "fixture", "placeholder")
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let origin = format!("http://{}", upstream.local_addr().unwrap());
+        let broker = HermesBroker::start(&origin, "fixture", "placeholder")
             .await
             .unwrap();
         let listener = broker.listener.upgrade().unwrap();
@@ -5278,8 +5280,24 @@ mod tests {
         let inherited = listener.as_fd().try_clone_to_owned().unwrap();
         drop(listener);
         broker.stop().await;
-        assert!(TcpStream::connect(addr).await.is_err());
+        assert_eq!(
+            TcpStream::connect(addr).await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+
+        // Restart before exec releases the inherited descriptor.
+        let restarted = HermesBroker::start_with_preferred_port(
+            &origin,
+            "fixture",
+            "placeholder",
+            Some(addr.port()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restarted.base_url(), format!("http://{addr}"));
+        TcpStream::connect(addr).await.unwrap();
         drop(inherited);
+        restarted.stop().await;
     }
 
     fn permission_request(id: &str) -> PermissionRequest {
