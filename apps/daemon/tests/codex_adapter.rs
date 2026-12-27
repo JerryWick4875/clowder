@@ -9395,26 +9395,13 @@ fn arm_rollback_retry_gate() -> PathBuf {
 async fn codex_adapter_launch_version_cancel_scheduling_failure_recovers() {
     if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
         let evidence = TempDir::new().unwrap();
-        let fail_file = evidence.path().join("fail-launch-version");
         run_with_gated_rollback_retry(
             "codex_adapter_launch_version_cancel_scheduling_failure_recovers",
             evidence.path(),
-            &[
-                (
-                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
-                    fail_file.to_string_lossy().to_string(),
-                ),
-                (
-                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
-                    "clowder-test-la".to_owned(),
-                ),
-            ],
+            &[],
         );
         return;
     }
-    let fail_file = PathBuf::from(
-        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
-    );
     let work = TempDir::new().unwrap();
     let (_auth_source, auth) = make_auth_file(&work);
     let pid_path = work.path().join("version-child.pid");
@@ -9422,7 +9409,6 @@ async fn codex_adapter_launch_version_cancel_scheduling_failure_recovers() {
     let mut config = base_config(&work, script, auth, Vec::new());
     config.request_timeout = Duration::from_secs(30);
     let session_root = config.session_root.clone();
-    let fail_file_thread = fail_file.clone();
     let pid_path_thread = pid_path.clone();
     let session_root_thread = session_root.clone();
     std::thread::Builder::new()
@@ -9449,7 +9435,19 @@ async fn codex_adapter_launch_version_cancel_scheduling_failure_recovers() {
                 // EAGAIN into a NoThreads worker-creation panic absorbed by
                 // the scheduling guard (distinct from the saturated-pool
                 // queue fallback exercised by the initialize scenario).
-                std::fs::write(&fail_file_thread, b"2\n").unwrap();
+                // Keep fault-count file I/O out of the cancellation budget.
+                // SAFETY: the preloaded fixture owns this unsigned int in the
+                // caller's TLS. The current-thread runtime stays on this thread.
+                let remaining_failures = unsafe {
+                    libc::dlsym(
+                        libc::RTLD_DEFAULT,
+                        c"clowder_test_pthread_fail_remaining".as_ptr(),
+                    )
+                    .cast::<std::cell::Cell<libc::c_uint>>()
+                    .as_ref()
+                }
+                .expect("rollback fault counter must be available");
+                remaining_failures.set(2);
                 let started = Instant::now();
                 launch_task.abort();
                 let cancelled = launch_task.await;
@@ -9467,8 +9465,9 @@ async fn codex_adapter_launch_version_cancel_scheduling_failure_recovers() {
                     elapsed < Duration::from_millis(250),
                     "cancellation with rollback scheduling failure must stay bounded; elapsed={elapsed:?}"
                 );
-                assert!(
-                    !fail_file_thread.exists(),
+                assert_eq!(
+                    remaining_failures.get(),
+                    0,
                     "dedicated-thread and zero-worker blocking creation failures must be consumed"
                 );
                 // Count the retry rendezvous against the original cleanup budget.
