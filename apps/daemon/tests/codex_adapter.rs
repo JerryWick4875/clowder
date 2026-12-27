@@ -14253,6 +14253,9 @@ async fn check_hung_orphan(name: &str, independent: bool) {
     //    (a) current-thread Tokio heartbeat keeps advancing,
     //    (b) another spawn on the current-thread runtime succeeds promptly,
     //    (c) another orphan registration succeeds without waiting for orphan A.
+    let healthy_script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
+    let pid_b_path = work.path().join("n2a-orphan-b.pid");
+    let script_b = write_r3_spawn_script(work.path(), &pid_b_path, None, None);
     let timer_state = Arc::new(Mutex::new((Instant::now(), Duration::ZERO, 0u64)));
     let timer_tick = Arc::clone(&timer_state);
     let timer = tokio::spawn(async move {
@@ -14269,7 +14272,6 @@ async fn check_hung_orphan(name: &str, independent: bool) {
         }
     });
 
-    let healthy_script = write_fake_codex_script(work.path(), "codex-cli 0.179.0");
     let spawn_started = Instant::now();
     let mut healthy_cmd = Command::new(&healthy_script);
     healthy_cmd.env("CODEX_HOME", work.path().join("home-healthy"));
@@ -14285,17 +14287,14 @@ async fn check_hung_orphan(name: &str, independent: bool) {
 
     // Register orphan B while orphan A is still hung in waitpid.
     let _ = std::fs::remove_file(&fcntl_trigger);
-    let pid_b_path = work.path().join("n2a-orphan-b.pid");
-    let script_b = write_r3_spawn_script(work.path(), &pid_b_path, None, None);
     let home_b = work.path().join("home-b");
-    let (tx_b, rx_b) = std::sync::mpsc::channel();
     let t_b = std::thread::Builder::new()
         .name("clw-n2a".to_owned())
         .spawn(move || {
             let mut cmd = Command::new(&script_b);
             cmd.env("CODEX_HOME", home_b);
             let res = BoundedStdioProcess::spawn(cmd, StdioShutdownPolicy::default());
-            let _ = tx_b.send(res.is_err());
+            res.is_err()
         })
         .unwrap();
     wait_for_condition(Duration::from_secs(3), || {
@@ -14307,16 +14306,20 @@ async fn check_hung_orphan(name: &str, independent: bool) {
     }
     let reg_started = Instant::now();
     std::fs::write(&fcntl_trigger, b"go").unwrap();
-    let b_failed = rx_b
-        .recv_timeout(Duration::from_secs(2))
-        .expect("orphan B registration must not block behind hung orphan A");
+    // Joining B must not block the single runtime thread driving the heartbeat.
+    let b_failed = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || t_b.join().expect("orphan B thread")),
+    )
+    .await
+    .expect("orphan B registration must not block behind hung orphan A")
+    .expect("join orphan B");
     assert!(b_failed);
     assert!(
         reg_started.elapsed() < Duration::from_secs(1),
         "orphan registration must stay bounded; elapsed={:?}",
         reg_started.elapsed()
     );
-    t_b.join().expect("orphan B thread");
     let pid_b: u32 = std::fs::read_to_string(&pid_b_path)
         .unwrap()
         .trim()
