@@ -537,6 +537,15 @@ struct LoginRequest {
     password: String,
 }
 
+fn sqlite_extended_code(error: &StoreError) -> Option<i32> {
+    match error {
+        StoreError::Sqlite(error) => error
+            .sqlite_error()
+            .map(|failure| failure.extended_code.get()),
+        _ => None,
+    }
+}
+
 async fn login(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -562,8 +571,11 @@ async fn login(
 
     let account = match state.store.find_account(&payload.username) {
         Ok(account) => account,
-        Err(_) => {
-            tracing::error!("login account lookup failed");
+        Err(error) => {
+            tracing::error!(
+                sqlite_extended_code = sqlite_extended_code(&error),
+                "login account lookup failed"
+            );
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
     };
@@ -600,12 +612,15 @@ async fn login(
     let csrf_token = auth::generate_token();
     let ttl = i64::try_from(state.session_ttl_secs).unwrap_or(i64::MAX);
     let expires_at = now.saturating_add(ttl);
-    if state
-        .store
-        .create_login_session(account.id, &token_hash, &csrf_token, now, expires_at)
-        .is_err()
+    if let Err(error) =
+        state
+            .store
+            .create_login_session(account.id, &token_hash, &csrf_token, now, expires_at)
     {
-        tracing::error!("login session creation failed");
+        tracing::error!(
+            sqlite_extended_code = sqlite_extended_code(&error),
+            "login session creation failed"
+        );
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     }
     tracing::info!(account_id = account.id, "login succeeded");

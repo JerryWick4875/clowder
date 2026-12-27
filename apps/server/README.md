@@ -79,6 +79,7 @@ cargo run --locked -p clowder-server -- serve --help
 ## 登录、会话与 API
 
 - `POST /api/auth/login`：公开入口，但要求同源 `Origin`（以及存在时的 `Sec-Fetch-Site: same-origin`），请求体限制为 8 KiB。未知账号与错误密码返回相同的 `401 {"error":"invalid_credentials"}`；同一来源超过 5 次失败尝试/60 秒返回 `429 {"error":"too_many_attempts"}` 和 `Retry-After`，限流表有上限并会清理过期记录。登录响应返回账号名和 `csrf_token`。
+- 登录时若查询账号或写入登录会话失败，客户端仍收到 `500 internal_error`。Server 错误日志会区分这两个阶段，SQLite 提供扩展错误码时会记录数字字段 `sqlite_extended_code`，不附带数据库路径、错误原文或认证材料。
 - 登录成功后设置会话 cookie：`clowder_session` 使用 `Secure; HttpOnly; SameSite=Strict; Path=/` 和有限的 `Max-Age`；数据库只保存令牌的 SHA-256 哈希。`clowder_csrf` 保存给同源前端使用的 CSRF 令牌（不含 `HttpOnly`，不会用于认证）。
 - `GET /api/auth/session`：需要登录，返回当前账号和 `csrf_token`；页面刷新后靠它恢复登录状态。
 - `POST /api/auth/logout`：需要登录、同源 `Origin` 和匹配会话的 `X-CSRF-Token`。服务端删除登录会话、清除 cookie，并立即关闭该登录会话的所有已打开 WebSocket；其他登录会话不受影响。撤销结果写入 SQLite，重启服务后旧会话仍被拒绝。
