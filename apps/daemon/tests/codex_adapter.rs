@@ -9355,12 +9355,39 @@ async fn codex_adapter_cleanup_retry_thread_creation_failure_preserves_retry_eli
     assert!(adapter.process_exited());
 }
 
+fn run_with_gated_rollback_retry(test_name: &str, evidence: &Path, failures: &[(&str, String)]) {
+    let mut env = failures.to_vec();
+    env.extend([
+        (
+            "CLOWDER_TEST_PTHREAD_START_GATE_PREFIX",
+            "clw-recovery".into(),
+        ),
+        (
+            "CLOWDER_TEST_PTHREAD_START_GATE_DIR",
+            evidence.display().to_string(),
+        ),
+        (
+            "CLOWDER_TEST_PTHREAD_START_GATE_ENABLE_FILE",
+            evidence.join("enable").display().to_string(),
+        ),
+    ]);
+    run_injected_child_test(test_name, evidence, &env);
+}
+
+fn arm_rollback_retry_gate() -> PathBuf {
+    // Arm only after the version child starts. The launch thread's failures
+    // do not stop the independent recovery driver from starting a retry.
+    let evidence = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").unwrap());
+    std::fs::write(evidence.join("enable"), b"").unwrap();
+    evidence
+}
+
 #[tokio::test]
 async fn codex_adapter_launch_version_cancel_scheduling_failure_recovers() {
     if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
         let evidence = TempDir::new().unwrap();
         let fail_file = evidence.path().join("fail-launch-version");
-        run_injected_child_test(
+        run_with_gated_rollback_retry(
             "codex_adapter_launch_version_cancel_scheduling_failure_recovers",
             evidence.path(),
             &[
@@ -9408,6 +9435,7 @@ async fn codex_adapter_launch_version_cancel_scheduling_failure_recovers() {
                     .parse()
                     .unwrap();
                 let _kill_guard = KillPidOnDrop { pid };
+                let evidence = arm_rollback_retry_gate();
                 // Zero blocking workers exist, so Tokio turns the second
                 // EAGAIN into a NoThreads worker-creation panic absorbed by
                 // the scheduling guard (distinct from the saturated-pool
@@ -9434,15 +9462,20 @@ async fn codex_adapter_launch_version_cancel_scheduling_failure_recovers() {
                     !fail_file_thread.exists(),
                     "dedicated-thread and zero-worker blocking creation failures must be consumed"
                 );
+                // Count the retry rendezvous against the original cleanup budget.
+                let deadline = Instant::now() + Duration::from_secs(4);
+                let remaining = || deadline.saturating_duration_since(Instant::now());
+                let entered = evidence.join("gate-entered");
+                wait_for_condition(remaining(), || entered.exists()).await;
                 assert!(
                     session_root_thread.exists(),
                     "scheduling failure must retain the unconfirmed session directory"
                 );
                 assert!(pid_alive(pid), "unstarted rollback must retain the version child");
 
-                // Production recovery retries the retained job without any
-                // new submission or test-only trigger once scheduling works.
-                wait_for_condition(Duration::from_secs(4), || {
+                // Let the already scheduled retry run without a new submission.
+                std::fs::write(evidence.join("gate-release"), b"go").unwrap();
+                wait_for_condition(remaining(), || {
                     !pid_alive(pid) && !session_root_thread.exists()
                 })
                 .await;
@@ -11260,7 +11293,7 @@ async fn codex_adapter_recovery_and_rollback_executor_failure_recovers() {
         let evidence = TempDir::new().unwrap();
         let recovery_fail = evidence.path().join("fail-recovery-la");
         std::fs::write(&recovery_fail, b"fail").unwrap();
-        run_injected_child_test(
+        run_with_gated_rollback_retry(
             "codex_adapter_recovery_and_rollback_executor_failure_recovers",
             evidence.path(),
             &[
@@ -11315,6 +11348,7 @@ async fn codex_adapter_recovery_and_rollback_executor_failure_recovers() {
                     .parse()
                     .unwrap();
                 let _kill_guard = KillPidOnDrop { pid };
+                let evidence = arm_rollback_retry_gate();
                 std::fs::write(&rollback_fail, b"100000\n").unwrap();
                 let started = Instant::now();
                 launch_task.abort();
@@ -11330,13 +11364,19 @@ async fn codex_adapter_recovery_and_rollback_executor_failure_recovers() {
                     fail_file_count(&rollback_fail) < 100000,
                     "rollback/recovery scheduling failures must consume injections"
                 );
+                // Count the retry rendezvous against the original cleanup budget.
+                let deadline = Instant::now() + Duration::from_secs(4);
+                let remaining = || deadline.saturating_duration_since(Instant::now());
+                let entered = evidence.join("gate-entered");
+                wait_for_condition(remaining(), || entered.exists()).await;
                 assert!(
                     session_root.exists(),
                     "scheduling failure must retain the unconfirmed session directory"
                 );
                 assert!(pid_alive(pid), "unstarted rollback must retain the version child");
                 std::fs::remove_file(&rollback_fail).unwrap();
-                wait_for_condition(Duration::from_secs(4), || {
+                std::fs::write(evidence.join("gate-release"), b"go").unwrap();
+                wait_for_condition(remaining(), || {
                     !pid_alive(pid) && !session_root.exists()
                 })
                 .await;
