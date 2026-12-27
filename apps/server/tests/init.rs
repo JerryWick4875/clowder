@@ -6,7 +6,16 @@ use rusqlite::Connection;
 const BIN: &str = env!("CARGO_BIN_EXE_clowder-server");
 
 fn run_init(db: &std::path::Path, args: &[&str], stdin: &str) -> std::process::Output {
-    let mut child = Command::new(BIN)
+    run_init_command(Command::new(BIN), db, args, stdin)
+}
+
+fn run_init_command(
+    mut cmd: Command,
+    db: &std::path::Path,
+    args: &[&str],
+    stdin: &str,
+) -> std::process::Output {
+    let mut child = cmd
         .arg("init")
         .arg("--database")
         .arg(db)
@@ -64,6 +73,49 @@ fn init_creates_persistent_argon2id_account_from_stdin_without_echoing_password(
             "database file should only be readable by owner"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn init_reports_sqlite_write_failure_without_publishing_a_partial_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("clowder.db");
+    // Limit only this child. Ignoring SIGXFSZ lets SQLite see EFBIG from the write.
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        r#"trap '' XFSZ && ulimit -f 16 && exec "$@""#,
+        "sh",
+        BIN,
+    ]);
+    let password = "synthetic test input";
+    let output = run_init_command(cmd, &db, &[], password);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("SQLite error: disk I/O error"), "{stderr}");
+    assert!(stderr.contains("stage=open_for_init"), "{stderr}");
+    assert!(stderr.contains("sqlite_extended_code=778"), "{stderr}");
+    assert!(!stderr.contains(password));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains(password));
+    assert!(!db.exists());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    let retry = run_init(&db, &[], password);
+    assert!(retry.status.success());
+    assert!(hash_for(&db, "admin").is_some());
+}
+
+#[test]
+fn init_reports_missing_directory_before_sqlite_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("missing/clowder.db");
+    let output = run_init(&db, &[], "synthetic test input");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("I/O error:"), "{stderr}");
+    assert!(stderr.contains("stage=open_for_init"), "{stderr}");
+    assert!(!stderr.contains("sqlite_extended_code="));
+    assert!(!db.exists());
 }
 
 #[test]
