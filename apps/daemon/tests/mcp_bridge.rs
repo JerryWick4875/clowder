@@ -1,7 +1,6 @@
 #![cfg(target_os = "linux")]
 
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -349,34 +348,48 @@ impl BridgeRequestHandler for EchoHandler {
 // T02: Mode A socketpair auth + real non-CLOEXEC FD isolation + full MCP flow
 // ===========================================================================
 
+fn parent_fixture_fds(dir: &Path) -> [OwnedFd; 4] {
+    let path = dir.join("secret_parent.txt");
+    fs::write(&path, b"CANARY_LEAKED_FILE").unwrap();
+    let file = fs::File::open(path).expect("open parent fixture file");
+    let socket = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(socket >= 0, "socket: {}", std::io::Error::last_os_error());
+    // SAFETY: socket returned a fresh descriptor owned by this test.
+    let socket = unsafe { OwnedFd::from_raw_fd(socket) };
+    let (read, write) = create_test_pipe();
+
+    // Other threads can release 3 or 4 at any time. F_DUPFD allocates above
+    // both bridge slots and clears FD_CLOEXEC in the same operation.
+    [file.into(), socket, read, write].map(|source| {
+        let fd = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_DUPFD, 5) };
+        assert!(fd >= 0, "F_DUPFD: {}", std::io::Error::last_os_error());
+        // SAFETY: F_DUPFD returned a new descriptor distinct from the source.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    })
+}
+
+#[test]
+fn parent_fixture_fds_do_not_rely_on_tokio_occupying_bridge_slots() {
+    let tmp = make_secure_tempdir();
+    let fds = parent_fixture_fds(tmp.path());
+    for fd in &fds {
+        assert!(fd.as_raw_fd() >= 5);
+        assert_eq!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) }, 0);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_bridge_mode_a_socketpair_auth_and_non_cloexec_fd_isolation() {
     let tmp = make_secure_tempdir();
     let rt_dir = make_0700_dir(tmp.path(), "runtime");
 
-    // 1. Parent deliberately opens 3 real NON-CLOEXEC FDs: regular file, socket, pipe.
-    let leak_file_path = tmp.path().join("secret_parent.txt");
-    fs::write(&leak_file_path, b"CANARY_LEAKED_FILE").unwrap();
-    let cpath = CString::new(leak_file_path.to_str().unwrap()).unwrap();
-    let file_fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY) };
-    assert!(file_fd >= 5);
-    assert_eq!(unsafe { libc::fcntl(file_fd, libc::F_SETFD, 0) }, 0);
-    assert_eq!(unsafe { libc::fcntl(file_fd, libc::F_GETFD) }, 0);
-
-    let sock_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
-    assert!(sock_fd >= 5);
-    assert_eq!(unsafe { libc::fcntl(sock_fd, libc::F_SETFD, 0) }, 0);
-    assert_eq!(unsafe { libc::fcntl(sock_fd, libc::F_GETFD) }, 0);
-
-    let mut pipe_fds = [0i32; 2];
-    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
-    assert!(pipe_fds[0] >= 5 && pipe_fds[1] >= 5);
-    assert_eq!(unsafe { libc::fcntl(pipe_fds[0], libc::F_SETFD, 0) }, 0);
-    assert_eq!(unsafe { libc::fcntl(pipe_fds[1], libc::F_SETFD, 0) }, 0);
-
-    let parent_leaked_fds = [file_fd, sock_fd, pipe_fds[0], pipe_fds[1]];
+    let parent_leaked_fds = parent_fixture_fds(tmp.path());
+    let file_fd = parent_leaked_fds[0].as_raw_fd();
     let mut parent_leaked_inodes = HashSet::new();
-    for fd in parent_leaked_fds {
+    for descriptor in &parent_leaked_fds {
+        let fd = descriptor.as_raw_fd();
+        assert!(fd >= 5, "unexpected parent fixture descriptor {fd}");
+        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, 0);
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::fstat(fd, &mut st) }, 0);
         parent_leaked_inodes.insert((st.st_dev, st.st_ino));
@@ -508,9 +521,7 @@ async fn mcp_bridge_mode_a_socketpair_auth_and_non_cloexec_fd_isolation() {
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
 
-    for fd in parent_leaked_fds {
-        unsafe { libc::close(fd) };
-    }
+    drop(parent_leaked_fds);
 }
 
 // ===========================================================================
