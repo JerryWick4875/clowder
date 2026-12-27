@@ -3161,7 +3161,8 @@ fn assert_pressure_page(events: &[Value], first_seq: i64) {
     }
 }
 
-#[tokio::test]
+// Run the spawned heartbeat on a worker even when the event sender cannot yield.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pressure_1000_events_and_second_environment_target_check_without_loss() {
     let fixture = Fixture::new();
     let server = fixture.start();
@@ -3313,7 +3314,7 @@ async fn pressure_1000_events_and_second_environment_target_check_without_loss()
         .unwrap();
     let check_response = check_task.await.unwrap();
     drop(daemon2_tx);
-    let _ = daemon2_heartbeat.await;
+    daemon2_heartbeat.await.expect("daemon 2 heartbeat task");
     assert_eq!(check_response.status(), 200);
     let check_body: Value = check_response.json().await.unwrap();
     assert_eq!(check_body["target"]["environment_id"], json!(env2.as_str()));
