@@ -385,6 +385,7 @@ export function TargetSelection({
   connection,
   onSessionExpired,
   onTargetChange,
+  onHasSelectionChange,
   hasBotPrompt,
   renderDelegationPreview,
 }: {
@@ -395,6 +396,7 @@ export function TargetSelection({
   hasBotPrompt?: boolean
   renderDelegationPreview?: (target: ChatTarget, tool: string) => ReactNode
   onTargetChange?: (target: ChatTarget | null) => void
+  onHasSelectionChange?: (hasSelection: boolean) => void
 }) {
   const [selectedEnvironmentId, setSelectedEnvironmentId] = useState<string | null>(null)
   const [catalog, setCatalog] = useState<InstanceCatalog | null>(null)
@@ -406,6 +408,12 @@ export function TargetSelection({
   const [validation, setValidation] = useState<Validation>({ status: 'idle' })
   const [selectedModel, setSelectedModel] = useState<string | null>(null)
   const [selectedVariant, setSelectedVariant] = useState<string | null>(null)
+
+  // The environment is the first choice and clearing it resets every later one.
+  const hasSelection = selectedEnvironmentId !== null
+  useEffect(() => {
+    onHasSelectionChange?.(hasSelection)
+  }, [hasSelection, onHasSelectionChange])
 
   const instancesEpoch = useRef(0)
   const checkEpoch = useRef(0)

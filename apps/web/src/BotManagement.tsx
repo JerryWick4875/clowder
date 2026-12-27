@@ -50,6 +50,7 @@ export function BotManagement({
   const [editor, setEditor] = useState<BotEditorState | null>(null)
   const [name, setName] = useState('')
   const [prompt, setPrompt] = useState('')
+  const [hasDraftSelection, setHasDraftSelection] = useState(false)
   const [draftTarget, setDraftTarget] = useState<ChatTarget | null>(null)
   const [revalidating, setRevalidating] = useState(false)
   const [overrideTarget, setOverrideTarget] = useState<ChatTarget | null>(null)
@@ -146,13 +147,12 @@ export function BotManagement({
     !editedBotDeleted &&
     name.trim().length > 0 &&
     (useExistingTarget || effectiveTarget !== null)
-  // Unsaved input (or a freshly validated target) must not be dropped silently
-  // when the user switches to another bot or starts a new one.
+  // Guard target choices from the start, before there is a valid target to submit.
   const dirty =
     editor !== null &&
     (editing
-      ? name !== editing.name || prompt !== editing.prompt || overrideTarget !== null
-      : name !== '' || prompt !== '' || draftTarget !== null)
+      ? name !== editing.name || prompt !== editing.prompt || revalidating
+      : name !== '' || prompt !== '' || hasDraftSelection)
 
   function mergeBot(bot: Bot) {
     setBots((current) => {
@@ -179,6 +179,7 @@ export function BotManagement({
     setEditor(null)
     setName('')
     setPrompt('')
+    setHasDraftSelection(false)
     setDraftTarget(null)
     setRevalidating(false)
     setOverrideTarget(null)
@@ -429,6 +430,7 @@ export function BotManagement({
           nameInputRef={nameInput}
           onNameChange={setName}
           onPromptChange={setPrompt}
+          onDraftSelectionChange={setHasDraftSelection}
           onDraftTargetChange={setDraftTarget}
           onOverrideTargetChange={setOverrideTarget}
           onStartRevalidate={() => setRevalidating(true)}

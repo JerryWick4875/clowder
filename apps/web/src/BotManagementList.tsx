@@ -57,7 +57,7 @@ function discardDialog(trigger: string, onConfirm: () => void) {
     <AlertDialog
       trigger={<span>{trigger}</span>}
       title="放弃未保存的修改？"
-      description="当前表单里还有未保存的名称、提示词或已校验的目标，切换后会丢失。"
+      description="切换后，当前表单里未保存的修改和目标选择都会丢失。"
       confirm="放弃修改"
       onConfirm={onConfirm}
     />

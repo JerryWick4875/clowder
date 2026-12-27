@@ -131,13 +131,23 @@ function renderPage(props: Partial<BotManagementProps> = {}) {
   }
 }
 
-async function selectTarget(user: ReturnType<typeof userEvent.setup>, directory: string) {
+async function selectEnvironment(user: ReturnType<typeof userEvent.setup>) {
   const target = within(screen.getByRole('region', { name: '发送前目标选择' }))
   await user.click(target.getByRole('combobox', { name: '运行环境' }))
   await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
+}
+
+async function enterDirectory(user: ReturnType<typeof userEvent.setup>, directory: string) {
+  const target = within(screen.getByRole('region', { name: '发送前目标选择' }))
   await user.click(await target.findByRole('combobox', { name: 'Agent 实例' }))
   await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
   await user.type(target.getByLabelText('工作目录'), directory)
+}
+
+async function selectTarget(user: ReturnType<typeof userEvent.setup>, directory: string) {
+  const target = within(screen.getByRole('region', { name: '发送前目标选择' }))
+  await selectEnvironment(user)
+  await enterDirectory(user, directory)
   await user.click(target.getByRole('button', { name: '校验目录' }))
   await target.findByText(`实际目录：「/real${directory}」`)
   await user.click(target.getByRole('combobox', { name: '模型' }))
@@ -834,8 +844,7 @@ test('bot_management_closes_editor_after_deleting_edited_bot_and_sends_no_patch'
   expect(botWrites().some((call) => call.method === 'PATCH')).toBe(false)
 })
 
-test('bot_management_confirms_before_discarding_unsaved_draft', async () => {
-  const user = userEvent.setup()
+function renderDraftPage() {
   const bots = [botRecord(), botRecord({ id: 'bot_other', name: '备用助手', prompt: '别的提示词', version: 2 })]
   const calls = installFetch((url, init) => {
     if (url === '/api/bots' && (init?.method ?? 'GET') === 'GET') return json(200, { bots })
@@ -843,13 +852,88 @@ test('bot_management_confirms_before_discarding_unsaved_draft', async () => {
     if (target) return target
     throw new Error('unexpected request ' + url)
   })
+  renderPage()
+  return calls
+}
+
+test('bot_management_guards_partial_create_target', async () => {
+  const user = userEvent.setup()
+  const calls = renderDraftPage()
+  const create = () => screen.getByRole('button', { name: '新建 Bot' })
+  const edit = () =>
+    within(screen.getByText('bot_ops').closest('li')!).getByRole('button', { name: '编辑' })
+  await screen.findByText('bot_ops')
+  await user.click(create())
+  await selectEnvironment(user)
+  await user.click(edit())
+  const dialog = screen.getByRole('alertdialog', { name: '放弃未保存的修改？' })
+  await user.click(within(dialog).getByRole('button', { name: '取消' }))
+  await enterDirectory(user, '/work/draft')
+
+  await user.click(create())
+  await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '取消' }))
+  expect(screen.getByLabelText('工作目录')).toHaveProperty('value', '/work/draft')
+  expectDisabled(screen.getByRole('button', { name: '创建 Bot' }))
+
+  await user.click(create())
+  await user.click(screen.getByRole('button', { name: '放弃修改' }))
+  expect(screen.queryByLabelText('工作目录')).toBeNull()
+  await user.click(edit())
+  expect(screen.getByLabelText('名称')).toHaveProperty('value', '运维助手')
+  expect(writes(calls)).toStrictEqual([])
+})
+
+test('bot_management_guards_validated_target_without_text_and_after_directory_change', async () => {
+  const user = userEvent.setup()
+  const calls = renderDraftPage()
+  await user.click(await screen.findByRole('button', { name: '新建 Bot' }))
+  await selectTarget(user, '/work/ops')
+  await user.click(screen.getByRole('button', { name: '新建 Bot' }))
+  await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '取消' }))
+  expect(screen.getByText('实际目录：「/real/work/ops」')).toBeTruthy()
+
+  await user.type(screen.getByLabelText('工作目录'), '2')
+  expect(screen.queryByText('实际目录：「/real/work/ops」')).toBeNull()
+  await user.click(screen.getByRole('button', { name: '新建 Bot' }))
+  await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '取消' }))
+  expect(screen.getByLabelText('工作目录')).toHaveProperty('value', '/work/ops2')
+  expect(writes(calls).map((call) => call.url)).toEqual(['/api/environments/env_laptop_alice/target/check'])
+})
+
+test('bot_management_guards_target_revalidation', async () => {
+  const user = userEvent.setup()
+  const calls = renderDraftPage()
+  const edit = (id: string) =>
+    within(screen.getByText(id).closest('li')!).getByRole('button', { name: '编辑' })
+  await screen.findByText('bot_ops')
+  await user.click(edit('bot_ops'))
+  await user.click(screen.getByRole('button', { name: '重新校验目标' }))
+  await user.click(screen.getByRole('button', { name: '新建 Bot' }))
+  await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '取消' }))
+  expectDisabled(screen.getByRole('button', { name: '保存修改' }))
+
+  await selectEnvironment(user)
+  await enterDirectory(user, '/work/partial')
+  await user.click(edit('bot_other'))
+  await user.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '取消' }))
+  expect(screen.getByLabelText('工作目录')).toHaveProperty('value', '/work/partial')
+  expectDisabled(screen.getByRole('button', { name: '保存修改' }))
+
+  await user.click(screen.getByRole('button', { name: '保留原目标' }))
+  await user.click(edit('bot_other'))
+  expect(screen.getByLabelText('名称')).toHaveProperty('value', '备用助手')
+  expect(writes(calls)).toStrictEqual([])
+})
+
+test('bot_management_confirms_before_discarding_unsaved_draft', async () => {
+  const user = userEvent.setup()
+  const calls = renderDraftPage()
   const row = (id: string) => screen.getByText(id).closest('li')!
   const editor = () => screen.getByRole('region', { name: /Bot$/ })
   const discardDialog = () => screen.getByRole('alertdialog')
   const botWrites = () =>
     writes(calls).filter((call) => call.url.startsWith('/api/bots'))
 
-  renderPage()
   await screen.findByText('bot_ops')
 
   // A clean editor switches rows directly, without a confirmation.
