@@ -26574,13 +26574,21 @@ async fn resolve_delegation_e2e_races_capability_revoke_session_delete_and_pipel
             Ok(Some(Ok(WsMessage::Ping(_)))) | Ok(Some(Ok(WsMessage::Pong(_)))) => continue,
             // Slice elapsed without any frame: keep waiting until the deadline.
             Err(_) => continue,
-            // Stream ended, errored, or closed without a 4403 status: fail-closed below.
-            _ => break,
+            Ok(None) => panic!("WSS ended before Close(4403)"),
+            Ok(Some(Err(tokio_tungstenite::tungstenite::Error::Io(e)))) => {
+                panic!("WSS I/O error before Close(4403): {:?}", e.kind())
+            }
+            Ok(Some(Err(tokio_tungstenite::tungstenite::Error::Protocol(
+                tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            )))) => panic!("WSS reset without closing handshake before Close(4403)"),
+            Ok(Some(Err(_))) => panic!("WSS read failed before Close(4403)"),
+            Ok(Some(Ok(WsMessage::Close(None)))) => panic!("WSS close without status code"),
+            Ok(Some(Ok(_))) => panic!("unexpected WSS frame before Close(4403)"),
         }
     }
     assert!(
         saw_4403,
-        "concurrent environment revoke must close WSS with real Close(4403)"
+        "timed out: concurrent environment revoke must close WSS with real Close(4403)"
     );
 
     target_task.abort();

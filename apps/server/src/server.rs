@@ -8121,6 +8121,56 @@ async fn close_daemon_socket<S>(
     .await;
 }
 
+async fn check_daemon_identity<S>(
+    sink: &mut S,
+    state: &AppState,
+    environment_id: &str,
+    generation: u64,
+    write_timeout: Duration,
+) -> bool
+where
+    S: Sink<Message> + Unpin,
+{
+    // Revocation commits before removing the generation. Read presence first so
+    // a concurrent revoke cannot pair an old active status with a missing generation.
+    let current = state.presence.current_generation(environment_id) == Some(generation);
+    let (code, reason) = match state.store.environment_identity_status(environment_id) {
+        Ok(Some(status)) if status == "active" => {
+            if current {
+                return true;
+            }
+            (4409, "connection_replaced")
+        }
+        Ok(_) => (4403, "environment_revoked"),
+        Err(_) => {
+            tracing::error!("daemon identity check failed");
+            (1011, "internal_error")
+        }
+    };
+    close_daemon_socket(sink, code, reason, write_timeout).await;
+    false
+}
+
+async fn send_resolve_result<S>(
+    sink: &mut S,
+    state: &AppState,
+    environment_id: &str,
+    generation: u64,
+    message: Message,
+    write_timeout: Duration,
+) -> bool
+where
+    S: Sink<Message> + Unpin,
+{
+    if state.presence.current_generation(environment_id) != Some(generation) {
+        // A queued result can win select! ahead of the revocation or replacement
+        // event. Close here, without sending the stale result or awaiting another event.
+        check_daemon_identity(sink, state, environment_id, generation, write_timeout).await;
+        return false;
+    }
+    send_daemon_message(sink, message, write_timeout).await
+}
+
 struct DaemonReaderPending {
     target: crate::targets::PendingResponses,
     chat: crate::targets::ChatPendingResponses,
@@ -8661,44 +8711,20 @@ where
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        match state.store.environment_identity_status(&environment_id) {
-                            Ok(Some(status)) if status == "active" => {
-                                if state.presence.current_generation(&environment_id) != Some(generation) {
-                                    close_daemon_socket(&mut sink, 4409, "connection_replaced", write_timeout).await;
-                                    break;
-                                }
-                            }
-                            Ok(_) => {
-                                close_daemon_socket(&mut sink, 4403, "environment_revoked", write_timeout).await;
-                                break;
-                            }
-                            Err(_) => {
-                                tracing::error!("daemon identity check failed");
-                                close_daemon_socket(&mut sink, 1011, "internal_error", write_timeout).await;
-                                break;
-                            }
+                        if !check_daemon_identity(
+                            &mut sink, &state, &environment_id, generation, write_timeout,
+                        ).await {
+                            break;
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
             _ = poll.tick() => {
-                match state.store.environment_identity_status(&environment_id) {
-                    Ok(Some(status)) if status == "active" => {
-                        if state.presence.current_generation(&environment_id) != Some(generation) {
-                            close_daemon_socket(&mut sink, 4409, "connection_replaced", write_timeout).await;
-                            break;
-                        }
-                    }
-                    Ok(_) => {
-                        close_daemon_socket(&mut sink, 4403, "environment_revoked", write_timeout).await;
-                        break;
-                    }
-                    Err(_) => {
-                        tracing::error!("daemon identity check failed");
-                        close_daemon_socket(&mut sink, 1011, "internal_error", write_timeout).await;
-                        break;
-                    }
+                if !check_daemon_identity(
+                    &mut sink, &state, &environment_id, generation, write_timeout,
+                ).await {
+                    break;
                 }
             }
             _ = heartbeat.tick() => {
@@ -8739,10 +8765,9 @@ where
                 }
                 match resolve_msg {
                     Some(message) => {
-                        if state.presence.current_generation(&environment_id) != Some(generation) {
-                            break;
-                        }
-                        if !send_daemon_message(&mut sink, message, write_timeout).await {
+                        if !send_resolve_result(
+                            &mut sink, &state, &environment_id, generation, message, write_timeout,
+                        ).await {
                             break;
                         }
                     }
@@ -20599,6 +20624,44 @@ mod daemon_connection_tests {
                 capabilities: None,
             },
         ));
+    }
+
+    #[tokio::test]
+    async fn queued_resolve_result_closes_revoked_or_replaced_socket_without_sending_data() {
+        for (code, reason) in [(4403, "environment_revoked"), (4409, "connection_replaced")] {
+            let fixture = connection_fixture();
+            let id = &fixture.environment_id;
+            let (mut sink, output, _) = controlled_sink(false);
+            let queued = Message::Text("queued result".into());
+
+            // Invalidate after the result is ready, before the writer can send it.
+            if code == 4403 {
+                fixture
+                    .targets
+                    .revoke_with(id, || {
+                        fixture.state.store.revoke_environment_for_account(id, 1, 3)
+                    })
+                    .unwrap();
+            } else {
+                let replacement = fixture.targets.connect(id).unwrap();
+                assert_ne!(fixture.generation, replacement.generation);
+            }
+
+            assert!(
+                !send_resolve_result(
+                    &mut sink,
+                    &fixture.state,
+                    id,
+                    fixture.generation,
+                    queued,
+                    WS_OUTBOUND_WRITE_TIMEOUT,
+                )
+                .await
+            );
+            let output = output.lock().unwrap();
+            assert_eq!(output.close_frames, [(code, reason.to_owned())]);
+            assert_eq!(output.sent, ["close"]);
+        }
     }
 
     #[tokio::test]
