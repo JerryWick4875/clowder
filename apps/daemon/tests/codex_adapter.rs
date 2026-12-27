@@ -11586,10 +11586,17 @@ async fn codex_adapter_sync_waiter_target_generation_before_attempt_failure() {
             let _ = tx.send(result);
         })
         .unwrap();
-    wait_for_condition(Duration::from_secs(2), || hold_entered.exists()).await;
+    // The pthread hook pauses the caller after thread creation, before
+    // the new worker is guaranteed to have reached the transport.
+    let started = condition_within(Duration::from_secs(2), || {
+        hold_entered.exists() && attempts.load(Ordering::SeqCst) >= 1
+    })
+    .await;
     assert!(
-        attempts.load(Ordering::SeqCst) >= 1,
-        "first cleanup generation must have run while caller is held"
+        started,
+        "first cleanup generation must have run while caller is held; held={}, attempts={}",
+        hold_entered.exists(),
+        attempts.load(Ordering::SeqCst)
     );
     wait_for_condition(Duration::from_secs(2), || {
         attempts.load(Ordering::SeqCst) >= 2 && !session_root.exists()
