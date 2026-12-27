@@ -16241,7 +16241,7 @@ async fn codex_started_cleanup_unavailable_stop_does_not_block_later_shutdown() 
 }
 
 struct CustomChild {
-    fail_once: AtomicBool,
+    fail_once: Arc<Mutex<bool>>,
     child: Mutex<std::process::Child>,
     io: Arc<TrackingSendTransport>,
 }
@@ -16260,7 +16260,7 @@ impl CodexTransport for CustomChild {
         Box::pin(async { self.stop_blocking() })
     }
     fn stop_blocking_confirmed(&self) -> bool {
-        if self.fail_once.swap(false, Ordering::SeqCst) {
+        if std::mem::take(&mut *self.fail_once.lock().unwrap()) {
             return false;
         }
         self.stop_blocking();
@@ -16279,11 +16279,12 @@ fn drop_custom_without_runtime(fail: &Path) -> (KillPidOnDrop, std::sync::Weak<C
     let child = Command::new("sleep").arg("30").spawn().unwrap();
     let guard = KillPidOnDrop { pid: child.id() };
     let transport = Arc::new(CustomChild {
-        fail_once: AtomicBool::new(true),
+        fail_once: Arc::new(Mutex::new(true)),
         child: Mutex::new(child),
         io: TrackingSendTransport::new(Arc::default()),
     });
     let weak = Arc::downgrade(&transport);
+    let fail_once = Arc::clone(&transport.fail_once);
     let fail = fail.to_owned();
     std::thread::Builder::new()
         .name("clw-custom".into())
@@ -16303,9 +16304,18 @@ fn drop_custom_without_runtime(fail: &Path) -> (KillPidOnDrop, std::sync::Weak<C
             assert!(!fail.exists());
             drop(rt);
             std::fs::write(&fail, b"100000").unwrap();
+            // An orphan worker can claim the queued stop before drop finishes.
+            // Hold its first failure until the caller has tried both thread
+            // starts, or the retry could start the recovery driver first.
+            let first_stop = fail_once.lock().unwrap();
             drop(client);
-            assert!(fail_file_count(&fail) <= 99998);
+            let remaining = fail_file_count(&fail);
+            assert!(
+                (1..=99_998).contains(&remaining),
+                "expected at least two failed thread starts and a valid counter, got {remaining}"
+            );
             std::fs::remove_file(fail).unwrap();
+            drop(first_stop);
         })
         .unwrap()
         .join()
@@ -16360,7 +16370,7 @@ fn codex_custom_child_rejected_when_both_drivers_unavailable() {
     let child = Command::new("sleep").arg("30").spawn().unwrap();
     let guard = KillPidOnDrop { pid: child.id() };
     let transport = Arc::new(CustomChild {
-        fail_once: AtomicBool::new(true),
+        fail_once: Arc::new(Mutex::new(true)),
         child: Mutex::new(child),
         io: TrackingSendTransport::new(Arc::default()),
     });
