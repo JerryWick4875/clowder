@@ -9493,19 +9493,10 @@ async fn codex_adapter_launch_version_cancel_scheduling_failure_recovers() {
 async fn codex_adapter_launch_initialize_cancel_scheduling_failure_recovers() {
     if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
         let evidence = TempDir::new().unwrap();
-        let fail_file = evidence.path().join("fail-launch-init");
         run_injected_child_test(
             "codex_adapter_launch_initialize_cancel_scheduling_failure_recovers",
             evidence.path(),
             &[
-                (
-                    "CLOWDER_TEST_PTHREAD_FAIL_FILE",
-                    fail_file.to_string_lossy().to_string(),
-                ),
-                (
-                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
-                    "clowder-test-la".to_owned(),
-                ),
                 (
                     "CLOWDER_TEST_PTHREAD_START_GATE_PREFIX",
                     "clw-recovery".into(),
@@ -9522,9 +9513,6 @@ async fn codex_adapter_launch_initialize_cancel_scheduling_failure_recovers() {
         );
         return;
     }
-    let fail_file = PathBuf::from(
-        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("pthread fail file"),
-    );
     let evidence = PathBuf::from(std::env::var_os("CLOWDER_TEST_EVIDENCE_DIR").unwrap());
     let work = TempDir::new().unwrap();
     let (_auth_source, auth) = make_auth_file(&work);
@@ -9534,7 +9522,6 @@ async fn codex_adapter_launch_initialize_cancel_scheduling_failure_recovers() {
     let mut config = base_config(&work, script, auth, Vec::new());
     config.request_timeout = Duration::from_secs(30);
     let session_root = config.session_root.clone();
-    let fail_file_thread = fail_file.clone();
     let pid_path_thread = pid_path.clone();
     let init_marker_thread = init_marker.clone();
     let session_root_thread = session_root.clone();
@@ -9584,7 +9571,20 @@ async fn codex_adapter_launch_initialize_cancel_scheduling_failure_recovers() {
                 // Let recovery prestart its reserve, then gate every new retry
                 // worker before cancellation publishes the stop and rollback jobs.
                 std::fs::write(evidence.join("enable"), b"").unwrap();
-                std::fs::write(&fail_file_thread, b"4\n").unwrap();
+                // Count both scheduling attempts for stop and rollback without
+                // synchronous fixture file I/O inside the cancellation budget.
+                // SAFETY: the test fixture owns this unsigned int in the caller's
+                // TLS. The current-thread runtime stays on this thread.
+                let remaining_failures = unsafe {
+                    libc::dlsym(
+                        libc::RTLD_DEFAULT,
+                        c"clowder_test_pthread_fail_remaining".as_ptr(),
+                    )
+                    .cast::<std::cell::Cell<libc::c_uint>>()
+                    .as_ref()
+                }
+                .expect("scheduling fault counter must be available");
+                remaining_failures.set(4);
                 let started = Instant::now();
                 launch_task.abort();
                 let cancelled = launch_task.await;
@@ -9598,8 +9598,9 @@ async fn codex_adapter_launch_initialize_cancel_scheduling_failure_recovers() {
                     elapsed < Duration::from_millis(250),
                     "initialize cancellation with scheduling failure must stay bounded; elapsed={elapsed:?}"
                 );
-                assert!(
-                    !fail_file_thread.exists(),
+                assert_eq!(
+                    remaining_failures.get(),
+                    0,
                     "dedicated-thread and saturated blocking-pool queue fallback must be consumed"
                 );
                 // Include the rendezvous in the original recovery budget.
