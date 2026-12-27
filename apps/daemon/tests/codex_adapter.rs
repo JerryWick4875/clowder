@@ -13305,41 +13305,39 @@ async fn codex_client_send_submission_panic_hook_barrier_prevents_late_write() {
 fn codex_client_stop_scheduling_failure_hands_off_without_blocking_current_thread_runtime() {
     if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
         let evidence = TempDir::new().unwrap();
-        let dispatcher_fail = evidence.path().join("fail-b5-dispatch");
         let recovery_fail = evidence.path().join("fail-b5-recovery");
         run_injected_child_test(
             "codex_client_stop_scheduling_failure_hands_off_without_blocking_current_thread_runtime",
             evidence.path(),
             &[
+                // Exercise slow fault removal while the runtime must keep ticking.
+                (
+                    "CLOWDER_TEST_UNLINK_DELAY_NAME",
+                    "fail-b5-recovery".to_owned(),
+                ),
                 (
                     "CLOWDER_TEST_PTHREAD_FAIL_FILE",
-                    dispatcher_fail.to_string_lossy().to_string(),
-                ),
-                ("CLOWDER_TEST_PTHREAD_FAIL_PREFIX", "clw-b5s".to_owned()),
-                (
-                    "CLOWDER_TEST_PTHREAD_FAIL_FILE_2",
                     recovery_fail.to_string_lossy().to_string(),
                 ),
                 (
-                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX_2",
+                    "CLOWDER_TEST_PTHREAD_FAIL_PREFIX",
                     "clw-recovery".to_owned(),
                 ),
             ],
         );
+        assert!(evidence.path().join("delay-entered").exists());
+        assert!(evidence.path().join("delay-done").exists());
         return;
     }
-    let dispatcher_fail = PathBuf::from(
-        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("dispatcher fail file"),
-    );
     let recovery_fail = PathBuf::from(
-        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE_2").expect("recovery fail file"),
+        std::env::var_os("CLOWDER_TEST_PTHREAD_FAIL_FILE").expect("recovery fail file"),
     );
     let work = TempDir::new().unwrap();
     let ready = work.path().join("ignore-term.ready");
     let script = write_ignore_term_ready_script(work.path(), &ready);
     let script_thread = script.clone();
     let ready_thread = ready.clone();
-    let dispatcher_fail_thread = dispatcher_fail.clone();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
     let recovery_fail_thread = recovery_fail.clone();
     let handle = std::thread::Builder::new()
         .name("clw-b5s".to_owned())
@@ -13389,7 +13387,19 @@ fn codex_client_stop_scheduling_failure_hands_off_without_blocking_current_threa
                     inner.pid().is_none() && !inner.is_exited(),
                     "existing stop task must be paused in Stopping before real reclaim"
                 );
-                std::fs::write(&dispatcher_fail_thread, b"100000\n").unwrap();
+                // Keep the injector's synchronous counter I/O off the timed runtime.
+                // SAFETY: the preloaded fixture owns this unsigned int in the
+                // calling thread's TLS. block_on stays on that thread throughout.
+                let remaining = unsafe {
+                    libc::dlsym(
+                        libc::RTLD_DEFAULT,
+                        c"clowder_test_pthread_fail_remaining".as_ptr(),
+                    )
+                    .cast::<std::cell::Cell<libc::c_uint>>()
+                    .as_ref()
+                }
+                .expect("dispatcher fault counter must be available");
+                remaining.set(100_000);
                 std::fs::write(&recovery_fail_thread, b"100000\n").unwrap();
                 let timer_state = Arc::new(Mutex::new((Instant::now(), Duration::ZERO, 0u64)));
                 let timer_tick = Arc::clone(&timer_state);
@@ -13411,12 +13421,9 @@ fn codex_client_stop_scheduling_failure_hands_off_without_blocking_current_threa
                     lock.lock().unwrap().0 = true;
                     ready.notify_all();
                 }
-                wait_for_condition(Duration::from_secs(2), || {
-                    fail_file_count(&dispatcher_fail_thread) <= 99_997
-                })
-                .await;
+                wait_for_condition(Duration::from_secs(2), || remaining.get() <= 99_997).await;
                 assert!(
-                    fail_file_count(&dispatcher_fail_thread) <= 99_997,
+                    remaining.get() <= 99_997,
                     "first blocking submission, dedicated stop thread and second blocking submission must all fail"
                 );
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -13433,6 +13440,7 @@ fn codex_client_stop_scheduling_failure_hands_off_without_blocking_current_threa
                     !shutdown_task.is_finished(),
                     "existing stop task must still be paused before real reclaim"
                 );
+                let before_drop = remaining.get();
                 let drop_started = Instant::now();
                 drop(client);
                 assert!(
@@ -13444,11 +13452,15 @@ fn codex_client_stop_scheduling_failure_hands_off_without_blocking_current_threa
                     stop_calls.load(Ordering::SeqCst) == 0,
                     "no stop task may execute synchronously on the runtime thread; calls={}, dispatcher_count={}, recovery_count={}",
                     stop_calls.load(Ordering::SeqCst),
-                    fail_file_count(&dispatcher_fail_thread),
+                    remaining.get(),
                     fail_file_count(&recovery_fail_thread)
                 );
-                std::fs::remove_file(&dispatcher_fail_thread).unwrap();
-                std::fs::remove_file(&recovery_fail_thread).unwrap();
+                assert!(
+                    remaining.replace(0) + 2 <= before_drop,
+                    "drop must also fail both dedicated and blocking submissions"
+                );
+                let ticks_at_release = timer_state.lock().unwrap().2;
+                release_tx.send(()).expect("recovery gate must be listening");
                 wait_for_condition(Duration::from_secs(5), || {
                     stop_calls.load(Ordering::SeqCst) >= 2
                 })
@@ -13458,6 +13470,10 @@ fn codex_client_stop_scheduling_failure_hands_off_without_blocking_current_threa
                     "queued close and drop must each execute their idempotent stop once; calls={}",
                     stop_calls.load(Ordering::SeqCst)
                 );
+                assert!(
+                    timer_state.lock().unwrap().2 > ticks_at_release,
+                    "timer must advance while recovery waits for fault removal"
+                );
                 let stopped = tokio::time::timeout(Duration::from_secs(5), shutdown_task)
                     .await
                     .expect("existing stop task must finish after real reclaim")
@@ -13466,6 +13482,8 @@ fn codex_client_stop_scheduling_failure_hands_off_without_blocking_current_threa
                 assert!(!pid_alive(pid));
                 assert!(child_waitpid_reaped(pid));
                 assert!(inner.is_exited());
+                assert_eq!(remaining.get(), 0, "dispatcher faults must be disarmed");
+                assert_eq!(stop_calls.load(Ordering::SeqCst), 2);
                 timer.abort();
                 let state = timer_state.lock().unwrap();
                 assert!(
@@ -13483,10 +13501,16 @@ fn codex_client_stop_scheduling_failure_hands_off_without_blocking_current_threa
             );
         })
         .unwrap();
+    // Unlink on the supervising thread so even a slow filesystem cannot
+    // interrupt heartbeat sampling or extend the five-second stop deadline.
+    let release = release_rx.recv();
+    if release.is_ok() {
+        std::fs::remove_file(&recovery_fail).unwrap();
+    }
     handle
         .join()
         .expect("stop scheduling failure scenario must not panic");
-    assert!(!dispatcher_fail.exists());
+    release.expect("runtime must release the recovery gate");
     assert!(!recovery_fail.exists());
 }
 
