@@ -818,6 +818,45 @@ async fn storage_failures_return_5xx_and_websocket_closes_with_1011() {
     }
 }
 
+// The Unix SQLite VFS reads a rollback journal before the first query.
+#[cfg(unix)]
+#[tokio::test]
+async fn login_reports_account_read_failure_without_exposing_storage_details() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    let journal = fixture.db.with_extension("db-journal");
+    std::fs::create_dir(&journal).unwrap();
+
+    let (status, body, cookies) =
+        login(&server, &client, &fixture.username, &fixture.password).await;
+    assert_eq!(status, 500);
+    assert!(body == json!({ "error": "internal_error" }));
+    assert!(cookies.is_empty());
+    assert_eq!(
+        login_storage_failure(&server, 0).await,
+        "account_lookup sqlite_extended_code=266"
+    );
+    let logs = server.logs();
+    assert!(!logs.contains(&fixture.username) && !logs.contains(&fixture.password));
+    assert!(!logs.contains(fixture.db.to_str().unwrap()));
+
+    std::fs::remove_dir(&journal).unwrap();
+    login_ok(&server, &client, &fixture.username, &fixture.password).await;
+}
+
+// Unix permits moving an open database. SQLite then rejects writes to the old file.
+#[cfg(unix)]
+#[tokio::test]
+#[should_panic(expected = "login failed: session_create sqlite_extended_code=1032")]
+async fn login_setup_reports_session_write_failure_before_logout() {
+    let fixture = Fixture::new();
+    let server = fixture.start();
+    let client = fixture.client();
+    std::fs::rename(&fixture.db, fixture.db.with_extension("moved")).unwrap();
+    login_ok(&server, &client, &fixture.username, &fixture.password).await;
+}
+
 #[tokio::test]
 async fn logout_revocation_failure_is_not_reported_as_success() {
     let fixture = Fixture::new();

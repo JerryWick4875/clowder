@@ -464,16 +464,54 @@ pub async fn login(
     (status, body, cookies)
 }
 
+// stderr is collected asynchronously. Only surface known stages and integer codes.
+pub async fn login_storage_failure(server: &TestServer, start: usize) -> String {
+    let diagnostic = async {
+        loop {
+            {
+                let logs = server.logs.lock().unwrap();
+                for line in logs[start..].lines() {
+                    let (message, code) = line
+                        .split_once(" sqlite_extended_code=")
+                        .map_or((line, None), |(msg, code)| (msg, code.parse::<i32>().ok()));
+                    let stage = match message {
+                        "ERROR login account lookup failed" => "account_lookup",
+                        "ERROR login session creation failed" => "session_create",
+                        _ => continue,
+                    };
+                    return match code {
+                        Some(code) => format!("{stage} sqlite_extended_code={code}"),
+                        None => stage.to_owned(),
+                    };
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), diagnostic)
+        .await
+        .unwrap_or_else(|_| "unclassified".to_owned())
+}
+
 pub async fn login_ok(
     server: &TestServer,
     client: &reqwest::Client,
     username: &str,
     password: &str,
 ) -> (String, String, serde_json::Value) {
+    let start = server.logs.lock().unwrap().len();
     let (status, body, cookies) = login(server, client, username, password).await;
-    assert_eq!(status, 200, "login failed: {body}");
-    let session = cookie_pair(&cookies, "clowder_session")
-        .unwrap_or_else(|| panic!("missing session cookie in {cookies:?}"));
+    assert_eq!(
+        status,
+        200,
+        "login failed: {}",
+        if status == 500 {
+            login_storage_failure(server, start).await
+        } else {
+            "unexpected status".to_owned()
+        }
+    );
+    let session = cookie_pair(&cookies, "clowder_session").expect("missing session cookie");
     let csrf = body
         .get("csrf_token")
         .and_then(|value| value.as_str())
