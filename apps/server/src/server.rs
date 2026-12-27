@@ -6545,6 +6545,7 @@ async fn dispatch_chat_request_inner(
         }
     }
     let submit = ChatSubmit {
+        delegation_generation: None,
         bot_prompt,
         message_type: CHAT_SUBMIT_TYPE.to_owned(),
         request_id: request.request_id.clone(),
@@ -6936,6 +6937,10 @@ async fn daemon_websocket(
     let environment_id = identity.environment_id;
     let system_account = identity.system_account;
     let daemon_capabilities = crate::targets::DaemonCapabilities {
+        delegation_supplement: daemon_supports(
+            &headers,
+            clowder_protocol::DAEMON_CAPABILITY_DELEGATION_SUPPLEMENT,
+        ),
         chat_references: daemon_supports(&headers, DAEMON_CAPABILITY_CHAT_REFERENCES),
         bot_prompt: daemon_supports(&headers, clowder_protocol::DAEMON_CAPABILITY_BOT_PROMPT),
     };
@@ -11401,6 +11406,7 @@ mod chat_outbound_cancel_tests {
 
     fn chat_submit(request_id: &str, session_id: &str) -> ChatSubmit {
         ChatSubmit {
+            delegation_generation: None,
             bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: request_id.into(),
@@ -11664,6 +11670,13 @@ mod daemon_connection_tests {
         request_id: String,
     }
 
+    fn supplement_capabilities(supported: bool) -> crate::targets::DaemonCapabilities {
+        crate::targets::DaemonCapabilities {
+            delegation_supplement: supported,
+            ..Default::default()
+        }
+    }
+
     fn connection_fixture() -> ConnectionFixture {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("connection.db");
@@ -11751,7 +11764,9 @@ mod daemon_connection_tests {
         );
         let presence = Arc::new(Presence::new());
         let targets = Arc::new(TargetBroker::new(Arc::clone(&presence)));
-        let connection = targets.connect(&environment_id).expect("connection");
+        let connection = targets
+            .connect_with_capabilities(&environment_id, supplement_capabilities(true))
+            .expect("connection");
         let generation = connection.generation;
         let (revocations, _) = broadcast::channel(8);
         let (chat_events, _) = broadcast::channel(8);
@@ -19281,6 +19296,15 @@ mod daemon_connection_tests {
     /// generation 3 reconciles the target and dispatches q2 strictly once.
     #[tokio::test]
     async fn restart_generation_floor_unblocks_supplement_dispatch_once_on_synced() {
+        verify_restart_supplement(true).await;
+    }
+
+    #[tokio::test]
+    async fn restart_supplement_to_legacy_daemon_fails_without_dispatch() {
+        verify_restart_supplement(false).await;
+    }
+
+    async fn verify_restart_supplement(supports_supplement: bool) {
         let mut fixture = connection_fixture();
         let dlg_id = "dlg_q202_srv_0123456789abcdef";
         let parent_id = "ses_q202_srv_par_0123456789ab";
@@ -19408,7 +19432,12 @@ mod daemon_connection_tests {
         assert_eq!(floor, 2);
         let restarted_presence = Arc::new(Presence::with_initial_floor(floor).unwrap());
         let restarted_targets = Arc::new(TargetBroker::new(Arc::clone(&restarted_presence)));
-        let restarted_connection = restarted_targets.connect(&fixture.environment_id).unwrap();
+        let restarted_connection = restarted_targets
+            .connect_with_capabilities(
+                &fixture.environment_id,
+                supplement_capabilities(supports_supplement),
+            )
+            .unwrap();
         assert_eq!(restarted_connection.generation, 3);
         fixture.presence = Arc::clone(&restarted_presence);
         fixture.targets = Arc::clone(&restarted_targets);
@@ -19444,6 +19473,7 @@ mod daemon_connection_tests {
             "generation 3 must not dispatch before target reconciliation"
         );
 
+        let mut updates = fixture.state.delegation_updates.subscribe();
         // `chat_sync_done(Synced)` reconciles 2 -> 3 and releases q2 once.
         handle_chat_sync_done(
             &fixture.state,
@@ -19472,6 +19502,28 @@ mod daemon_connection_tests {
                 }],
             },
         );
+        if !supports_supplement {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    tokio::select! {
+                        _ = fixture.connection.chat_outbound.recv() => panic!("legacy Daemon received q2"),
+                        update = updates.recv() => { update.unwrap(); }
+                    }
+                    let failed: bool = fixture.state.store.conn.lock().unwrap().query_row(
+                        "SELECT EXISTS(SELECT 1 FROM queued_supplements q
+                         JOIN chat_requests r ON r.request_id = q.materialized_request_id
+                         WHERE q.delegation_id = ?1 AND q.text = 'q2'
+                         AND q.state = 'failed' AND q.error_code = 'target_unavailable'
+                         AND r.state = 'failed' AND r.error = 'tool_unavailable')",
+                        [dlg_id], |row| row.get(0)).unwrap();
+                    if failed {
+                        break;
+                    }
+                }
+            }).await.unwrap();
+            assert!(fixture.connection.chat_outbound.try_recv().is_err());
+            return;
+        }
         let outbound = tokio::time::timeout(
             Duration::from_secs(2),
             fixture.connection.chat_outbound.recv(),
@@ -19481,6 +19533,8 @@ mod daemon_connection_tests {
         .unwrap();
         let submit: ChatSubmit = serde_json::from_str(&outbound.payload).unwrap();
         assert_eq!(submit.text, "q2");
+        let wire: serde_json::Value = serde_json::from_str(&outbound.payload).unwrap();
+        assert_eq!(wire["delegation_generation"], 3);
         assert_ne!(submit.request_id, q1.materialized_request_id);
         assert!(fixture.targets.complete_chat(
             &fixture.connection.chat_pending,
@@ -20139,7 +20193,9 @@ mod daemon_connection_tests {
             Duration::from_millis(80),
             Arc::clone(&short_presence),
         ));
-        let short_conn = short_targets.connect(&fixture.environment_id).unwrap();
+        let short_conn = short_targets
+            .connect_with_capabilities(&fixture.environment_id, supplement_capabilities(true))
+            .unwrap();
         fixture.generation = short_conn.generation;
         fixture.connection = short_conn;
         fixture.presence = Arc::clone(&short_presence);

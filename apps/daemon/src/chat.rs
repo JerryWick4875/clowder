@@ -5074,6 +5074,14 @@ impl ChatService {
         {
             return Err("invalid_request");
         }
+        if let Some(generation) = submit.delegation_generation {
+            if submit.allow_create_session {
+                return Err("invalid_request");
+            }
+            if self.current_server_generation() != Some(generation) {
+                return Err("request_conflict");
+            }
+        }
         Ok(())
     }
 
@@ -5083,8 +5091,8 @@ impl ChatService {
         session_id: &str,
         request: SessionAdoptRequest,
     ) -> crate::adapter::AdapterFuture<'a, Result<Option<AdapterCapabilities>, AdapterError>> {
-        // A chat_submit request ID is caller-controlled. Only a proven child
-        // mapping or a persisted empty variant establishes delegation here.
+        // The mapping is seeded by child execution or by a generation-bound
+        // supplement. A caller-controlled request ID never identifies a child.
         let delegated = request.model.variant.is_empty()
             || self
                 .delegation_sessions
@@ -6266,6 +6274,14 @@ impl ChatService {
                         return;
                     }
                 }
+                // Restore the exact persisted pair only after all local checks.
+                // Both acceptance and turn execution then use delegation adoption.
+                if submit.delegation_generation.is_some() {
+                    self.delegation_sessions
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(submit.session_id.clone(), session.native_session_id.clone());
+                }
                 let adopt_generation = self.instance_capabilities.current_generation();
                 match self
                     .adopt_bound_session(
@@ -7332,6 +7348,7 @@ mod wire_fallback_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         service.attach_outbound(tx);
         let submit = ChatSubmit {
+            delegation_generation: None,
             bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: "req_wire_unit_000001".into(),

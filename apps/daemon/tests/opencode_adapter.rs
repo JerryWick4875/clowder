@@ -209,6 +209,7 @@ async fn chat_service_opencode_non_default_variant_completes_a_turn() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
     let submit = ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "req_opencode_variant_0001".into(),
@@ -268,13 +269,24 @@ async fn chat_service_opencode_non_default_variant_completes_a_turn() {
 
 #[tokio::test]
 async fn opencode_direct_default_ignores_delegation_like_request_ids() {
+    verify_direct_continuation("default", false).await;
+}
+
+#[tokio::test]
+async fn opencode_direct_high_restarts_with_same_request_id_as_supplement() {
+    verify_direct_continuation("high", true).await;
+}
+
+async fn verify_direct_continuation(variant: &str, restart: bool) {
     let work = TempDir::new().unwrap();
     let handle = start_fake().await;
-    handle.state.lock().unwrap().models["data"][0]["variants"] = json!([]);
-    let chat = opencode_chat(&work, &handle);
+    handle.state.lock().unwrap().models["data"][0]["variants"] =
+        if restart { json!(["high"]) } else { json!([]) };
+    let mut chat = opencode_chat(&work, &handle);
     let (tx, mut rx) = mpsc::unbounded_channel();
     chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
     let mut direct = ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
         request_id: "creq_0123456789abcdef01234567".into(),
@@ -286,11 +298,18 @@ async fn opencode_direct_default_ignores_delegation_like_request_ids() {
         allow_create_session: true,
         provider_id: "litellm".into(),
         model_id: "glm--glm-5.4".into(),
-        variant: "default".into(),
+        variant: variant.into(),
         text: "direct".into(),
         references: Vec::new(),
     };
     for turn in 1..=2 {
+        if restart && turn == 2 {
+            chat.shutdown().await;
+            drop(chat);
+            chat = opencode_chat(&work, &handle);
+            chat.attach_outbound_with_server_generation(tx.clone(), Some(2));
+            handle.state.lock().unwrap().models["data"][0]["variants"] = json!(["low"]);
+        }
         tokio::spawn(chat.clone().handle_submit(direct.clone(), tx.clone()));
         assert_eq!(next_frame(rx.recv()).await["ok"], true);
         assert!(
@@ -471,20 +490,31 @@ async fn opencode_delegation_rechecks_catalog_after_creating_session() {
 
 #[tokio::test]
 async fn opencode_delegation_uses_native_default_once_for_an_unparameterized_model() {
-    verify_delegation_and_supplement(json!([]), "", "default").await;
+    verify_delegation_and_supplement(json!([]), "", "default", false).await;
 }
 
 #[tokio::test]
 async fn opencode_delegation_preserves_explicit_variant_and_reuses_the_child_session() {
-    verify_delegation_and_supplement(json!(["low", "high"]), "high", "high").await;
+    verify_delegation_and_supplement(json!(["low", "high"]), "high", "high", false).await;
 }
 
 #[tokio::test]
 async fn opencode_delegation_waits_for_the_explicit_default_to_be_advertised() {
-    verify_delegation_and_supplement(json!([]), "default", "default").await;
+    verify_delegation_and_supplement(json!([]), "default", "default", false).await;
 }
 
-async fn verify_delegation_and_supplement(variants: Value, variant: &str, native: &str) {
+#[tokio::test]
+async fn opencode_restart_supplement_rechecks_explicit_and_empty_variants() {
+    verify_delegation_and_supplement(json!(["low", "high"]), "high", "high", true).await;
+    verify_delegation_and_supplement(json!([]), "", "default", true).await;
+}
+
+async fn verify_delegation_and_supplement(
+    variants: Value,
+    variant: &str,
+    native: &str,
+    restart: bool,
+) {
     let work = TempDir::new().unwrap();
     let handle = start_fake().await;
     {
@@ -499,7 +529,7 @@ async fn verify_delegation_and_supplement(variants: Value, variant: &str, native
             .insert(0, alias);
     }
     let chat = opencode_chat(&work, &handle);
-    let (outbound, mut events) = mpsc::unbounded_channel();
+    let (outbound, events) = mpsc::unbounded_channel();
     chat.attach_outbound_with_server_generation(outbound.clone(), Some(1));
     let (service, mut rx) = delegation_service(&chat);
     let mut submit = opencode_child(&work);
@@ -575,10 +605,11 @@ async fn verify_delegation_and_supplement(variants: Value, variant: &str, native
     assert_eq!(handle.state.lock().unwrap().session_prompts.len(), 1);
 
     // A materialized supplement uses the original catalog binding via chat_submit.
-    let next = ChatSubmit {
+    let mut next = ChatSubmit {
+        delegation_generation: restart.then_some(2),
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
-        request_id: "req_qsup_0123456789abcdef0123456".into(),
+        request_id: "req_qsup_0123456789abcdef01234567".into(),
         session_id: submit.child_session_id,
         environment_id: submit.environment_id,
         instance_id: submit.instance_id,
@@ -590,6 +621,30 @@ async fn verify_delegation_and_supplement(variants: Value, variant: &str, native
         variant: submit.variant,
         text: "supplement".into(),
         references: Vec::new(),
+    };
+    let (chat, outbound, mut events, service) = if restart {
+        service.disconnect().await;
+        chat.shutdown().await;
+        drop(service);
+        drop(chat);
+        let chat = opencode_chat(&work, &handle);
+        let (outbound, mut events) = mpsc::unbounded_channel();
+        chat.attach_outbound_with_server_generation(outbound.clone(), Some(2));
+        let mut create = next.clone();
+        create.allow_create_session = true;
+        chat.clone().handle_submit(create, outbound.clone()).await;
+        assert_eq!(next_frame(events.recv()).await["error"], "invalid_request");
+        let original = handle.state.lock().unwrap().models["data"][1]["variants"].clone();
+        handle.state.lock().unwrap().models["data"][1]["variants"] = json!(["low"]);
+        let mut stale = next.clone();
+        stale.request_id = "req_qsup_restart_drift_01234567".into();
+        tokio::spawn(chat.clone().handle_submit(stale, outbound.clone()));
+        assert_eq!(next_frame(events.recv()).await["error"], "tool_unavailable");
+        assert_eq!(handle.state.lock().unwrap().session_prompts.len(), 1);
+        handle.state.lock().unwrap().models["data"][1]["variants"] = original;
+        (chat, outbound, events, None)
+    } else {
+        (chat, outbound, events, Some(service))
     };
     if variant.is_empty() {
         handle.state.lock().unwrap().session["model"]["variant"] = json!({});
@@ -644,12 +699,25 @@ async fn verify_delegation_and_supplement(variants: Value, variant: &str, native
         tokio::spawn(chat.clone().handle_submit(stale, outbound.clone()));
         assert_eq!(next_frame(events.recv()).await["error"], "tool_unavailable");
     }
+    if restart {
+        chat.attach_outbound_with_server_generation(outbound.clone(), Some(3));
+        chat.clone()
+            .handle_submit(next.clone(), outbound.clone())
+            .await;
+        assert_eq!(next_frame(events.recv()).await["error"], "request_conflict");
+        next.delegation_generation = Some(3);
+        let mut conflict = next.clone();
+        conflict.text.push('!');
+        chat.clone().handle_submit(conflict, outbound.clone()).await;
+        assert_eq!(next_frame(events.recv()).await["error"], "request_conflict");
+    }
     // Original accepted requests must replay even after catalog drift.
     chat.clone()
         .handle_submit(next.clone(), outbound.clone())
         .await;
     assert_eq!(next_frame(events.recv()).await, ack);
     let mut direct = next;
+    direct.delegation_generation = None;
     direct.variant.clear();
     direct.allow_create_session = true;
     direct.session_id = "clw_new_direct".into();
@@ -657,7 +725,17 @@ async fn verify_delegation_and_supplement(variants: Value, variant: &str, native
     chat.clone().handle_submit(direct, outbound).await;
     assert_eq!(next_frame(events.recv()).await["error"], "invalid_request");
     assert_eq!(handle.state.lock().unwrap().session_prompts.len(), 2);
-    service.disconnect().await;
+    assert_eq!(
+        handle
+            .requests()
+            .iter()
+            .filter(|(method, path, _)| method == "POST" && path == "/api/session")
+            .count(),
+        1
+    );
+    if let Some(service) = service {
+        service.disconnect().await;
+    }
     chat.shutdown().await;
 }
 

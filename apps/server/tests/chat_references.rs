@@ -781,6 +781,7 @@ async fn chat_reference_capability_header_gates_old_new_daemon_ready_and_replace
     send_daemon(&mut new_daemon, file_response_ok(&file_request, content)).await;
     let submit = next_daemon_type(&mut new_daemon, "chat_submit").await;
     assert_eq!(submit["request_id"], json!(request_id));
+    assert!(submit.get("delegation_generation").is_none());
     assert_eq!(submit["references"][0]["kind"], json!("file"));
     assert_eq!(submit["references"][0]["path"], json!("note.txt"));
     assert!(submit["references"][0]["diff_scope"].is_null());
@@ -859,6 +860,19 @@ async fn chat_reference_http_dto_deny_unknown_body_limit_and_stable_size_error()
     assert_eq!(unknown_top.status(), 400);
     assert_eq!(
         unknown_top.json::<Value>().await.unwrap(),
+        json!({"error": "invalid_request"})
+    );
+    let server_only = post_sessions_cookie(
+        &server,
+        &client,
+        &cookie,
+        &csrf,
+        json!({"request_id":"req_qsup_0123456789abcdef01234567","text":"x","delegation_generation":1}),
+    )
+    .await;
+    assert_eq!(server_only.status(), 400);
+    assert_eq!(
+        server_only.json::<Value>().await.unwrap(),
         json!({"error": "invalid_request"})
     );
 

@@ -206,6 +206,12 @@ async fn connect_daemon(
         "Authorization",
         format!("Bearer {credential}").parse().unwrap(),
     );
+    request.headers_mut().insert(
+        clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+        clowder_protocol::DAEMON_CAPABILITY_DELEGATION_SUPPLEMENT
+            .parse()
+            .unwrap(),
+    );
     let config = WebSocketConfig::default()
         .max_message_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES))
         .max_frame_size(Some(DAEMON_WS_MAX_MESSAGE_BYTES));
@@ -20323,6 +20329,7 @@ async fn queue_fifo_next_round_only_no_in_turn() {
     assert_eq!(sub1.request_id, format!("req_{q1_id}"));
     assert_eq!(sub1.session_id, d_csid);
     assert_eq!(sub1.text, "step 1");
+    assert_eq!(sub1.delegation_generation, ready.connection_generation);
     assert!(!sub1.allow_create_session);
     assert!(sub1.references.is_empty());
     wait_until(

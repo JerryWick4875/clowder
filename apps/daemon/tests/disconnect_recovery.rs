@@ -281,6 +281,7 @@ async fn start_turn_configured(
     let chat = Arc::new(service);
     let canonical = std::fs::canonicalize(project).unwrap();
     let submit = ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: request_id.into(),
@@ -662,6 +663,7 @@ async fn daemon_local_event_buffer_enforces_bounds_and_marks_truncation_safely()
     running.chat.attach_outbound(next_tx.clone());
     let next_request = "req_after_buffer_ack01";
     let next_submit = ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: next_request.into(),
@@ -759,6 +761,7 @@ async fn daemon_shared_buffer_eviction_marks_only_the_truncated_session() {
     recv_event_kind(&mut first.rx, "status").await;
     let request_b = "req_shared_buffer_b001";
     let second = ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: request_b.into(),
@@ -1181,6 +1184,7 @@ async fn daemon_disconnect_during_session_create_converges_retry_without_stuck_p
     let (release_tx, release_rx) = watch::channel(false);
     fake.state.lock().unwrap().session_create_gate = Some((entered_tx, release_rx));
     let request = ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: "req_disconnect_create_001".into(),
@@ -1515,6 +1519,7 @@ async fn daemon_buffer_store_failure_releases_active_turn_for_next_request() {
     let (next_tx, mut next_rx) = mpsc::unbounded_channel();
     running.chat.attach_outbound(next_tx.clone());
     let next_submit = ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: "req_store_failure_0002".into(),
@@ -1576,6 +1581,7 @@ async fn disconnect_during_submit_approval_and_delivery_executes_counted_operati
     let request_id = "req_three_phase_0001";
     let session_id = "clw_ses_three_phase";
     let submit = ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: request_id.into(),
@@ -2237,6 +2243,7 @@ async fn recovery_allows_same_native_session_continuation_or_explains_why_contin
     restarted.attach_outbound(tx.clone());
 
     let make_continuation = |req_id: &str| ChatSubmit {
+        delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
         request_id: req_id.into(),
@@ -2755,6 +2762,7 @@ async fn chat_ack_and_sync_fail_closed_when_unprobed_and_follow_real_adapter_pro
         rx: &mut mpsc::UnboundedReceiver<Message>,
     ) -> (Value, u64) {
         let submit_frame = ChatSubmit {
+            delegation_generation: None,
             bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: request_id.clone(),

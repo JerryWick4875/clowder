@@ -25,6 +25,7 @@ pub const DAEMON_WS_PATH: &str = "/api/daemon/ws";
 /// Daemon -> Server WebSocket upgrade capability declaration header.
 pub const DAEMON_CAPABILITIES_HEADER: &str = "x-clowder-daemon-capabilities";
 pub const DAEMON_CAPABILITY_BOT_PROMPT: &str = "bot_prompt";
+pub const DAEMON_CAPABILITY_DELEGATION_SUPPLEMENT: &str = "delegation_supplement";
 pub const DAEMON_CAPABILITY_CHAT_REFERENCES: &str = "chat_references";
 
 /// Effective pairing invitation status values returned over HTTPS.
@@ -790,8 +791,21 @@ fn empty_prompt(value: &Option<String>) -> bool {
     value.as_deref().is_none_or(str::is_empty)
 }
 
+fn deserialize_delegation_generation<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<u64>, D::Error> {
+    std::num::NonZeroU64::deserialize(input).map(|generation| Some(generation.get()))
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSubmit {
+    /// Set only for a queued delegation supplement on the negotiated connection.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_delegation_generation"
+    )]
+    pub delegation_generation: Option<u64>,
     #[serde(
         default,
         skip_serializing_if = "empty_prompt",
@@ -4481,6 +4495,29 @@ mod chat_reference_tests {
         });
         let submit: ChatSubmit = serde_json::from_value(legacy).unwrap();
         assert!(submit.references.is_empty());
+        let encoded = serde_json::to_string(&submit).unwrap();
+        assert!(!encoded.contains("delegation_generation"));
+        let marked = |value: &str| {
+            encoded.replacen('{', &format!(r#"{{"delegation_generation":{value},"#), 1)
+        };
+        for value in [
+            "null",
+            "0",
+            "-1",
+            "1.5",
+            r#""3""#,
+            r#"1,"delegation_generation":2"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ChatSubmit>(&marked(value)).is_err(),
+                "{value}"
+            );
+        }
+        let marked: ChatSubmit = serde_json::from_str(&marked("3")).unwrap();
+        assert_eq!(
+            serde_json::to_value(marked).unwrap()["delegation_generation"],
+            3
+        );
     }
 
     #[test]

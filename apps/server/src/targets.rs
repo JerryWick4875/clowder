@@ -948,6 +948,7 @@ fn validated_projection(
 
 #[derive(Default, Clone, Copy)]
 pub struct DaemonCapabilities {
+    pub delegation_supplement: bool,
     pub chat_references: bool,
     pub bot_prompt: bool,
 }
@@ -5029,6 +5030,7 @@ mod chat_waiter_tests {
             ..
         } = connection;
         let submit = ChatSubmit {
+            delegation_generation: None,
             bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: "req_duplicate_waiter_01".into(),
@@ -5097,6 +5099,7 @@ mod chat_waiter_tests {
             ..
         } = connection;
         let submit = ChatSubmit {
+            delegation_generation: None,
             bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: "req_downgrade_waiter_01".into(),
