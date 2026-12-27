@@ -296,6 +296,55 @@ systemctl --user restart "$unit"
 |---|---|---|
 | 只有中心端 | 先只启动 A，查看原环境、Bot 和会话 | 环境离线，已同步历史可读，无法调用原运行环境续聊 |
 | 完整恢复 | 再启动 B，等待原环境在线，按上文校验原目标并等原模型可用。在原会话追问首轮标记 | 旧历史保持，回答正确，新轮次成功，仍只有原会话。仅收到提交确认或显示在线都不够 |
+| 明确失败（仅供隔离对照） | 停掉上一组，从同一批只读冷备新建两侧副本。若有专用测试模型代理，放行模型目录查询，校验原目标后让代理只对本轮 `POST /chat/completions`（相对于模型 API 根地址）返回 HTTP 400 和 JSON `{"error":{"message":"test","type":"invalid_request_error","code":"invalid_request"}}`，不转发。仍在原会话追问一次 | 中心已受理，随后出现失败终态。旧历史不变，成功次数仍是 2，原生映射不变。没有专用代理时记录此项未验证，不改共享服务 |
 | 缺少映射（仅供隔离对照） | 停掉上组副本，另用同一批冷备新建两侧副本。只在 B 的新副本中保留原身份、配置、工作区和工具数据，刻意不放入 `chat.sqlite`。在独立只读副本上验证诊断能拦下缺库。仅在这个故障演练中启动两侧并尝试原会话续聊 | 即使原身份在线，原历史仍可读，续聊也应提示缺少原生上下文映射。若请求已发出，检查 `409 session_mapping_missing`，会话详情 `continuation_available=false`，会话数不增加 |
+
+### 按请求核对恢复后的第三轮
+
+每组只发一次。用已登录的浏览器在本机查看网络请求，只记录相对时间、状态、错误类别和计数。标识只在本机比对，不导出请求、响应、会话内容或网络日志。保留首次失败记录，后续演练另记。
+
+1. **系统和工具**　在提交前后确认两侧服务在运行，原环境在线，比较 `GET /api/environments` 中的 `connection_generation`。记下原模型何时出现在目录校验结果中。若能查看专用代理的脱敏统计，另记本轮对话请求次数、是否转发、上游状态码及响应是否完整。模型目录可用时，对话仍可能失败。没有这些统计就记未知。
+2. **提交**　记下 `POST /api/sessions` 的状态码和错误类别。用本次 `request_id` 查 `GET /api/requests/{id}`，核对原会话、`request.state`、连接代次及 `needs_verification`。`202` 和 `accepted` 只表示受理。结果不明时只读核对，不重发、不另建会话。
+3. **执行**　重新读取 `GET /api/sessions/{id}`。缺映射的 `409` 对照应没有新增执行事件。对已受理请求，按同一 `request_id` 找 `kind=terminal` 的事件，记录 `event.status` 和 `event.error`。若 `has_more` 为真，用 `/api/sessions/{id}/events?before_seq=<next_cursor>` 逐页补齐历史。核对旧事件未变、仍只有原会话。正常时每轮只有一个 `succeeded` 终态，成功次数从 1 增至 2、再增至 3，本轮新回复命中旧标记。上面的拒绝对照在 OpenCode 2.5.1 上得到 `failed / invalid_request`。仅凭成功次数无法推断失败原因。已受理却缺终态、有待核对或结果矛盾时，保留现场，不判成功。
+
+**原生映射**　完整恢复、明确失败、缺少映射三组各自结束后，按上文停写，确认两端进程已退出。在 B 用原账号按「停写并分开保存」的 `role=daemon` 步骤，另存本组结果到全新的冷备目录。保留原冷备不动，两份冷备分别只读挂载，不能把运行目录或其只读别名当作冷备。检查期间不要修改副本或更换挂载。
+
+将 `copy` 和 `result_copy` 分别设为原冷备和结果冷备的只读挂载根目录绝对路径（各自包含 `daemon/`），`CLOWDER` 仍指向同版可信安装根。以下命令只适用于本例的单会话。两份聊天库都通过 `clowder-daemon check-db --snapshot` 后才计算。发现旁文件或校验失败时停止，保留现场，勿删除旁文件。
+
+```sh
+python3 -I - "${CLOWDER:?}" "${copy:?}" "${result_copy:?}" <<'PY'
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+install, original, result = map(Path, sys.argv[1:])
+if not all(p.is_absolute() for p in (install, original, result)):
+    raise SystemExit("请使用绝对路径")
+
+def snapshot(root):
+    path = root / "daemon/daemon-state/chat.sqlite"
+    command = [install / "bin/clowder-daemon", "check-db", "--snapshot", path]
+    if subprocess.run(command, stdout=subprocess.PIPE).returncode:
+        raise SystemExit("冷备未通过校验，停止计数")
+    return path
+
+cold = snapshot(original)
+after = snapshot(result)
+if cold.samefile(after):
+    raise SystemExit("请分别提供原冷备和本组结果冷备")
+db = sqlite3.connect(after.as_uri() + "?mode=ro&immutable=1", uri=True)
+db.execute("ATTACH DATABASE ? AS cold", (cold.as_uri() + "?mode=ro&immutable=1",))
+print(*db.execute("""
+    SELECT (SELECT count(*) FROM main.chat_sessions),
+           (SELECT count(*) FROM main.chat_sessions JOIN cold.chat_sessions
+            USING (clowder_session_id, native_session_id)),
+           (SELECT count(DISTINCT inbox_id) FROM main.chat_requests),
+           (SELECT count(*) FROM main.chat_outbound_events WHERE acked=0)
+""").fetchone())
+PY
+```
+
+四个数字依次是映射数、与冷备相同的映射数、已保存的不同工具轮次句柄数、待回传事件数。完整恢复和上述明确拒绝均应得到 `1 1 3 0`，工具接收第三轮并不保证执行成功。缺映射对照应为 `0 0 0 0`，没有新对话请求到达模型。
 
 缺少原生数据或目录、模型绑定变化也可能阻止续聊。保留现场，核对原始备份和目标配置。重新演练前停掉本轮两侧，确认无副本在线，再从同一批完整冷备开始。最后停用并清理本轮临时服务、隔离目录与测试信任，只记录脱敏步骤、计数和结果，不公开备份、标识、私有路径或凭据。
