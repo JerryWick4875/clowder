@@ -33,6 +33,7 @@ export interface BotEditorProps {
   nameInputRef: RefObject<HTMLInputElement | null>
   onNameChange: (value: string) => void
   onPromptChange: (value: string) => void
+  onDraftSelectionChange: (hasSelection: boolean) => void
   onDraftTargetChange: (target: ChatTarget | null) => void
   onOverrideTargetChange: (target: ChatTarget | null) => void
   onStartRevalidate: () => void
@@ -67,6 +68,7 @@ export function BotEditor({
   nameInputRef,
   onNameChange,
   onPromptChange,
+  onDraftSelectionChange,
   onDraftTargetChange,
   onOverrideTargetChange,
   onStartRevalidate,
@@ -218,6 +220,7 @@ export function BotEditor({
                 csrfToken={csrfToken}
                 connection={connection}
                 onSessionExpired={onSessionExpired}
+                onHasSelectionChange={onDraftSelectionChange}
                 onTargetChange={onDraftTargetChange}
               />
             </>
