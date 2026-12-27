@@ -12196,6 +12196,45 @@ while True:
     path
 }
 
+async fn child_pid_published(ready: &Path, pid: u32) -> bool {
+    let expected = pid.to_string();
+    condition_within(Duration::from_secs(3), || {
+        std::fs::read(ready).is_ok_and(|bytes| bytes == expected.as_bytes())
+    })
+    .await
+}
+
+async fn wait_for_ignore_term_ready(inner: &StdioTransport, ready: &Path) -> KillPidOnDrop {
+    // The file can be empty or contain a numeric prefix. Only the transport
+    // knows which child we own, including when publication times out.
+    let pid = inner.pid().expect("spawned helper must have a PID");
+    let guard = KillPidOnDrop { pid };
+    if !child_pid_published(ready, pid).await {
+        drop(guard);
+        assert!(
+            inner.shutdown_confirmed().await,
+            "timed out helper must be reaped"
+        );
+        assert!(child_waitpid_reaped(pid));
+        panic!("helper did not publish its complete PID within 3 seconds");
+    }
+    guard
+}
+
+#[tokio::test(start_paused = true)]
+async fn codex_stop_waits_for_complete_child_pid_after_ready_file_creation() {
+    let work = TempDir::new().unwrap();
+    let ready = work.path().join("child.ready");
+    let mut wait = std::pin::pin!(child_pid_published(&ready, 12345));
+    for incomplete in ["", "123", "12346"] {
+        std::fs::write(&ready, incomplete).unwrap();
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tokio::time::advance(Duration::from_millis(10)).await;
+    }
+    std::fs::write(&ready, "12345").unwrap();
+    assert!(wait.await);
+}
+
 struct InjectMalformedTransport {
     inner: Arc<StdioTransport>,
     recv_state: Arc<(Mutex<(bool, bool)>, Condvar)>,
@@ -13324,13 +13363,8 @@ fn codex_client_stop_scheduling_failure_hands_off_without_blocking_current_threa
                     )
                     .unwrap(),
                 );
-                wait_for_condition(Duration::from_secs(3), || ready_thread.exists()).await;
-                let pid: u32 = std::fs::read_to_string(&ready_thread)
-                    .unwrap()
-                    .trim()
-                    .parse()
-                    .unwrap();
-                let _kill_guard = KillPidOnDrop { pid };
+                let guard = wait_for_ignore_term_ready(&inner, &ready_thread).await;
+                let pid = guard.pid;
                 let recv_state = Arc::new((Mutex::new((false, false)), Condvar::new()));
                 let stop_calls = Arc::new(AtomicU64::new(0));
                 let transport: Arc<dyn CodexTransport> = Arc::new(InjectMalformedTransport {
@@ -15227,13 +15261,8 @@ fn codex_client_stop_scheduling_failure_late_worker_drain_deduplicates_close_slo
                     )
                     .unwrap(),
                 );
-                wait_for_condition(Duration::from_secs(3), || ready_thread.exists()).await;
-                let pid: u32 = std::fs::read_to_string(&ready_thread)
-                    .unwrap()
-                    .trim()
-                    .parse()
-                    .unwrap();
-                let _kill_guard = KillPidOnDrop { pid };
+                let guard = wait_for_ignore_term_ready(&inner, &ready_thread).await;
+                let pid = guard.pid;
                 let recv_state = Arc::new((Mutex::new((false, false)), Condvar::new()));
                 let stop_calls = Arc::new(AtomicU64::new(0));
                 let transport_concrete = Arc::new(InjectMalformedTransport {
