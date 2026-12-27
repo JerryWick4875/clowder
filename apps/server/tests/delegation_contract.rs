@@ -6056,6 +6056,14 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
     let dlg_b_wss = created_b.delegation_id.expect("dlg_b_wss id");
     assert_eq!(created_b.state, Some(DelegationState::Succeeded));
 
+    // B stays connected while the test drives HTTP and A. Keep the original
+    // socket alive, then hand it back before checking its first generation.
+    let (resume_b, idle_b) = tokio::sync::oneshot::channel();
+    let keep_b_alive = tokio::spawn(async move {
+        let _ = common::ws_keepalive_while(&mut ws_b, idle_b).await;
+        ws_b
+    });
+
     // 2. Create dlg_b_http via HTTP POST on ses_b1 (persisted parent_environment_id = NULL).
     let http_resp = client
         .post(server.url("/api/delegations"))
@@ -6401,6 +6409,9 @@ async fn delegation_wss_get_delegation_binds_parent_session_and_environment_acro
         db_after_attacks, db_before,
         "denied WSS GetDelegation calls must produce zero DB mutations or deletions"
     );
+
+    resume_b.send(()).unwrap();
+    let mut ws_b = keep_b_alive.await.unwrap();
 
     // 9. Legitimate reads by owning env_b + ses_b1 succeed (WSS, HTTP, and failed-with-summary rows).
     for (call_id, dlg_id, expected_state, expected_summary_err) in [
