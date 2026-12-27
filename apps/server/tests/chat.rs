@@ -3153,6 +3153,14 @@ async fn contradictory_or_duplicate_terminal_events_are_rejected_for_persistence
     assert_eq!(detail["events"][0]["event"]["status"], json!("incomplete"));
 }
 
+fn assert_pressure_page(events: &[Value], first_seq: i64) {
+    assert_eq!(events.len(), 200);
+    for (event, seq) in events.iter().zip(first_seq..) {
+        assert_eq!(event["seq"], seq);
+        assert_eq!(event["event"]["delta"], format!("d{seq}"));
+    }
+}
+
 #[tokio::test]
 async fn pressure_1000_events_and_second_environment_target_check_without_loss() {
     let fixture = Fixture::new();
@@ -3213,6 +3221,9 @@ async fn pressure_1000_events_and_second_environment_target_check_without_loss()
     let cookie_check = cookie.clone();
     let csrf_check = csrf.clone();
     let origin_check = server.origin();
+    // Keep the entire burst and its acknowledgements within the target request budget.
+    let target_budget = Duration::from_secs(40);
+    let deadline = tokio::time::Instant::now() + target_budget;
     let check_task = tokio::spawn(async move {
         client_check
             .post(check_url)
@@ -3269,12 +3280,17 @@ async fn pressure_1000_events_and_second_environment_target_check_without_loss()
     });
     let started = std::time::Instant::now();
     for seq in 1..=1000 {
-        send_event(
+        send_daemon_frame(
             &mut daemon1,
-            &env1,
-            &session_id,
-            seed_request,
-            json!({"kind": "delta", "message_id": "msg_pressure", "delta": format!("d{seq}")}),
+            json!({
+                "type": "chat_event",
+                "request_id": seed_request,
+                "environment_id": env1,
+                "session_id": session_id,
+                "event_id": format!("{seed_request}:{seq}"),
+                "daemon_seq": seq,
+                "event": {"kind": "delta", "message_id": "msg_pressure", "delta": format!("d{seq}")},
+            }),
         )
         .await;
     }
@@ -3308,60 +3324,76 @@ async fn pressure_1000_events_and_second_environment_target_check_without_loss()
         json!("/tmp/second-env")
     );
     assert_eq!(check_body["target"]["connection_generation"], json!(gen2));
-    for _ in 0..200 {
-        let detail = session_detail(&server, &client, &cookie, &session_id).await;
-        if detail["latest_seq"] == json!(1000) {
-            // The detail response is bounded to the latest page (200 events);
-            // older pages are recovered by cursor without loss or duplicates.
-            assert_eq!(detail["events"].as_array().unwrap().len(), 200);
-            assert_eq!(detail["has_more"], json!(true));
-            assert_eq!(detail["last_seq"], json!(1000));
-            assert_eq!(detail["events"][0]["seq"], json!(801));
-            assert_eq!(detail["events"][199]["seq"], json!(1000));
-            let mut seqs: Vec<i64> = detail["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|event| event["seq"].as_i64().unwrap())
-                .collect();
-            let mut cursor = detail["next_cursor"].as_i64().expect("older cursor");
-            loop {
-                let page: Value = client
-                    .get(server.url(&format!(
-                        "/api/sessions/{session_id}/events?before_seq={cursor}&limit=200"
-                    )))
-                    .header("Cookie", &cookie)
-                    .send()
-                    .await
-                    .unwrap()
-                    .json()
-                    .await
-                    .unwrap();
-                let page_events = page["events"].as_array().unwrap();
-                seqs.extend(
-                    page_events
-                        .iter()
-                        .map(|event| event["seq"].as_i64().unwrap()),
-                );
-                if page["has_more"] == json!(true) {
-                    cursor = page["next_cursor"].as_i64().expect("older cursor");
-                } else {
-                    assert!(page["next_cursor"].is_null());
-                    break;
-                }
-            }
-            seqs.sort_unstable();
-            assert_eq!(seqs, (1..=1000).collect::<Vec<_>>());
-            let elapsed = started.elapsed();
-            println!(
-                "PRESSURE_OK events=1000 bounded_detail=200 second_env_target_check=200 elapsed_ms={}",
-                elapsed.as_millis()
-            );
-            return;
+
+    // Socket writes can finish long before persistence. Drain the post-commit ACKs
+    // only after the burst and the other environment's independent response.
+    // A busy writer may deliver ACKs in bursts. Bound the whole stream, not the gap
+    // between two ACKs; heartbeats must not reset the deadline.
+    tokio::time::timeout_at(deadline, async {
+        for seq in 1..=1000 {
+            let ack = ws_receive_json_with_frame_timeout(&mut daemon1, target_budget).await;
+            assert_eq!(ack["type"], "chat_event_ack");
+            assert_eq!(ack["environment_id"], env1);
+            assert_eq!(ack["connection_generation"], gen1);
+            assert_eq!(ack["session_id"], session_id);
+            assert_eq!(ack["through_daemon_seq"], seq);
+            assert_eq!(ack["event_id"], format!("{seed_request}:{seq}"));
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    })
+    .await
+    .expect("chat event ACKs exceeded target request deadline");
+
+    let detail = session_detail(&server, &client, &cookie, &session_id).await;
+    assert_eq!(detail["latest_seq"], 1000);
+    // The detail response is bounded to the latest page (200 events);
+    // older pages are recovered by cursor without loss or duplicates.
+    assert_pressure_page(detail["events"].as_array().unwrap(), 801);
+    assert_eq!(detail["has_more"], json!(true));
+    assert_eq!(detail["last_seq"], json!(1000));
+    assert_eq!(detail["events"][0]["seq"], json!(801));
+    assert_eq!(detail["events"][199]["seq"], json!(1000));
+    let mut seqs: Vec<i64> = detail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["seq"].as_i64().unwrap())
+        .collect();
+    let mut cursor = detail["next_cursor"].as_i64().expect("older cursor");
+    for expected_first in [601, 401, 201, 1] {
+        assert_eq!(cursor, expected_first + 200);
+        let page: Value = client
+            .get(server.url(&format!(
+                "/api/sessions/{session_id}/events?before_seq={cursor}&limit=200"
+            )))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let page_events = page["events"].as_array().unwrap();
+        assert_pressure_page(page_events, expected_first);
+        assert_eq!(page["has_more"], expected_first > 1);
+        seqs.extend(
+            page_events
+                .iter()
+                .map(|event| event["seq"].as_i64().unwrap()),
+        );
+        if page["has_more"] == json!(true) {
+            cursor = page["next_cursor"].as_i64().expect("older cursor");
+        } else {
+            assert!(page["next_cursor"].is_null());
+            break;
+        }
     }
-    panic!("expected 1000 persisted chat events");
+    seqs.sort_unstable();
+    assert_eq!(seqs, (1..=1000).collect::<Vec<_>>());
+    let elapsed = started.elapsed();
+    println!(
+        "PRESSURE_OK events=1000 bounded_detail=200 second_env_target_check=200 elapsed_ms={}",
+        elapsed.as_millis()
+    );
 }
 
 #[tokio::test]
