@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type Ref } from 'react'
 import { AlertDialog, Badge, Button, Empty, Input, Switch, useDocumentTheme } from '@clowder/ui'
 import { Bot, KeyRound, MessagesSquare, Server, Wifi, WifiOff } from 'lucide-react'
 import { Chat, type BotChatEntry, type BotChatSelection, type ChatEventMessage } from './Chat'
+import { useNarrowLayout } from './ChatNavigation'
 import { TargetSelection, type ChatTarget } from './TargetSelection'
 import { TokenManagement } from './TokenManagement'
 import { BotManagement } from './BotManagement'
@@ -247,6 +248,35 @@ export function App({ location = window.location }: { location?: AppLocation } =
   )
 }
 
+function AccountActions({ chat, notice, triggerRef, children }: {
+  triggerRef: Ref<HTMLButtonElement>
+  chat: boolean
+  notice: string
+  children: ReactNode
+}) {
+  const narrow = useNarrowLayout()
+  const compact = chat && narrow
+  const [expanded, setExpanded] = useState(false)
+  useEffect(() => setExpanded(false), [compact])
+
+  return (
+    <>
+      {compact && (
+        <Button ref={triggerRef} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          管理
+          {notice && <span className={styles.warning}>{notice}</span>}
+        </Button>
+      )}
+      {(!compact || expanded) && (
+        <div className={styles.accountBar}>
+          {children}
+          {chat && !compact && notice && <span className={styles.warning}>{notice}</span>}
+        </div>
+      )}
+    </>
+  )
+}
+
 function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
   location: AppLocation
   initialNotice: string
@@ -258,6 +288,21 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
     initialNotice ? 'chat' : parseRoute(location.pathname ?? window.location.pathname),
   )
   const [managing, setManaging] = useState(false)
+  const managementTrigger = useRef<HTMLButtonElement>(null)
+  const returnSource = useRef<HTMLButtonElement>(null)
+
+  function rememberReturn(button: HTMLButtonElement) {
+    returnSource.current = document.activeElement === button ? button : null
+  }
+
+  useLayoutEffect(() => {
+    const source = returnSource.current
+    returnSource.current = null
+    if (source && !source.isConnected && document.activeElement === document.body) {
+      managementTrigger.current?.focus({ preventScroll: true })
+    }
+  }, [route, managing])
+
   const [phase, setPhase] = useState<Phase>(initialNotice ? 'login' : 'checking')
   const [sessionCheck, setSessionCheck] = useState(0)
   const [faultMessage, setFaultMessage] = useState(SYSTEM_FAULT)
@@ -840,14 +885,15 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
             {CONNECTION_LABEL[connection]}
           </span>
         </div>
-        <div className={styles.accountBar}>
+        <AccountActions chat={route === 'chat' && !managing} notice={managementNotice} triggerRef={managementTrigger}>
           <Button
             variant="quiet"
             aria-current={route === 'chat' && managing ? 'page' : undefined}
-            onClick={() => {
+            onClick={(event) => {
               if (route !== 'chat') {
                 navigate('chat', true)
               } else {
+                if (managing) rememberReturn(event.currentTarget)
                 const nextManaging = !managing
                 setManaging(nextManaging)
                 window.history.replaceState(
@@ -868,8 +914,9 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
           <Button
             variant="quiet"
             aria-current={route === 'tokens' ? 'page' : undefined}
-            onClick={() => {
+            onClick={(event) => {
               if (route === 'tokens') {
+                rememberReturn(event.currentTarget)
                 navigate('chat')
               } else {
                 navigate('tokens')
@@ -882,8 +929,9 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
           <Button
             variant="quiet"
             aria-current={route === 'bots' ? 'page' : undefined}
-            onClick={() => {
+            onClick={(event) => {
               if (route === 'bots') {
+                rememberReturn(event.currentTarget)
                 navigate('chat')
               } else {
                 navigate('bots')
@@ -893,15 +941,12 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
             {route === 'bots' ? <MessagesSquare aria-hidden /> : <Bot aria-hidden />}
             {route === 'bots' ? '返回对话' : 'Bot 管理'}
           </Button>
-          {route === 'chat' && !managing && managementNotice && (
-            <span className={styles.warning}>{managementNotice}</span>
-          )}
           <span className={styles.username}>{account.username}</span>
           <Switch label="深色模式" checked={dark} onCheckedChange={setDark} />
           <Button onClick={handleLogout} busy={loggingOut}>
             退出登录
           </Button>
-        </div>
+        </AccountActions>
       </header>
       {logoutError && (
         <p role="alert" className={styles.error}>

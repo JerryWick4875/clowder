@@ -232,6 +232,47 @@ test('device confirmation route keeps top navigation exits working', async () =>
   expect(await screen.findByText('Token 管理')).toBeTruthy()
 })
 
+test('窄屏对话默认收起管理入口，展开后可管理运行环境并带草稿返回', async () => {
+  window.history.replaceState(null, '', '/')
+  vi.stubGlobal('matchMedia', () => ({
+    matches: true,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  }))
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') return json(200, emptyEnvironments)
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    if (url === '/api/sessions') return json(200, { sessions: [] })
+    if (url === '/api/session-activity') return json(200, { items: [] })
+    throw new Error('unexpected request ' + url)
+  })
+  render(<App />)
+  const user = userEvent.setup()
+  const message = await screen.findByRole('textbox', { name: '消息' })
+  await user.type(message, '请检查服务')
+  const button = (name: string) => screen.getByRole('button', { name })
+  expect(screen.queryByRole('button', { name: '环境与配对' })).toBeNull()
+  button('管理').focus()
+  await user.keyboard('{Enter}')
+  expect(button('Token 管理')).toBeTruthy()
+  expect(button('Bot 管理')).toBeTruthy()
+  expect(button('退出登录')).toBeTruthy()
+  await user.tab()
+  expect(document.activeElement).toBe(button('环境与配对'))
+  await user.keyboard('{Enter}')
+  expect(document.activeElement).toBe(button('返回对话'))
+  await user.keyboard('{Enter}')
+  expect(button('管理').getAttribute('aria-expanded')).toBe('false')
+  expect(document.activeElement).toBe(button('管理'))
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '请检查服务')
+
+  await user.click(button('管理'))
+  await user.click(button('环境与配对'))
+  fireEvent.popState(window, { state: { managing: false } })
+  expect(document.activeElement).not.toBe(button('管理'))
+})
+
 test('Bot 管理导航挂载 /bots，直达与后退恢复视图并标记 aria-current', async () => {
   const user = userEvent.setup()
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

@@ -1343,6 +1343,29 @@ test('cancel_keeps_original_draft', async () => {
   expect(posts(calls)).toHaveLength(0)
 })
 
+test('窄屏阅读历史时可从对话导航回到底部，焦点回到消息，草稿保留', async () => {
+  vi.stubGlobal('ResizeObserver', class {
+    observe() {}
+    disconnect() {}
+  })
+  const { user, button, calls } = mobileChat()
+  await user.click(button('会话'))
+  await user.click(await screen.findByRole('button', { name: /查日志/ }))
+  await screen.findByText('原任务')
+  const message = screen.getByRole('textbox', { name: '消息' })
+  await user.type(message, '继续检查')
+  const history = screen.getByRole('region', { name: '消息历史' })
+  Object.defineProperties(history, { scrollHeight: { value: 900 }, clientHeight: { value: 300 } })
+  history.scrollTop = 75
+  fireEvent.scroll(history)
+  const nav = within(screen.getByRole('navigation', { name: '对话导航' }))
+  await user.click(nav.getByRole('button', { name: '回到底部' }))
+  expect(document.activeElement).toBe(history)
+  expect(history.scrollTop).toBe(history.scrollHeight)
+  expect(message).toHaveProperty('value', '继续检查')
+  expect(posts(calls)).toHaveLength(0)
+})
+
 test('narrow_keyboard_navigation', async () => {
   const { user, button, calls } = mobileChat()
   for (const name of ['会话', 'Bot']) {

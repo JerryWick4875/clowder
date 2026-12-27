@@ -1160,6 +1160,7 @@ body:has(.workspace) [role='option'] small {
   }
   .mobileNav {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--space-2);
   }
   .mobileNav > button {
@@ -1204,15 +1205,49 @@ body:has(.workspace) [role='option'] small {
   }
   .composer {
     padding: var(--space-2);
+    margin-block: var(--space-1) var(--space-2);
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: var(--space-1) var(--space-2);
   }
   .composer textarea {
-    height: calc(2 * var(--control-height));
+    height: 3rem;
+    min-height: var(--control-height);
+    padding-block: 0;
+  }
+  .composerActions {
+    display: contents;
+  }
+  .composerActions button {
+    grid-area: 1 / 2;
+    align-self: center;
+  }
+  .composerActions .note,
+  .composer > :is(.error, .notice, .toolList) {
+    grid-column: 1 / -1;
   }
   .interactionCard {
     padding: var(--space-2) var(--space-3);
   }
   .chatHeader {
-    max-height: 45%;
+    max-height: 32%;
+    padding: var(--space-2);
+    gap: var(--space-1);
+  }
+  .page .chatHeader h1 {
+    font-size: var(--size-body);
+  }
+  .targetInfo {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    column-gap: var(--space-2);
+  }
+  .identifiers[open] {
+    flex-basis: 100%;
+  }
+  .headerActions > button {
+    gap: var(--space-1);
+    padding-inline: var(--space-1);
   }
   .recoveryHeader,
   .recoveryActions,
@@ -1225,6 +1260,7 @@ body:has(.workspace) [role='option'] small {
   }
   .headerActions {
     flex-basis: 100%;
+    gap: var(--space-1);
     justify-content: flex-start;
   }
   .headerActions .error {
@@ -1251,6 +1287,20 @@ body:has(.workspace) [role='option'] small {
   }
   .interactionActionGroup button {
     flex: 1 1 auto;
+  }
+}
+@media (max-width: 52rem) and (max-height: 28rem) {
+  .desk {
+    padding-block: 0;
+  }
+  .workspace .bar,
+  .chatHeader,
+  .composer {
+    padding-block: var(--space-1);
+  }
+  .chatHeader {
+    gap: 0;
+    max-height: 35%;
   }
 }
 .inbox {
