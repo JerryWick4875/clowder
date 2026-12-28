@@ -280,6 +280,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/session-activity", get(session_activity::list))
         .route(
+            "/api/sessions/{id}/title",
+            post(set_session_title).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/sessions/{id}/interactions/{interaction_id}/check",
             post(session_activity::check).layer(DefaultBodyLimit::max(4096)),
         )
@@ -1855,19 +1859,7 @@ async fn list_bot_sessions(
             tracing::error!(account_id = context.account_id, bot_id = %id, "bot session owner lookup failed");
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
         }
-        Ok(Some(_)) => match state
-            .store
-            .list_bot_sessions_for_account(&id, context.account_id)
-        {
-            Ok(sessions) => Json(json!({
-                "sessions": sessions.iter().map(chat_session_json).collect::<Vec<_>>()
-            }))
-            .into_response(),
-            Err(_) => {
-                tracing::error!(account_id = context.account_id, bot_id = %id, "bot session listing failed");
-                error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
-            }
-        },
+        Ok(Some(_)) => session_directory(&state, &context, Some(&id)),
     }
 }
 
@@ -2721,18 +2713,120 @@ async fn list_chat_sessions(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
 ) -> Response {
-    match state
-        .store
-        .list_chat_sessions_for_account(context.account_id)
+    session_directory(&state, &context, None)
+}
+
+fn listed_session(
+    session: &crate::db::ChatSessionRecord,
+    context: &AuthContext,
+    organization: Option<crate::db::SessionOrganization>,
+) -> serde_json::Value {
+    let mut value = chat_session_json_for_context(session, context);
+    if context.browser().is_some()
+        && let Some(org) = organization
     {
-        Ok(sessions) => Json(json!({
-            "sessions": sessions.iter().map(|session| chat_session_json_for_context(session, &context)).collect::<Vec<_>>(),
-        }))
-        .into_response(),
+        value["organization"] = json!({"title": org.title, "revision": org.revision});
+    }
+    value
+}
+
+// The browser inserts accepted sessions into its directory before the next list read.
+// A failed preferences lookup must not turn an accepted chat into a failed one.
+fn accepted_session(
+    state: &AppState,
+    session: &crate::db::ChatSessionRecord,
+    context: &AuthContext,
+) -> serde_json::Value {
+    let org = context.browser().and_then(|_| {
+        match state
+            .store
+            .session_organization(context.account_id, &session.id)
+        {
+            Ok(org) => org,
+            Err(_) => {
+                tracing::error!("session title lookup failed");
+                None
+            }
+        }
+    });
+    listed_session(session, context, org)
+}
+
+fn session_directory(state: &AppState, context: &AuthContext, bot_id: Option<&str>) -> Response {
+    match state.store.session_directory(context.account_id, bot_id) {
+        Ok(entries) => {
+            let sessions: Vec<_> = entries
+                .into_iter()
+                .map(|entry| listed_session(&entry.session, context, entry.organization))
+                .collect();
+            Json(json!({"sessions":sessions})).into_response()
+        }
         Err(_) => {
-            tracing::error!("chat session listing failed");
+            if let Some(id) = bot_id {
+                tracing::error!(account_id = context.account_id, bot_id = %id, "bot session listing failed");
+            } else {
+                tracing::error!("chat session listing failed");
+            }
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
         }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionTitle {
+    title: String,
+    expected_revision: i64,
+}
+
+async fn set_session_title(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<SessionTitle>, JsonRejection>,
+) -> Response {
+    use crate::db::{OrganizationChange, OrganizationWrite};
+    if context.browser().is_none() {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    let Ok(Json(request)) = payload else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let title = request.title.trim();
+    // Require visible content without stripping joiners from text or emoji.
+    static VISIBLE: std::sync::LazyLock<regex_automata::dfa::regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex_automata::dfa::regex::Regex::new(
+                r"[^\p{Default_Ignorable_Code_Point}\p{Cf}\p{White_Space}\u{2800}]",
+            )
+            .expect("valid session title character class")
+        });
+    if request.title.chars().any(char::is_control)
+        || title.chars().count() > 80
+        || (!title.is_empty() && !VISIBLE.is_match(title))
+    {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_title");
+    }
+    let title = (!title.is_empty()).then_some(title);
+    match state.store.update_session_organization(
+        context.account_id,
+        &id,
+        request.expected_revision,
+        OrganizationChange::Title(title),
+    ) {
+        Ok(OrganizationWrite::Updated(revision)) => {
+            Json(json!({"title":title, "revision":revision})).into_response()
+        }
+        Ok(OrganizationWrite::NotFound) => error_response(StatusCode::NOT_FOUND, "not_found"),
+        Ok(OrganizationWrite::Conflict) => {
+            error_response(StatusCode::CONFLICT, "revision_conflict")
+        }
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     }
 }
 
@@ -4956,7 +5050,7 @@ async fn respond_existing_chat(
             (
                 StatusCode::ACCEPTED,
                 Json(json!({
-                    "session": chat_session_json_for_context(&session, context),
+                    "session": accepted_session(state, &session, context),
                     "request": chat_request_json_for_context(&existing, context),
                 })),
             )
@@ -6632,7 +6726,7 @@ async fn dispatch_chat_request_inner(
                         Ok(Some(updated)) => (
                             StatusCode::ACCEPTED,
                             Json(json!({
-                                "session": chat_session_json_for_context(&updated, context),
+                                "session": accepted_session(state, &updated, context),
                                 "request": chat_request_json_for_context(&crate::db::ChatRequestRecord {
                                     state: "accepted".to_owned(),
                                     error: None,

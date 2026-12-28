@@ -711,6 +711,11 @@ impl std::fmt::Debug for ChatSessionRecord {
     }
 }
 
+pub(crate) struct SessionDirectoryEntry {
+    pub session: ChatSessionRecord,
+    pub organization: Option<SessionOrganization>,
+}
+
 #[derive(Clone)]
 pub struct ChatSessionRecord {
     pub id: String,
@@ -4941,33 +4946,59 @@ impl Store {
                 COALESCE(rec.needs_verification, 0),
                 rec.verification_reason,
                 rec.continuation_unavailable_reason,
-                s.bot_id, s.bot_snapshot
-         FROM chat_sessions s
+                s.bot_id, s.bot_snapshot";
+
+    const CHAT_SESSION_FROM: &'static str = "FROM chat_sessions s
          JOIN environments e ON e.id = s.environment_id
          LEFT JOIN environment_identities i ON i.environment_id = s.environment_id
          LEFT JOIN chat_session_recovery rec ON rec.session_id = s.id";
+
+    pub(crate) fn session_directory(
+        &self,
+        account_id: i64,
+        bot_id: Option<&str>,
+    ) -> Result<Vec<SessionDirectoryEntry>, StoreError> {
+        let conn = self.conn.lock().expect("database mutex poisoned");
+        let sql = format!(
+            "{}, d.reserved_child_session_id IS NULL AS is_root, o.title, coalesce(o.revision, 0) AS revision,
+                coalesce(o.pinned, 0) AS pinned, coalesce(o.archived, 0) AS archived
+             {}
+             LEFT JOIN delegations d ON d.reserved_child_session_id = s.id
+             LEFT JOIN session_organization o ON o.session_id = s.id
+             WHERE s.account_id = ?1 AND (?2 IS NULL OR s.bot_id = ?2)
+               AND EXISTS (SELECT 1 FROM chat_requests r
+                           WHERE r.session_id = s.id AND r.state != 'failed')
+             ORDER BY s.updated_at DESC, s.rowid DESC",
+            Self::CHAT_SESSION_SELECT, Self::CHAT_SESSION_FROM
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![account_id, bot_id], |row| {
+            Ok(SessionDirectoryEntry {
+                session: Self::read_chat_session_row(row)?,
+                organization: if row.get("is_root")? {
+                    Some(SessionOrganization {
+                        title: row.get("title")?,
+                        revision: row.get("revision")?,
+                        pinned: row.get("pinned")?,
+                        archived: row.get("archived")?,
+                    })
+                } else {
+                    None
+                },
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
 
     pub fn list_chat_sessions_for_account(
         &self,
         account_id: i64,
     ) -> Result<Vec<ChatSessionRecord>, StoreError> {
-        let conn = self.conn.lock().expect("database mutex poisoned");
-        let sql = format!(
-            "{} WHERE s.account_id = ?1
-               AND EXISTS (
-                   SELECT 1 FROM chat_requests r
-                   WHERE r.session_id = s.id AND r.state != 'failed'
-               )
-               ORDER BY s.updated_at DESC, s.rowid DESC",
-            Self::CHAT_SESSION_SELECT
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![account_id], Self::read_chat_session_row)?;
-        let mut sessions = Vec::new();
-        for row in rows {
-            sessions.push(row?);
-        }
-        Ok(sessions)
+        Ok(self
+            .session_directory(account_id, None)?
+            .into_iter()
+            .map(|entry| entry.session)
+            .collect())
     }
 
     pub fn list_bot_sessions_for_account(
@@ -4975,18 +5006,11 @@ impl Store {
         bot_id: &str,
         account_id: i64,
     ) -> Result<Vec<ChatSessionRecord>, StoreError> {
-        let conn = self.conn.lock().expect("database mutex poisoned");
-        let sql = format!(
-            "{} WHERE s.account_id = ?1 AND s.bot_id = ?2
-               AND EXISTS (SELECT 1 FROM chat_requests r
-                           WHERE r.session_id = s.id AND r.state != 'failed')
-               ORDER BY s.updated_at DESC, s.rowid DESC",
-            Self::CHAT_SESSION_SELECT
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        Ok(stmt
-            .query_map(params![account_id, bot_id], Self::read_chat_session_row)?
-            .collect::<Result<Vec<_>, _>>()?)
+        Ok(self
+            .session_directory(account_id, Some(bot_id))?
+            .into_iter()
+            .map(|entry| entry.session)
+            .collect())
     }
 
     pub fn find_chat_session_for_account(
@@ -5133,8 +5157,9 @@ impl Store {
         account_id: i64,
     ) -> Result<Option<ChatSessionRecord>, StoreError> {
         let sql = format!(
-            "{} WHERE s.id = ?1 AND s.account_id = ?2",
-            Self::CHAT_SESSION_SELECT
+            "{} {} WHERE s.id = ?1 AND s.account_id = ?2",
+            Self::CHAT_SESSION_SELECT,
+            Self::CHAT_SESSION_FROM
         );
         let session = conn
             .query_row(

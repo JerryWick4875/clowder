@@ -18,7 +18,8 @@ function filterSessions(sessions: ChatSession[], { query, device, bot }: Filters
   return sessions.filter((session) =>
     (!device || device === session.environment_id) &&
     (bot === 'all' || bot === botChoice(session.bot_id)) &&
-    (!text || session.id.toLowerCase().includes(text) || session.first_message?.toLowerCase().includes(text)),
+    (!text || session.id.toLowerCase().includes(text) || session.first_message?.toLowerCase().includes(text) ||
+      session.organization?.title?.toLowerCase().includes(text)),
   )
 }
 
@@ -133,7 +134,7 @@ function SessionFilter({ sessions, count, botLabel, value, onChange, counts }: {
         <Input
           label="搜索会话"
           type="search"
-          placeholder="首条消息或会话 ID"
+          placeholder="标题、首条消息或 ID"
           value={value.query}
           onChange={(event) => onChange({ ...value, query: event.target.value })}
         />

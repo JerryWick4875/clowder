@@ -169,9 +169,9 @@ const props = {
   onSessionExpired: vi.fn(),
 }
 
-test('search_first_message：只按首条消息或会话 ID 做字面子串匹配', async () => {
+test('search_first_message：按标题、首条消息或会话 ID 做字面子串匹配', async () => {
   const sessions = [
-    session('build_a', '今晚检查 API[2] 延时'),
+    { ...session('build_a', '今晚检查 API[2] 延时'), organization: { title: '服务 Alpha', revision: 1 } },
     session('build_b', '今晚检查 API2 延时'),
     { ...session('build_c', ''), first_message: null },
   ]
@@ -183,12 +183,45 @@ test('search_first_message：只按首条消息或会话 ID 做字面子串匹�
   expect(screen.getByText('build_a')).toBeTruthy()
   expect(screen.queryByText('build_b')).toBeNull()
   expect(screen.queryByText('build_c')).toBeNull()
+  fireEvent.change(search, { target: { value: ' alpha ' } })
+  expect(screen.getByText('服务 Alpha')).toBeTruthy()
+  expect(screen.getAllByRole('listitem')).toHaveLength(1)
   fireEvent.change(search, { target: { value: 'ILD_C' } })
   expect(screen.getByText('build_c')).toBeTruthy()
   expect(screen.queryByText('build_a')).toBeNull()
   fireEvent.change(search, { target: { value: 'laptop' } })
   expect(screen.queryByRole('listitem')).toBeNull()
   expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/sessions', '/api/session-activity'])
+})
+
+test('session_title：冲突时刷新服务端标题，保留输入并等待确认新修订', async () => {
+  mockDialog()
+  const user = userEvent.setup()
+  const writes: unknown[] = []
+  let organization = { title: '原标题', revision: 1 }
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (url === '/api/sessions') return json(200, { sessions: [{ ...sessionA, organization }, sessionB] })
+    if (url === '/api/sessions/clw_ses_a/title') {
+      writes.push(JSON.parse(String(init?.body)))
+      return writes.length === 1 ? json(409, { error: 'revision_conflict' }) : json(200, { title: '新标题', revision: 3 })
+    }
+    return json(200, { items: [] })
+  })
+  render(<Chat {...props} />)
+  await user.click(await screen.findByRole('button', { name: /修改会话标题/ }))
+  const field = screen.getByRole('textbox', { name: '会话标题' }) as HTMLInputElement
+  expect(field.value).toBe('原标题')
+  await user.clear(field)
+  await user.type(field, '新标题')
+  organization = { title: '另一端', revision: 2 }
+  await user.click(screen.getByRole('button', { name: '保存标题' }))
+  await user.click(await screen.findByRole('button', { name: '刷新标题' }))
+  expect(field.value).toBe('新标题')
+  expect(within(screen.getByRole('dialog')).getByText(/另一端/)).toBeTruthy()
+  expect(writes).toEqual([{ title: '新标题', expected_revision: 1 }])
+  await user.click(screen.getByRole('button', { name: '保存标题' }))
+  expect(await screen.findByText('新标题')).toBeTruthy()
+  expect(writes[1]).toEqual({ title: '新标题', expected_revision: 2 })
 })
 
 test('intersect_device_bot：按稳定 ID 区分同名设备与 Bot，和搜索取交集，可单选普通会话', async () => {
@@ -2346,7 +2379,7 @@ test('首条提交期间打开列表中的提交中会话，POST 成功后合并
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     if (url === '/api/sessions' && (!init?.method || init.method === 'GET')) {
-      return json(200, { sessions: [ghostSession] })
+      return json(200, { sessions: [{ ...ghostSession, organization: { title: null, revision: 2 } }] })
     }
     if (url === '/api/sessions' && init?.method === 'POST') {
       const body = JSON.parse(String(init.body)) as Record<string, unknown>
@@ -2375,12 +2408,12 @@ test('首条提交期间打开列表中的提交中会话，POST 成功后合并
   vi.stubGlobal('fetch', fetchMock)
   const user = userEvent.setup()
   const { rerender } = render(<Chat {...props} />)
-  await screen.findByRole('button', { name: /提交中首条/ })
+  await screen.findByRole('button', { name: /^提交中首条/ })
   await user.type(screen.getByRole('textbox', { name: '消息' }), '提交中首条')
   await user.click(screen.getByRole('button', { name: '发送' }))
   await waitFor(() => expect(postedRequestId).not.toBe(''))
   // The submitting record is already in the list; open it before POST returns.
-  await user.click(screen.getByRole('button', { name: /提交中首条/ }))
+  await user.click(screen.getByRole('button', { name: /^提交中首条/ }))
   expect(await screen.findByText('正在提交')).toBeTruthy()
   accepted = true
   const acceptedRequest = {
@@ -2393,10 +2426,13 @@ test('首条提交期间打开列表中的提交中会话，POST 成功后合并
     updated_at: 1,
   }
   postGate.resolve(
-    json(202, { session: ghostSession, request: acceptedRequest }),
+    json(202, {
+      session: { ...ghostSession, organization: { title: '已清除', revision: 1 } },
+      request: acceptedRequest,
+    }),
   )
   expect(await screen.findByText('已提交')).toBeTruthy()
-  expect(screen.getByRole('button', { name: /提交中首条/ }).getAttribute('aria-current')).toBe(
+  expect(screen.getByRole('button', { name: /^提交中首条/ }).getAttribute('aria-current')).toBe(
     'page',
   )
   rerender(

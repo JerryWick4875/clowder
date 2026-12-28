@@ -353,6 +353,28 @@ body {
   overflow: auto;
   min-height: 0;
 }
+.sessionItems li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+.titleEditor {
+  box-sizing: border-box;
+  width: min(100% - 2 * var(--space-4), 24rem);
+  padding: var(--space-4);
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  overflow-wrap: anywhere;
+}
+.titleEditor .note {
+  margin: var(--space-1) 0 var(--space-3);
+}
+.titleEditor::backdrop {
+  background: var(--scrim);
+}
 .sessionButton,
 .lineHeader,
 .warning,

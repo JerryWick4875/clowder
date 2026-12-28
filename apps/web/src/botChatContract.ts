@@ -212,8 +212,11 @@ export async function readJsonBody(response: Response): Promise<unknown> {
   }
 }
 
-export function sessionTitle(session: { first_message: string | null }): string {
-  return session.first_message?.trim() || '尚无消息'
+export function sessionTitle(
+  session: { first_message: string | null; organization?: { title: string | null } },
+  fallback = '尚无消息',
+): string {
+  return session.organization?.title || session.first_message?.trim() || fallback
 }
 
 // A Bot choice is its own composer binding: drafts survive switching between

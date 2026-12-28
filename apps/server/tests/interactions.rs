@@ -2199,3 +2199,75 @@ async fn session_activity_questions_require_a_possible_decision() {
         assert_eq!(outbound["interaction_id"], interaction);
     }
 }
+
+#[tokio::test]
+async fn session_title_validates_before_writing_and_rejects_stale_changes() {
+    let setup = setup(&[]).await;
+    let list = || async {
+        let body = setup
+            .client
+            .get(setup.server.url("/api/sessions"))
+            .header("Cookie", &setup.cookie)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        body["sessions"][0].clone()
+    };
+    let write = |title: &str, revision: i64| {
+        setup
+            .client
+            .post(
+                setup
+                    .server
+                    .url(&format!("/api/sessions/{}/title", setup.session_id)),
+            )
+            .header("Cookie", &setup.cookie)
+            .header("Origin", setup.server.origin())
+            .json(&json!({"title": title, "expected_revision": revision}))
+    };
+    let original = list().await;
+    assert_eq!(original["organization"], json!({"title":null,"revision":0}));
+    assert_eq!(write("x", 0).send().await.unwrap().status(), 403);
+    let save = |title: &str, revision| {
+        write(title, revision)
+            .header("X-CSRF-Token", &setup.csrf)
+            .send()
+    };
+    let limit = "🐈".repeat(80);
+    for invalid in [format!("{limit}a"), "a\u{0080}b".into(), "\t".into()] {
+        assert_eq!(save(&invalid, 0).await.unwrap().status(), 400);
+    }
+    let result = save(&format!("　{limit} "), 0).await.unwrap();
+    assert_eq!(result.status(), 200);
+    assert_eq!(
+        result.json::<Value>().await.unwrap(),
+        json!({"title":limit,"revision":1})
+    );
+    assert_eq!(save("", 0).await.unwrap().status(), 409);
+    let mut expected = original;
+    expected["organization"] = json!({"title":limit,"revision":1});
+    assert_eq!(list().await, expected);
+    for invisible in [
+        "\u{200b}",
+        " \u{200d} \u{fe0f} ",
+        "\u{2066}\u{feff}",
+        "\u{2800}",
+    ] {
+        let result = save(invisible, 1).await.unwrap();
+        assert_eq!(result.status(), 400);
+        assert_eq!(
+            result.json::<Value>().await.unwrap()["error"],
+            "invalid_title"
+        );
+    }
+    assert_eq!(list().await, expected);
+    assert_eq!(save("　", 1).await.unwrap().status(), 200);
+    expected["organization"] = json!({"title":null,"revision":2});
+    assert_eq!(list().await, expected);
+    let joined = "👩\u{200d}💻 می\u{200c}نویسم";
+    assert_eq!(save(joined, 2).await.unwrap().status(), 200);
+    assert_eq!(list().await["organization"]["title"], joined);
+}
