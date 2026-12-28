@@ -261,3 +261,26 @@
     border-top: none;
   }
 }
+
+.body:has(.editor) {
+  grid-template-rows: minmax(5rem, 26%) minmax(0, 1fr);
+}
+
+.editor {
+  box-sizing: border-box;
+  flex: 1;
+  min-height: 8rem;
+  width: 100%;
+  resize: vertical;
+  padding: var(--space-2);
+  font: var(--size-body) / 1.5 var(--font-code);
+  color: var(--text);
+  background: var(--canvas);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+}
+
+.editor:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
