@@ -25657,6 +25657,39 @@ async fn resolve_delegation_e2e_handle_fingerprint_strict_parse_null_matrix_and_
 #[tokio::test]
 async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeover_revoke_and_restart()
  {
+    // Other parents and HTTP calls can take longer than the server's idle window.
+    // Start the heartbeat task now. Awaiting the handle returns the same socket
+    // without reading or discarding any queued frames.
+    fn keep_parent_alive(mut ws: DaemonWs) -> impl Future<Output = DaemonWs> {
+        let (resume, idle) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = ws_keepalive_while(&mut ws, idle).await;
+            ws
+        });
+        async move {
+            resume.send(()).unwrap();
+            task.await.unwrap()
+        }
+    }
+
+    async fn call(
+        ws: &mut DaemonWs,
+        ready: &DaemonReady,
+        request: Value,
+    ) -> (String, DelegationResult) {
+        ws.send(WsMessage::Text(request.to_string().into()))
+            .await
+            .unwrap();
+        let (raw, result) = recv_next_delegation_result(ws).await;
+        assert_eq!(result.call_id, request["call_id"]);
+        assert_eq!(result.environment_id, ready.environment_id);
+        assert_eq!(
+            Some(result.connection_generation),
+            ready.connection_generation
+        );
+        (raw, result)
+    }
+
     let fixture = Fixture::new();
     let mut server = fixture.start();
     let client = http_client(&fixture.ca.ca_pem);
@@ -25708,12 +25741,15 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
     let (env_bob, cred_bob) =
         pair_daemon(&server, &client, &bob_cookie, &bob_csrf, "bob-p1", "bob_os").await;
 
-    let (mut ws_a1, ready_a1) = connect_daemon(&server, &fixture, &cred_a1).await;
+    let (ws_a1, ready_a1) = connect_daemon(&server, &fixture, &cred_a1).await;
     let gen_a1 = ready_a1.connection_generation.unwrap();
-    let (mut ws_a2, ready_a2) = connect_daemon(&server, &fixture, &cred_a2).await;
+    let idle_a1 = keep_parent_alive(ws_a1);
+    let (ws_a2, ready_a2) = connect_daemon(&server, &fixture, &cred_a2).await;
     let gen_a2 = ready_a2.connection_generation.unwrap();
-    let (mut ws_bob, ready_bob) = connect_daemon(&server, &fixture, &cred_bob).await;
+    let idle_a2 = keep_parent_alive(ws_a2);
+    let (ws_bob, ready_bob) = connect_daemon(&server, &fixture, &cred_bob).await;
     let gen_bob = ready_bob.connection_generation.unwrap();
+    let idle_bob = keep_parent_alive(ws_bob);
     let (ws_tgt, _) = connect_daemon(&server, &fixture, &cred_target).await;
     let (submit_count, target_task) = spawn_fake_target_daemon(
         ws_tgt,
@@ -25778,6 +25814,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
     .unwrap();
 
     // Create WSS delegations on env_a1 and env_a2, plus an HTTP delegation on ses_a1.
+    let mut ws_a1 = idle_a1.await;
     let create_a1 = json!({
         "type": DELEGATION_CALL_TYPE,
         "call_id": "call_210_iso_ca1_012345678",
@@ -25791,14 +25828,12 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
         "task_text": "Alice env1 task",
         "wait_timeout_secs": 5,
     });
-    ws_a1
-        .send(WsMessage::Text(create_a1.to_string().into()))
-        .await
-        .unwrap();
-    let (_, res_ca1) = recv_next_delegation_result(&mut ws_a1).await;
+    let (_, res_ca1) = call(&mut ws_a1, &ready_a1, create_a1).await;
     assert!(res_ca1.ok);
     let dlg_a1 = res_ca1.delegation_id.unwrap();
 
+    let idle_a1 = keep_parent_alive(ws_a1);
+    let mut ws_a2 = idle_a2.await;
     let create_a2 = json!({
         "type": DELEGATION_CALL_TYPE,
         "call_id": "call_210_iso_ca2_012345678",
@@ -25812,14 +25847,11 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
         "task_text": "Alice env2 restart task",
         "wait_timeout_secs": 5,
     });
-    ws_a2
-        .send(WsMessage::Text(create_a2.to_string().into()))
-        .await
-        .unwrap();
-    let (_, res_ca2) = recv_next_delegation_result(&mut ws_a2).await;
+    let (_, res_ca2) = call(&mut ws_a2, &ready_a2, create_a2).await;
     assert!(res_ca2.ok);
     let dlg_a2 = res_ca2.delegation_id.unwrap();
 
+    let idle_a2 = keep_parent_alive(ws_a2);
     let http_resp = client
         .post(server.url("/api/delegations"))
         .header("Cookie", &alice_cookie)
@@ -25853,6 +25885,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
     assert_eq!(submit_count.load(Ordering::SeqCst), 3);
 
     // 1. Same scope, wrong fingerprint -> `idempotency_conflict`, zero ID/summary/fingerprint leak!
+    let mut ws_a1 = idle_a1.await;
     let wrong_fp = "f".repeat(64);
     let conflict_call = json!({
         "type": DELEGATION_CALL_TYPE,
@@ -25865,11 +25898,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
         "request_key": "rk-iso-a1",
         "fingerprint": wrong_fp,
     });
-    ws_a1
-        .send(WsMessage::Text(conflict_call.to_string().into()))
-        .await
-        .unwrap();
-    let (raw_conf, res_conf) = recv_next_delegation_result(&mut ws_a1).await;
+    let (raw_conf, res_conf) = call(&mut ws_a1, &ready_a1, conflict_call).await;
     assert!(!res_conf.ok);
     assert_eq!(res_conf.error.as_deref(), Some("idempotency_conflict"));
     assert_eq!(res_conf.delegation_id, None);
@@ -25898,11 +25927,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
             "request_key": rk,
             "fingerprint": fp,
         });
-        ws_a1
-            .send(WsMessage::Text(msg.to_string().into()))
-            .await
-            .unwrap();
-        let (raw, res) = recv_next_delegation_result(&mut ws_a1).await;
+        let (raw, res) = call(&mut ws_a1, &ready_a1, msg).await;
         assert!(!res.ok);
         assert_eq!(res.error.as_deref(), Some("not_found"));
         assert!(!raw.contains(&dlg_a1));
@@ -25910,6 +25935,8 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
 
     // 3. Same account, cross-environment: env_a2 querying ses_a1 -> `not_found` for Resolve
     //    (while legacy GetDelegation on env_a2 for ses_a1 still returns `binding_mismatch`).
+    let idle_a1 = keep_parent_alive(ws_a1);
+    let mut ws_a2 = idle_a2.await;
     let cross_env_resolve = json!({
         "type": DELEGATION_CALL_TYPE,
         "call_id": "call_210_iso_xenv_01234567",
@@ -25921,11 +25948,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
         "request_key": "rk-iso-a1",
         "fingerprint": fp_a1,
     });
-    ws_a2
-        .send(WsMessage::Text(cross_env_resolve.to_string().into()))
-        .await
-        .unwrap();
-    let (raw_xe, res_xe) = recv_next_delegation_result(&mut ws_a2).await;
+    let (raw_xe, res_xe) = call(&mut ws_a2, &ready_a2, cross_env_resolve).await;
     assert!(!res_xe.ok);
     assert_eq!(res_xe.error.as_deref(), Some("not_found"));
     assert!(!raw_xe.contains(&dlg_a1));
@@ -25940,15 +25963,13 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
         "action": "get_delegation",
         "delegation_id": dlg_a1,
     });
-    ws_a2
-        .send(WsMessage::Text(cross_env_get.to_string().into()))
-        .await
-        .unwrap();
-    let (_, res_xget) = recv_next_delegation_result(&mut ws_a2).await;
+    let (_, res_xget) = call(&mut ws_a2, &ready_a2, cross_env_get).await;
     assert!(!res_xget.ok);
     assert_eq!(res_xget.error.as_deref(), Some("binding_mismatch"));
 
     // 4. Cross-account (Bob querying Alice's session/key/fingerprint) -> uniform `not_found`.
+    let idle_a2 = keep_parent_alive(ws_a2);
+    let mut ws_bob = idle_bob.await;
     for (idx, (ps, fp)) in [
         (ses_a1, fp_a1.as_str()),
         (ses_a1, wrong_fp.as_str()),
@@ -25968,17 +25989,15 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
             "request_key": "rk-iso-a1",
             "fingerprint": fp,
         });
-        ws_bob
-            .send(WsMessage::Text(msg.to_string().into()))
-            .await
-            .unwrap();
-        let (raw, res) = recv_next_delegation_result(&mut ws_bob).await;
+        let (raw, res) = call(&mut ws_bob, &ready_bob, msg).await;
         assert!(!res.ok);
         assert_eq!(res.error.as_deref(), Some("not_found"));
         assert!(!raw.contains(&dlg_a1));
     }
 
     // 5. Connection identity mismatch -> `environment_mismatch` / `execution_account_mismatch`.
+    let idle_bob = keep_parent_alive(ws_bob);
+    let mut ws_a1 = idle_a1.await;
     let env_mis = json!({
         "type": DELEGATION_CALL_TYPE,
         "call_id": "call_210_iso_emis_01234567",
@@ -25990,11 +26009,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
         "request_key": "rk-iso-a1",
         "fingerprint": fp_a1,
     });
-    ws_a1
-        .send(WsMessage::Text(env_mis.to_string().into()))
-        .await
-        .unwrap();
-    let (_, res_em) = recv_next_delegation_result(&mut ws_a1).await;
+    let (_, res_em) = call(&mut ws_a1, &ready_a1, env_mis).await;
     assert_eq!(res_em.error.as_deref(), Some("environment_mismatch"));
 
     let acc_mis = json!({
@@ -26008,11 +26023,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
         "request_key": "rk-iso-a1",
         "fingerprint": fp_a1,
     });
-    ws_a1
-        .send(WsMessage::Text(acc_mis.to_string().into()))
-        .await
-        .unwrap();
-    let (_, res_am) = recv_next_delegation_result(&mut ws_a1).await;
+    let (_, res_am) = call(&mut ws_a1, &ready_a1, acc_mis).await;
     assert_eq!(res_am.error.as_deref(), Some("execution_account_mismatch"));
 
     // 6. Revoke Alice's `delegation` capability -> `forbidden`; restore -> succeeds.
@@ -26028,11 +26039,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
         "request_key": "rk-iso-a1",
         "fingerprint": fp_a1,
     });
-    ws_a1
-        .send(WsMessage::Text(cap_call.to_string().into()))
-        .await
-        .unwrap();
-    let (_, res_forb) = recv_next_delegation_result(&mut ws_a1).await;
+    let (_, res_forb) = call(&mut ws_a1, &ready_a1, cap_call).await;
     assert_eq!(res_forb.error.as_deref(), Some("forbidden"));
     set_owner_capabilities(
         &fixture.db,
@@ -26066,11 +26073,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
         "request_key": "rk-iso-a1",
         "fingerprint": fp_a1,
     });
-    ws_a1
-        .send(WsMessage::Text(unc_call.to_string().into()))
-        .await
-        .unwrap();
-    let (_, res_unc) = recv_next_delegation_result(&mut ws_a1).await;
+    let (_, res_unc) = call(&mut ws_a1, &ready_a1, unc_call).await;
     assert!(res_unc.ok);
     assert_eq!(res_unc.delegation_id.as_deref(), Some(dlg_a1.as_str()));
     assert_eq!(res_unc.state, Some(DelegationState::Uncertain));
@@ -26079,6 +26082,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
 
     // Takeover (controller epoch 1 -> 2) on uncertain dlg_a1 does NOT break read-only Resolve
     // or mutate controller_epoch/state.
+    let idle_a1 = keep_parent_alive(ws_a1);
     let takeover_resp = client
         .post(server.url(&format!("/api/delegations/{dlg_a1}/takeover")))
         .header("Cookie", &alice_cookie)
@@ -26111,6 +26115,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
     let counts_before_takeover_resolve = db_table_counts(&fixture.db);
     assert_eq!(before_takeover_resolve.0, 2);
     assert_eq!(before_takeover_resolve.1, "uncertain");
+    let mut ws_a1 = idle_a1.await;
     let after_to_call = json!({
         "type": DELEGATION_CALL_TYPE,
         "call_id": "call_210_iso_ep2_012345678",
@@ -26122,11 +26127,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
         "request_key": "rk-iso-a1",
         "fingerprint": fp_a1,
     });
-    ws_a1
-        .send(WsMessage::Text(after_to_call.to_string().into()))
-        .await
-        .unwrap();
-    let (_, res_ep2) = recv_next_delegation_result(&mut ws_a1).await;
+    let (_, res_ep2) = call(&mut ws_a1, &ready_a1, after_to_call).await;
     assert!(res_ep2.ok);
     assert_eq!(res_ep2.state, Some(DelegationState::Uncertain));
     assert_eq!(res_ep2.error, None);
@@ -26163,11 +26164,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
         "request_key": "rk-iso-a1",
         "fingerprint": fp_a1,
     });
-    ws_a1
-        .send(WsMessage::Text(fail_call.to_string().into()))
-        .await
-        .unwrap();
-    let (_, res_fail) = recv_next_delegation_result(&mut ws_a1).await;
+    let (_, res_fail) = call(&mut ws_a1, &ready_a1, fail_call).await;
     assert!(res_fail.ok);
     assert_eq!(res_fail.state, Some(DelegationState::Failed));
     assert_eq!(res_fail.error, None);
@@ -26205,8 +26202,8 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
     // 9. Server restart across real SQLite v8: env_a2 reconnects on restarted Server and
     //    resolves persisted `dlg_a2` cleanly with 0 submits and 0 DB writes!
     target_task.abort();
-    drop(ws_a2);
-    drop(ws_bob);
+    drop(idle_a2.await);
+    drop(idle_bob.await);
     server.stop();
 
     let server2 = fixture.start();
@@ -26226,11 +26223,7 @@ async fn resolve_delegation_e2e_auth_isolation_conflict_uncertain_failed_takeove
         "request_key": "rk-iso-a2",
         "fingerprint": fp_a2,
     });
-    ws_a2_restarted
-        .send(WsMessage::Text(restart_resolve.to_string().into()))
-        .await
-        .unwrap();
-    let (_, res_rst) = recv_next_delegation_result(&mut ws_a2_restarted).await;
+    let (_, res_rst) = call(&mut ws_a2_restarted, &ready_a2_restarted, restart_resolve).await;
     assert!(res_rst.ok);
     assert_eq!(res_rst.delegation_id.as_deref(), Some(dlg_a2.as_str()));
     assert_eq!(res_rst.state, Some(DelegationState::Succeeded));
