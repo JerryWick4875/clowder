@@ -44,6 +44,66 @@ install_clean_prefix() {
   echo 'PASS install_clean_prefix'
 }
 
+package_matches_install() {
+  local output="$root/离线 包"
+  python3 deploy/package.py --prefix "$prefix" --output "$output"
+  (
+    cd "$output"
+    sha256sum --strict --check clowder-linux-x86_64.tar.gz.sha256
+    mkdir unpacked
+    tar -xzf clowder-linux-x86_64.tar.gz -C unpacked
+    diff -qr --no-dereference "$prefix" unpacked
+    for app in unpacked/bin/*; do test -x "$app"; done
+    node -e '
+      const assert = require("node:assert/strict")
+      const info = require("./versions.json")
+      const manifest = require("./unpacked/manifest.json")
+      assert.deepEqual(info.manifest, manifest)
+      assert.deepEqual(info.components, {
+        "clowder-server": "0.1.0", "clowder-daemon": "0.1.0",
+        "clowder-cli": "0.1.0", web: manifest.commit
+      })
+      assert.equal(info.target, "linux-x86_64")
+      assert.match(info.glibc, /^2[.]\d+$/)
+      assert.ok(info.libraries.includes("libc.so.6"))'
+  )
+  echo 'PASS package_matches_install'
+}
+
+reject_package() {
+  local code=0
+  python3 deploy/package.py --prefix "$1" --output "$2" >"$root/output" 2>&1 || code=$?
+  if [[ $code != 1 ]] || ! grep -Fq "$3" "$root/output"; then
+    cat "$root/output" >&2
+    exit 1
+  fi
+  test ! -e "$2"
+  test -z "$(find "$root" -name '.clowder-*' -print -quit)"
+}
+
+package_rejects_invalid_install() {
+  local out="$root/package"
+  reject_package "$samples/mixed" "$out" 安装摘要不匹配
+  reject_package "$prefix" "$prefix/output" 目录重叠
+  # Linux treats / and // as the same root, even for a nested output parent.
+  reject_package "$prefix" "/$(realpath -- "$prefix")/web/output" 目录重叠
+  diff -qr --no-dereference "$installed" "$prefix"
+  touch "$prefix/identity.json"
+  reject_package "$prefix" "$out" 额外产物
+  rm "$prefix/identity.json"
+  rm "$prefix/bin/clowder-cli"
+  reject_package "$prefix" "$out" 缺失
+  echo 'PASS package_rejects_invalid_install'
+}
+
+package_rejects_unlisted_web_state() {
+  # Even a regenerated inventory must not turn private files into Web assets.
+  touch "$prefix/web/assets/.env"
+  deploy/test-artifacts.sh "$prefix/bin" "$prefix/web" "$root/rehashed"
+  reject_package "$root/rehashed/good" "$root/package" "Web 资源"
+  echo 'PASS package_rejects_unlisted_web_state'
+}
+
 install_conflict_keeps_state() {
   openssl rand -hex 24 | "$prefix/bin/clowder-server" init --database "$root/clowder.db" --username admin
   printf '{}\n' >"$root/instances.json"
@@ -114,6 +174,9 @@ STUB
 }
 
 run_case install_clean_prefix "$(git rev-parse HEAD)"
+run_case package_matches_install
+run_case package_rejects_invalid_install
+run_case package_rejects_unlisted_web_state
 run_case install_conflict_keeps_state
 run_case failed_build_leaves_no_partial_install
 run_case mixed_artifact_checksum_rejected

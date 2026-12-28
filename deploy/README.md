@@ -1,5 +1,25 @@
 # Linux 部署
 
+## 生成 Linux 离线包
+
+在 Linux x86_64 上，用普通账号从可信的干净检出[完成源码安装](../docs/self-hosting.md#从源码安装)。打包还需要 Python 3.11+ 和 GNU binutils 的 `readelf`。只使用自己刚从当前提交构建的安装目录，打包时不要修改它。脚本会运行其中的 Server 和 Daemon 查询版本。配置、证书、身份和状态始终单独存放。
+
+在同一源码目录执行以下命令。`CLOWDER` 指向上一步的安装根。输出须是安装根外的新路径，父目录已存在且可信，不使用符号链接。
+
+```bash
+CLOWDER="$HOME/clowder-$(git rev-parse HEAD)"
+out="$HOME/clowder-package-$(git rev-parse HEAD)"
+python3 deploy/package.py --prefix "$CLOWDER" --output "$out"
+cat "$out/versions.json"
+(cd "$out" && sha256sum --strict --check clowder-linux-x86_64.tar.gz.sha256)
+```
+
+- `clowder-linux-x86_64.tar.gz` 直接包含 `bin/` 下的三个程序、`web/index.html` 与它引用的 JS、CSS、`manifest.json` 和 `SHA256SUMS`。安装清单及文件内容与源码安装一致。
+- `versions.json` 记录目标平台、动态库名、按必需符号计算的最低 glibc 版本、提交号、协议和数据库版本。三个程序的版本取自该提交的 `Cargo.lock`，Server 和 Daemon 另用 `--version` 交叉核对。Web 以提交号标识。目标系统需要兼容构建环境，提供这些库及相应版本的符号。
+- `clowder-linux-x86_64.tar.gz.sha256` 记录整个包的 SHA-256。交付时通过独立的可信渠道传递预期摘要，单凭包旁的摘要文件无法确认来源。
+
+脚本核对安装清单、文件范围和摘要，在输出父目录的私有临时目录内写包并逐项读回校验，通过后一次移入目标路径。退出码 0 表示已完成，1 表示检查或打包失败，2 表示用法错误。出错时检查构建环境或重新从同一提交安装。命令只在本地生成文件，不上传或发版。
+
 ## systemd 用户服务
 
 从源码安装后，按[自用启动说明](../docs/self-hosting.md#systemd-用户服务)分别启用 [Server](clowder-server.service.in) 和 [Daemon](clowder-daemon.service.in)。`render-service.py` 只读取模板并向标准输出写入单元，不注册服务。
