@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEve
 import { AlertDialog, Badge, Button, Empty, Input, Switch, useDocumentTheme } from '@clowder/ui'
 import { Bot, KeyRound, MessagesSquare, Server, Wifi, WifiOff } from 'lucide-react'
 import { Chat, type BotChatEntry, type BotChatSelection, type ChatEventMessage } from './Chat'
+import { useFileDraftGuard } from './FileDraft'
 import { useNarrowLayout } from './ChatNavigation'
 import { TargetSelection, type ChatTarget } from './TargetSelection'
 import { TokenManagement } from './TokenManagement'
@@ -383,6 +384,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
       return next.length === current.length ? current : next
     })
   }, [])
+  const { guard, canLeave } = useFileDraftGuard()
   const [loggingOut, setLoggingOut] = useState(false)
   const [logoutError, setLogoutError] = useState('')
   // Incremented whenever the realtime channel delivers a directory snapshot.
@@ -722,6 +724,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
   }
 
   async function handleLogout() {
+    if (!canLeave()) return
     rememberReminderOwner()
     setLoggingOut(true)
     setLogoutError('')
@@ -1018,6 +1021,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
 
       <main hidden={route !== 'chat' || managing} className={styles.desk}>
         <Chat
+          draftGuard={guard}
           remind={loggingOut ? undefined : remind}
           revalidate={revalidate}
           handshakeFailures={handshakeFailures}

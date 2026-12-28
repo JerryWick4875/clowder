@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test, vi } from 'vitest'
 import { SessionFiles, type SessionFilesProps } from '../src/SessionFiles'
@@ -24,6 +24,7 @@ function deferred<T>() {
 }
 
 const defaultProps: SessionFilesProps = {
+  rootSession: { instance_id: 'opencode-work', system_account: 'alice' },
   sessionId: 'clw_ses_a',
   environmentId: 'env_laptop_alice',
   directory: '/work/project',
@@ -903,6 +904,7 @@ test('二进制、无效 UTF-8、截断、超限、不可读条目与不可读�
     await screen.findByText('文件内容不是有效的 UTF-8 文本，无法预览。'),
   ).toBeTruthy()
   expect(screen.queryByText('INVALID_SECRET')).toBeNull()
+  expect(screen.queryByRole('button', { name: '编辑临时副本' })).toBeNull()
 
   await user.click(screen.getByRole('treeitem', { name: /large.txt/ }))
   expect(await screen.findByText('prefix-content')).toBeTruthy()
@@ -1110,6 +1112,7 @@ test('完整文本预览提供加入草稿引用（相对路径、完整 SHA-256
     />,
   )
   expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+  expect(screen.queryByRole('button', { name: '编辑临时副本' })).toBeNull()
 
   await user.click(await screen.findByRole('treeitem', { name: 'README.md' }))
   const addButton = await screen.findByRole('button', { name: '加入草稿引用' })
@@ -1136,6 +1139,7 @@ test('完整文本预览提供加入草稿引用（相对路径、完整 SHA-256
 
   await user.click(screen.getByRole('treeitem', { name: 'empty.txt' }))
   expect(await screen.findByText('文件内容为空。')).toBeTruthy()
+  expect(screen.getByRole('button', { name: '编辑临时副本' })).toBeTruthy()
   await user.click(screen.getByRole('button', { name: '加入草稿引用' }))
   expect(onAddReference).toHaveBeenLastCalledWith({
     kind: 'file',
@@ -1149,21 +1153,139 @@ test('完整文本预览提供加入草稿引用（相对路径、完整 SHA-256
   await user.click(screen.getByRole('treeitem', { name: 'trunc.txt' }))
   expect(await screen.findByText('TRUNCATED_PART')).toBeTruthy()
   expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+  expect(screen.queryByRole('button', { name: '编辑临时副本' })).toBeNull()
 
   await user.click(screen.getByRole('treeitem', { name: 'image.bin' }))
   expect(await screen.findByText('这是二进制文件，无法以文本预览。')).toBeTruthy()
   expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+  expect(screen.queryByRole('button', { name: '编辑临时副本' })).toBeNull()
 
   await user.click(screen.getByRole('treeitem', { name: 'nodigest.txt' }))
   expect(await screen.findByText('NO_DIGEST')).toBeTruthy()
   expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+  expect(screen.queryByRole('button', { name: '编辑临时副本' })).toBeNull()
 
   await user.click(screen.getByRole('treeitem', { name: 'stale.txt' }))
   expect((await screen.findByRole('alert')).textContent).toContain(
     '文件响应与当前会话或连接代次不一致',
   )
   expect(screen.queryByRole('button', { name: /草稿引用/ })).toBeNull()
+  expect(screen.queryByRole('button', { name: '编辑临时副本' })).toBeNull()
   expect(onAddReference).toHaveBeenCalledTimes(2)
+})
+
+test('完整文本可在页面内试改，取消后原文和引用不变，不发额外请求', async () => {
+  const user = userEvent.setup()
+  const content = 'alpha\r\nbeta\n'
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) =>
+    json(200, readPathFromUrl(input) ? readBody('README.md', { content }) : treeBody([fileNode()])))
+  vi.stubGlobal('fetch', fetchMock)
+  const add = vi.fn()
+  const { rerender } = render(<SessionFiles {...defaultProps} rootSession={undefined} onAddReference={add} />)
+  await user.click(await screen.findByRole('treeitem'))
+  await screen.findByRole('button', { name: '加入草稿引用' })
+  expect(screen.queryByRole('button', { name: '编辑临时副本' })).toBeNull()
+  rerender(<SessionFiles {...defaultProps} onAddReference={add} />)
+  await user.click(screen.getByRole('button', { name: '编辑临时副本' }))
+  const editor = screen.getByRole('textbox', { name: '临时副本' })
+  expect(editor).toHaveProperty('value', 'alpha\nbeta\n')
+  expect(screen.queryByText(/尚未保存/)).toBeNull()
+  expect(screen.queryByRole('button', { name: '加入草稿引用' })).toBeNull()
+  fireEvent.change(editor, { target: { value: 'alpha\n中文\n' } })
+  expect(screen.getByText(/尚未保存/)).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '取消编辑' }))
+  expect(screen.getByRole('region', { name: /文件内容/ }).textContent).toBe(content)
+  await user.click(screen.getByRole('button', { name: '加入草稿引用' }))
+  expect(add).toHaveBeenCalledWith(expect.objectContaining({ digest: 'a'.repeat(64) }))
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+test('临时副本按原换行和 UTF-8 字节计入 512 KiB 上限，超限时保留上一次有效内容', async () => {
+  const user = userEvent.setup()
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) =>
+    json(200, readPathFromUrl(input)
+      ? readBody('README.md', { content: 'a\r\nb\rc\n' })
+      : treeBody([fileNode()])))
+  vi.stubGlobal('fetch', fetchMock)
+  render(<SessionFiles {...defaultProps} />)
+  await user.click(await screen.findByRole('treeitem'))
+  await user.click(await screen.findByRole('button', { name: '编辑临时副本' }))
+  const editor = screen.getByRole('textbox', { name: '临时副本' })
+  const change = (value: string) => fireEvent.change(editor, { target: { value } })
+  change('a\nb\n\n')
+  expect(screen.getByRole('alert').textContent).toContain('换行')
+  expect(editor).toHaveProperty('value', 'a\nb\nc\n')
+  // Inserting then deleting a duplicate line must not replace the adjacent CR with CRLF.
+  change('a\nb\nc\n中')
+  fireEvent.change(editor, { target: { value: 'a\nb\nb\nc\n中', selectionStart: 4 } })
+  fireEvent.change(editor, { target: { value: 'a\nb\nc\n中', selectionStart: 2 } })
+  const limit = 'a\nb\nc\n中' + 'x'.repeat(524278)
+  change(limit)
+  expect(editor).toHaveProperty('value', limit)
+  // Native undo can combine several backspaces, including a non-default ending.
+  const edit = (inputType: string, value: string, selectionStart: number) =>
+    fireEvent.input(editor, { inputType, target: { value, selectionStart } })
+  const joined = limit.slice(0, 2) + limit.slice(4)
+  edit('deleteContentBackward', limit.slice(0, 3) + limit.slice(4), 3)
+  edit('deleteContentBackward', joined, 2)
+  edit('historyUndo', limit, 4)
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(editor).toHaveProperty('value', limit)
+  edit('historyRedo', joined, 2)
+  expect(editor).toHaveProperty('value', joined)
+  edit('historyUndo', limit, 4)
+  expect(editor).toHaveProperty('value', limit)
+  edit('historyRedo', limit + 'x', 4)
+  expect(screen.getByRole('alert').textContent).toContain('无法核对历史换行')
+  expect(editor).toHaveProperty('value', limit)
+  change(limit + 'x')
+  expect(screen.getByRole('alert').textContent).toContain('512 KiB')
+  expect(editor).toHaveProperty('value', limit)
+  change('a\nb\nc\n')
+  expect(screen.queryByRole('alert')).toBeNull()
+  expect(screen.queryByText(/尚未保存/)).toBeNull()
+})
+
+test.each([{ size_bytes: 524289 }, { size_bytes: null }, { content: '中', size_bytes: 1 },
+  { complete: false }, { content: 'bad\0' }])('不满足完整读取约束的文本只允许预览 %j', async overrides => {
+  const user = userEvent.setup()
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL) =>
+    json(200, readPathFromUrl(input) ? readBody('README.md', overrides) : treeBody([fileNode()])))
+  render(<SessionFiles {...defaultProps} />)
+  await user.click(await screen.findByRole('treeitem'))
+  await screen.findByRole('region', { name: /文件内容/ })
+  expect(screen.queryByRole('button', { name: '编辑临时副本' })).toBeNull()
+})
+
+test('切换文件前可留在脏草稿，确认放弃才读取目标，原文未变化时直接离开', async () => {
+  const user = userEvent.setup()
+  const confirm = vi.fn(() => false)
+  vi.stubGlobal('confirm', confirm)
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const path = readPathFromUrl(input)
+    return json(200, path ? readBody(path, { content: path }) :
+      treeBody([fileNode(), fileNode({ path: 'next' }), directoryNode('deep', { truncated: true })]))
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<SessionFiles {...defaultProps} />)
+  const original = await screen.findByRole('treeitem', { name: 'README.md' })
+  const next = screen.getByRole('treeitem', { name: 'next' })
+  await user.click(original)
+  await user.click(await screen.findByRole('button', { name: '编辑临时副本' }))
+  await user.type(screen.getByRole('textbox'), '!')
+  await user.click(screen.getByRole('treeitem', { name: /deep/ }))
+  await user.click(next)
+  expect(confirm).toHaveBeenCalledTimes(2)
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+  expect(original.getAttribute('aria-selected')).toBe('true')
+  expect(screen.getByRole('textbox')).toHaveProperty('value', 'README.md!')
+  confirm.mockReturnValueOnce(true)
+  await user.click(next)
+  await user.click(await screen.findByRole('button', { name: '编辑临时副本' }))
+  expect(screen.getByRole('textbox')).toHaveProperty('value', 'next')
+  await user.click(original)
+  expect(await screen.findByRole('region', { name: '文件内容：README.md' })).toBeTruthy()
+  expect(confirm).toHaveBeenCalledTimes(3)
 })
 
 test('加入按钮按草稿状态呈现：完全相同引用已加入时禁用，摘要变化后提供更新并回传新引用', async () => {

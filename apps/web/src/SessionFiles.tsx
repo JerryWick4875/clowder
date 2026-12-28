@@ -22,6 +22,7 @@ import {
   type ReferenceTargetEntry,
 } from './Chat'
 import { ExcerptRange, PreviewContent, type CopyExcerpt, type RenderExcerpt } from './Excerpt'
+import { FileDraft, useFileDraftGuard, validFileText, type DraftGuard } from './FileDraft'
 import styles from './SessionFiles.module.css'
 
 type ContentKind = 'text' | 'binary' | 'invalid_utf8'
@@ -128,6 +129,8 @@ export interface SessionFilesProps {
   connectionGeneration: number | null
   connection: 'connecting' | 'connected' | 'reconnecting'
   onSessionExpired: () => void
+  draftGuard?: DraftGuard
+  rootSession?: Pick<ChatReference['binding'], 'instance_id' | 'system_account'>
   childTarget?: Pick<ChatReference['binding'], 'instance_id' | 'system_account'>
   onCopy?: CopyExcerpt
   renderExcerpt?: RenderExcerpt
@@ -609,6 +612,8 @@ export function SessionFiles({
   connection,
   onSessionExpired,
   childTarget,
+  rootSession,
+  draftGuard,
   onCopy,
   renderExcerpt,
   onAddReference,
@@ -636,6 +641,8 @@ export function SessionFiles({
 
   const [tree, setTree] = useState<TreeState>(() => emptyTree({ status: 'idle' }))
   const [preview, setPreview] = useState<PreviewState>(() => emptyPreview({ status: 'idle' }))
+  const { guard, canLeave } = useFileDraftGuard(draftGuard)
+  const [editing, setEditing] = useState<PreviewState | null>(null)
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set())
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [treeReload, setTreeReload] = useState(0)
@@ -719,6 +726,7 @@ export function SessionFiles({
     previewController.current?.abort()
     const epoch = ++treeEpoch.current
     previewEpoch.current += 1
+    setEditing(null)
     setExpanded(new Set())
     setSelectedPath(null)
     setActiveKey(null)
@@ -878,6 +886,7 @@ export function SessionFiles({
             complete: envelope.complete,
             truncated: envelope.truncated,
             truncationReason: envelope.truncation_reason,
+            errorCode: envelope.error,
             sizeBytes: envelope.size_bytes,
             digest,
             binding: envelope.binding,
@@ -941,6 +950,10 @@ export function SessionFiles({
   function activateRow(row: TreeRow) {
     const { node } = row
     if (node.kind === 'invalid_utf8' || !node.path) return
+    if (node.kind === 'file' || node.truncated || !node.readable) {
+      if (!canLeave()) return
+      setEditing(null)
+    }
     if (node.kind === 'directory') {
       if (node.truncated) {
         setSelectedPath(null)
@@ -1106,6 +1119,13 @@ export function SessionFiles({
     onReferenceCandidateChange?.(referenceCandidate)
     return () => onReferenceCandidateChange?.(null)
   }, [onReferenceCandidateChange, referenceCandidate])
+  const validText = useMemo(() =>
+    preview.content !== null && validFileText(preview.content, preview.sizeBytes), [preview])
+  const binding = referenceCandidate?.binding
+  const editable = !childTarget && !blocker && rootSession && binding && validText &&
+    !preview.truncationReason && !preview.errorCode && directory && binding.root === directory &&
+    binding.account.trim() && binding.session_id === sessionId && binding.environment_id === environmentId &&
+    binding.instance_id === rootSession.instance_id && binding.system_account === rootSession.system_account
   const candidateStatus =
     referenceCandidate && referenceStatus ? referenceStatus(referenceCandidate) : null
 
@@ -1312,7 +1332,9 @@ export function SessionFiles({
               )}
             </div>
           )}
-          {preview.status === 'ready' && (
+          {editing === preview && editable && preview.content !== null ? (
+            <FileDraft guard={guard} path={preview.path} original={preview.content} cancel={() => setEditing(null)} />
+          ) : preview.status === 'ready' && (
             <>
               <div className={styles.previewHeader}>
                 <p className={styles.previewPath}>
@@ -1326,6 +1348,9 @@ export function SessionFiles({
                       ? ` · ${formatBytes(preview.sizeBytes)}`
                       : ''}
                   </span>
+                )}
+                {editable && (
+                  <Button onClick={() => setEditing(preview)}>编辑临时副本</Button>
                 )}
                 {referenceCandidate && onAddReference && (
                   <Button

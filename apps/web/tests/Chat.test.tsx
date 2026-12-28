@@ -3257,7 +3257,7 @@ test('会话视图最小挂载文件面板：默认不请求，打开后按当�
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input)
     if (url === '/api/sessions') return json(200, { sessions: [sessionA, sessionB] })
-    if (url === '/api/sessions/clw_ses_a') return json(200, detailA)
+    if (url === '/api/sessions/clw_ses_a') return json(200, { ...detailA, is_delegation_child: false })
     if (url === '/api/sessions/clw_ses_b') return json(200, detailB)
     if (url === '/api/sessions/clw_ses_a/files/tree?expected_generation=7') {
       return json(200, fileEnvelope('tree', '', 'clw_ses_a', { nodes: [treeNode('a.txt')] }))
@@ -3296,11 +3296,24 @@ test('会话视图最小挂载文件面板：默认不请求，打开后按当�
   await user.click(within(panel).getByRole('treeitem', { name: 'a.txt' }))
   expect(await within(panel).findByText('A_FILE_CONTENT')).toBeTruthy()
 
+  const confirm = vi.fn(() => false)
+  vi.stubGlobal('confirm', confirm)
+  await user.click(within(panel).getByRole('button', { name: '编辑临时副本' }))
+  await user.type(within(panel).getByRole('textbox'), '!')
+  const beforeSwitch = fetchMock.mock.calls.length
+  for (const name of ['文件', '差异', '调用树', '新会话', /会话乙的问题/]) {
+    await user.click(screen.getByRole('button', { name }))
+    expect(within(panel).getByRole('textbox')).toHaveProperty('value', 'A_FILE_CONTENT!')
+  }
+  expect(fetchMock).toHaveBeenCalledTimes(beforeSwitch)
+  expect(confirm).toHaveBeenCalledTimes(5)
+  confirm.mockReturnValueOnce(true)
   await user.click(screen.getByRole('button', { name: /会话乙的问题/ }))
   expect(await screen.findByText('乙的中文回答')).toBeTruthy()
   const panelB = await screen.findByRole('complementary', { name: '文件面板' })
   expect(await within(panelB).findByRole('treeitem', { name: 'b.txt' })).toBeTruthy()
   expect(within(panelB).queryByText('A_FILE_CONTENT')).toBeNull()
+  expect(within(panelB).queryByRole('textbox')).toBeNull()
   expect(
     fetchMock.mock.calls.some(
       ([input]) => String(input) === '/api/sessions/clw_ses_b/files/tree?expected_generation=7',
@@ -3309,6 +3322,7 @@ test('会话视图最小挂载文件面板：默认不请求，打开后按当�
 
   await user.click(screen.getByRole('button', { name: '文件' }))
   expect(screen.queryByRole('complementary', { name: '文件面板' })).toBeNull()
+  expect(confirm).toHaveBeenCalledTimes(6)
 })
 
 test('会话视图挂载 Git 差异面板：默认不请求，打开后按当前会话与连接代次加载，切换会话跟随并与文件面板互斥', async () => {

@@ -44,6 +44,7 @@ import { DelegationDispatch } from './DelegationDispatch'
 import { SessionDiff } from './SessionDiff'
 import { AgentReply } from './AgentReply'
 import { ExcerptConfirmation, type ExcerptSelection, type RenderExcerpt } from './Excerpt'
+import { useFileDraftGuard, type DraftGuard } from './FileDraft'
 import { SessionFiles } from './SessionFiles'
 import { parseOrganization, SessionTitleEditor, type SessionOrganization, type TitleEdit } from './SessionTitleEditor'
 import { useSessionFilter } from './SessionFilter'
@@ -3693,6 +3694,7 @@ export function Chat({
   connection,
   target,
   targetPanel,
+  draftGuard,
   botEntry,
   botPanel,
   onBotEntryChange,
@@ -3706,6 +3708,7 @@ export function Chat({
   connection: 'connecting' | 'connected' | 'reconnecting'
   target: ChatTarget | null
   targetPanel?: ReactNode
+  draftGuard?: DraftGuard
   /** Bot entry state; omitted entirely keeps the classic target-only composer. */
   botEntry?: BotChatEntry
   /** The Bot session picker mounted in place of `targetPanel` while the entry is active. */
@@ -3777,6 +3780,7 @@ export function Chat({
   const [interactionUi, setInteractionUi] = useState<Record<string, InteractionUiState>>({})
   const interactionInFlight = useRef(new Set<string>())
   const [stopUi, setStopUi] = useState<Record<string, StopUiState>>({})
+  const { guard, canLeave } = useFileDraftGuard(draftGuard)
   const [showFiles, setShowFiles] = useState(false)
   const [showDiff, setShowDiff] = useState(false)
   const [locate, setLocate] = useState<{ parent: string; id: string }>()
@@ -4715,6 +4719,7 @@ export function Chat({
   const checking = recovery.phase !== 'ready'
 
   const startNewSession = useCallback(() => {
+    if (!canLeave()) return false
     selectionEpoch.current += 1
     setNotice('')
     setShowFiles(false)
@@ -4726,7 +4731,8 @@ export function Chat({
     setSyncError('')
     focusHistoryAfterLoad.current = false
     setDetailReload((value) => value + 1)
-  }, [])
+    return true
+  }, [canLeave])
 
   const readSessions = useCallback(async (signal: AbortSignal) => {
     const response = await fetch('/api/sessions', { credentials: 'same-origin', signal })
@@ -4767,7 +4773,7 @@ export function Chat({
         ) {
           // A failed first request can leave a detail page without a native
           // context. Return to the original draft, never continue that session.
-          startNewSession()
+          if (!startNewSession()) return
         }
         setSessions((current) =>
           mergeSessionLists(current, snapshot, startedSeq, locallyConfirmedSessions.current),
@@ -5146,6 +5152,7 @@ export function Chat({
 
   const selectSession = (session: ChatSession, item?: Pending | CapabilityCheck) => {
     const sessionId = session.id
+    if (sessionId !== activeSessionId && !canLeave()) return
     selectionEpoch.current += 1
     setDetailError('')
     const selection = selectionEpoch.current
@@ -6321,6 +6328,7 @@ export function Chat({
                 aria-expanded={filesPanelOpen}
                 aria-controls={filesPanelOpen ? 'session-files-panel' : undefined}
                 onClick={() => {
+                  if (!canLeave()) return
                   const next = !showFiles
                   setShowFiles(next)
                   if (next) {
@@ -6336,6 +6344,7 @@ export function Chat({
                 aria-expanded={diffPanelOpen}
                 aria-controls={diffPanelOpen ? 'session-diff-panel' : undefined}
                 onClick={() => {
+                  if (!canLeave()) return
                   const next = !showDiff
                   setShowDiff(next)
                   if (next) {
@@ -6351,6 +6360,7 @@ export function Chat({
                 aria-expanded={delegationsPanelOpen}
                 aria-controls={delegationsPanelOpen ? 'session-delegations-panel' : undefined}
                 onClick={() => {
+                  if (!canLeave()) return
                   const next = !showDelegations
                   setShowDelegations(next)
                   if (next) {
@@ -6376,7 +6386,7 @@ export function Chat({
             connection={connection}
             onSessionExpired={expireSession}
             onLocate={(id) => {
-              if (!activeSessionId) return
+              if (!activeSessionId || !canLeave()) return
               setLocate({ parent: activeSessionId, id })
               setShowFiles(false)
               setShowDiff(false)
@@ -6567,7 +6577,7 @@ export function Chat({
               close={nav.close}
               cancel={nav.cancel}
               confirm={(selection) => {
-                startNewSession()
+                if (!startNewSession()) return
                 onBotEntryChange?.({ mode: 'ready', selection })
               }}
             />
@@ -7045,6 +7055,8 @@ export function Chat({
       {filesPanelOpen && activeSessionId && (
         <SessionFiles
           key={activeSessionId}
+          rootSession={visibleDetail?.isRootSession ? visibleDetail.session : undefined}
+          draftGuard={guard}
           sessionId={activeSessionId}
           environmentId={activeSession?.environment_id ?? activeEnvironment?.id ?? ''}
           directory={activeSession?.canonical_directory ?? activeSession?.directory ?? ''}
