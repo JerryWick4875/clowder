@@ -235,3 +235,156 @@ fn check_db_refuses_writable_state_without_creating_chat_store() {
     assert!(!message.contains(db.to_str().unwrap()));
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
+
+#[cfg(target_os = "linux")]
+mod instance_checks {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::{Output, Stdio};
+
+    fn check(dir: &Path, catalog: &Value, explain: bool) -> Output {
+        let input = dir.join("instances.json");
+        fs::write(&input, catalog.to_string()).unwrap();
+        let mut command = Command::new(BIN);
+        command.arg("check-instances");
+        if explain {
+            command.arg("--explain");
+        }
+        command
+            .env_clear()
+            .env("HOME", dir)
+            .env("CLOWDER_DAEMON_STATE_DIR", dir.join("state"))
+            .current_dir(dir)
+            .stdin(Stdio::from(fs::File::open(input).unwrap()))
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn explain_lists_local_instances_without_starting_tools_or_creating_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let binary = root.join("opencode");
+        fs::write(&binary, "#!/bin/sh\ntouch launched\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("opencode.json"), "private-marker").unwrap();
+        let catalog = json!({"instances": [
+            {"id":"work", "binary":binary, "root":root, "allowed_directories":[root],
+             "system_account":clowder_daemon::targets::current_system_account().unwrap(),
+             "config_sources":[{"kind":"opencode_project", "path":"opencode.json"}]},
+            {"id":"personal", "binary":binary, "root":root, "allowed_directories":[root],
+             "args":["private-marker"]}
+        ]});
+        let machine = check(root, &catalog, false);
+        assert!(machine.status.success() && machine.stderr.is_empty());
+        assert_eq!(machine.stdout, "实例配置通过\n".as_bytes());
+        let report = check(root, &catalog, true);
+        assert_eq!(report.status.code(), Some(0));
+        assert!(report.stderr.is_empty());
+        let text = String::from_utf8(report.stdout).unwrap();
+        for item in [
+            "work",
+            "personal",
+            "账号匹配",
+            "当前账号",
+            "授权目录 1 项通过",
+            "connect",
+            "未检查模型",
+        ] {
+            assert!(text.contains(item), "missing {item}");
+        }
+        assert!(!text.contains("private-marker") && !text.contains(root.to_str().unwrap()));
+        assert_eq!(root.read_dir().unwrap().count(), 3);
+    }
+
+    #[test]
+    fn explain_identifies_the_failed_field_without_echoing_the_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let binary = std::env::current_exe().unwrap();
+        let missing = root.join("private-marker");
+        let mut def = json!({"id":"private-marker", "root":root, "binary":binary, "allowed_directories":[root]});
+        for (field, bad) in [
+            ("system_account", json!("private-marker")),
+            ("binary", json!(missing)),
+            ("root", json!(missing)),
+            ("allowed_directories", json!([root, missing])),
+            ("allowed_git_metadata_roots", json!([missing])),
+            (
+                "config_sources",
+                json!([{"kind":"opencode_project","path":"opencode.json"}]),
+            ),
+        ] {
+            let mut invalid = def.clone();
+            invalid[field] = bad;
+            let result = check(root, &json!({"instances":[invalid]}), true);
+            assert_eq!(result.status.code(), Some(1), "{field}");
+            assert!(result.stdout.is_empty());
+            let message = String::from_utf8(result.stderr).unwrap();
+            assert!(
+                message.contains(field) && message.contains("实例 1"),
+                "{field}"
+            );
+            if field == "allowed_directories" {
+                assert!(message.contains("第 2 项"));
+            }
+            assert!(
+                !message.contains("private-marker") && !message.contains(root.to_str().unwrap())
+            );
+        }
+        for (kind, required) in [
+            ("opencode_project", "path"),
+            ("credential_broker_loopback", "endpoint"),
+        ] {
+            let mut invalid = def.clone();
+            invalid["config_sources"] = json!([
+                {"kind":"credential_broker_loopback", "endpoint":"http://127.0.0.1:4567"},
+                {"kind":kind}
+            ]);
+            let result = check(root, &json!({"instances":[invalid]}), true);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            let message = String::from_utf8(result.stderr).unwrap();
+            assert!(message.contains("实例 1") && message.contains("config_sources 第 2 项"));
+            assert!(message.contains(required));
+            assert!(!message.contains("private-marker") && !message.contains("4567"));
+        }
+        def.as_object_mut().unwrap().remove("binary");
+        for (catalog, expected) in [
+            (json!({"instances":[def]}), "请补充 binary"),
+            (json!({"private-marker":true}), "instances"),
+            (json!({"instances":[]}), "至少"),
+        ] {
+            let result = check(root, &catalog, true);
+            assert_eq!(result.status.code(), Some(1));
+            assert!(result.stdout.is_empty());
+            let message = String::from_utf8(result.stderr).unwrap();
+            assert!(message.contains(expected) && !message.contains("private-marker"));
+        }
+    }
+
+    #[test]
+    fn only_preflight_requires_a_working_directory_and_writable_instance_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtime");
+        fs::create_dir(&root).unwrap();
+        let mut catalog = json!({"instances":[{"id":"work","binary":std::env::current_exe().unwrap(),"root":root}]});
+        let verify = |catalog: &Value, field: &str| {
+            let cold = check(dir.path(), catalog, false);
+            assert!(cold.status.success());
+            assert_eq!(cold.stdout, "实例配置通过\n".as_bytes());
+            let preflight = check(dir.path(), catalog, true);
+            assert_eq!(preflight.status.code(), Some(1));
+            assert!(String::from_utf8(preflight.stderr).unwrap().contains(field));
+        };
+        verify(&catalog, "allowed_directories");
+        if unsafe { libc::geteuid() } != 0 {
+            catalog["instances"][0]["allowed_directories"] = json!([dir.path()]);
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+            verify(&catalog, "root");
+        }
+    }
+}

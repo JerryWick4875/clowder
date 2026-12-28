@@ -24,10 +24,18 @@ fn main() -> ExitCode {
             println!("{}", Command::help_text(topic));
             ExitCode::SUCCESS
         }
-        Command::CheckInstances => {
-            match clowder_daemon::targets::check_instances(std::io::stdin().lock()) {
-                Ok(()) => {
-                    println!("实例配置通过");
+        Command::CheckInstances { explain } => {
+            let input = std::io::stdin().lock();
+            let result = if explain {
+                clowder_daemon::targets::explain_instances(input)
+            } else {
+                clowder_daemon::targets::check_instances(input)
+                    .map(|()| "实例配置通过".to_owned())
+                    .map_err(str::to_owned)
+            };
+            match result {
+                Ok(message) => {
+                    println!("{message}");
                     ExitCode::SUCCESS
                 }
                 Err(message) => {

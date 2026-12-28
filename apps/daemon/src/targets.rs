@@ -584,47 +584,173 @@ pub fn load_instances(path: &Path) -> Result<Vec<InstanceDef>, String> {
 /// Offline input is the public catalog only. Never read tool configuration
 /// bodies, probe tools, or accept paths with a symlink component.
 pub fn check_instances(input: impl std::io::Read) -> Result<(), &'static str> {
-    let invalid = "实例配置无效，请核对格式、工具、路径和唯一标识";
-    let file: InstancesFile = serde_json::from_reader(input).map_err(|_| invalid)?;
-    let account = current_system_account().map_err(|_| "实例配置未检查，请确认系统账号")?;
+    checked_instances(input)
+        .map(|_| ())
+        .map_err(|err| err.summary)
+}
+
+/// Only list validated public identifiers after the entire catalog passes.
+pub fn explain_instances(input: impl std::io::Read) -> Result<String, String> {
+    let file = checked_instances(input).map_err(|err| err.detail)?;
+    if file.instances.is_empty() {
+        return Err("请在 instances 中至少声明一个工具实例。".to_owned());
+    }
+    let mut report = String::new();
+    for (index, def) in file.instances.iter().enumerate() {
+        let number = index + 1;
+        if def.allowed_directories.is_empty() {
+            return Err(format!(
+                "实例 {number}，请在 allowed_directories 中至少授权一个工作目录。"
+            ));
+        }
+        // Launch creates isolated runtime directories under root. Check access
+        // without creating a probe file or requiring write access for cold backups.
+        #[cfg(unix)]
+        if !writable_root(&def.root) {
+            return Err(format!(
+                "实例 {number}，请将 root 设为当前账号可写的实例根目录。"
+            ));
+        }
+        let account = if def.system_account.is_some() {
+            "账号匹配"
+        } else {
+            "使用当前账号"
+        };
+        report.push_str(&format!(
+            "实例 {number} {} ({}) 本地检查通过，{account}，程序可执行，根目录可读写，授权目录 {} 项通过。\n",
+            def.id, def.tool, def.allowed_directories.len()
+        ));
+    }
+    report.push_str("未检查模型是否可用。首次接入请先 pair，已配对请用 connect --instances 指定同一份配置，在线后到 Web 校验目标。");
+    Ok(report)
+}
+
+#[cfg(unix)]
+fn writable_root(root: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = CString::new(root.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: path remains a live, NUL-terminated string for the call.
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
+}
+
+struct InstanceCheckError {
+    // The default output is part of the offline diagnostic contract.
+    summary: &'static str,
+    detail: String,
+}
+
+fn catalog_format_hint(err: &serde_json::Error) -> String {
+    // Parser messages may contain arbitrary input. Only name known required
+    // fields and fall back to the location for any other diagnostic.
+    let location = format!("实例 JSON 第 {} 行第 {} 列", err.line(), err.column());
+    let message = err.to_string();
+    for field in ["instances", "id", "binary", "root", "kind"] {
+        if message.starts_with(&format!("missing field `{field}`")) {
+            return format!("{location}，请补充 {field} 字段。");
+        }
+    }
+    format!("{location} 有误，请核对 instances 数组中各项的 JSON 语法、字段名和类型。")
+}
+
+fn definition_hint(def: &InstanceDef, error: InstanceDefError) -> String {
+    if error == InstanceDefError::InvalidConfigSource {
+        for (index, source) in def.config_sources.iter().enumerate() {
+            let (field, missing) = if source.kind == ConfigSourceKind::CredentialBrokerLoopback {
+                ("endpoint", source.endpoint.is_none())
+            } else {
+                ("path", source.path.is_none())
+            };
+            if missing {
+                return format!("请为 config_sources 第 {} 项补充 {field} 字段。", index + 1);
+            }
+        }
+    }
+    error.to_string()
+}
+
+fn checked_instances(input: impl std::io::Read) -> Result<InstancesFile, InstanceCheckError> {
+    const INVALID: &str = "实例配置无效，请核对格式、工具、路径和唯一标识";
+    let file: InstancesFile = serde_json::from_reader(input).map_err(|err| InstanceCheckError {
+        summary: INVALID,
+        detail: catalog_format_hint(&err),
+    })?;
+    let account = current_system_account().map_err(|_| InstanceCheckError {
+        summary: "实例配置未检查，请确认系统账号",
+        detail: "无法确认当前系统账号，请切换到实例所属的普通账号重试。".to_owned(),
+    })?;
     let mut seen = HashSet::new();
-    for def in file.instances {
+    for (index, def) in file.instances.iter().enumerate() {
+        let problem = |summary, detail: &str| InstanceCheckError {
+            summary,
+            detail: format!("实例 {}，{detail}", index + 1),
+        };
         if def
             .system_account
             .as_ref()
             .is_some_and(|name| name != &account)
         {
-            return Err("实例配置账号不符，请使用实例所属账号");
+            return Err(problem(
+                "实例配置账号不符，请使用实例所属账号",
+                "system_account 与当前账号不符，请使用实例所属账号并用 id -un 核对。",
+            ));
         }
-        if !seen.insert(def.id.clone()) || !normalized_absolute_path(&def.binary) {
-            return Err(invalid);
+        if !seen.insert(&def.id) {
+            return Err(problem(INVALID, "id 重复，请为每个实例设置唯一标识。"));
+        }
+        if !normalized_absolute_path(&def.binary) {
+            return Err(problem(INVALID, "请将 binary 设为程序的规范绝对路径。"));
         }
         if !clowder_offline::readable(&def.binary, false)
             || !crate::adapter::executable_present(&def.binary)
         {
-            return Err("实例程序缺失或不可执行，请检查安装和路径权限");
+            return Err(problem(
+                "实例程序缺失或不可执行，请检查安装和路径权限",
+                "请核对 binary 指向已安装且可读、可执行的程序，使用不含符号链接的绝对路径。",
+            ));
         }
-        for dir in std::iter::once(&def.root)
-            .chain(&def.allowed_directories)
-            .chain(&def.allowed_git_metadata_roots)
-        {
-            if !clowder_offline::readable(dir, true) || !dir.is_dir() {
-                return Err("实例配置目录缺失或不可用，请核对目录路径和权限");
+        for (field, dirs) in [
+            ("root", std::slice::from_ref(&def.root)),
+            ("allowed_directories", def.allowed_directories.as_slice()),
+            (
+                "allowed_git_metadata_roots",
+                def.allowed_git_metadata_roots.as_slice(),
+            ),
+        ] {
+            for (i, dir) in dirs.iter().enumerate() {
+                if !clowder_offline::readable(dir, true) || !dir.is_dir() {
+                    return Err(problem(
+                        "实例配置目录缺失或不可用，请核对目录路径和权限",
+                        &format!(
+                            "请核对 {field} 第 {} 项是已存在、可读且可进入的目录，使用不含符号链接的绝对路径。",
+                            i + 1
+                        ),
+                    ));
+                }
             }
         }
-        for source in &def.config_sources {
+        for (i, source) in def.config_sources.iter().enumerate() {
             if let Some(path) = &source.path
                 && !clowder_offline::readable(
                     &def.root.join(path),
                     source.kind == ConfigSourceKind::HermesInstallsReadOnlyLink,
                 )
             {
-                return Err(invalid);
+                return Err(problem(
+                    INVALID,
+                    &format!(
+                        "请核对 config_sources 第 {} 项的路径和读取权限，避免符号链接。",
+                        i + 1
+                    ),
+                ));
             }
         }
-        validate_definition(&def, false).map_err(|_| invalid)?;
+        validate_definition(def, false)
+            .map_err(|error| problem(INVALID, &definition_hint(def, error)))?;
     }
-    Ok(())
+    Ok(file)
 }
 
 struct InstanceAdapterSlot {
