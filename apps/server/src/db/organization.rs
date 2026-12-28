@@ -20,6 +20,7 @@ pub enum OrganizationChange<'a> {
 pub enum OrganizationWrite {
     NotFound,
     Conflict,
+    NotEnded,
     Updated(i64),
 }
 
@@ -43,6 +44,36 @@ fn read_root(
             revision: row.get(3)?,
         }),
     ).optional()?)
+}
+
+// Use persisted activity under the write lock. A pending interaction still
+// blocks archiving when its daemon is offline or its capabilities are unknown.
+fn can_archive(tx: &rusqlite::Transaction<'_>, session_id: &str) -> Result<bool, StoreError> {
+    let terminal: Option<String> = tx.query_row(
+        "WITH latest AS (
+            SELECT request_id, state FROM chat_requests WHERE session_id = ?1 ORDER BY rowid DESC LIMIT 1
+         )
+         SELECT e.payload FROM latest r JOIN chat_events e ON e.request_id = r.request_id
+         WHERE r.state = 'accepted' AND e.session_id = ?1 AND e.kind = 'terminal'
+           AND NOT EXISTS (SELECT 1 FROM chat_session_recovery WHERE session_id = ?1 AND needs_verification)
+           AND NOT EXISTS (SELECT 1 FROM chat_interactions
+                           WHERE session_id = ?1 AND state IN ('pending','claimed','uncertain'))
+           AND NOT EXISTS (
+               SELECT 1 FROM chat_requests WHERE session_id = ?1 AND (
+                   state IN ('submitting','uncertain') OR (state = 'accepted' AND request_id NOT IN (
+                       SELECT request_id FROM chat_events WHERE session_id = ?1 AND kind = 'terminal'
+                   ))
+               )
+           )
+         ORDER BY e.seq DESC LIMIT 1",
+        [session_id],
+        |row| row.get(0),
+    ).optional()?;
+    Ok(matches!(
+        terminal.as_deref().and_then(|value| serde_json::from_str(value).ok()),
+        Some(clowder_protocol::ChatEventData::Terminal { status, error })
+            if status == "interrupted" || (status == "succeeded" && error.is_none())
+    ))
 }
 
 impl Store {
@@ -70,6 +101,9 @@ impl Store {
         };
         if current.revision != expected_revision {
             return Ok(OrganizationWrite::Conflict);
+        }
+        if matches!(change, OrganizationChange::Archived(true)) && !can_archive(&tx, session_id)? {
+            return Ok(OrganizationWrite::NotEnded);
         }
         let (field, value): (_, &dyn ToSql) = match &change {
             OrganizationChange::Title(value) => ("title", value),

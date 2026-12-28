@@ -1650,6 +1650,7 @@ async fn session_activity_pending_only() {
         "needs_verification":false
     }]});
     assert_eq!(session_activity(&setup).await, expected);
+    assert_archive_blocked(&setup, 0).await;
 }
 
 async fn claim_activity(setup: &mut Setup) {
@@ -1688,6 +1689,7 @@ async fn session_activity_uncertain_is_not_failed() {
     assert_eq!(item["processing_count"], 0);
     assert_eq!(item["pending"], json!([]));
     assert_eq!(item["phase"], "running");
+    assert_archive_blocked(&setup, 0).await;
 }
 
 #[tokio::test]
@@ -1936,6 +1938,14 @@ async fn session_activity_late_terminal_cannot_hide_current_turn() {
     let current = current_activity(&setup).await;
     assert_eq!(current["phase"], "running");
     assert_eq!(current["updated_at"], 2000000001);
+    assert_archive_blocked(&setup, 0).await;
+    // Even an ended latest turn cannot hide an earlier active turn.
+    conn.execute(
+        "UPDATE chat_events SET request_id='second_activity_turn' WHERE seq=2",
+        [],
+    )
+    .unwrap();
+    assert_archive_blocked(&setup, 0).await;
 }
 
 #[tokio::test]
@@ -1975,7 +1985,9 @@ async fn session_activity_turn_outcomes() {
         let item = current_activity(&setup).await;
         assert_eq!(item["phase"], phase);
         assert_eq!(item["needs_verification"], verify);
+        assert_archive_blocked(&setup, 0).await;
     }
+    let mut revision = 0;
     for (status, phase, verify) in [
         ("succeeded", "completed", false),
         ("failed", "failed", false),
@@ -1993,11 +2005,24 @@ async fn session_activity_turn_outcomes() {
         let item = current_activity(&setup).await;
         assert_eq!(item["phase"], phase);
         assert_eq!(item["needs_verification"], verify);
+        let result = archive(&setup, true, revision).await;
+        if matches!(status, "succeeded" | "interrupted") {
+            assert_eq!(result.status(), 200);
+            assert_eq!(archive(&setup, false, revision + 1).await.status(), 200);
+            revision += 2;
+        } else {
+            assert_eq!(result.status(), 409);
+        }
     }
     conn.execute_batch(
         "INSERT INTO chat_session_recovery(session_id,needs_verification,updated_at)
             SELECT id,1,updated_at FROM chat_sessions;
-         INSERT INTO chat_requests SELECT 'latest_submit_failed',session_id,account_id,
+         UPDATE chat_events SET payload='{\"kind\":\"terminal\",\"status\":\"succeeded\"}';",
+    )
+    .unwrap();
+    assert_archive_blocked(&setup, revision).await;
+    conn.execute_batch(
+        "INSERT INTO chat_requests SELECT 'latest_submit_failed',session_id,account_id,
             environment_id,instance_id,directory,canonical_directory,provider_id,model_id,variant,
             text,references_json,'failed',error,attempt_id,created_at,updated_at+10 FROM chat_requests;"
     ).unwrap();
@@ -2201,7 +2226,7 @@ async fn session_activity_questions_require_a_possible_decision() {
 }
 
 #[tokio::test]
-async fn session_title_and_pin_validate_before_writing_and_share_one_revision() {
+async fn session_organization_validates_before_writing_and_shares_one_revision() {
     let setup = setup(&[]).await;
     let list = || async {
         let body = setup
@@ -2231,7 +2256,7 @@ async fn session_title_and_pin_validate_before_writing_and_share_one_revision() 
     let original = list().await;
     assert_eq!(
         original["organization"],
-        json!({"title":null,"pinned":false,"revision":0})
+        json!({"title":null,"pinned":false,"archived":false,"revision":0})
     );
     assert_eq!(write("x", 0).send().await.unwrap().status(), 403);
     let save = |title: &str, revision| {
@@ -2251,7 +2276,7 @@ async fn session_title_and_pin_validate_before_writing_and_share_one_revision() 
     );
     assert_eq!(save("", 0).await.unwrap().status(), 409);
     let mut expected = original;
-    expected["organization"] = json!({"title":limit,"pinned":false,"revision":1});
+    expected["organization"] = json!({"title":limit,"pinned":false,"archived":false,"revision":1});
     assert_eq!(list().await, expected);
     for invisible in [
         "\u{200b}",
@@ -2268,7 +2293,7 @@ async fn session_title_and_pin_validate_before_writing_and_share_one_revision() 
     }
     assert_eq!(list().await, expected);
     assert_eq!(save("　", 1).await.unwrap().status(), 200);
-    expected["organization"] = json!({"title":null,"pinned":false,"revision":2});
+    expected["organization"] = json!({"title":null,"pinned":false,"archived":false,"revision":2});
     assert_eq!(list().await, expected);
     let joined = "👩\u{200d}💻 می\u{200c}نویسم";
     assert_eq!(save(joined, 2).await.unwrap().status(), 200);
@@ -2302,7 +2327,7 @@ async fn session_title_and_pin_validate_before_writing_and_share_one_revision() 
             .status(),
         409
     );
-    for (rev, pinned) in [(3, true), (4, true), (5, false)] {
+    for (rev, pinned) in [(3, true), (4, true), (5, false), (6, true)] {
         let result = pin(json!({"pinned":pinned,"expected_revision":rev}))
             .await
             .unwrap();
@@ -2312,7 +2337,54 @@ async fn session_title_and_pin_validate_before_writing_and_share_one_revision() 
             json!({"pinned":pinned,"revision":rev+1})
         );
         assert_eq!(save("", rev).await.unwrap().status(), 409);
-        expected["organization"] = json!({"title":joined,"pinned":pinned,"revision":rev+1});
+        expected["organization"] =
+            json!({"title":joined,"pinned":pinned,"archived":false,"revision":rev+1});
         assert_eq!(list().await, expected);
     }
+
+    let conn = rusqlite::Connection::open(&setup.fixture.db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO chat_events(session_id,request_id,seq,kind,payload,created_at)
+         SELECT session_id,request_id,1,'terminal','{\"kind\":\"terminal\",\"status\":\"succeeded\"}',updated_at FROM chat_requests",
+    ).unwrap();
+    let history = detail(&setup).await;
+    assert_eq!(archive(&setup, true, 6).await.status(), 409);
+    for (rev, archived) in [(7, true), (8, false)] {
+        let result = archive(&setup, archived, rev).await;
+        assert_eq!(result.status(), 200);
+        assert_eq!(
+            result.json::<Value>().await.unwrap(),
+            json!({"archived":archived,"revision":rev+1})
+        );
+        expected["organization"] =
+            json!({"title":joined,"pinned":true,"archived":archived,"revision":rev+1});
+        assert_eq!(list().await, expected);
+        assert_eq!(detail(&setup).await, history);
+    }
+}
+
+async fn archive(setup: &Setup, archived: bool, revision: i64) -> reqwest::Response {
+    setup
+        .client
+        .post(
+            setup
+                .server
+                .url(&format!("/api/sessions/{}/archived", setup.session_id)),
+        )
+        .header("Cookie", &setup.cookie)
+        .header("Origin", setup.server.origin())
+        .header("X-CSRF-Token", &setup.csrf)
+        .json(&json!({"archived":archived,"expected_revision":revision}))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn assert_archive_blocked(setup: &Setup, revision: i64) {
+    let result = archive(setup, true, revision).await;
+    assert_eq!(result.status(), 409);
+    assert_eq!(
+        result.json::<Value>().await.unwrap()["error"],
+        "session_not_ended"
+    );
 }

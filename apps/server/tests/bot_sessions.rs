@@ -355,7 +355,7 @@ async fn bot_first_submit_is_atomic_and_snapshot_does_not_drift_on_continue() {
     let session_id = first_submit["session_id"].as_str().unwrap().to_owned();
     assert_eq!(
         accepted["session"]["organization"],
-        json!({"title":null,"pinned":false,"revision":0})
+        json!({"title":null,"pinned":false,"archived":false,"revision":0})
     );
     let renamed = client
         .post(server.url(&format!("/api/sessions/{session_id}/title")))

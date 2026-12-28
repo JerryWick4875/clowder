@@ -5,7 +5,7 @@ import type { ChatSession } from './Chat'
 import { group, groups, type useSessionActivity } from './useSessionActivity'
 import styles from './SessionFilter.module.css'
 
-const initial = { query: '', device: '', bot: 'all', status: '' }
+const initial = { query: '', device: '', bot: 'all', status: '', archived: false }
 type Filters = typeof initial
 
 function botChoice(id: string | null) {
@@ -94,19 +94,26 @@ export function useSessionFilter(
   if (activity.byId.size) {
     for (const key of Object.keys(groups)) counts.set(key, 0)
   }
+  let total = 0
   for (const session of matches) {
     const item = activity.byId.get(session.id)
     const status = group(session, item)
-    if (!value.status || status === value.status) visible.push({ session, item, status })
+    const archived = session.organization?.archived
+    const ended = status === 'ended' && item?.processing_count === 0 && !item.capability_checks?.length
+    // Keep archived work discoverable in both views until it has a verified end.
+    const hide = activity.phase === 'loading' ? !session.needs_verification : ended && activity.phase !== 'failed'
+    if (value.archived ? !archived : archived && hide) continue
+    total++
+    if (!value.status || status === value.status) visible.push({ session, item, status, ended })
     counts.set(status, (counts.get(status) ?? 0) + 1)
   }
   // Only order these rows. The inbox follows the server directory, independent of pins.
   visible.sort((a, b) =>
-    Number(b.session.organization?.pinned === true) - Number(a.session.organization?.pinned === true) ||
+    (value.archived ? 0 : Number(b.session.organization?.pinned === true) - Number(a.session.organization?.pinned === true)) ||
     (b.item?.updated_at ?? b.session.updated_at) - (a.item?.updated_at ?? a.session.updated_at) ||
     (!activity.byId.size ? 0 : a.session.id < b.session.id ? -1 : a.session.id > b.session.id ? 1 : 0),
   )
-  counts.set('', matches.length)
+  counts.set('', total)
   return {
     botLabel,
     visible,
@@ -152,18 +159,26 @@ function SessionFilter({ sessions, count, botLabel, value, onChange, counts }: {
           <ListFilter aria-hidden />筛选
         </Button>
       </div>
-      <select
-        className={styles.status}
-        aria-label="任务状态"
-        value={value.status}
-        onChange={(e) => onChange({ ...value, status: e.target.value })}
-      >
-        <option value="">全部状态 · {counts.get('')}</option>
-        {Object.entries(groups).map(([key, name]) => (counts.has(key) || key === value.status) && (
-          <option key={key} value={key}>{name} · {counts.get(key) ?? 0}</option>
-        ))}
-      </select>
-      {(value.status || value.query || value.device || value.bot !== 'all') && (
+      <div className={styles.row}>
+        <select
+          className={styles.status}
+          aria-label="任务状态"
+          value={value.status}
+          onChange={(e) => onChange({ ...value, status: e.target.value })}
+        >
+          <option value="">全部状态 · {counts.get('')}</option>
+          {Object.entries(groups).map(([key, name]) => (counts.has(key) || key === value.status) && (
+            <option key={key} value={key}>{name} · {counts.get(key) ?? 0}</option>
+          ))}
+        </select>
+        {(value.archived || sessions.some((s) => s.organization?.archived !== undefined)) && (
+          <Button aria-pressed={value.archived} variant={value.archived ? 'primary' : 'secondary'}
+            onClick={() => onChange({ ...value, archived: !value.archived })}>
+            归档区
+          </Button>
+        )}
+      </div>
+      {(value.archived || value.status || value.query || value.device || value.bot !== 'all') && (
         <div className={styles.results}>
           <span aria-live="polite">{count ? `匹配 ${count} 条会话` : '没有匹配的会话'}</span>
           <Button variant="quiet" onClick={() => onChange(initial)}>清空筛选</Button>

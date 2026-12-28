@@ -284,6 +284,10 @@ pub fn build_router(state: AppState) -> Router {
             post(set_session_pinned).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
+            "/api/sessions/{id}/archived",
+            post(set_session_archived).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/sessions/{id}/title",
             post(set_session_title).layer(DefaultBodyLimit::max(4096)),
         )
@@ -2729,8 +2733,10 @@ fn listed_session(
     if context.browser().is_some()
         && let Some(org) = organization
     {
-        value["organization"] =
-            json!({"title": org.title, "pinned": org.pinned, "revision": org.revision});
+        value["organization"] = json!({
+            "title": org.title, "pinned": org.pinned,
+            "archived": org.archived, "revision": org.revision,
+        });
     }
     value
 }
@@ -2791,6 +2797,13 @@ struct SessionPin {
     expected_revision: i64,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionArchive {
+    archived: bool,
+    expected_revision: i64,
+}
+
 fn organization_request<T>(
     context: &AuthContext,
     headers: &HeaderMap,
@@ -2818,6 +2831,9 @@ fn write_organization(
     {
         Ok(OrganizationWrite::Updated(revision)) => Ok(revision),
         Ok(OrganizationWrite::NotFound) => Err(error_response(StatusCode::NOT_FOUND, "not_found")),
+        Ok(OrganizationWrite::NotEnded) => {
+            Err(error_response(StatusCode::CONFLICT, "session_not_ended"))
+        }
         Ok(OrganizationWrite::Conflict) => {
             Err(error_response(StatusCode::CONFLICT, "revision_conflict"))
         }
@@ -2845,6 +2861,27 @@ async fn set_session_pinned(
         crate::db::OrganizationChange::Pinned(request.pinned),
     )?;
     Ok(Json(json!({"pinned":request.pinned,"revision":revision})))
+}
+
+async fn set_session_archived(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<SessionArchive>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let request = organization_request(&context, &headers, &uri, payload)?;
+    let revision = write_organization(
+        &state,
+        &context,
+        &id,
+        request.expected_revision,
+        crate::db::OrganizationChange::Archived(request.archived),
+    )?;
+    Ok(Json(
+        json!({"archived":request.archived,"revision":revision}),
+    ))
 }
 
 async fn set_session_title(
