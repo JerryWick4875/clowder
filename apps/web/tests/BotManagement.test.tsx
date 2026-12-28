@@ -1172,3 +1172,59 @@ test('Bot 记忆详情将实测依据与实例状态分开，提示词不能证�
   expect(details.textContent).not.toMatch(/连接代次 [12]|已生效/)
   expect(calls).toMatchObject([{ method: 'GET', url: '/api/bots' }])
 })
+
+test('Bot 每日提醒只提交 UTC 时间、启停和版本，冲突时重新核对', async () => {
+  const user = userEvent.setup()
+  const plan = { hour: 0, minute: 5, enabled: true, next_at: 86700 }
+  let stored = botRecord({ reminder: null })
+  const calls = installFetch((url, init) => {
+    if (url === '/api/bots') return json(200, { bots: [stored, botRecord({ id: 'legacy' })] })
+    if (url !== '/api/bots/bot_ops/reminder' || init?.method !== 'POST') throw Error('unexpected request')
+    if (stored.version === 3) {
+      stored = botRecord({ version: 4, reminder: plan })
+      return json(200, { bot: stored })
+    }
+    stored = botRecord({ version: 5, reminder: { ...plan, enabled: false, next_at: null } })
+    return json(409, { error: 'bot_version_conflict' })
+  })
+  renderPage()
+  await user.click(await screen.findByText('每日提醒 · 未设置'))
+  const time = screen.getByLabelText('提醒时间（UTC）')
+  fireEvent.change(time, { target: { value: '00:05' } })
+  await user.click(screen.getByRole('button', { name: '保存并启用提醒' }))
+  expect(await screen.findByText(/下次 1970-01-02 00:05 UTC/)).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '暂停提醒' }))
+  expect(await screen.findByText(/版本冲突/)).toBeTruthy()
+  expect(await screen.findByText('每日提醒 · 00:05 UTC · 已暂停')).toBeTruthy()
+  expect(screen.queryByText(/下次 1970/)).toBeNull()
+  expect(writes(calls).map(({ init }) => JSON.parse(String(init?.body)))).toEqual([
+    { hour: 0, minute: 5, enabled: true, expected_version: 3 },
+    { hour: 0, minute: 5, enabled: false, expected_version: 4 },
+  ])
+  expect(new Headers(writes(calls)[0]!.init?.headers).get('X-CSRF-Token')).toBe(CSRF)
+})
+
+test('提醒冲突后再次保存提醒不会把较新的版本套到过期的 Bot 配置草稿上', async () => {
+  const user = userEvent.setup()
+  let stored = botRecord({ reminder: null })
+  const calls = installFetch((url, init) => {
+    if (url === '/api/bots') return json(200, { bots: [stored] })
+    if (init?.method === 'PATCH') return json(409, { error: 'bot_version_conflict' })
+    if (stored.version === 3) {
+      stored = botRecord({ name: '另一端的新名称', version: 4, reminder: null })
+      return json(409, { error: 'bot_version_conflict' })
+    }
+    return json(200, { bot: { ...stored, version: 5, reminder: { hour: 0, minute: 5, enabled: true, next_at: 86700 } } })
+  })
+  renderPage()
+  await user.click(await screen.findByRole('button', { name: '编辑' }))
+  await user.type(screen.getByLabelText('提示词'), '草稿')
+  await user.click(screen.getByText('每日提醒 · 未设置'))
+  for (const result of [/另一端的新名称/, /下次 1970-01-02/]) {
+    fireEvent.change(screen.getByLabelText('提醒时间（UTC）'), { target: { value: '00:05' } })
+    await user.click(screen.getByRole('button', { name: '保存并启用提醒' }))
+    await screen.findByText(result)
+  }
+  await user.click(screen.getByRole('button', { name: '保存修改' }))
+  expect(JSON.parse(String(writes(calls).at(-1)?.init?.body)).expected_version).toBe(3)
+})

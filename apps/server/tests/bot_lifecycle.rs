@@ -1816,6 +1816,11 @@ async fn deleted_bot_history_remains_readable_and_id_name_never_reused() {
         ),
         (
             Method::POST,
+            format!("/api/bots/{bot_id}/reminder"),
+            json!({"hour":0,"minute":0,"enabled":true,"expected_version":2}),
+        ),
+        (
+            Method::POST,
             format!("/api/bots/{bot_id}/disable"),
             json!({"expected_version": 2}),
         ),
@@ -2126,6 +2131,16 @@ async fn bot_lifecycle_tokens_require_bot_scope_and_reject_revoked_or_expired() 
             json!({"error":"forbidden"})
         );
     }
+    let denied = json_response(
+        &server,
+        &client,
+        Caller::bearer(&bot_secret),
+        Method::POST,
+        &format!("/api/bots/{bot_id}/reminder"),
+        json!({"hour":0,"minute":0,"enabled":true,"expected_version":1}),
+    )
+    .await;
+    assert_eq!(denied.status(), 403);
     let baseline = stored_bot(&fixture.db, &bot_id);
     assert_eq!(baseline.version, 1);
 
@@ -2745,7 +2760,7 @@ async fn bot_create_http_hardening_covers_auth_prompt_and_target_races() {
 }
 
 #[tokio::test]
-async fn bot_cross_owner_get_and_foreign_environment_create_are_not_found() {
+async fn bot_owner_only_reminder_and_cross_owner_get_and_foreign_environment_create() {
     let fixture = Fixture::new();
     insert_account(&fixture.db, "bob", "bob correct horse battery");
     let server = fixture.start();
@@ -2773,6 +2788,59 @@ async fn bot_cross_owner_get_and_foreign_environment_create_are_not_found() {
     .await;
     let bot_id = created["id"].as_str().unwrap().to_owned();
     let bot_count = table_count(&fixture.db, "bots");
+
+    let path = format!("/api/bots/{bot_id}/reminder");
+    let save = |caller, body| json_response(&server, &client, caller, Method::POST, &path, body);
+    let owner = Caller::browser(&server, &alice_cookie, &alice_csrf);
+    let plan = json!({"hour": 23, "minute": 59, "enabled": true, "expected_version": 1});
+    for (key, invalid) in [
+        ("hour", json!(24)),
+        ("minute", json!(60)),
+        ("minute", json!(-1)),
+        ("hour", json!(1.5)),
+        ("text", json!("task")),
+        ("expected_version", json!(0)),
+    ] {
+        let mut body = plan.clone();
+        body[key] = invalid;
+        assert_eq!(save(owner.clone(), body).await.status(), 400);
+    }
+    let foreign = Caller::browser(&server, &bob_cookie, &bob_csrf);
+    assert_eq!(save(foreign, plan.clone()).await.status(), 404);
+    let no_csrf = Caller::browser(&server, &alice_cookie, "");
+    assert_eq!(save(no_csrf, plan.clone()).await.status(), 403);
+    let saved = save(owner.clone(), plan.clone()).await;
+    assert_eq!(saved.status(), 200);
+    let saved = saved.json::<Value>().await.unwrap();
+    assert_eq!(saved["bot"]["version"], 2);
+    let next = saved["bot"]["reminder"]["next_at"].as_i64().unwrap();
+    assert_eq!(next % 86_400, 86_340);
+    let mut pause = plan;
+    pause["enabled"] = json!(false);
+    let stale = save(owner.clone(), pause.clone()).await;
+    assert_eq!(stale.status(), 409);
+    assert_eq!(
+        stale.json::<Value>().await.unwrap()["error"],
+        "bot_version_conflict"
+    );
+    let list = client
+        .get(server.url("/api/bots"))
+        .header("Cookie", &alice_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(list["bots"][0]["reminder"]["enabled"], true);
+    pause["expected_version"] = json!(2);
+    let paused = save(owner, pause).await;
+    assert_eq!(paused.status(), 200);
+    assert_eq!(
+        paused.json::<Value>().await.unwrap()["bot"]["reminder"],
+        json!({"hour":23, "minute":59, "enabled":false, "next_at":null})
+    );
+    assert_eq!(table_count(&fixture.db, "chat_requests"), 0);
 
     let foreign_get = client
         .get(server.url(&format!("/api/bots/{bot_id}")))

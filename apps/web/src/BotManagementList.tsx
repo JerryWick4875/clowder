@@ -1,4 +1,4 @@
-import { AlertDialog, Badge, Button, Empty, type Tone } from '@clowder/ui'
+import { AlertDialog, Badge, Button, Empty, Input, type Tone } from '@clowder/ui'
 import type { TargetEnvironment } from './TargetSelection'
 import {
   ENVIRONMENT_LABEL,
@@ -7,12 +7,14 @@ import {
   type Bot,
   type BotStatus,
   type LifecycleAction,
+  type ReminderInput,
+  type RowAction,
 } from './botApi'
 import styles from './BotManagement.module.css'
 
 export interface PendingLifecycleWrite {
   id: string
-  action: LifecycleAction
+  action: RowAction
 }
 
 export interface BotManagementListProps {
@@ -28,7 +30,7 @@ export interface BotManagementListProps {
   onRetryLoad: () => void
   onOpenCreate: () => void
   onOpenEdit: (bot: Bot) => void
-  onLifecycleAction: (bot: Bot, action: LifecycleAction) => void
+  onRowAction: (bot: Bot, action: LifecycleAction | ReminderInput) => void
 }
 
 const STATUS_LABEL: Record<BotStatus, string> = {
@@ -43,7 +45,8 @@ const STATUS_TONE: Record<BotStatus, Tone> = {
   deleted: 'neutral',
 }
 
-const BUSY_LABEL: Record<LifecycleAction, string> = {
+const BUSY_LABEL: Record<RowAction, string> = {
+  reminder: '正在保存提醒…',
   disable: '正在禁用…',
   enable: '正在启用…',
   delete: '正在删除…',
@@ -118,6 +121,50 @@ function BotMemoryDetails({ bot, generation }: { bot: Bot; generation: number | 
   )
 }
 
+function DailyReminder({
+  bot,
+  submitting,
+  onRowAction,
+}: Pick<BotManagementListProps, 'submitting' | 'onRowAction'> & { bot: Bot }) {
+  const plan = bot.reminder
+  if (plan === undefined) return null
+  const digits = (n: number) => String(n).padStart(2, '0')
+  const time = plan ? `${digits(plan.hour)}:${digits(plan.minute)}` : ''
+  let summary = '未设置'
+  if (plan && !plan.enabled) summary = `${time} UTC · 已暂停`
+  else if (plan && plan.next_at !== null) {
+    const next = new Date(plan.next_at * 1000).toISOString().slice(0, 16).replace('T', ' ')
+    summary = `下次 ${next} UTC`
+  } else if (plan) summary = `${time} UTC · Bot 已禁用`
+  return (
+    <details className={styles.disclosure}>
+      <summary>每日提醒 · {summary}</summary>
+      <form
+        className={styles.reminder}
+        key={bot.version}
+        onSubmit={(event) => {
+          event.preventDefault()
+          const value = String(new FormData(event.currentTarget).get('time'))
+          if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) return
+          onRowAction(bot, { hour: Number(value.slice(0, 2)), minute: Number(value.slice(3)), enabled: true })
+        }}
+      >
+        <Input label="提醒时间（UTC）" name="time" type="time" required defaultValue={time} disabled={submitting} />
+        <Button type="submit" disabled={submitting}>{plan?.enabled ? '保存时间' : '保存并启用提醒'}</Button>
+        {plan?.enabled && (
+          <Button
+            disabled={submitting}
+            onClick={() => onRowAction(bot, { hour: plan.hour, minute: plan.minute, enabled: false })}
+          >
+            暂停提醒
+          </Button>
+        )}
+        <p className={styles.note}>按 UTC 保存每日站内提醒计划，不会自动发起对话。</p>
+      </form>
+    </details>
+  )
+}
+
 export function BotManagementList({
   bots,
   connected,
@@ -131,7 +178,7 @@ export function BotManagementList({
   onRetryLoad,
   onOpenCreate,
   onOpenEdit,
-  onLifecycleAction,
+  onRowAction,
 }: BotManagementListProps) {
   function environmentBadge(environment: TargetEnvironment | undefined) {
     if (!environments || environment?.status === 'online') return null
@@ -245,6 +292,7 @@ export function BotManagementList({
                     ? `版本 ${bot.version} · 删除于 ${formatTime(bot.deleted_at ?? 0)}`
                     : `版本 ${bot.version}`}
                 </p>
+                {!deleted && <DailyReminder bot={bot} submitting={submitting} onRowAction={onRowAction} />}
                 <BotMemoryDetails
                   bot={bot}
                   generation={
@@ -281,7 +329,7 @@ export function BotManagementList({
                       <Button onClick={() => onOpenEdit(bot)}>编辑</Button>
                     )}
                     <Button
-                      onClick={() => onLifecycleAction(bot, lifecycleAction)}
+                      onClick={() => onRowAction(bot, lifecycleAction)}
                       disabled={submitting}
                       busy={busy === lifecycleAction}
                     >
@@ -300,7 +348,7 @@ export function BotManagementList({
                         title={`删除 Bot「${bot.name}」？`}
                         description="删除后不能再编辑、启用或用于新会话；历史会话保留，名称继续占用、不能复用。"
                         confirm="确认删除"
-                        onConfirm={() => onLifecycleAction(bot, 'delete')}
+                        onConfirm={() => onRowAction(bot, 'delete')}
                       />
                     )}
                   </div>

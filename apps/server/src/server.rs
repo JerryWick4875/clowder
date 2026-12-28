@@ -267,6 +267,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/bots", get(list_bots).post(create_bot))
         .route("/api/bots/{id}/sessions", get(list_bot_sessions))
+        .route("/api/bots/{id}/reminder", post(set_bot_reminder))
         .route("/api/bots/{id}/disable", post(disable_bot))
         .route("/api/bots/{id}/enable", post(enable_bot))
         .route(
@@ -1744,8 +1745,12 @@ fn bot_lifecycle_store_error(err: StoreError, account_id: i64, bot_id: &str) -> 
     }
 }
 
-fn bot_json(bot: &crate::db::BotRecord) -> serde_json::Value {
-    json!({
+fn bot_envelope(bot: &crate::db::BotRecord, context: &AuthContext) -> Json<serde_json::Value> {
+    Json(json!({"bot": bot_json(bot, context, auth::now_unix_secs())}))
+}
+
+fn bot_json(bot: &crate::db::BotRecord, context: &AuthContext, now: i64) -> serde_json::Value {
+    let mut value = json!({
         "id": bot.id,
         "name": bot.name,
         "environment_id": bot.environment_id,
@@ -1760,7 +1765,54 @@ fn bot_json(bot: &crate::db::BotRecord) -> serde_json::Value {
         "deleted_at": bot.deleted_at,
         "created_at": bot.created_at,
         "updated_at": bot.updated_at,
-    })
+    });
+    if context.browser().is_some() {
+        value["reminder"] = json!(bot.reminder.map(|plan| {
+            let next = if bot.status == "enabled" {
+                plan.next_at(now)
+            } else {
+                None
+            };
+            json!({"hour":plan.minute_utc / 60, "minute":plan.minute_utc % 60,
+                   "enabled":plan.enabled, "next_at":next})
+        }));
+    }
+    value
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BotReminderPayload {
+    hour: u16,
+    minute: u16,
+    enabled: bool,
+    expected_version: u64,
+}
+
+async fn set_bot_reminder(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<BotReminderPayload>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let plan = browser_write_request(&context, &headers, &uri, payload)?;
+    if plan.hour >= 24 || plan.minute >= 60 {
+        return Err(error_response(StatusCode::BAD_REQUEST, "invalid_reminder"));
+    }
+    let bot = state
+        .store
+        .set_bot_reminder(
+            context.account_id,
+            &id,
+            expected_bot_version(plan.expected_version)?,
+            plan.hour * 60 + plan.minute,
+            plan.enabled,
+            auth::now_unix_secs,
+        )
+        .map_err(|error| bot_lifecycle_store_error(error, context.account_id, &id))?;
+    Ok(bot_envelope(&bot, &context))
 }
 
 async fn create_bot(
@@ -1823,7 +1875,7 @@ async fn create_bot(
         now,
     };
     match state.store.create_bot(bot) {
-        Ok(bot) => (StatusCode::CREATED, Json(json!({"bot": bot_json(&bot)}))).into_response(),
+        Ok(bot) => (StatusCode::CREATED, bot_envelope(&bot, &context)).into_response(),
         Err(crate::db::StoreError::BotNameTaken) => {
             error_response(StatusCode::CONFLICT, "name_taken")
         }
@@ -1847,7 +1899,12 @@ async fn list_bots(
 ) -> Response {
     match state.store.list_bots_for_account(context.account_id) {
         Ok(bots) => {
-            Json(json!({"bots": bots.iter().map(bot_json).collect::<Vec<_>>() })).into_response()
+            let now = auth::now_unix_secs();
+            let bots: Vec<_> = bots
+                .iter()
+                .map(|bot| bot_json(bot, &context, now))
+                .collect();
+            Json(json!({"bots": bots})).into_response()
         }
         Err(_) => {
             tracing::error!(account_id = context.account_id, "bot listing failed");
@@ -1877,7 +1934,7 @@ async fn get_bot(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match state.store.find_bot_for_account(&id, context.account_id) {
-        Ok(Some(bot)) => Json(json!({"bot": bot_json(&bot)})).into_response(),
+        Ok(Some(bot)) => bot_envelope(&bot, &context).into_response(),
         Ok(None) => error_response(StatusCode::NOT_FOUND, "not_found"),
         Err(_) => {
             tracing::error!(account_id = context.account_id, bot_id = %id, "bot lookup failed");
@@ -1967,7 +2024,7 @@ async fn update_bot(
         now,
     };
     match state.store.update_bot(update) {
-        Ok(bot) => Json(json!({"bot": bot_json(&bot)})).into_response(),
+        Ok(bot) => bot_envelope(&bot, &context).into_response(),
         Err(error) => bot_lifecycle_store_error(error, context.account_id, &id),
     }
 }
@@ -2021,7 +2078,7 @@ async fn change_bot_status(
         now: auth::now_unix_secs(),
     };
     match state.store.set_bot_status(lifecycle, enable) {
-        Ok(bot) => Json(json!({"bot": bot_json(&bot)})).into_response(),
+        Ok(bot) => bot_envelope(&bot, &context).into_response(),
         Err(error) => bot_lifecycle_store_error(error, context.account_id, &id),
     }
 }
@@ -2052,7 +2109,7 @@ async fn delete_bot(
         now: auth::now_unix_secs(),
     };
     match state.store.soft_delete_bot(lifecycle) {
-        Ok(bot) => Json(json!({"bot": bot_json(&bot)})).into_response(),
+        Ok(bot) => bot_envelope(&bot, &context).into_response(),
         Err(error) => bot_lifecycle_store_error(error, context.account_id, &id),
     }
 }
@@ -2804,7 +2861,7 @@ struct SessionArchive {
     expected_revision: i64,
 }
 
-fn organization_request<T>(
+fn browser_write_request<T>(
     context: &AuthContext,
     headers: &HeaderMap,
     uri: &Uri,
@@ -2852,7 +2909,7 @@ async fn set_session_pinned(
     uri: Uri,
     payload: Result<Json<SessionPin>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Response> {
-    let request = organization_request(&context, &headers, &uri, payload)?;
+    let request = browser_write_request(&context, &headers, &uri, payload)?;
     let revision = write_organization(
         &state,
         &context,
@@ -2871,7 +2928,7 @@ async fn set_session_archived(
     uri: Uri,
     payload: Result<Json<SessionArchive>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Response> {
-    let request = organization_request(&context, &headers, &uri, payload)?;
+    let request = browser_write_request(&context, &headers, &uri, payload)?;
     let revision = write_organization(
         &state,
         &context,
@@ -2892,7 +2949,7 @@ async fn set_session_title(
     uri: Uri,
     payload: Result<Json<SessionTitle>, JsonRejection>,
 ) -> Result<Json<serde_json::Value>, Response> {
-    let request = organization_request(&context, &headers, &uri, payload)?;
+    let request = browser_write_request(&context, &headers, &uri, payload)?;
     let title = request.title.trim();
     // Require visible content without stripping joiners from text or emoji.
     static VISIBLE: std::sync::LazyLock<regex_automata::dfa::regex::Regex> =

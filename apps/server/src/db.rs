@@ -34,9 +34,17 @@ impl From<crate::delegation_db::DelegationDbError> for ControlWriteError {
 
 /// Current Clowder database schema version stored in SQLite `user_version`.
 ///
-/// Version 9 preserves v8 and adds independent root session preferences.
+/// Version 10 preserves v9 and adds one daily reminder per Bot.
 /// Normal opens never migrate.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
+
+const BOT_REMINDERS_SQL: &str = "CREATE TABLE bot_reminders (
+    bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
+    minute_utc INTEGER NOT NULL CHECK (minute_utc BETWEEN 0 AND 1439),
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    effective_at INTEGER NOT NULL CHECK (effective_at >= 0)
+) STRICT";
 
 const SESSION_ORGANIZATION_SQL: &str = "CREATE TABLE session_organization (
     session_id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
@@ -500,9 +508,9 @@ pub fn invalid_schema_message(path: &Path) -> String {
 
 /// Operator-facing message for databases whose schema version is not supported.
 pub fn unsupported_schema_message(path: &Path, found: i64) -> String {
-    if found == 8 {
+    if matches!(found, 8 | 9) {
         format!(
-            "拒绝打开数据库 {}：schema 版本为 8，当前支持版本 {SCHEMA_VERSION}。现有数据库文件保持不变。请使用匹配版本，或先停写并核对独立冷备，再用 clowder-server migrate-db --help 查看副本升级步骤。",
+            "拒绝打开数据库 {}：schema 版本为 {found}，当前支持版本 {SCHEMA_VERSION}。现有数据库文件保持不变。请使用匹配版本，或先停写并核对独立冷备，再用 clowder-server migrate-db --help 查看副本升级步骤。",
             path.display()
         )
     } else if found > SCHEMA_VERSION {
@@ -747,8 +755,33 @@ impl std::fmt::Debug for BotRecord {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BotReminder {
+    pub minute_utc: u16,
+    pub enabled: bool,
+    pub revision: i64,
+    pub effective_at: i64,
+}
+
+impl BotReminder {
+    pub fn next_at(&self, now: i64) -> Option<i64> {
+        if !self.enabled {
+            return None;
+        }
+        let after = now.max(self.effective_at);
+        let today = after - after.rem_euclid(86_400);
+        let at = today.checked_add(i64::from(self.minute_utc) * 60)?;
+        if at > after {
+            Some(at)
+        } else {
+            at.checked_add(86_400)
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct BotRecord {
+    pub reminder: Option<BotReminder>,
     pub id: String,
     pub account_id: i64,
     pub name: String,
@@ -1424,6 +1457,7 @@ impl Store {
 
     fn validate_current_schema(conn: &Connection) -> Result<(), StoreError> {
         let mut allowed = vec![
+            "bot_reminders",
             "session_organization",
             "accounts",
             "login_sessions",
@@ -1749,6 +1783,7 @@ impl Store {
                 ("chat_requests", "request_id", "request_id", "CASCADE"),
             ],
         )?;
+        Self::validate_chat_indexes(conn, "bot_reminders", &["bot_id"], &[])?;
         Self::validate_chat_indexes(conn, "session_organization", &["session_id"], &[])?;
         Self::validate_chat_definitions(conn)?;
         crate::delegation_db::validate_delegation_schema(conn)?;
@@ -1781,6 +1816,7 @@ impl Store {
 
     fn validate_chat_definitions(conn: &Connection) -> Result<(), StoreError> {
         for (table, expected) in [
+            ("bot_reminders", BOT_REMINDERS_SQL),
             ("session_organization", SESSION_ORGANIZATION_SQL),
             ("chat_sessions", CHAT_SESSIONS_TABLE_DEF),
             ("chat_requests", CHAT_REQUESTS_TABLE_DEF),
@@ -2159,8 +2195,8 @@ impl Store {
         Ok(())
     }
 
-    fn install_session_organization(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
-        tx.execute_batch(SESSION_ORGANIZATION_SQL)?;
+    fn install_bot_reminders(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+        tx.execute_batch(BOT_REMINDERS_SQL)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Self::validate_current_schema(tx)
     }
@@ -2196,7 +2232,8 @@ impl Store {
             {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 Self::create_v8_tables(&tx)?;
-                Self::install_session_organization(&tx)?;
+                tx.execute_batch(SESSION_ORGANIZATION_SQL)?;
+                Self::install_bot_reminders(&tx)?;
                 tx.commit()?;
             }
             match std::fs::hard_link(&tmp, path) {
@@ -3132,6 +3169,15 @@ impl Store {
             )
         })?;
         Ok(BotRecord {
+            reminder: match row.get(17)? {
+                None => None,
+                Some(minute_utc) => Some(BotReminder {
+                    minute_utc,
+                    enabled: row.get(18)?,
+                    revision: row.get(19)?,
+                    effective_at: row.get(20)?,
+                }),
+            },
             id: row.get(0)?,
             account_id: row.get(1)?,
             name: row.get(2)?,
@@ -3171,20 +3217,76 @@ impl Store {
         Ok(owned > 0)
     }
 
-    fn read_bot_by_id_tx(
-        tx: &rusqlite::Connection,
+    // Read the Bot version and schedule from the same SQLite snapshot.
+    const BOT_SELECT: &str = "SELECT id, account_id, name, environment_id, instance_id, directory,
+                canonical_directory, connection_generation, provider_id, model_id,
+                variant, prompt, status, version, deleted_at, created_at, updated_at,
+                r.minute_utc, r.enabled, r.revision, r.effective_at
+         FROM bots LEFT JOIN bot_reminders r ON r.bot_id = bots.id";
+
+    fn read_bot_for_account(
+        conn: &Connection,
         id: &str,
+        account_id: i64,
     ) -> Result<Option<BotRecord>, StoreError> {
-        Ok(tx
+        Ok(conn
             .query_row(
-                "SELECT id, account_id, name, environment_id, instance_id, directory,
-                        canonical_directory, connection_generation, provider_id, model_id,
-                        variant, prompt, status, version, deleted_at, created_at, updated_at
-                 FROM bots WHERE id = ?1",
-                params![id],
+                &format!("{} WHERE id = ?1 AND account_id = ?2", Self::BOT_SELECT),
+                params![id, account_id],
                 Self::read_bot,
             )
             .optional()?)
+    }
+
+    pub fn set_bot_reminder(
+        &self,
+        account_id: i64,
+        id: &str,
+        expected_version: i64,
+        minute_utc: u16,
+        enabled: bool,
+        clock: impl FnOnce() -> i64,
+    ) -> Result<BotRecord, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current =
+            Self::read_bot_for_account(&tx, id, account_id)?.ok_or(StoreError::BotNotFound)?;
+        if current.deleted_at.is_some() || current.status == "deleted" {
+            return Err(StoreError::BotDeleted);
+        }
+        if current.version != expected_version {
+            return Err(StoreError::BotVersionConflict);
+        }
+        if current
+            .reminder
+            .is_some_and(|plan| plan.minute_utc == minute_utc && plan.enabled == enabled)
+        {
+            tx.commit()?;
+            return Ok(current);
+        }
+        let now = clock();
+        let revision: i64 = tx
+            .query_row(
+                "UPDATE bots SET version = version + 1, updated_at = ?1
+             WHERE id = ?2 AND account_id = ?3 AND version = ?4
+               AND status != 'deleted' AND deleted_at IS NULL RETURNING version",
+                params![now, id, account_id, expected_version],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::BotVersionConflict)?;
+        tx.execute(
+            "INSERT INTO bot_reminders (bot_id, minute_utc, enabled, revision, effective_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(bot_id) DO UPDATE SET minute_utc = excluded.minute_utc,
+                 enabled = excluded.enabled, revision = excluded.revision,
+                 effective_at = excluded.effective_at",
+            params![id, minute_utc, enabled, revision, now],
+        )?;
+        let updated =
+            Self::read_bot_for_account(&tx, id, account_id)?.ok_or(StoreError::BotNotFound)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn create_bot(&self, bot: NewBot<'_>) -> Result<BotRecord, StoreError> {
@@ -3238,14 +3340,8 @@ impl Store {
             }
             return Err(StoreError::Sqlite(error));
         }
-        let bot = tx.query_row(
-            "SELECT id, account_id, name, environment_id, instance_id, directory,
-                    canonical_directory, connection_generation, provider_id, model_id,
-                    variant, prompt, status, version, deleted_at, created_at, updated_at
-             FROM bots WHERE id = ?1",
-            params![bot.id],
-            Self::read_bot,
-        )?;
+        let bot = Self::read_bot_for_account(&tx, bot.id, bot.account_id)?
+            .ok_or(StoreError::BotNotFound)?;
         tx.commit()?;
         Ok(bot)
     }
@@ -3266,16 +3362,7 @@ impl Store {
             update.authorization,
             update.now,
         )?;
-        let current = tx
-            .query_row(
-                "SELECT id, account_id, name, environment_id, instance_id, directory,
-                        canonical_directory, connection_generation, provider_id, model_id,
-                        variant, prompt, status, version, deleted_at, created_at, updated_at
-                 FROM bots WHERE id = ?1 AND account_id = ?2",
-                params![update.id, update.account_id],
-                Self::read_bot,
-            )
-            .optional()?
+        let current = Self::read_bot_for_account(&tx, update.id, update.account_id)?
             .ok_or(StoreError::BotNotFound)?;
         if current.deleted_at.is_some() || current.status == "deleted" {
             return Err(StoreError::BotDeleted);
@@ -3329,7 +3416,8 @@ impl Store {
         if changed != 1 {
             return Err(StoreError::BotVersionConflict);
         }
-        let updated = Self::read_bot_by_id_tx(&tx, update.id)?.ok_or(StoreError::BotNotFound)?;
+        let updated = Self::read_bot_for_account(&tx, update.id, update.account_id)?
+            .ok_or(StoreError::BotNotFound)?;
         tx.commit()?;
         Ok(updated)
     }
@@ -3352,16 +3440,7 @@ impl Store {
             lifecycle.authorization,
             lifecycle.now,
         )?;
-        let current = tx
-            .query_row(
-                "SELECT id, account_id, name, environment_id, instance_id, directory,
-                        canonical_directory, connection_generation, provider_id, model_id,
-                        variant, prompt, status, version, deleted_at, created_at, updated_at
-                 FROM bots WHERE id = ?1 AND account_id = ?2",
-                params![lifecycle.id, lifecycle.account_id],
-                Self::read_bot,
-            )
-            .optional()?
+        let current = Self::read_bot_for_account(&tx, lifecycle.id, lifecycle.account_id)?
             .ok_or(StoreError::BotNotFound)?;
         if current.deleted_at.is_some() || current.status == "deleted" {
             return Err(StoreError::BotDeleted);
@@ -3390,7 +3469,8 @@ impl Store {
         if changed != 1 {
             return Err(StoreError::BotVersionConflict);
         }
-        let updated = Self::read_bot_by_id_tx(&tx, lifecycle.id)?.ok_or(StoreError::BotNotFound)?;
+        let updated = Self::read_bot_for_account(&tx, lifecycle.id, lifecycle.account_id)?
+            .ok_or(StoreError::BotNotFound)?;
         tx.commit()?;
         Ok(updated)
     }
@@ -3406,16 +3486,7 @@ impl Store {
             lifecycle.authorization,
             lifecycle.now,
         )?;
-        let current = tx
-            .query_row(
-                "SELECT id, account_id, name, environment_id, instance_id, directory,
-                        canonical_directory, connection_generation, provider_id, model_id,
-                        variant, prompt, status, version, deleted_at, created_at, updated_at
-                 FROM bots WHERE id = ?1 AND account_id = ?2",
-                params![lifecycle.id, lifecycle.account_id],
-                Self::read_bot,
-            )
-            .optional()?
+        let current = Self::read_bot_for_account(&tx, lifecycle.id, lifecycle.account_id)?
             .ok_or(StoreError::BotNotFound)?;
         if current.deleted_at.is_some() || current.status == "deleted" {
             return Err(StoreError::BotDeleted);
@@ -3438,7 +3509,8 @@ impl Store {
         if changed != 1 {
             return Err(StoreError::BotVersionConflict);
         }
-        let updated = Self::read_bot_by_id_tx(&tx, lifecycle.id)?.ok_or(StoreError::BotNotFound)?;
+        let updated = Self::read_bot_for_account(&tx, lifecycle.id, lifecycle.account_id)?
+            .ok_or(StoreError::BotNotFound)?;
         tx.commit()?;
         Ok(updated)
     }
@@ -3449,16 +3521,7 @@ impl Store {
         account_id: i64,
     ) -> Result<Option<BotRecord>, StoreError> {
         let conn = self.conn.lock().expect("database mutex poisoned");
-        conn.query_row(
-            "SELECT id, account_id, name, environment_id, instance_id, directory,
-                    canonical_directory, connection_generation, provider_id, model_id,
-                    variant, prompt, status, version, deleted_at, created_at, updated_at
-             FROM bots WHERE id = ?1 AND account_id = ?2",
-            params![id, account_id],
-            Self::read_bot,
-        )
-        .optional()
-        .map_err(Into::into)
+        Self::read_bot_for_account(&conn, id, account_id)
     }
 
     pub fn find_bot_for_account_by_name(
@@ -3478,12 +3541,10 @@ impl Store {
 
     pub fn list_bots_for_account(&self, account_id: i64) -> Result<Vec<BotRecord>, StoreError> {
         let conn = self.conn.lock().expect("database mutex poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, account_id, name, environment_id, instance_id, directory,
-                    canonical_directory, connection_generation, provider_id, model_id,
-                    variant, prompt, status, version, deleted_at, created_at, updated_at
-             FROM bots WHERE account_id = ?1 ORDER BY created_at, id",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "{} WHERE account_id = ?1 ORDER BY created_at, id",
+            Self::BOT_SELECT,
+        ))?;
         Ok(stmt
             .query_map(params![account_id], Self::read_bot)?
             .collect::<Result<Vec<_>, _>>()?)
@@ -6997,6 +7058,36 @@ mod chat_state_tests {
             authorization: None,
             now: 1,
         }
+    }
+
+    #[test]
+    fn daily_reminder_uses_server_midnight_and_only_changes_with_its_own_revision() {
+        let (dir, store) = bot_fixture();
+        let bot = store.create_bot(new_bot("bot_a", 1, "ops")).unwrap();
+        assert!(bot.reminder.is_none());
+        store.create_bot(new_bot("bot_b", 1, "other")).unwrap();
+        let write = |version, minute, enabled, now| {
+            store.set_bot_reminder(1, "bot_a", version, minute, enabled, || now)
+        };
+        let saved = write(1, 0, true, 86_399).unwrap();
+        let plan = saved.reminder.unwrap();
+        assert_eq!(
+            (saved.version, plan.revision, plan.effective_at),
+            (2, 2, 86_399)
+        );
+        assert_eq!(plan.next_at(86_399), Some(86_400));
+        assert_eq!(plan.next_at(86_400), Some(172_800));
+        assert_eq!(plan.next_at(900_000), Some(950_400));
+        let reopened = Store::open_initialized(&dir.path().join("db.sqlite")).unwrap();
+        let items = reopened.list_bots_for_account(1).unwrap();
+        assert_eq!(items[0].reminder, Some(plan));
+        assert!(items[1].reminder.is_none());
+        assert_eq!(write(2, 0, true, 90_000).unwrap().reminder, Some(plan));
+        let paused = write(2, 0, false, 90_001).unwrap();
+        assert_eq!(paused.reminder.unwrap().next_at(90_001), None);
+        let resumed = write(3, 1439, true, 172_799).unwrap().reminder.unwrap();
+        assert_eq!((resumed.revision, resumed.effective_at), (4, 172_799));
+        assert_eq!(resumed.next_at(172_799), Some(259_140));
     }
 
     #[test]

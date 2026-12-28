@@ -319,6 +319,7 @@ mod tests {
                 "/api/bots/bot_example/sessions",
                 Some(Capability::Bot),
             ),
+            ("POST", "/api/bots/bot_example/reminder", None),
             ("GET", "/api/pairing", None),
             ("POST", "/api/pairing/invitations", None),
             ("POST", "/api/pairing/pair_example/approve", None),
