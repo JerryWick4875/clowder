@@ -1354,3 +1354,17 @@ body:has(.workspace) [role='option'] small {
   border-bottom: 1px solid var(--divider);
   padding-bottom: var(--space-2);
 }
+.dueReminders button:disabled,
+.dueReminders button:disabled:hover {
+  cursor: not-allowed;
+  color: var(--muted);
+  background: var(--surface);
+}
+.reminderPreview {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  justify-items: start;
+}
+.reminderPreview p {
+  margin: 0;
+}

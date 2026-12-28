@@ -521,6 +521,29 @@ test('窄屏对话默认收起管理入口，展开后可管理运行环境并�
   expect(document.activeElement).not.toBe(button('管理'))
 })
 
+test('从 Bot 管理返回时立即重新核对到期提醒，暂停后不再展示旧入口', async () => {
+  window.history.replaceState(null, '', '/')
+  const fallback = targetFetch()
+  let paused = false
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (url === '/api/sessions') return json(200, { sessions: [] })
+    if (url === '/api/bots') return json(200, { bots: [] })
+    if (url === '/api/session-activity') return json(200, paused ? { items: [] } : {
+      items: [], due_reminders: [{
+        bot_id: 'bot_ops', name: '运维助手', environment_id: 'env_laptop_alice',
+        status: 'enabled', revision: 2, due_at: 1704067200,
+      }],
+    })
+    return fallback(url, init)
+  })
+  render(<App />)
+  await screen.findByRole('region', { name: '到期提醒' })
+  fireEvent.click(screen.getByRole('button', { name: 'Bot 管理' }))
+  paused = true
+  fireEvent.click(screen.getByRole('button', { name: '返回对话' }))
+  await waitFor(() => expect(screen.queryByRole('region', { name: '到期提醒' })).toBeNull())
+})
+
 test('Bot 管理导航挂载 /bots，直达与后退恢复视图并标记 aria-current', async () => {
   const user = userEvent.setup()
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

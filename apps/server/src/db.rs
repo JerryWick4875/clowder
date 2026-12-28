@@ -764,6 +764,12 @@ pub struct BotReminder {
 }
 
 impl BotReminder {
+    pub fn due_at(&self, now: i64) -> Option<i64> {
+        // The UTC slot immediately before next_at is the only possible due reminder.
+        let at = self.next_at(now)?.checked_sub(86_400)?;
+        (at > self.effective_at).then_some(at)
+    }
+
     pub fn next_at(&self, now: i64) -> Option<i64> {
         if !self.enabled {
             return None;
@@ -7075,6 +7081,9 @@ mod chat_state_tests {
             (saved.version, plan.revision, plan.effective_at),
             (2, 2, 86_399)
         );
+        assert_eq!(plan.due_at(86_399), None);
+        assert_eq!(plan.due_at(86_400), Some(86_400));
+        assert_eq!(plan.due_at(900_000), Some(864_000));
         assert_eq!(plan.next_at(86_399), Some(86_400));
         assert_eq!(plan.next_at(86_400), Some(172_800));
         assert_eq!(plan.next_at(900_000), Some(950_400));
@@ -7085,9 +7094,16 @@ mod chat_state_tests {
         assert_eq!(write(2, 0, true, 90_000).unwrap().reminder, Some(plan));
         let paused = write(2, 0, false, 90_001).unwrap();
         assert_eq!(paused.reminder.unwrap().next_at(90_001), None);
+        assert_eq!(paused.reminder.unwrap().due_at(172_800), None);
         let resumed = write(3, 1439, true, 172_799).unwrap().reminder.unwrap();
         assert_eq!((resumed.revision, resumed.effective_at), (4, 172_799));
         assert_eq!(resumed.next_at(172_799), Some(259_140));
+        assert_eq!(resumed.due_at(259_139), None);
+        assert_eq!(resumed.due_at(259_140), Some(259_140));
+        let changed = write(4, 0, true, 259_200).unwrap().reminder.unwrap();
+        assert_eq!(changed.due_at(259_201), None);
+        assert_eq!(changed.due_at(345_599), None);
+        assert_eq!(changed.due_at(345_600), Some(345_600));
     }
 
     #[test]

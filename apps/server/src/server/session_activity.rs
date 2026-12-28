@@ -11,12 +11,61 @@ use serde::Serialize;
 use tokio::sync::OnceCell;
 
 use super::{AppState, AuthContext, error_response};
-use crate::db::{ChatSessionRecord, Store, StoreError};
+use crate::db::{BotReminder, ChatSessionRecord, Store, StoreError};
 use crate::targets::{PendingProbeCheck, PendingProbeGroup, PendingProbeUpdate, PendingTurn};
+use crate::token::Capability;
 
 #[derive(Serialize)]
 struct SessionActivity {
     items: Vec<Activity>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    due_reminders: Vec<DueReminder>,
+}
+
+#[derive(Serialize)]
+struct DueReminder {
+    bot_id: String,
+    name: String,
+    environment_id: String,
+    status: String,
+    revision: i64,
+    due_at: i64,
+}
+
+fn read_due_reminders(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: i64,
+    now: i64,
+) -> Result<Vec<DueReminder>, StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT b.id, b.name, b.environment_id, b.status,
+                r.minute_utc, r.enabled, r.revision, r.effective_at
+         FROM bots b JOIN bot_reminders r ON b.id = r.bot_id
+         WHERE b.account_id = ?1 AND b.status != 'deleted' AND b.deleted_at IS NULL
+         ORDER BY b.id",
+    )?;
+    let mut rows = stmt.query([account_id])?;
+    let mut due = Vec::new();
+    while let Some(row) = rows.next()? {
+        let plan = BotReminder {
+            minute_utc: row.get(4)?,
+            enabled: row.get(5)?,
+            revision: row.get(6)?,
+            effective_at: row.get(7)?,
+        };
+        if let Some(due_at) = plan.due_at(now) {
+            due.push(DueReminder {
+                bot_id: row.get(0)?,
+                name: row.get(1)?,
+                environment_id: row.get(2)?,
+                status: row.get(3)?,
+                revision: plan.revision,
+                due_at,
+            });
+        }
+    }
+    due.sort_by_key(|item| std::cmp::Reverse(item.due_at));
+    Ok(due)
 }
 
 #[derive(Serialize)]
@@ -128,7 +177,11 @@ WHERE s.account_id = ?1
 ORDER BY activity_time DESC, s.id, i.created_at, i.interaction_id";
 
 impl Store {
-    fn session_activity(&self, account_id: i64) -> Result<Vec<Activity>, StoreError> {
+    fn session_activity(
+        &self,
+        account_id: i64,
+        include_reminders: bool,
+    ) -> Result<SessionActivity, StoreError> {
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction()?;
         let raw: String = tx.query_row(
@@ -136,11 +189,22 @@ impl Store {
             [account_id],
             |row| row.get(0),
         )?;
-        let delegation =
-            Self::parse_capabilities(&raw)?.contains(&crate::token::Capability::Delegation);
-        let items = read_activity(&tx, account_id, delegation)?;
+        let capabilities = Self::parse_capabilities(&raw)?;
+        let items = read_activity(
+            &tx,
+            account_id,
+            capabilities.contains(&Capability::Delegation),
+        )?;
+        let due_reminders = if include_reminders && capabilities.contains(&Capability::Bot) {
+            read_due_reminders(&tx, account_id, crate::auth::now_unix_secs())?
+        } else {
+            Vec::new()
+        };
         tx.commit()?;
-        Ok(items)
+        Ok(SessionActivity {
+            items,
+            due_reminders,
+        })
     }
 }
 
@@ -316,14 +380,14 @@ pub(super) async fn list(
     {
         return error_response(StatusCode::FORBIDDEN, "forbidden");
     }
-    match state.store.session_activity(context.account_id) {
-        Ok(mut items) => {
+    match state.store.session_activity(context.account_id, true) {
+        Ok(mut snapshot) => {
             // The generation gate precedes the store lock on write paths.
             // Never acquire it until the entire SQLite snapshot has been released.
-            for item in &mut items {
+            for item in &mut snapshot.items {
                 item.filter_live_pending(&state);
             }
-            Json(SessionActivity { items }).into_response()
+            Json(snapshot).into_response()
         }
         Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     }
@@ -338,7 +402,8 @@ fn pending_requests(
     group: &PendingProbeGroup,
 ) -> Result<HashMap<String, PendingTurn>, StoreError> {
     Ok(store
-        .session_activity(owner)?
+        .session_activity(owner, false)?
+        .items
         .into_iter()
         .filter_map(|item| {
             let mut pending = item

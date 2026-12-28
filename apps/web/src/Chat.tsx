@@ -62,6 +62,7 @@ import {
   readJsonBody,
   sessionTitle,
   type BotChatEntry,
+  type DueReminder,
   type BotSessionSnapshot,
 } from './botChatContract'
 export type {
@@ -70,7 +71,7 @@ export type {
   BotSessionChoice,
   BotSessionSnapshot,
 } from './botChatContract'
-import { BotSetup, useChatNavigation, type BotPanel } from './ChatNavigation'
+import { BotSetup, DueReminders, useChatNavigation, type BotPanel } from './ChatNavigation'
 import styles from './App.module.css'
 import { ChildSession, ResultDiff } from './ChildSession'
 import type { ConfirmedChild } from './DelegationTree'
@@ -3695,6 +3696,7 @@ export function Chat({
   target,
   targetPanel,
   draftGuard,
+  managingBots = false,
   botEntry,
   botPanel,
   onBotEntryChange,
@@ -3709,6 +3711,7 @@ export function Chat({
   target: ChatTarget | null
   targetPanel?: ReactNode
   draftGuard?: DraftGuard
+  managingBots?: boolean
   /** Bot entry state; omitted entirely keeps the classic target-only composer. */
   botEntry?: BotChatEntry
   /** The Bot session picker mounted in place of `targetPanel` while the entry is active. */
@@ -4790,6 +4793,12 @@ export function Chat({
     hasEnvironments && recovery.accountReady && connection !== 'reconnecting',
     expireSession, sessions, environments,
   )
+  const wasManagingBots = useRef(managingBots)
+  useLayoutEffect(() => {
+    // Chat stays mounted behind Bot management. Invalidate pre-edit reads before revealing it.
+    if (wasManagingBots.current && !managingBots) activity.refresh()
+    wasManagingBots.current = managingBots
+  }, [managingBots, activity.refresh])
   usePendingReminders(activity, remind)
   const { byId, missing, phase } = activity
   // A Daemon reconnect can rebind a pending interaction without a chat event.
@@ -5173,6 +5182,25 @@ export function Chat({
     setDetailReload((value) => value + 1)
   }
 
+  function reminderBlocked(item: DueReminder) {
+    if (item.status === 'disabled') return 'Bot 已禁用'
+    if (connection !== 'connected') return '实时连接不可用'
+    const env = environments?.find((entry) => entry.id === item.environment_id)
+    if (env?.status === 'offline') return '运行环境离线'
+    if (env?.status === 'revoked') return '运行环境已撤销'
+    if (!env?.connection_generation) return '运行环境不可用'
+    if (phase !== 'ready' || checking) return '提醒待核对'
+    return null
+  }
+
+  const reminder = botEntry?.mode === 'ready' ? botEntry.reminder : undefined
+  const currentReminder = reminder && activity.reminders.find((item) =>
+    item.bot_id === reminder.bot_id && item.revision === reminder.revision && item.due_at === reminder.due_at &&
+    item.environment_id === reminder.environment_id && item.name === reminder.name,
+  )
+  const reminderError = !activeSessionId && reminder
+    ? currentReminder ? reminderBlocked(currentReminder) : '提醒已变化，请重新选择 Bot。'
+    : null
   const canSubmit =
     !checking &&
     !sending &&
@@ -5190,7 +5218,7 @@ export function Chat({
           activeEnvironment.connection_generation > 0,
         )
       : botMode
-        ? botSelection !== null
+        ? botSelection !== null && !reminderError
         : Boolean(target))
 
   const canSend = canSubmit && draft.trim().length > 0
@@ -5451,10 +5479,9 @@ export function Chat({
           activeSessionIdRef.current === null &&
           startEpoch === selectionEpoch.current
         confirmSubmission(requestId, session.id)
-        // The explicit Bot choice only applies to this first message. Later
-        // turns continue through the regular session_id path on the persisted
-        // snapshot, so the entry returns to the normal composer.
-        if (botSelection && startSessionId === null) onBotEntryChange?.({ mode: 'normal' })
+        // A successful first message consumes only the Bot choice that sent it.
+        // A newer selection may already own the new-session composer.
+        if (botSelection && startEpoch === selectionEpoch.current) onBotEntryChange?.({ mode: 'normal' })
         locallyConfirmedSessions.current.set(session.id, listRequestSeq.current)
         setSessions((current) => {
           const list = current ?? []
@@ -5692,6 +5719,7 @@ export function Chat({
     if (connection === 'connecting') return '实时连接建立中，请稍候再发送；历史与草稿会保留。'
     if (connection === 'reconnecting') return '实时连接已断开，恢复后再发送；历史与草稿会保留。'
     if (checking) return '草稿可以继续编辑，核对完成后再发送。'
+    if (reminderError) return reminderError
     if (!activeSessionId && botMode && !botSelection) {
       return '请先选择 Bot，并明确新建会话或继续最近会话后再发送。'
     }
@@ -6143,6 +6171,15 @@ export function Chat({
             新会话
           </Button>
         </div>
+        {botPanel && onBotEntryChange && (
+          <DueReminders items={activity.reminders} blocked={reminderBlocked} open={(reminder) => {
+            if (!startNewSession()) return
+            nav.close()
+            onBotEntryChange({
+              mode: 'ready', selection: { botId: reminder.bot_id, choice: 'new_session' }, reminder,
+            })
+          }} />
+        )}
         {hasEnvironments && activity.stale && (
           <div aria-live="polite">
             <small>
@@ -6571,6 +6608,7 @@ export function Chat({
             <div hidden={!showSetup}>{!botMode && targetPanel}</div>
             <BotSetup
               panel={botPanel}
+              reminder={reminder}
               active={botMode}
               hidden={!showSetup}
               picking={nav.picking}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { TargetEnvironment } from './TargetSelection'
+import type { DueReminder } from './botChatContract'
 import type { ChatSession } from './Chat'
 
 export type Pending = { interaction_id: string; kind: 'permission' | 'question' } & (
@@ -49,11 +50,20 @@ function validActivity(item: unknown): item is Activity {
     (item.phase === 'waiting') === (item.pending.length > 0)
 }
 
+function validReminder(value: unknown): value is DueReminder {
+  return record(value) && id(value.bot_id) && id(value.name) && id(value.environment_id) &&
+    (value.status === 'enabled' || value.status === 'disabled') &&
+    typeof value.revision === 'number' && Number.isSafeInteger(value.revision) && value.revision > 0 &&
+    typeof value.due_at === 'number' && Number.isSafeInteger(value.due_at) &&
+    value.due_at > 0 && value.due_at <= 253402300799 && value.due_at % 60 === 0
+}
+
 function parseActivity(data: unknown) {
   if (!record(data) || !Array.isArray(data.items) || !data.items.every(validActivity)) {
     throw new Error('Invalid session activity')
   }
-  return new Map(data.items.map((item) => [item.session_id, item]))
+  const reminders = Array.isArray(data.due_reminders) ? data.due_reminders.filter(validReminder) : []
+  return { byId: new Map(data.items.map((item) => [item.session_id, item])), reminders }
 }
 
 export async function verifyInteraction(session: string, item: CapabilityCheck, csrfToken: string) {
@@ -99,7 +109,10 @@ export function useSessionActivity(
   sessions: ChatSession[] | null,
   environments: TargetEnvironment[] | null,
 ) {
-  const [byId, setById] = useState<ReadonlyMap<string, Activity>>(new Map())
+  const [{ byId, reminders }, setSnapshot] = useState<{
+    byId: ReadonlyMap<string, Activity>
+    reminders: DueReminder[]
+  }>({ byId: new Map(), reminders: [] })
   const [phase, setPhase] = useState<'loading' | 'stale' | 'ready' | 'failed'>('loading')
   const request = useRef<(() => void) | null>(null)
   const refresh = useCallback(() => request.current?.(), [])
@@ -139,7 +152,7 @@ export function useSessionActivity(
           if (!response.ok) throw new Error('Activity unavailable')
           const snapshot = parseActivity(await response.json())
           if (signal.aborted || changed) continue
-          setById(snapshot)
+          setSnapshot(snapshot)
           setPhase('ready')
         } catch {
           if (!signal.aborted && !changed) setPhase('failed')
@@ -161,7 +174,7 @@ export function useSessionActivity(
   const ids = new Set(sessions?.map((session) => session.id))
   const missing = sessions !== null && Array.from(byId.keys()).some((id) => !ids.has(id))
   return {
-    byId, refresh, missing,
+    byId, reminders, refresh, missing,
     phase: enabled ? phase : 'stale',
     stale: missing || !enabled || phase !== 'ready',
   }
