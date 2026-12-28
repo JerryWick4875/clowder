@@ -12,7 +12,7 @@ pub enum Command {
     Help(HelpTopic),
     Version,
     CheckDb(PathBuf),
-    CheckInstances,
+    CheckInstances { explain: bool },
     Pair(PairArgs),
     Connect(ConnectArgs),
     McpBridge(McpBridgeArgs),
@@ -63,7 +63,7 @@ impl Command {
                 "用法：{NAME} check-db --snapshot <绝对路径>\n仅核对停写后独立复制并只读挂载的 chat.sqlite。通过退出 0，未检查或不兼容退出 1，参数错误退出 2。"
             ),
             HelpTopic::CheckInstances => format!(
-                "用法：{NAME} check-instances < instances.json\n只从标准输入读取公开实例配置，不启动工具。通过退出 0，不通过退出 1，参数错误退出 2。"
+                "用法：{NAME} check-instances [--explain] < instances.json\n只从标准输入读取公开实例配置，不启动工具。--explain 逐项说明连接前的本地检查结果和下一步。通过退出 0，不通过退出 1，参数错误退出 2。"
             ),
             HelpTopic::Pair => pair_help(),
             HelpTopic::Connect => connect_help(),
@@ -78,7 +78,7 @@ fn main_help() -> String {
 用法：{NAME} [--help | --version | pair [选项] | connect [选项]]\n\
 \n\
 子命令：\n\
-  check-instances  离线检查标准输入中的实例配置及路径权限\n\
+  check-instances [--explain]  离线检查实例配置及路径权限，加 --explain 查看连接前的逐项说明\n\
   check-db --snapshot <绝对路径>  仅检查停写后独立复制并只读挂载的数据库\n\
   pair     从标准输入读取一次性配对邀请，等待已登录用户核对确认后保存运行环境身份\n\
   connect  使用已保存的运行环境身份主动通过 WSS 连接中心服务\n\
@@ -158,7 +158,10 @@ where
             Ok(Command::Help(HelpTopic::Main))
         }
         "check-instances" => match args.next() {
-            None => Ok(Command::CheckInstances),
+            None => Ok(Command::CheckInstances { explain: false }),
+            Some(arg) if arg == "--explain" && args.next().is_none() => {
+                Ok(Command::CheckInstances { explain: true })
+            }
             Some(arg) if arg == "--help" && args.next().is_none() => {
                 Ok(Command::Help(HelpTopic::CheckInstances))
             }

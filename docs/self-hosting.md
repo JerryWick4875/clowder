@@ -96,6 +96,12 @@ cat > "$HOME/clowder-self/instances.json" <<JSON
 JSON
 ```
 
+在终端二用同一账号做[本地只读检查](../apps/daemon/README.md#连接前核对实例)。若检查失败，按提示修正后重试。通过仅说明本地声明和路径符合要求，模型要在连接后到 Web 校验。
+
+```bash
+"$CLOWDER/bin/clowder-daemon" check-instances --explain < "$HOME/clowder-self/instances.json"
+```
+
 记下以下命令输出的工作目录绝对路径。若工具找不到或配置文件加载失败，修正后再运行 `connect`。
 
 ```bash

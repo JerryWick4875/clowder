@@ -4,6 +4,20 @@
 
 Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](../../docs/self-hosting.md#systemd-用户服务)。模板只运行 `connect`，启用前先完成配对并准备实例配置。
 
+## 连接前核对实例
+
+在目标 Linux 设备上用将要运行 Daemon 的普通账号执行，配置示例见[自托管指南](../../docs/self-hosting.md#配置-daemon-与真实-opencode-实例)。
+
+```bash
+clowder-daemon check-instances --explain < instances.json
+```
+
+从标准输入提供公开的实例声明。命令检查当前账号是否符合可选的 `system_account`、程序是否可执行、目录和配置来源路径是否可访问。路径不能经过符号链接。要实际使用工具，至少需有一个实例，每个实例都应有可读写的 `root` 和至少一个可读、可进入的 `allowed_directories` 工作目录。
+
+通过时退出 0，逐个列出实例标识、工具、账号核对结果和通过的授权目录数。按提示完成配对，用 `connect --instances` 指定同一份配置，再到 Web 校验目标。检查失败退出 1，按位置或从 1 开始的序号修正后重试。用法错误退出 2。
+
+这是本地只读检查，不读取引用配置正文或身份，不启动工具、不联网查询模型，也不保证模型在线。不带 `--explain` 时沿用下方冷备诊断的简短输出，允许空实例清单、空授权目录和只读实例根目录。
+
 ## 离线检查
 
 `clowder-daemon check-db --snapshot /mnt/cold/state/chat.sqlite` 只校验停写后隔离、只读挂载的聊天库，不建库或清理待处理请求。诊断脚本内部调用 `clowder-daemon check-instances`，从标准输入读取公开实例 JSON，检查格式、当前账号和路径元数据，不读取引用配置正文或启动实例。两个命令通过时退出 0，不通过或未检查退出 1，用法错误退出 2。完整用法和首次连接前的例外见[离线诊断](../../deploy/README.md)。
