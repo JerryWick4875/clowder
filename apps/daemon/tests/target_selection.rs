@@ -6499,26 +6499,32 @@ for line in sys.stdin:
         }
 
         async fn wait_reader_thread_gone(name: &str, what: &str) {
+            wait_reader_count(name, 0, what).await;
+        }
+
+        async fn wait_reader_count(name: &str, expected: usize, what: &str) {
             let deadline = Instant::now() + Duration::from_secs(2);
             loop {
-                let active = std::fs::read_dir("/proc/self/task")
-                    .map(|entries| {
-                        entries
-                            .flatten()
-                            .filter(|entry| {
-                                std::fs::read_to_string(entry.path().join("comm"))
-                                    .map(|comm| comm.trim() == name)
-                                    .unwrap_or(false)
-                            })
-                            .count()
-                    })
-                    .unwrap_or(0);
-                if active == 0 {
+                let mut active = 0;
+                for task in std::fs::read_dir("/proc/self/task").expect("list reader threads") {
+                    let path = task.unwrap().path().join("comm");
+                    match std::fs::read_to_string(path) {
+                        Ok(comm) => active += usize::from(comm.trim() == name),
+                        // A task can exit before open (ENOENT) or before read (ESRCH).
+                        Err(err)
+                            if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) =>
+                        {
+                            continue;
+                        }
+                        Err(err) => panic!("read thread name: {err}"),
+                    }
+                }
+                if active == expected {
                     return;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "{what}: version reader thread {name} still active ({active})"
+                    "{what}: expected {expected} {name} threads, found {active}"
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -7126,9 +7132,39 @@ time.sleep(120)
             }
         }
 
+        const VERSION_READER: &str = "clowder-vread";
+
+        // Version readers share one name across probes. Run only this case in
+        // the child so its reader cannot be confused with a parallel probe's.
+        fn ran_version_case_in_child() -> bool {
+            const CHILD: &str = "CLOWDER_TEST_VERSION_READER_CHILD";
+            let thread = std::thread::current();
+            let case = thread.name().expect("named test thread");
+            if std::env::var_os(CHILD).is_some() {
+                assert_eq!(std::env::var(CHILD).unwrap(), case);
+                return false;
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", case])
+                .env(CHILD, case)
+                .output()
+                .expect("run isolated version reader test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "{case}: {}\n{stdout}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            true
+        }
+
         #[tokio::test(flavor = "current_thread")]
         async fn version_check_reaped_child_with_stdout_descendant_cancel_never_signals_pgid_and_stops_reader()
          {
+            if ran_version_case_in_child() {
+                return;
+            }
             let work = TempDir::new().unwrap();
             let directory = std::fs::canonicalize(work.path())
                 .unwrap()
@@ -7161,6 +7197,7 @@ time.sleep(120)
             ));
             let parent_pid = wait_file_text(&parent_pid_file, "version parent pid").await;
             let descendant_pid = wait_file_text(&child_pid_file, "version descendant pid").await;
+            wait_reader_count(VERSION_READER, 1, "version stdout held open").await;
             let deadline = Instant::now() + Duration::from_secs(3);
             while live_process(parent_pid) {
                 assert!(
@@ -7176,11 +7213,7 @@ time.sleep(120)
             })
             .await;
             join_tasks(&mut tasks).await;
-            wait_reader_thread_gone(
-                &format!("clv-ver-{parent_pid}"),
-                "cancel after version child reap",
-            )
-            .await;
+            wait_reader_thread_gone(VERSION_READER, "cancel after version child reap").await;
             assert!(!app_marker.exists());
             assert!(!process_alive(parent_pid));
             let audit = take_process_signal_audit_for_test(audit_start);
@@ -7205,6 +7238,9 @@ time.sleep(120)
         #[tokio::test(flavor = "current_thread")]
         async fn version_check_reaped_child_with_stdout_descendant_timeout_never_signals_pgid_and_stops_reader()
          {
+            if ran_version_case_in_child() {
+                return;
+            }
             let work = TempDir::new().unwrap();
             let directory = std::fs::canonicalize(work.path())
                 .unwrap()
@@ -7238,6 +7274,7 @@ time.sleep(120)
             ));
             let parent_pid = wait_file_text(&parent_pid_file, "timeout parent pid").await;
             let descendant_pid = wait_file_text(&child_pid_file, "timeout descendant pid").await;
+            wait_reader_count(VERSION_READER, 1, "version stdout held open").await;
             let response = recv_target_response(
                 &mut rx,
                 "req_ver_timeout",
@@ -7253,11 +7290,7 @@ time.sleep(120)
                 started.elapsed()
             );
             join_tasks(&mut tasks).await;
-            wait_reader_thread_gone(
-                &format!("clv-ver-{parent_pid}"),
-                "timeout after version child reap",
-            )
-            .await;
+            wait_reader_thread_gone(VERSION_READER, "timeout after version child reap").await;
             assert!(!process_alive(parent_pid));
             let audit = take_process_signal_audit_for_test(audit_start);
             assert_eq!(
@@ -7287,6 +7320,9 @@ time.sleep(120)
         }
 
         async fn managed_version_descendant(cancel: bool) {
+            if ran_version_case_in_child() {
+                return;
+            }
             let work = TempDir::new().unwrap();
             let path = work.path();
             let script = path.join("managed.py");
@@ -7319,6 +7355,7 @@ time.sleep(120)
             ));
             let pid = wait_file_text(&leader, "leader").await;
             let descendant = wait_file_text(&child, "child").await;
+            wait_reader_count(VERSION_READER, 1, "version stdout held open").await;
             timeout(Duration::from_secs(2), async {
                 while live_process(pid) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -7345,7 +7382,7 @@ time.sleep(120)
             if cancel {
                 assert!(rx.try_recv().is_err());
             }
-            wait_reader_thread_gone(&format!("clv-ver-{pid}"), "managed group").await;
+            wait_reader_thread_gone(VERSION_READER, "managed group").await;
             assert!(!process_alive(pid));
             let survived = timeout(Duration::from_secs(1), async {
                 while live_process(descendant) {
