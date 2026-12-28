@@ -29,13 +29,15 @@ flock -n "$slot" env CARGO_BUILD_BUILD_DIR="$slot/target" cargo clean --target-d
 
 ## Linux 自用安装
 
-在干净的 Git 检出中，用普通用户运行：
+已有可信的 Linux x86_64 本地包和独立的预期 SHA-256 时，可以[离线安装](deploy/README.md#从本地包安装)，无需 Rust、Node.js 或联网。
+
+从源码安装时，在干净的 Git 检出中用普通用户运行：
 
 ```bash
 deploy/install.sh --prefix "$HOME/clowder-$(git rev-parse HEAD)"
 ```
 
-安装器从当前提交用 `cargo build --locked --release` 和 `npm ci` 构建，在同一文件系统校验后一次发布 `bin/`、`web/`、`manifest.json` 和 `SHA256SUMS`。可指定空目录或尚不存在的目录，父目录须已存在。相同产物可复用，冲突会退出。当前协议为 1，Server 数据库为 v8，Daemon 聊天库为 v4。
+源码安装器从当前提交用 `cargo build --locked --release` 和 `npm ci` 构建，在同一文件系统校验后一次发布 `bin/`、`web/`、`manifest.json` 和 `SHA256SUMS`。可指定空目录或尚不存在的目录，父目录须已存在。相同产物可复用，冲突会退出。当前协议为 1，Server 数据库为 v8，Daemon 聊天库为 v4。
 
 维护者可用 [Linux 离线打包命令](deploy/README.md#生成-linux-离线包)把本次源码安装保存为 x86_64 包，同时生成组件版本说明和独立 SHA-256 摘要。
 

@@ -4,8 +4,9 @@ umask 077
 
 fail() { echo "$1" >&2; exit 1; }
 
-if [[ $# != 2 || $1 != --prefix || -z $2 || $2 =~ [[:cntrl:]] ]]; then
-  echo '用法：deploy/install.sh --prefix <目录>' >&2
+if [[ ( $# != 2 && $# != 6 ) || $1 != --prefix || -z $2 || $2 =~ [[:cntrl:]] ||
+      ( $# == 6 && ( $3 != --package || -z $4 || $5 != --sha256 || -z $6 ) ) ]]; then
+  echo '用法：deploy/install.sh --prefix <目录> [--package <本地包> --sha256 <独立预期摘要>]' >&2
   exit 2
 fi
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
@@ -21,6 +22,9 @@ flock -n 9 || fail '此目录已有安装正在进行'
 if [[ -d $prefix ]]; then
   special=$(find "$prefix" ! -type d ! -type f -printf 1 -quit)
   [[ -z $special ]] || fail '拒绝包含符号链接或特殊文件的目录'
+fi
+if [[ $# == 6 ]]; then
+  exec python3 -B "$repo/deploy/install_package.py" "$prefix" "$4" "$6"
 fi
 commit=$(git -C "$repo" rev-parse HEAD)
 [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail '无法识别 Git 提交号'

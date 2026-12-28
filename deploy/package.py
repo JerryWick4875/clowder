@@ -23,6 +23,13 @@ def git(*args):
                                    stderr=subprocess.DEVNULL, text=True).strip()
 
 
+def check_elf(file):
+    # ELF64, little endian, EM_X86_64.
+    header = file.read(20)
+    if header[:6] != b"\x7fELF\x02\x01" or header[18:] != b"\x3e\x00":
+        raise Problem("程序架构与 Linux x86_64 不符")
+
+
 def versions(manifest, programs):
     commit = git("rev-parse", "HEAD")
     if manifest["commit"] != commit:
@@ -37,10 +44,7 @@ def versions(manifest, programs):
         version, = (p["version"] for p in lock["package"] if p["name"] == app)
         components[app] = version
         with binary.open("rb") as file:
-            header = file.read(20)
-        # ELF64, little endian, EM_X86_64.
-        if header[:6] != b"\x7fELF\x02\x01" or header[18:] != b"\x3e\x00":
-            raise Problem("程序架构与 Linux x86_64 不符")
+            check_elf(file)
         info = subprocess.check_output(["readelf", "-dVW", binary], text=True,
                                        stderr=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C"})
         needed = re.findall(r"\(NEEDED\).*?\[(.*?)\]", info)
@@ -58,16 +62,17 @@ def versions(manifest, programs):
                 libraries=sorted(libraries), glibc=minimum)
 
 
+def web_assets(html):
+    # Both packer and installer accept only the bundles referenced by this entry.
+    names = set(re.findall(r'(?:src|href)="/assets/(index-[a-zA-Z0-9_-]+\.(?:css|js))"', html))
+    if sorted(Path(name).suffix for name in names) != [".css", ".js"]:
+        raise Problem("Web 资源与构建入口不一致，请重新安装")
+    return {f"web/assets/{name}" for name in names}
+
+
 def check_web(web):
-    # Only the current Vite entry and its two referenced bundles are deliverable.
-    index = web / "index.html"
-    assets = web / "assets"
-    names = re.findall(r'(?:src|href)="/assets/(index-[a-zA-Z0-9_-]+\.(?:css|js))"',
-                       index.read_text("utf-8"))
-    expected = {assets / name for name in names}
-    if (set(web.iterdir()) != {index, assets} or not assets.is_dir()
-            or sorted(p.suffix for p in expected) != [".css", ".js"]
-            or set(assets.iterdir()) != expected
+    expected = {web.parent / name for name in web_assets((web / "index.html").read_text("utf-8"))}
+    if (set(web.rglob("*")) != {web / "index.html", web / "assets", *expected}
             or any(not p.is_file() or not p.stat().st_size for p in expected)):
         raise Problem("Web 资源与构建入口不一致，请重新安装")
 
