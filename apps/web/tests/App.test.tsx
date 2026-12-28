@@ -253,6 +253,14 @@ test('窄屏对话默认收起管理入口，展开后可管理运行环境并�
   await user.type(message, '请检查服务')
   const button = (name: string) => screen.getByRole('button', { name })
   expect(screen.queryByRole('button', { name: '环境与配对' })).toBeNull()
+  const pair = button('配对设备')
+  pair.focus()
+  await user.keyboard('{Enter}')
+  expect(document.activeElement).toBe(screen.getByRole('region', { name: '配对邀请' }))
+  await user.click(button('返回对话'))
+  expect(document.activeElement).toBe(pair)
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '请检查服务')
+
   button('管理').focus()
   await user.keyboard('{Enter}')
   expect(button('Token 管理')).toBeTruthy()
@@ -698,10 +706,20 @@ test('创建接入邀请时携带 CSRF，仅显示一次代码，失败时给出
   })
   vi.stubGlobal('fetch', fetchMock)
 
-  render(<App />)
+  render(<App location={{ protocol: 'https:', host: 'desk.test:8443' }} />)
   await signIn(user)
-  await user.click(await screen.findByRole('button', { name: '环境与配对' }))
+  await user.click(await screen.findByRole('button', { name: '配对设备' }))
   await screen.findByText('暂无配对邀请')
+  const pairing = within(screen.getByRole('region', { name: '配对邀请' }))
+  expect(pairing.getByText('https://desk.test:8443')).toBeTruthy()
+  expect(pairing.getByText(/目标设备.*系统账号/)).toBeTruthy()
+  const command = () => pairing.getByLabelText('配对命令示例').textContent
+  const example = command()
+  expect(example).toContain('clowder-daemon" pair')
+  expect(example).toContain("--server 'https://desk.test:8443'")
+  expect(example).toContain('read -rs')
+  expect(example).toContain('--account "$(id -un)"')
+  expect(fetchMock.mock.calls.filter(([url]) => url === '/api/pairing/invitations')).toHaveLength(0)
   const create = screen.getByRole('button', { name: '创建接入邀请' })
 
   await user.click(create)
@@ -715,7 +733,17 @@ test('创建接入邀请时携带 CSRF，仅显示一次代码，失败时给出
   await user.click(create)
   expect(await screen.findByText('INVITE-TEST-CODE-0123456789abcdef')).toBeTruthy()
   expect(screen.getByText('配对邀请代码（仅显示一次）')).toBeTruthy()
+  expect(command()).toBe(example)
   expect(screen.queryByRole('alert')).toBeNull()
+  await act(async () => {
+    FakeWebSocket.instances[0]!.serverMessage({
+      type: 'directory',
+      environments: [],
+      invitations: [{ id: 'inv_test', status: 'claimed', device_name: 'desk', system_account: 'alice' }],
+    })
+  })
+  expect(pairing.queryByText('配对邀请代码（仅显示一次）')).toBeNull()
+  expect(pairing.getByRole('button', { name: '批准 desk alice' })).toBeTruthy()
 })
 
 test('候选设备和系统账号在批准或拒绝前可见，批准与拒绝都携带 CSRF', async () => {
@@ -772,7 +800,10 @@ test('候选设备和系统账号在批准或拒绝前可见，批准与拒绝�
   expect(await screen.findByText('laptop · alice')).toBeTruthy()
   expect(screen.getByText('laptop · bob')).toBeTruthy()
   expect(screen.getAllByText('待核对确认')).toHaveLength(2)
-  expect(screen.getAllByText(/系统账号/).length).toBeGreaterThanOrEqual(0)
+  const directory = within(screen.getByRole('region', { name: '运行环境' }))
+  expect(directory.getByText(/已认领.*核对设备名与系统账号/)).toBeTruthy()
+  const decisions = () => fetchMock.mock.calls.filter(([url]) => String(url).endsWith('/approve'))
+  expect(decisions()).toHaveLength(0)
   expect(screen.getByText('inv_a')).toBeTruthy()
   expect(screen.getByText('inv_b')).toBeTruthy()
 
@@ -780,6 +811,8 @@ test('候选设备和系统账号在批准或拒绝前可见，批准与拒绝�
   expect(await screen.findByText('已批准，等待 Daemon 完成接入')).toBeTruthy()
   await user.click(screen.getByRole('button', { name: '拒绝 laptop bob' }))
   expect(await screen.findByText('已拒绝')).toBeTruthy()
+  expect(await directory.findByText(/已批准.*尚未上线/)).toBeTruthy()
+  expect(decisions()).toHaveLength(1)
 })
 
 test('批准或拒绝失效邀请显示明确失败提示并刷新列表', async () => {
@@ -950,7 +983,8 @@ test('实时目录消息更新在线离线重连撤销和候选设备', async ()
   vi.stubGlobal('fetch', fetchMock)
 
   render(<App />)
-  await userEvent.setup().click(await screen.findByRole('button', { name: '环境与配对' }))
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: '环境与配对' }))
   await screen.findByText('暂无运行环境')
   await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1))
   const socket = FakeWebSocket.instances[0]!
@@ -984,9 +1018,13 @@ test('实时目录消息更新在线离线重连撤销和候选设备', async ()
   })
   expect(await screen.findByText('env_live')).toBeTruthy()
   expect(screen.getByText('离线')).toBeTruthy()
+  expect(screen.getByText(/已配对.*启动 Daemon/)).toBeTruthy()
   expect(screen.getByText('live-device · alice')).toBeTruthy()
   expect(screen.getByRole('button', { name: '批准 live-device alice' })).toBeTruthy()
 
+  await user.click(screen.getByRole('button', { name: '返回对话' }))
+  expect(screen.queryByRole('button', { name: '配对设备' })).toBeNull()
+  await user.click(screen.getByRole('button', { name: '环境与配对' }))
   await act(async () => {
     socket.serverMessage({
       type: 'directory',
@@ -995,6 +1033,8 @@ test('实时目录消息更新在线离线重连撤销和候选设备', async ()
     })
   })
   expect(await screen.findByText('在线')).toBeTruthy()
+  expect(screen.getByText(/已上线.*返回对话/)).toBeTruthy()
+  expect(screen.queryByText(/已配对.*启动 Daemon/)).toBeNull()
   expect(screen.getByText('已完成')).toBeTruthy()
   expect(screen.queryByRole('button', { name: '批准 live-device alice' })).toBeNull()
 

@@ -153,6 +153,28 @@ body {
   margin-top: var(--space-6);
 }
 
+.pairingPanel > .note {
+  margin-top: 0;
+}
+
+.pairingGuide summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.pairingGuide p {
+  margin: var(--space-2) 0;
+}
+
+.pairingGuide pre {
+  margin: var(--space-3) 0 0;
+  padding: var(--space-3);
+  border-radius: var(--radius);
+  background: var(--canvas);
+  font-size: var(--size-caption);
+  white-space: pre-wrap;
+}
+
 .targetSummary {
   display: grid;
   gap: var(--space-3);
