@@ -1927,7 +1927,15 @@ while True:
         if method == "initialize":
             emit({"jsonrpc": "2.0", "id": rid, "result": {"codexHome": os.environ.get("CODEX_HOME", "")}})
 "#;
-    std::fs::write(&path, body).unwrap();
+    // Open the script only in the writer process. Concurrent forks of the test
+    // process can otherwise inherit a writable fd and block exec with ETXTBSY.
+    let status = Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
+        .arg(body)
+        .arg(&path)
+        .status()
+        .expect("start approval script writer");
+    assert!(status.success(), "writing approval script failed: {status}");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
