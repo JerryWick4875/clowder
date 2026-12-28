@@ -8,7 +8,14 @@ export interface BotModel {
   variant: string
 }
 
+export interface ReminderInput {
+  hour: number
+  minute: number
+  enabled: boolean
+}
+
 export interface Bot {
+  reminder?: (ReminderInput & { next_at: number | null }) | null
   id: string
   name: string
   environment_id: string
@@ -38,7 +45,8 @@ export interface BotConfigPayload {
 }
 
 export type LifecycleAction = 'disable' | 'enable' | 'delete'
-export type WriteAction = 'create' | 'update' | LifecycleAction
+export type RowAction = LifecycleAction | 'reminder'
+export type WriteAction = 'create' | 'update' | RowAction
 
 export type EnvironmentState = 'loading' | 'online' | 'offline' | 'revoked' | 'unknown'
 export type UnavailableEnvironment = Exclude<EnvironmentState, 'loading' | 'online'>
@@ -63,6 +71,7 @@ export const ENVIRONMENT_TONE: Record<UnavailableEnvironment, 'warning' | 'dange
 }
 
 export const ACTION_LABEL: Record<WriteAction, string> = {
+  reminder: '设置提醒',
   create: '创建',
   update: '保存',
   disable: '禁用',
@@ -132,6 +141,20 @@ export function parseBotModel(value: unknown): BotModel | null {
   return { provider_id: value.provider_id, id: value.id, variant: value.variant }
 }
 
+function parseReminder(value: unknown): Bot['reminder'] {
+  if (value === null) return null
+  if (!isRecord(value)) return undefined
+  const { hour, minute, enabled, next_at } = value
+  if (
+    typeof hour !== 'number' || !Number.isInteger(hour) || hour < 0 || hour > 23 ||
+    typeof minute !== 'number' || !Number.isInteger(minute) || minute < 0 || minute > 59 ||
+    typeof enabled !== 'boolean' ||
+    (next_at !== null && (typeof next_at !== 'number' || !Number.isSafeInteger(next_at) ||
+      next_at < 0 || next_at > 253402300799 || !enabled))
+  ) return undefined
+  return { hour, minute, enabled, next_at }
+}
+
 export function parseBot(value: unknown): Bot | null {
   if (!isRecord(value)) return null
   const status = parseBotStatus(value.status)
@@ -159,8 +182,12 @@ export function parseBot(value: unknown): Bot | null {
     return null
   }
   if (value.deleted_at !== null && typeof value.deleted_at !== 'number') return null
+  const reminder = parseReminder(value.reminder)
+  if (value.reminder !== undefined && reminder === undefined) return null
+  if (reminder && (reminder.next_at !== null) !== (status === 'enabled' && reminder.enabled)) return null
   return {
     id: value.id,
+    ...(reminder === undefined ? {} : { reminder }),
     name: value.name,
     environment_id: value.environment_id,
     instance_id: value.instance_id,
@@ -281,7 +308,12 @@ export function classifyWriteError(
   // Bot-specific lifecycle and field codes win over the shared target-check
   // vocabulary, which keeps the server's existing statuses for the rest.
   switch (code) {
+    case 'invalid_reminder':
+      return { message: '请输入有效的 UTC 小时和分钟。' }
     case 'bot_version_conflict':
+      if (action === 'reminder') {
+        return { message: '版本冲突，提醒未保存。请核对刷新后的设置再试。', reload: true }
+      }
       return { message: VERSION_CONFLICT, reload: true }
     case 'bot_deleted':
       return { message: BOT_DELETED, reload: true, drop: true }

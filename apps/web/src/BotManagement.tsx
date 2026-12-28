@@ -21,6 +21,8 @@ import {
   type Bot,
   type BotConfigPayload,
   type LifecycleAction,
+  type ReminderInput,
+  type RowAction,
   type WriteFailure,
 } from './botApi'
 import styles from './BotManagement.module.css'
@@ -34,7 +36,7 @@ export interface BotManagementProps {
   onSessionExpired: () => void
 }
 
-type PendingWrite = { kind: 'editor' } | { kind: 'lifecycle'; id: string; action: LifecycleAction }
+type PendingWrite = { kind: 'editor' } | { kind: 'lifecycle'; id: string; action: RowAction }
 
 const REALTIME_OFFLINE = '实时连接已断开，运行环境目录可能已过期；重连前无法校验新的目标。'
 
@@ -154,7 +156,7 @@ export function BotManagement({
       ? name !== editing.name || prompt !== editing.prompt || revalidating
       : name !== '' || prompt !== '' || hasDraftSelection)
 
-  function mergeBot(bot: Bot) {
+  function mergeBot(bot: Bot, previousVersion?: number) {
     setBots((current) => {
       if (current === null) return [bot]
       return current.some((item) => item.id === bot.id)
@@ -166,10 +168,10 @@ export function BotManagement({
       resetEditor()
       return
     }
-    // A lifecycle change on the bot being edited only moves its version, so
-    // the open form stays usable with the fresh expected_version.
+    // A row action may follow a conflict and list refresh. Never advance a
+    // stale draft to a version whose configuration the user has not seen.
     setEditor((current) =>
-      current?.mode === 'edit' && current.bot.id === bot.id
+      current?.mode === 'edit' && current.bot.id === bot.id && current.bot.version === previousVersion
         ? { mode: 'edit', bot, session: current.session }
         : current,
     )
@@ -324,11 +326,10 @@ export function BotManagement({
     }
   }
 
-  async function changeLifecycle(bot: Bot, action: LifecycleAction) {
+  async function changeBot(bot: Bot, change: LifecycleAction | ReminderInput) {
+    const action = typeof change === 'string' ? change : 'reminder'
     setListActionError('')
     setNotice('')
-    // disable, enable and delete all carry only expected_version; DELETE
-    // sends it as a JSON body like the other mutations.
     const path =
       action === 'delete'
         ? `/api/bots/${encodeURIComponent(bot.id)}`
@@ -336,6 +337,7 @@ export function BotManagement({
     try {
       const response = await writeBotRequest(path, action === 'delete' ? 'DELETE' : 'POST', csrfToken, {
         expected_version: bot.version,
+        ...(typeof change === 'string' ? {} : change),
       })
       if (!mounted.current) return
       if (response.status === 401) {
@@ -345,13 +347,15 @@ export function BotManagement({
       if (response.ok) {
         const updated = parseBotEnvelope(await readJson(response))
         if (!mounted.current) return
-        if (!updated) {
+        if (!updated || (action === 'reminder' && !updated.reminder)) {
           setListActionError(RESPONSE_UNREADABLE)
           setListReload((value) => value + 1)
           return
         }
-        mergeBot(updated)
-        setNotice(SUCCESS_NOTICE[action](updated.name))
+        mergeBot(updated, bot.version)
+        setNotice(action === 'reminder'
+          ? `已保存「${updated.name}」的每日提醒。`
+          : SUCCESS_NOTICE[action](updated.name))
         return
       }
       const failure = classifyWriteError(
@@ -401,7 +405,7 @@ export function BotManagement({
       <header>
         <h1>Bot 管理</h1>
         <p className={styles.intro}>
-          为常用任务保存 Bot 的默认运行环境、Agent 实例、工作目录、模型和提示词。保存时服务端会重新校验目标，校验失败不会写入。
+          为常用任务保存 Bot 的默认运行环境、Agent 实例、工作目录、模型和提示词。保存默认配置时服务端会重新校验目标，校验失败不会写入。每日提醒可单独设置。
         </p>
       </header>
       {connection === 'reconnecting' && (
@@ -457,10 +461,10 @@ export function BotManagement({
         onRetryLoad={() => setListReload((value) => value + 1)}
         onOpenCreate={openCreate}
         onOpenEdit={openEdit}
-        onLifecycleAction={(bot, action) => {
+        onRowAction={(bot, change) => {
           void runWrite(
-            { kind: 'lifecycle', id: bot.id, action },
-            () => changeLifecycle(bot, action),
+            { kind: 'lifecycle', id: bot.id, action: typeof change === 'string' ? change : 'reminder' },
+            () => changeBot(bot, change),
           )
         }}
       />

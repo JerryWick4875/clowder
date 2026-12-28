@@ -37,7 +37,7 @@ install_clean_prefix() {
       const m = require("./manifest.json")
       const assert = require("node:assert/strict")
       assert.deepEqual(m, {commit: process.argv[1], protocol_version: 1,
-        server_schema: 9, daemon_chat_schema: 4})' "$1"
+        server_schema: 10, daemon_chat_schema: 4})' "$1"
     sha256sum --strict --check SHA256SUMS
     find bin web manifest.json -type f | LC_ALL=C sort | diff - <(cut -c67- SHA256SUMS)
   )

@@ -11,14 +11,14 @@ pub fn migrate_snapshot(_: &Path, _: &Path) -> ExitCode {
 pub fn migrate_snapshot(snapshot: &Path, output: &Path) -> ExitCode {
     let result = clowder_offline::snapshot_file(snapshot, "clowder.db").and_then(|source| {
         publish(source, output).map_err(|e| match e {
-            super::StoreError::UnsupportedSchema(_) => "仅支持从 v8 升级",
-            super::StoreError::InvalidSchema => "v8 结构或数据不兼容，请核对完整冷备",
+            super::StoreError::UnsupportedSchema(_) => "仅支持从 v8 或 v9 升级",
+            super::StoreError::InvalidSchema => "v8 或 v9 结构或数据不兼容，请核对完整冷备",
             _ => "请核对输出目录、权限、空间和冷备完整性",
         })
     });
     match result {
         Ok(()) => {
-            println!("已生成独立的 v9 副本，请先只读核对再恢复。");
+            println!("已生成独立的 v10 副本，请先只读核对再恢复。");
             ExitCode::SUCCESS
         }
         Err(reason) => {
@@ -100,7 +100,7 @@ fn publish(mut source: std::fs::File, output: &Path) -> Result<(), super::StoreE
 fn upgrade_copy(path: &Path) -> Result<(), super::StoreError> {
     use super::{Connection, Store, StoreError, TransactionBehavior};
 
-    // Compare the complete v8 catalog before running any DDL on the copy.
+    // Compare the complete source catalog before running any DDL on the copy.
     fn catalog(conn: &Connection) -> rusqlite::Result<Vec<String>> {
         conn.prepare(
             "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name",
@@ -112,18 +112,24 @@ fn upgrade_copy(path: &Path) -> Result<(), super::StoreError> {
     let mut conn = Store::connect(path, false)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = Store::schema_version(&tx)?;
-    if version != 8 {
+    if !matches!(version, 8 | 9) {
         return Err(StoreError::UnsupportedSchema(version));
     }
     let reference = Connection::open_in_memory()?;
     Store::create_v8_tables(&reference)?;
+    if version == 9 {
+        reference.execute_batch(super::SESSION_ORGANIZATION_SQL)?;
+    }
     if catalog(&tx)? != catalog(&reference)?
         || tx.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
         || tx.prepare("PRAGMA foreign_key_check")?.exists([])?
     {
         return Err(StoreError::InvalidSchema);
     }
-    Store::install_session_organization(&tx)?;
+    if version == 8 {
+        tx.execute_batch(super::SESSION_ORGANIZATION_SQL)?;
+    }
+    Store::install_bot_reminders(&tx)?;
     tx.commit()?;
     drop(conn);
     Store::inspect_for_serve(path)

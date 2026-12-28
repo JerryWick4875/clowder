@@ -50,6 +50,7 @@
 | Delegation | 委派，由已认证父会话或获准 HTTP 调用方在目标运行环境中发起、带幂等指纹、配额上限、独立生命周期与结果投递状态的跨工具子会话调度记录 |
 | Controller Epoch | 控制权代次，委派记录中单调递增的整数版本（起始为 1），用于栅栏校验控制权移交、取消与补充消息操作 |
 | Bot | 拥有持久身份的机器人，用户可为其配置默认运行环境、Agent 工具、模型、提示词、技能、工具和跨会话记忆模式 |
+| Bot Reminder | Bot 每日提醒，按 UTC 小时和分钟设置，每个 Bot 最多一条，仅供用户查看，不自动发起会话 |
 | Bot Session Snapshot | Bot 会话快照，首次直聊成功时写入会话的 Bot 版本、目标、连接代次、模型和提示词，用于后续续聊时保持配置不漂移 |
 | Bot Scope | 外部 token 的 `bot` Capability Scope，允许 owner 代表自己访问 Bot 管理接口；每次授权仍与 owner 当前能力求交集 |
 | Memory Provider | 记忆服务接口，Clowder 通过它接入可替换的外部记忆服务，供获准的 Bot 存取跨会话记忆 |

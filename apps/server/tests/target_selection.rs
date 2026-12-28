@@ -2580,9 +2580,9 @@ async fn unknown_capability_clears_generation_cache_and_projects_blocked() {
 
 #[test]
 fn s6_1b_preserves_sqlite_schema_versions_without_migration() {
-    // Current Server schema is v9 (#100 added the 5 delegation tables);
+    // Current Server schema is v10 (#100 added the 5 delegation tables);
     // this test pins the schema version with no capability/MCP table or migration.
-    assert_eq!(clowder_server::db::SCHEMA_VERSION, 9);
+    assert_eq!(clowder_server::db::SCHEMA_VERSION, 10);
     let fixture = DatabaseFixture::new();
     let db = rusqlite::Connection::open(&fixture.db).unwrap();
     let version: i64 = db
