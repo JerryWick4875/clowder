@@ -313,8 +313,16 @@ struct FakeTargetConfig {
 /// Spawn a fake target Daemon responding to `target_request`, `delegation_submit`,
 /// and `ping` frames. Returns received submit counter and join handle.
 fn spawn_fake_target_daemon(
+    ws: DaemonWs,
+    cfg: FakeTargetConfig,
+) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    spawn_fake_target_observing_ack(ws, cfg, None)
+}
+
+fn spawn_fake_target_observing_ack(
     mut ws: DaemonWs,
     cfg: FakeTargetConfig,
+    mut receipt: Option<tokio::sync::oneshot::Sender<DelegationEventAck>>,
 ) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let submit_count = Arc::new(AtomicUsize::new(0));
     let count_clone = Arc::clone(&submit_count);
@@ -463,6 +471,11 @@ fn spawn_fake_target_daemon(
                         let _ = ws
                             .send(WsMessage::Text(serde_json::to_string(&ev).unwrap().into()))
                             .await;
+                    }
+                }
+                Some(DELEGATION_EVENT_ACK_TYPE) => {
+                    if let Some(tx) = receipt.take() {
+                        tx.send(serde_json::from_value(val).unwrap()).unwrap();
                     }
                 }
                 _ => {}
@@ -2771,7 +2784,8 @@ async fn assert_single_result_projection(accept_submit: bool) {
     );
 
     let (ws, _) = connect_daemon(&server, &fixture, &cred).await;
-    let (submits, _h) = spawn_fake_target_daemon(
+    let (tx, receipt) = tokio::sync::oneshot::channel();
+    let (submits, _h) = spawn_fake_target_observing_ack(
         ws,
         FakeTargetConfig {
             env_id: env_id.clone(),
@@ -2788,8 +2802,10 @@ async fn assert_single_result_projection(accept_submit: bool) {
                 error_code: None,
             }),
         },
+        accept_submit.then_some(tx),
     );
 
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let r = client
         .post(server.url("/api/delegations"))
         .header("Cookie", &cookie)
@@ -2809,11 +2825,19 @@ async fn assert_single_result_projection(accept_submit: bool) {
     let body: Value = r.json().await.unwrap();
     let dlg_id = body["delegation_id"].as_str().unwrap();
     assert_eq!(submits.load(Ordering::SeqCst), 1);
-    assert_eq!(body["result_delivery_state"], "delivered");
     if accept_submit {
         assert_eq!(body["state"], "succeeded");
         assert_eq!(body["result_summary"]["text"], "Root cause fixed");
+        let ack = tokio::time::timeout_at(deadline, receipt)
+            .await
+            .expect("missing terminal ACK")
+            .unwrap();
+        assert!(validate_delegation_event_ack(&ack));
+        assert_eq!(ack.delegation_id, dlg_id);
+        assert_eq!(ack.through_daemon_seq, 1);
+        assert_delivered_after_terminal_ack(&server, &client, &cookie, &body).await;
     } else {
+        assert_eq!(body["result_delivery_state"], "delivered");
         assert_eq!(body["state"], "failed");
         assert_eq!(body["error_code"], "target_unavailable");
         assert_eq!(body["child_session_id"], Value::Null);
@@ -2845,6 +2869,35 @@ async fn assert_single_result_projection(accept_submit: bool) {
         )
         .unwrap();
     assert_eq!(count, 1);
+}
+
+async fn assert_delivered_after_terminal_ack(
+    server: &TestServer,
+    client: &reqwest::Client,
+    cookie: &str,
+    created: &Value,
+) {
+    // POST waits for the child terminal. Its snapshot can precede the separate
+    // parent projection transaction, which the server attempts before ACK.
+    match created["result_delivery_state"].as_str() {
+        Some("pending") => assert_eq!(created.get("result_delivered_at"), Some(&Value::Null)),
+        Some("delivered") => assert!(created["result_delivered_at"].is_i64()),
+        other => panic!("unexpected result delivery state: {other:?}"),
+    }
+    let id = created["delegation_id"].as_str().unwrap();
+    let response = client
+        .get(server.url(&format!("/api/delegations/{id}")))
+        .header("Cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let detail: Value = response.json().await.unwrap();
+    assert_eq!(detail["delegation_id"], id);
+    assert_eq!(detail["state"], "succeeded");
+    assert_eq!(detail["result_summary"], created["result_summary"]);
+    assert_eq!(detail["result_delivery_state"], "delivered");
+    assert!(detail["result_delivered_at"].is_i64());
 }
 
 #[tokio::test]
@@ -3050,7 +3103,6 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
     let body: Value = r.json().await.unwrap();
     let dlg_id = body["delegation_id"].as_str().unwrap();
     assert_eq!(body["state"], "succeeded");
-    assert_eq!(body["result_delivery_state"], "delivered");
     assert_eq!(body["result_summary"]["text"], "Duplicate terminal proof");
     let (receipts, submits) = tokio::time::timeout(Duration::from_secs(5), daemon)
         .await
@@ -3074,6 +3126,7 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
         );
     }
 
+    assert_delivered_after_terminal_ack(&server, &client, &cookie, &body).await;
     let store = Store::open_initialized(&fixture.db).unwrap();
     let (_, again) = store
         .project_delegation_result_to_parent(dlg_id, 999)
@@ -7658,6 +7711,12 @@ fn late_event_no_regression() {
     assert!(rec.error_code.is_none());
     assert_eq!(rec.last_daemon_seq, 3);
     assert_eq!(event_count(dlg), 3);
+    // Observe the committed terminal and its exact replay before projecting.
+    assert_eq!(
+        rec.result_delivery_state,
+        DelegationResultDeliveryState::Pending
+    );
+    assert_eq!(rec.result_delivered_at, None);
     // In-window exact duplicate of an older non-terminal event is still accepted
     // even on a terminal row; conflicting older payload remains rejected.
     assert!(matches!(
@@ -7681,6 +7740,18 @@ fn late_event_no_regression() {
             .unwrap_err(),
         DelegationDbError::EventConflict
     );
+
+    let (delivered, event) = store
+        .project_delegation_result_to_parent(dlg, 114)
+        .unwrap()
+        .unwrap();
+    assert!(event.is_some());
+    assert_eq!(delivered.state, DelegationState::Succeeded);
+    assert_eq!(
+        delivered.result_delivery_state,
+        DelegationResultDeliveryState::Delivered
+    );
+    assert_eq!(delivered.result_delivered_at, Some(114));
 
     // ---- 512-row FIFO window: evicted duplicate is ignored with no write ----
     let dlg_win = "dlg_late108_win_0123456789ab";
