@@ -3,7 +3,6 @@ import type { TargetEnvironment } from './TargetSelection'
 import {
   ENVIRONMENT_LABEL,
   ENVIRONMENT_TONE,
-  environmentState,
   formatTime,
   type Bot,
   type BotStatus,
@@ -18,6 +17,7 @@ export interface PendingLifecycleWrite {
 
 export interface BotManagementListProps {
   bots: Bot[] | null
+  connected: boolean
   environments: TargetEnvironment[] | null
   listError: string
   listActionError: string
@@ -64,8 +64,63 @@ function discardDialog(trigger: string, onConfirm: () => void) {
   )
 }
 
+function BotMemoryDetails({ bot, generation }: { bot: Bot; generation: number | null }) {
+  const known = generation !== null && Number.isSafeInteger(generation) && generation > 0
+  const connection = known ? `连接代次 ${generation}` : '连接代次未知'
+  return (
+    <details className={styles.disclosure} aria-label="跨会话记忆">
+      <summary>跨会话记忆 · 实际状态未知</summary>
+      <dl className={styles.botDetails}>
+        <div>
+          <dt>核对目标</dt>
+          <dd>
+            <code>{`${bot.environment_id} · ${bot.instance_id} · ${connection}`}</code>
+            {known && generation !== bot.connection_generation && (
+              <p className={styles.note}>连接已变化，之前的核对结果不再适用。</p>
+            )}
+          </dd>
+        </div>
+        <div>
+          <dt>模式选择</dt>
+          <dd>未设置。暂不可选「关闭」「原生记忆」「外部记忆」或「混合记忆」。</dd>
+        </div>
+        <div>
+          <dt>实际状态</dt>
+          <dd>
+            <Badge tone="warning">未知</Badge> 缺少当前实例的记忆能力证明，未核实配置。
+            提示词不能证明记忆生效。
+          </dd>
+        </div>
+        <div>
+          <dt>原生记忆</dt>
+          <dd>
+            <Badge tone="warning">受限</Badge> 由工具自行管理。Clowder 无法保证关闭原生记忆或按 Bot 隔离，
+            也无法确认工具是否另接了记忆服务。
+          </dd>
+        </div>
+        <div>
+          <dt>外部记忆</dt>
+          <dd>Clowder 不提供外部记忆工具，也不检索、注入或写入外部记忆。</dd>
+        </div>
+        <div>
+          <dt>切换目标</dt>
+          <dd>旧记忆可能不可用。Clowder 不会自动迁移记忆或删除历史。</dd>
+        </div>
+        <div>
+          <dt>实验依据</dt>
+          <dd className={styles.note}>
+            OpenCode v2.5.1 隔离实验已证明，两个 Bot 共用实例时能互相读取笔记，
+            移除目录提示后仍可按路径读取旧文件。此结果不代表当前实例。
+          </dd>
+        </div>
+      </dl>
+    </details>
+  )
+}
+
 export function BotManagementList({
   bots,
+  connected,
   environments,
   listError,
   listActionError,
@@ -78,9 +133,9 @@ export function BotManagementList({
   onOpenEdit,
   onLifecycleAction,
 }: BotManagementListProps) {
-  function environmentBadge(bot: Bot) {
-    const state = environmentState(environments, bot.environment_id)
-    if (state === 'loading' || state === 'online') return null
+  function environmentBadge(environment: TargetEnvironment | undefined) {
+    if (!environments || environment?.status === 'online') return null
+    const state = environment?.status ?? 'unknown'
     return <Badge tone={ENVIRONMENT_TONE[state]}>{ENVIRONMENT_LABEL[state]}</Badge>
   }
 
@@ -141,6 +196,7 @@ export function BotManagementList({
       ) : (
         <ul className={styles.botList} aria-label="Bot">
           {bots.map((bot) => {
+            const environment = environments?.find((item) => item.id === bot.environment_id)
             const deleted = bot.status === 'deleted'
             const lifecycleAction: LifecycleAction =
               bot.status === 'enabled' ? 'disable' : 'enable'
@@ -164,7 +220,7 @@ export function BotManagementList({
                     <dt>运行环境</dt>
                     <dd>
                       <code>{bot.environment_id}</code>
-                      {environmentBadge(bot)}
+                      {environmentBadge(environment)}
                     </dd>
                   </div>
                   <div>
@@ -189,8 +245,14 @@ export function BotManagementList({
                     ? `版本 ${bot.version} · 删除于 ${formatTime(bot.deleted_at ?? 0)}`
                     : `版本 ${bot.version}`}
                 </p>
+                <BotMemoryDetails
+                  bot={bot}
+                  generation={
+                    connected && environment?.status === 'online' ? environment.connection_generation : null
+                  }
+                />
                 {bot.prompt && (
-                  <details className={styles.prompt}>
+                  <details className={styles.disclosure}>
                     <summary>查看提示词</summary>
                     <p>{bot.prompt}</p>
                   </details>
