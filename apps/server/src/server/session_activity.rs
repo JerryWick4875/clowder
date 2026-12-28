@@ -29,8 +29,17 @@ struct Activity {
     updated_at: i64,
     phase: &'static str,
     pending: Vec<Pending>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    capability_checks: Vec<CapabilityCheck>,
     processing_count: usize,
     needs_verification: bool,
+}
+
+#[derive(Serialize)]
+struct CapabilityCheck {
+    connection_generation: u64,
+    #[serde(flatten)]
+    item: Pending,
 }
 
 #[derive(Serialize)]
@@ -212,6 +221,7 @@ fn read_activity(
                 updated_at: row.get("activity_time")?,
                 phase,
                 pending: Vec::new(),
+                capability_checks: Vec::new(),
                 processing_count: 0,
                 needs_verification: verify || row.get::<_, bool>("recovery")?,
             });
@@ -269,10 +279,20 @@ impl Activity {
             &self.instance_id,
             Some(&self.session_id),
         );
-        self.pending.retain(|entry| {
-            u64::try_from(entry.generation) == Ok(generation)
-                && capabilities.interactions.contains(&entry.kind)
-        });
+        self.pending
+            .retain(|entry| u64::try_from(entry.generation) == Ok(generation));
+        for item in self
+            .pending
+            .extract_if(.., |entry| !capabilities.interactions.contains(&entry.kind))
+        {
+            if capabilities.unconfirmed.contains(&item.kind) {
+                self.needs_verification = true;
+                self.capability_checks.push(CapabilityCheck {
+                    connection_generation: generation,
+                    item,
+                });
+            }
+        }
         if !self.pending.is_empty() {
             self.phase = "waiting";
         }
@@ -315,6 +335,7 @@ fn pending_requests(
     store: &Store,
     owner: i64,
     generation: u64,
+    group: &PendingProbeGroup,
 ) -> Result<HashMap<String, PendingTurn>, StoreError> {
     Ok(store
         .session_activity(owner)?
@@ -324,6 +345,12 @@ fn pending_requests(
                 .pending
                 .into_iter()
                 .filter(|p| u64::try_from(p.generation) == Ok(generation))
+                .filter(|p| {
+                    group.selection.as_ref().is_none_or(|(id, epoch)| {
+                        p.interaction_id == *id
+                            && p.controller.as_ref().map(|c| c.controller_epoch) == *epoch
+                    })
+                })
                 .peekable();
             let request_id = pending.peek()?.request_id.clone();
             let kinds = pending.map(|entry| entry.kind).collect();
@@ -385,7 +412,12 @@ impl PendingRecovery {
             }
         }
         for (owner, ids) in owners {
-            let Ok(mut pending) = pending_requests(&state.store, owner, generation) else {
+            let Ok(mut pending) = pending_requests(
+                &state.store,
+                owner,
+                generation,
+                &PendingProbeGroup::default(),
+            ) else {
                 continue;
             };
             let mut groups = HashMap::<_, Vec<_>>::new();
@@ -444,6 +476,81 @@ impl PendingRecovery {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CheckRequest {
+    connection_generation: u64,
+}
+
+pub(super) async fn check(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    axum::extract::Path((session_id, interaction_id)): axum::extract::Path<(String, String)>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<CheckRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if context.browser().is_none() {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if let Err(response) = super::require_browser_mutation(&headers, &uri, &context) {
+        return response;
+    }
+    let Ok(Json(request)) = payload else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let epoch = match crate::delegation::parse_optional_controller_epoch(&headers) {
+        Ok(epoch) => epoch,
+        Err(response) => return response,
+    };
+    let owner = context.account_id;
+    let generation = request.connection_generation;
+    let session = match state
+        .store
+        .find_chat_session_for_account(&session_id, owner)
+    {
+        Ok(Some(session)) => session,
+        Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    let probe = Arc::new(PendingProbe {
+        group: Arc::new(PendingProbeGroup {
+            selection: Some((interaction_id, epoch)),
+        }),
+        ..Default::default()
+    });
+    let current = || state.presence.current_generation(&session.environment_id) == Some(generation);
+    if !current() {
+        return error_response(StatusCode::CONFLICT, "target_generation_mismatch");
+    }
+    let Ok(mut pending) = pending_requests(&state.store, owner, generation, &probe.group) else {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    if let Some(turn) = pending.remove(&session_id)
+        && session.continuation_unavailable_reason.is_none()
+        && state.targets.update_pending_probe(
+            &session.environment_id,
+            generation,
+            &session.instance_id,
+            &session.id,
+            PendingProbeUpdate::Reserve(&probe.group, &turn),
+        )
+    {
+        restore_pending(
+            state.clone(),
+            vec![(session.clone(), turn)],
+            generation,
+            probe,
+        )
+        .await;
+    }
+    // A successful read never asserts the interaction is still pending.
+    if !current() {
+        return error_response(StatusCode::CONFLICT, "target_generation_mismatch");
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 async fn restore_pending(
     state: AppState,
     sessions: Vec<(ChatSessionRecord, PendingTurn)>,
@@ -458,7 +565,8 @@ async fn restore_pending(
     else {
         return;
     };
-    let Ok(pending) = pending_requests(&state.store, first.account_id, generation) else {
+    let Ok(pending) = pending_requests(&state.store, first.account_id, generation, &probe.group)
+    else {
         return;
     };
     for (session, turn) in sessions {
@@ -479,7 +587,7 @@ async fn restore_pending(
                 generation,
                 &session.instance_id,
                 &session.id,
-                PendingProbeUpdate::Confirm(response),
+                PendingProbeUpdate::Confirm(&probe.group, response),
             );
         }
     }
@@ -507,7 +615,7 @@ async fn probe_pending(
                 Some(PendingProbeCheck {
                     group,
                     active_requests: &|| {
-                        pending_requests(&state.store, session.account_id, generation).ok()
+                        pending_requests(&state.store, session.account_id, generation, group).ok()
                     },
                 }),
             )

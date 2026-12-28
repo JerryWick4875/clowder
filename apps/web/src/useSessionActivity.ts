@@ -7,11 +7,14 @@ export type Pending = { interaction_id: string; kind: 'permission' | 'question' 
   | { delegation_id: string; parent_session_id: string; controller_epoch: number }
 )
 
+export type CapabilityCheck = Pending & { connection_generation: number }
+
 type Activity = {
   session_id: string
   updated_at: number
   phase: 'waiting' | 'running' | 'completed' | 'failed' | 'interrupted' | 'idle' | 'unknown'
   pending: Pending[]
+  capability_checks?: CapabilityCheck[]
   processing_count: number
   needs_verification: boolean
 }
@@ -39,6 +42,10 @@ function validActivity(item: unknown): item is Activity {
     typeof item.processing_count === 'number' && Number.isSafeInteger(item.processing_count) &&
     item.processing_count >= 0 && typeof item.needs_verification === 'boolean' &&
     Array.isArray(item.pending) && item.pending.every(validPending) &&
+    (item.capability_checks === undefined || (Array.isArray(item.capability_checks) &&
+      item.capability_checks.every((check) => validPending(check) && 'connection_generation' in check &&
+        typeof check.connection_generation === 'number' && Number.isSafeInteger(check.connection_generation) &&
+        check.connection_generation > 0))) &&
     (item.phase === 'waiting') === (item.pending.length > 0)
 }
 
@@ -47,6 +54,25 @@ function parseActivity(data: unknown) {
     throw new Error('Invalid session activity')
   }
   return new Map(data.items.map((item) => [item.session_id, item]))
+}
+
+export async function verifyInteraction(session: string, item: CapabilityCheck, csrfToken: string) {
+  try {
+    const response = await fetch(
+      `/api/sessions/${encodeURIComponent(session)}/interactions/${encodeURIComponent(item.interaction_id)}/check`,
+      {
+        method: 'POST', credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken,
+          ...(item.delegation_id ? { 'X-Controller-Epoch': String(item.controller_epoch) } : {}),
+        },
+        body: JSON.stringify({ connection_generation: item.connection_generation }),
+      },
+    )
+    return response.status
+  } catch {
+    return 0
+  }
 }
 
 export const groups = {

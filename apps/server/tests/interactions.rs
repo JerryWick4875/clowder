@@ -1765,6 +1765,85 @@ async fn current_activity(setup: &Setup) -> Value {
 }
 
 #[tokio::test]
+async fn session_activity_unconfirmed_permission_is_not_actionable() {
+    let mut setup = setup(&[]).await;
+    send_event(&mut setup, permission_event("verify")).await;
+    wait_interaction_state(&setup, "permission:verify", "pending").await;
+    let item = current_activity(&setup).await;
+    assert_eq!(item["pending"], json!([]));
+    assert_eq!(item["phase"], "running");
+    assert_eq!(item["needs_verification"], true);
+    assert_eq!(
+        item["capability_checks"],
+        json!([{
+            "interaction_id":"permission:verify", "kind":"permission",
+            "connection_generation":setup.generation
+        }])
+    );
+}
+
+#[tokio::test]
+async fn session_activity_check_restores_only_the_selected_session_without_reply() {
+    let mut setup = setup(&[]).await;
+    send_event(&mut setup, permission_event("review")).await;
+    wait_interaction_state(&setup, "permission:review", "pending").await;
+    let check = |generation: u64, csrf: &str| {
+        setup
+            .client
+            .post(setup.server.url(&format!(
+                "/api/sessions/{}/interactions/permission%3Areview/check",
+                setup.session_id
+            )))
+            .header("Cookie", &setup.cookie)
+            .header("X-CSRF-Token", csrf)
+            .header("Origin", setup.server.origin())
+            .json(&json!({"connection_generation":generation}))
+            .send()
+    };
+    assert_eq!(check(setup.generation, "").await.unwrap().status(), 403);
+    assert_eq!(
+        check(setup.generation + 1, &setup.csrf)
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    let first = tokio::spawn(check(setup.generation, &setup.csrf));
+    let late = ws_receive_json(&mut setup.daemon).await;
+    let request = tokio::spawn(check(setup.generation, &setup.csrf));
+    let probe = ws_receive_json(&mut setup.daemon).await;
+    assert_eq!(probe["action"], "check_directory");
+    assert_eq!(probe["directory"], "/tmp/chat-work");
+    let response = |probe: &Value| {
+        json!({
+            "type":"target_response", "request_id":probe["request_id"],
+            "environment_id":setup.env_id, "action":"check_directory", "ok":true,
+            "instance_id":"opencode-work","directory":"/tmp/chat-work",
+            "canonical_directory":"/tmp/chat-work","interactions":["permission"],
+            "models":[{"provider_id":"litellm","id":"glm--glm-5.4","name":"GLM","variants":[],"tools":true}],
+            "capabilities":interaction_capabilities_projection(setup.generation, &["permission"], false)
+        })
+    };
+    send_daemon(&mut setup.daemon, response(&late)).await;
+    assert_eq!(first.await.unwrap().unwrap().status(), 204);
+    assert_eq!(current_activity(&setup).await["pending"], json!([]));
+    send_daemon(&mut setup.daemon, response(&probe)).await;
+    assert_eq!(request.await.unwrap().unwrap().status(), 204);
+    let item = current_activity(&setup).await;
+    assert_eq!(
+        item["pending"],
+        json!([{"kind":"permission","interaction_id":"permission:review"}])
+    );
+    assert!(item.get("capability_checks").is_none());
+    assert_eq!(detail(&setup).await["interactions"][0]["state"], "pending");
+    setup.session_id = create_additional_session(&mut setup, "req_interaction_other").await;
+    assert_eq!(
+        detail(&setup).await["target_capabilities"]["interactions"],
+        json!([])
+    );
+}
+
+#[tokio::test]
 async fn session_activity_only_current_controller_gets_child_pending() {
     let mut setup = setup(&["permission"]).await;
     let parent = create_additional_session(&mut setup, "req_activity_parent").await;

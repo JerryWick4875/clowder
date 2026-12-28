@@ -10,12 +10,17 @@
 
 ## 决策
 
-- 新增同源登录浏览器只读 `GET /api/session-activity`，返回 `{"items":[]}`，沿用 API 的 `no-store`。未登录返回 401，已认证的 Bearer 或跨源请求返回 403，读取失败返回 500。只列出当前账号已有目录中的会话。每项仅含 `session_id`、`updated_at`、`phase`、`pending`、`processing_count` 和 `needs_verification`。
+- 新增同源登录浏览器只读 `GET /api/session-activity`，返回 `{"items":[]}`，沿用 API 的 `no-store`。未登录返回 401，已认证的 Bearer 或跨源请求返回 403，读取失败返回 500。只列出当前账号已有目录中的会话。每项固定字段为 `session_id`、`updated_at`、`phase`、`pending`、`processing_count` 和 `needs_verification`。
 - 在同一 SQLite 读快照里按账号批量读取。取会话、请求、事件、交互的最大更新时间（Unix 秒），倒序排列，同秒按会话 ID 升序。沿用详情的活跃请求规则，优先取插入最早的无终态 accepted 请求，否则取最后插入的请求。旧轮迟到事件只影响活动时间。
 - 当前轮有有效待办时为 waiting。有执行进度且无终态为 running。终态 succeeded、failed、interrupted 分别对应 completed、failed、interrupted。incomplete 记 failed 并标待核对。提交失败为 failed，无请求为 idle，提交中、仅有回执、提交结果不确定或未知终态为 unknown。恢复缺口、当前请求或交互结果不确定均独立标记待核对，claimed 只计入处理中。
 - 待办只含当前轮可处理的交互 ID 和类别，按创建时间、交互 ID 升序。提问沿用回复接口的决定规则。允许取消的表单可以处理。无法取消时，表单须支持回答，每个必填字符串须允许自填或提供非空选项值，每个必填多选须提供选项。
 - 先在快照中核对配对归属与环境身份。子会话还须核对委派权限、父子归属、目标绑定、当前浏览器控制者及正整数代次，委派已结束或核对失败时排除待办。通过的子项额外返回委派 ID、父会话 ID 和控制权代次。
 - 释放数据库锁后再复核在线代次及实例和会话能力，避免和写路径的锁顺序冲突。断线只影响可操作性。摘要用于导航，客户端进入子交互时须重读树与详情，回复仍由原接口复核控制权和代次。
+
+### 兼容扩展（#431）
+
+- 重连后从 CLI 新发起的请求不在重连同步范围内。若当前轮交互通过上述检查，唯独未确认实例交互能力，摘要可附加 `capability_checks`，每项沿用待办标识并带 `connection_generation`。此时标记 `needs_verification`，不计入 `pending`，不因此改成 waiting。旧客户端忽略附加字段，新客户端按缺省空数组读取。
+- 列表读取不会探测目标。用户点击后，同源浏览器带 CSRF 和原连接代次请求 `POST /api/sessions/{id}/interactions/{interaction_id}/check`，子会话同时带控制权代次。Server 按当前账号、会话和交互核对绑定，复用重连探测，仅为当前会话确认交互能力，无持久化写入。Web 重读活动、详情及适用的控制树，仍须用户手动答复。
 
 ## 备选方案
 

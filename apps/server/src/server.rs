@@ -279,6 +279,10 @@ pub fn build_router(state: AppState) -> Router {
                 .post(send_chat.layer(DefaultBodyLimit::max(SEND_CHAT_BODY_LIMIT))),
         )
         .route("/api/session-activity", get(session_activity::list))
+        .route(
+            "/api/sessions/{id}/interactions/{interaction_id}/check",
+            post(session_activity::check).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/api/sessions/{id}", get(get_chat_session))
         .route("/api/requests/{id}", get(get_chat_request_state))
         .route("/api/sessions/{id}/events", get(get_chat_session_events))

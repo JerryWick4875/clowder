@@ -32,7 +32,7 @@ import {
   ShieldAlert,
   Wrench,
 } from 'lucide-react'
-import { groups, useSessionActivity, type Pending } from './useSessionActivity'
+import { groups, useSessionActivity, verifyInteraction, type Pending, type CapabilityCheck } from './useSessionActivity'
 import { useChatRecovery } from './useChatRecovery'
 import { DelegationTree, readPendingChild } from './DelegationTree'
 import { DelegationDispatch } from './DelegationDispatch'
@@ -3775,13 +3775,19 @@ export function Chat({
   const draftVersionSeq = useRef(0)
   const detailEpoch = useRef(0)
   const selectionEpoch = useRef(0)
-  const destination = useRef<{ selection: number; item: Pending } | null>(null)
+  const destination = useRef<{
+    selection: number
+    item: Pending & { connection_generation?: number }
+    session: ChatSession
+    check?: Promise<number>
+  } | null>(null)
   const jump = destination.current?.selection === selectionEpoch.current ? destination.current.item : null
-  const [inspection, setInspection] = useState<{ selection: number; pending: Set<string> }>()
+  const [inspection, setInspection] = useState<{ selection: number; pending: Set<string>; status?: number }>()
   const jumpChecked = inspection?.selection === selectionEpoch.current
   const treeRead = useRef<AbortController | null>(null)
   useEffect(() => () => treeRead.current?.abort(), [])
   const jumpNotice = useRef<HTMLParagraphElement>(null)
+  const listRef = useRef<HTMLElement>(null)
   const focusedSelection = useRef(-1)
   const processedEventNonce = useRef(0)
   const observedSeq = useRef(0)
@@ -4441,7 +4447,14 @@ export function Chat({
       let syncResolved = false
       try {
         treeRead.current?.abort()
-        const item = destination.current?.selection === selection ? destination.current.item : null
+        const selected = destination.current?.selection === selection ? destination.current : null
+        const item = selected?.item
+        const status = selected?.check ? await selected.check : undefined
+        if (epoch !== detailEpoch.current || selectionEpoch.current !== selection) return
+        if (status === 401) {
+          expireSession()
+          return
+        }
         const controller = new AbortController()
         treeRead.current = controller
         const child = item?.delegation_id ? await readPendingChild(sessionId, item, controller.signal) : null
@@ -4464,7 +4477,8 @@ export function Chat({
           return
         }
         if (!response.ok) {
-          setDetailError('无法加载会话历史，请稍后重试。')
+          setDetailError(selected?.check && (response.status === 403 || response.status === 404)
+            ? '会话不存在或无权访问，请返回会话列表。' : '无法加载会话历史，请稍后重试。')
           return
         }
         const data: unknown = await response.json()
@@ -4616,7 +4630,7 @@ export function Chat({
             snapshot.requests.some((request) => request.request_id === item.request_id &&
               request.session_id === sessionId && request.state === 'accepted'),
           )
-          setInspection({ selection, pending: new Set(pending.map((item) => item.interaction_id)) })
+          setInspection({ selection, status, pending: new Set(pending.map((item) => item.interaction_id)) })
         }
         // Clear a previous incremental sync error only after the detail
         // snapshot parsed and merged successfully; a failed detail refresh
@@ -5052,10 +5066,19 @@ export function Chat({
     void loadSessionDetail(activeSessionId, incremental ? 'incremental' : 'snapshot')
   }, [activeSessionId, detailReload, loadSessionDetail])
 
-  const selectSession = (sessionId: string, item?: Pending) => {
+  const selectSession = (session: ChatSession, item?: Pending | CapabilityCheck) => {
+    const sessionId = session.id
     selectionEpoch.current += 1
     setDetailError('')
-    destination.current = item ? { selection: selectionEpoch.current, item } : null
+    const selection = selectionEpoch.current
+    // Only a deliberate selection starts a probe. Detail refreshes share its result.
+    const check = item && 'connection_generation' in item
+      ? verifyInteraction(sessionId, item, csrfToken).then((status) => {
+          if (selectionEpoch.current === selection) activity.refresh()
+          return status
+        })
+      : undefined
+    destination.current = item ? { selection, session, item, check } : null
     if (item?.delegation_id) invalidateControllerSnapshot(sessionId, 'stale_controller_epoch')
     setNotice('')
     setSyncError('')
@@ -5502,15 +5525,25 @@ export function Chat({
   const controlLost = jump && jumpChecked && activeSessionId && (jump.delegation_id
     ? controllerHeader(activeSessionId).epoch !== jump.controller_epoch
     : !visibleDetail?.isRootSession)
+  const verifying = jump?.connection_generation !== undefined
+  const original = destination.current?.session
+  const targetChanged = verifying && (jump.connection_generation !== activeEnvironment?.connection_generation ||
+    activeSession?.environment_id !== original?.environment_id || activeSession?.instance_id !== original?.instance_id ||
+    activeSession?.system_account !== original?.system_account || activeEnvironment?.system_account !== original?.system_account ||
+    activeSession?.canonical_directory !== original?.canonical_directory ||
+    (targetInteraction && targetInteraction.connection_generation !== jump.connection_generation))
+  const checkFailed = verifying && jumpChecked && inspection.status !== 204
   function canReplyFromInbox(interaction: ChatInteraction) {
-    return !jump || (jumpChecked && !controlLost && listed(interaction) &&
+    return !jump || (jumpChecked && !controlLost && !targetChanged && !checkFailed && listed(interaction) &&
       inspection.pending.has(interaction.interaction_id))
   }
   const removed = !!jump && !listed(jump)
   // The summary may drop a pending item before its first detail resolves.
   // Keep actions closed and reserve focus until one newer inspection arrives.
   const [rechecking, setRechecking] = useState<typeof inspection>()
-  const needsRecheck = removed && jumpChecked && !controlLost && !detailError &&
+  const stillUnknown = verifying && activeSessionId && byId.get(activeSessionId)?.capability_checks?.some(
+    (item) => item.interaction_id === jump.interaction_id && item.connection_generation === jump.connection_generation)
+  const needsRecheck = removed && !stillUnknown && jumpChecked && !controlLost && !detailError &&
     inspection.pending.has(jump.interaction_id) && targetView?.state === 'pending' &&
     !targetView.blocked && !targetView.busy && rechecking?.selection !== inspection.selection
   const awaitingRecheck = !detailError && (needsRecheck || (jumpChecked && rechecking === inspection))
@@ -5525,20 +5558,31 @@ export function Chat({
     (!targetView || (targetView.state === 'pending' && (!inspection.pending.has(jump.interaction_id) || removed)))
   const jumpMessage = jump && detailError ? '无法核对待办，请重试。'
     : jump && jumpChecked && activeEnvironment?.status !== 'online' ? '待办所属环境离线或不可用，暂不能处理。'
+    : verifying && !jumpChecked ? '正在核对目标和待办…'
+    : targetChanged || (jumpChecked && inspection.status === 409) ? '目标或连接已变化，请返回列表重新核对。'
     : controlLost ? '无法确认子会话控制权，请重新核对待办。'
+    : checkFailed && (inspection.status === 403 || inspection.status === 404)
+      ? '待办不存在或无权核对此待办，请返回会话列表。'
+    : checkFailed ? '未能核对目标，请返回列表重试。'
+    : verifying && phase === 'failed' ? '未能核对最新待办，请返回列表重试。'
+    : stillUnknown && targetView?.state === 'pending' ? '目标能力尚未确认，请返回列表重试。'
+    : verifying && targetView?.state === 'pending' && !activeInteractionCapabilities?.includes(jump.kind)
+      ? '当前目标未声明支持此待办，暂不能处理。'
     : awaitingRecheck ? '正在核对待办…'
     : jumpMissing ? '待办已处理或失效，请查看最新状态。' : ''
 
   useLayoutEffect(() => {
-    if (!jump || awaitingRecheck || (!jumpChecked && !jumpMessage) || focusedSelection.current === selectionEpoch.current) return
+    if (!jump || awaitingRecheck || (!jumpChecked && !jumpMessage) ||
+        focusedSelection.current === selectionEpoch.current) return
+    if (verifying && !detailError && (!jumpChecked || phase === 'stale' || phase === 'loading')) return
     const element = jumpNotice.current ?? viewport.current?.querySelector<HTMLElement>('[data-destination]')
     if (!element) return
     if (!detailError) focusedSelection.current = selectionEpoch.current
     element.focus({ preventScroll: true })
     element.scrollIntoView?.({ block: 'start' })
     viewport.current?.dispatchEvent(new Event('scroll'))
-    if (jumpMessage || targetView?.state !== 'pending') activity.refresh()
-  }, [jump, jumpChecked, jumpMessage, awaitingRecheck, detailError, viewport, activity.refresh])
+    if (!verifying && (jumpMessage || targetView?.state !== 'pending')) activity.refresh()
+  }, [jump, verifying, phase, jumpChecked, jumpMessage, awaitingRecheck, detailError, viewport, activity.refresh])
   useEffect(() => {
     if (
       visibleDetail &&
@@ -6001,9 +6045,12 @@ export function Chat({
   const pending = (sessions ?? []).flatMap((session) =>
     (byId.get(session.id)?.pending ?? []).map((item) => ({ session, item })),
   )
+  const toCheck = (sessions ?? []).flatMap((session) =>
+    (byId.get(session.id)?.capability_checks ?? []).map((item) => ({ session, item })),
+  )
   const incomplete = activity.missing || sessions?.some((session) => !byId.has(session.id))
   const sessionList = (
-      <aside className={styles.sessionList} aria-label="会话导航">
+      <aside ref={listRef} tabIndex={-1} className={styles.sessionList} aria-label="会话导航">
         <div className={styles.statusRow}>
           <h2>会话列表</h2>
           <Button
@@ -6037,7 +6084,7 @@ export function Chat({
               {phase !== 'ready' ? '待办 · 待核对'
                 : incomplete ? '已核对待办 ' + pending.length + ' · 部分会话未核对' : '待办 ' + pending.length}
             </strong>
-            {pending.map(({ session, item }) => (
+            {[...pending, ...toCheck].map(({ session, item }) => (
               <button
                 key={interactionUiKey(session.id, item.interaction_id)}
                 type="button"
@@ -6048,11 +6095,11 @@ export function Chat({
                   ? 'location' : undefined}
                 onClick={() => {
                   nav.close()
-                  selectSession(session.id, item)
+                  selectSession(session, item)
                 }}
               >
                 {item.kind === 'permission' ? <ShieldAlert aria-hidden /> : <MessageSquare aria-hidden />}
-                {item.kind === 'permission' ? '审批' : '提问'}
+                {'connection_generation' in item && '待核对'}{item.kind === 'permission' ? '审批' : '提问'}
                 <span className={styles.sessionText}>
                   <strong>{session.first_message?.trim() || session.id}</strong>
                   <small>{item.interaction_id}</small>
@@ -6089,7 +6136,7 @@ export function Chat({
                   aria-current={session.id === activeSessionId ? 'page' : undefined}
                   onClick={() => {
                     nav.close()
-                    selectSession(session.id)
+                    selectSession(session)
                   }}
                 >
                   {session.id === activeSessionId ? (
@@ -6265,7 +6312,15 @@ export function Chat({
           </div>
         )}
         {jumpMessage && (
-          <p ref={jumpNotice} tabIndex={-1} role="status" className={styles.historyStatus}>{jumpMessage}</p>
+          <p ref={jumpNotice} tabIndex={-1} role="status" className={styles.historyStatus}>
+            {jumpMessage}
+            {verifying && (jumpChecked || detailError) && (
+              <Button variant="quiet" onClick={(event) => {
+                if (nav.narrow) nav.open('sessions', event.currentTarget)
+                else listRef.current?.focus()
+              }}>返回会话列表</Button>
+            )}
+          </p>
         )}
         {activeSessionId && detailError && (
           <div className={styles.environmentError}>
