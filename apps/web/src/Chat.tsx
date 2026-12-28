@@ -32,6 +32,7 @@ import {
   ShieldAlert,
   Wrench,
 } from 'lucide-react'
+import { usePendingReminders, type Remind } from './BrowserReminders'
 import { groups, useSessionActivity, verifyInteraction, type Pending, type CapabilityCheck } from './useSessionActivity'
 import { useChatRecovery } from './useChatRecovery'
 import { DelegationTree, readPendingChild } from './DelegationTree'
@@ -3667,6 +3668,7 @@ const recoveryStatus = {
 }
 
 export function Chat({
+  remind,
   handshakeFailures = 0,
   revalidate,
   environments,
@@ -3695,6 +3697,7 @@ export function Chat({
   chatEvents: ChatEventMessage[]
   chatResync: number
   onChatEventsConsumed?: (throughNonce: number) => void
+  remind?: Remind
   handshakeFailures?: number
   revalidate?: (signal: AbortSignal) => Promise<boolean>
   onSessionExpired: () => void
@@ -4763,6 +4766,7 @@ export function Chat({
     hasEnvironments && recovery.accountReady && connection !== 'reconnecting',
     expireSession, sessions, environments,
   )
+  usePendingReminders(activity, remind)
   const { byId, missing, phase } = activity
   // A Daemon reconnect can rebind a pending interaction without a chat event.
   // A fresh inbox snapshot triggers at most one detail read for the open card.

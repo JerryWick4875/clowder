@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Dialog, Switch } from '@clowder/ui'
+import type { useSessionActivity } from './useSessionActivity'
 
 function readPermission(): NotificationPermission | 'unsupported' {
   try {
@@ -22,6 +23,44 @@ const guidance = {
 
 const key = 'clowder.reminders'
 const unavailable = '无法保存提醒设置，请允许浏览器使用本地存储。'
+
+async function digest(value: string) {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))
+  return btoa(String.fromCharCode(...new Uint8Array(bytes)))
+}
+
+function foreground() {
+  return !document.hidden && navigator.onLine !== false
+}
+
+export type Remind = (id: string, signal: AbortSignal) => Promise<void>
+
+export function usePendingReminders({ byId, stale }: ReturnType<typeof useSessionActivity>, remind?: Remind) {
+  // Chat is mounted for one login. Keep its baseline through recovery and permission changes.
+  const history = useRef(new Set<string>())
+  const last = useRef<typeof byId | null>(null)
+  useEffect(() => {
+    // Recovery may briefly expose the previous snapshot before the fresh read.
+    if (stale || last.current === byId) return
+    const baseline = !last.current
+    last.current = byId
+    const seen = history.current
+    const controller = new AbortController()
+    const { signal } = controller
+    for (const { session_id, pending } of byId.values()) {
+      for (const { interaction_id } of pending) {
+        const id = JSON.stringify([session_id, interaction_id])
+        if (seen.has(id)) continue
+        if (baseline || !remind) seen.add(id)
+        else void remind(id, signal).then(() => {
+          // A superseding snapshot can still contain the same valid interaction.
+          if (!signal.aborted && foreground()) seen.add(id)
+        })
+      }
+    }
+    return () => controller.abort()
+  }, [byId, stale, remind])
+}
 
 export function useBrowserReminders(username?: string) {
   const owner = useRef('')
@@ -80,12 +119,12 @@ export function useBrowserReminders(username?: string) {
     setPermission(readPermission())
     const controller = new AbortController()
     const { signal } = controller
-    async function observe() {
+    async function observe(name: string) {
       try {
         // Scope the single browser preference without storing a username or login data.
-        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(username))
+        const prefix = await digest(name)
         if (signal.aborted) return
-        owner.current = btoa(String.fromCharCode(...new Uint8Array(digest))) + ':'
+        owner.current = prefix + ':'
       } catch {
         setError('无法区分当前账号，请使用支持安全存储的浏览器。')
         return
@@ -102,7 +141,7 @@ export function useBrowserReminders(username?: string) {
         // Focus and visibility events cover browsers without notification queries.
       }
     }
-    void observe()
+    void observe(username)
     return () => {
       controller.abort()
       owner.current = ''
@@ -145,11 +184,40 @@ export function useBrowserReminders(username?: string) {
       setBusy(false)
     }
   }
+
+  const remind = useCallback<Remind>(async (id, signal) => {
+    const prefix = owner.current
+    if (!prefix) return
+    const failed = () => {
+      if (!signal.aborted && owner.current === prefix) setError('本次未能发送提醒，请在会话列表查看待办。')
+    }
+    try {
+      const marker = key + '.' + await digest(prefix + id)
+      // Serialize the check and claim across tabs. Record the attempt before
+      // handing off to the browser, which cannot confirm system delivery.
+      await navigator.locks.request(marker, { signal }, () => {
+        if (signal.aborted || !foreground() ||
+            owner.current !== prefix || localStorage.getItem(key) !== prefix + 'on' ||
+            localStorage.getItem(marker) !== null) return
+        if (readPermission() !== 'granted') {
+          refresh()
+          return
+        }
+        localStorage.setItem(marker, '1')
+        const notification = new Notification('Clowder 有新待办')
+        notification.onclick = () => window.focus()
+        notification.onerror = failed
+      })
+    } catch {
+      failed()
+    }
+  }, [refresh])
+
   const reminderSettings = (
     <Dialog
       trigger="系统提醒"
       title="系统提醒"
-      description="当前版本只保存开关，不发送系统提醒。请在会话列表查看待办。"
+      description="开启后，工作台运行时只会提示「Clowder 有新待办」。浏览器无法协调多个标签页或显示通知时，请在会话列表查看待办。"
     >
       <p role="status">
         {revoked && permission !== 'granted' && '通知权限已收回，提醒已关闭。'}
@@ -164,5 +232,5 @@ export function useBrowserReminders(username?: string) {
       />
     </Dialog>
   )
-  return { reminderSettings, rememberReminderOwner, clearReminders }
+  return { reminderSettings, rememberReminderOwner, clearReminders, remind: enabled ? remind : undefined }
 }
