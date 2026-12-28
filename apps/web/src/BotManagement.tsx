@@ -446,6 +446,7 @@ export function BotManagement({
 
       <BotManagementList
         bots={bots}
+        connected={connection === 'connected'}
         environments={environments}
         listError={listError}
         listActionError={listActionError}

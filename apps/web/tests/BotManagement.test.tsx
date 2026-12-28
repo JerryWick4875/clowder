@@ -614,9 +614,9 @@ test('bot_management_submits_expected_version', async () => {
 
 test('bot_management_edit_revalidates_target_only_on_demand', async () => {
   const user = userEvent.setup()
-  let bots: Bot[] = [botRecord()]
+  let bots: Bot[] = [botRecord({ environment_id: 'env_server', instance_id: 'archive' })]
   const patches: Record<string, unknown>[] = []
-  installFetch((url, init) => {
+  const calls = installFetch((url, init) => {
     if (url === '/api/bots' && (init?.method ?? 'GET') === 'GET') return json(200, { bots })
     const target = targetApi(url, init)
     if (target) return target
@@ -625,6 +625,7 @@ test('bot_management_edit_revalidates_target_only_on_demand', async () => {
       patches.push(body)
       const next = botRecord({
         ...(bots[0] as Bot),
+        environment_id: body.environment_id as string,
         directory: body.directory as string,
         instance_id: body.instance_id as string,
         connection_generation: body.connection_generation as number,
@@ -637,8 +638,15 @@ test('bot_management_edit_revalidates_target_only_on_demand', async () => {
     throw new Error('unexpected request ' + url)
   })
 
-  renderPage()
-  await screen.findByText('bot_ops')
+  renderPage({
+    environments: [
+      ...environments,
+      { ...environments[0]!, id: 'env_server', device_name: 'server', connection_generation: 3 },
+    ],
+  })
+  await user.click(await screen.findByText('跨会话记忆 · 实际状态未知'))
+  const memory = () => screen.getByRole('group', { name: '跨会话记忆' }).textContent
+  expect(memory()).toContain('env_server · archive · 连接代次 3')
   await user.click(within(screen.getByText('bot_ops').closest('li')!).getByRole('button', { name: '编辑' }))
   const editor = screen.getByRole('region', { name: '编辑 Bot' })
   const save = within(editor).getByRole('button', { name: '保存修改' })
@@ -659,6 +667,15 @@ test('bot_management_edit_revalidates_target_only_on_demand', async () => {
   await selectTarget(user, '/work/ops2')
   await clickWhenEnabled(user, save)
   expect(await screen.findByText('已保存 Bot「运维助手」的修改。')).toBeTruthy()
+  expect(memory()).toContain('env_laptop_alice · opencode-work · 连接代次 1')
+  expect(memory()).not.toMatch(/env_server|archive|已生效/)
+  expect(memory()).toContain('实际状态未知')
+  expect(calls.map((call) => call.url)).toEqual([
+    '/api/bots',
+    '/api/environments/env_laptop_alice/instances',
+    '/api/environments/env_laptop_alice/target/check',
+    '/api/bots/bot_ops',
+  ])
   expect(patches).toHaveLength(1)
   expect(patches[0]).toStrictEqual({
     expected_version: 3,
@@ -1130,3 +1147,28 @@ test.each([undefined, false, 'true', true])(
     expect(screen.queryByText(/当前目标不支持 Bot 职责说明/)).toBeNull()
   },
 )
+
+test('Bot 记忆详情将实测依据与实例状态分开，提示词不能证明记忆生效', async () => {
+  const user = userEvent.setup()
+  const calls = installFetch(() => json(200, { bots: [botRecord()] }))
+  const page = renderPage()
+  await user.click(await screen.findByText('跨会话记忆 · 实际状态未知'))
+  const details = screen.getByRole('group', { name: '跨会话记忆' })
+  expect(details).toHaveProperty('open', true)
+  expect(details.textContent).not.toMatch(/已关闭|已启用|已生效/)
+  expect(details.textContent).toMatch(/模式选择.*暂不可选.*关闭.*原生.*外部.*混合/)
+  expect(details.textContent).toMatch(/未知.*缺少当前实例的记忆能力证明.*未核实配置/)
+  expect(details.textContent).toMatch(/受限.*由工具自行管理.*无法保证关闭.*按 Bot 隔离/)
+  expect(details.textContent).toContain('Clowder 不提供外部记忆工具')
+  expect(details.textContent).toContain('提示词不能证明记忆生效')
+  expect(details.textContent).toMatch(/切换目标.*旧记忆可能不可用.*不会自动迁移记忆或删除历史/)
+  expect(details.textContent).toMatch(/实验依据.*OpenCode v2\.5\.1.*已证明.*共用实例.*读取.*不代表当前实例/)
+  expect(within(details).queryByRole('switch')).toBeNull()
+  page.rerender({ environments: [{ ...environments[0]!, connection_generation: 2 }] })
+  expect(details.textContent).toMatch(/实际状态未知.*连接代次 2.*连接已变化/)
+  expect(details.textContent).not.toMatch(/连接代次 1|已生效/)
+  page.rerender({ connection: 'reconnecting' })
+  expect(details.textContent).toMatch(/实际状态未知.*连接代次未知/)
+  expect(details.textContent).not.toMatch(/连接代次 [12]|已生效/)
+  expect(calls).toMatchObject([{ method: 'GET', url: '/api/bots' }])
+})
