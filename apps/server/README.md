@@ -55,7 +55,7 @@ cargo run --locked -p clowder-server -- serve \
 
 默认监听 `127.0.0.1`，只允许本机访问。要从局域网访问，显式传入 `--bind 0.0.0.0`（或设置 `CLOWDER_BIND=0.0.0.0`），并确保防火墙只放行可信网络；证书需要覆盖你访问时使用的主机名或 IP。`serve` 只接受显式配置的 PEM 证书链和未加密私钥，证书或私钥缺失、不可读、格式错误都会在监听前以可操作错误退出，不会以明文传递凭据。
 
-`serve` 在同一个 HTTPS 地址下提供 `apps/web/dist` 静态资源和 `/api`，静态文件请求会校验路径并限制在构建目录内。启动时会在绑定端口前 canonicalize 现有 Web 根目录、SQLite 数据库和 HTTPS 私钥：如果数据库、其相邻 `-wal`/`-shm`/`-journal` 文件或私钥落在静态根目录内（包括符号链接或路径别名），`serve` 会以可操作错误拒绝启动，避免私有数据被静态路由公开。可切换的配置项如下（命令行参数优先于环境变量）：
+`serve` 在同一个 HTTPS 地址下提供 `apps/web/dist` 静态资源和 `/api`，静态文件请求会校验路径并限制在构建目录内。启动时会在绑定端口前 canonicalize 现有 Web 根目录、SQLite 数据库和 HTTPS 私钥：如果数据库、其相邻 `-wal`/`-shm`/`-journal` 文件或私钥落在静态根目录内（包括符号链接或路径别名），`serve` 会以可操作错误拒绝启动，避免私有数据被静态路由公开。同源主屏安装清单 `/manifest.webmanifest` 使用 `application/manifest+json`，与入口页和根目录的图标一样返回 `Cache-Control: no-store`。可切换的配置项如下（命令行参数优先于环境变量）：
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
