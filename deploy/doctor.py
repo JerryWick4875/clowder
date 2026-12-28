@@ -120,7 +120,7 @@ def run_program(command, timeout, stdin=subprocess.PIPE):
         raise Problem(f"{item} 启动失败，请确认程序格式与本机匹配并重新安装")
 
 
-def installation(prefix, private=None):
+def inventory(prefix, private=None):
     directory_path(prefix, "安装目录")
     bins = prefix / "bin"
     web = prefix / "web"
@@ -140,12 +140,14 @@ def installation(prefix, private=None):
     if private and any(os.path.samestat(private, p.lstat()) for p in [checksums, *files]):
         raise Problem("安装文件与凭据路径重叠，请单独存放")
     expected = bytearray()
+    hashes = {}
     for path in sorted(files, key=bytes):
         rel = str(path.relative_to(prefix))
         if re.search(r"[\\\x00-\x1f\x7f-\x9f]", rel):
             raise Problem("安装路径无效，请核对文件名")
         with path.open("rb") as file:
             digest = hashlib.file_digest(file, "sha256").hexdigest()
+        hashes[rel] = digest
         expected.extend(f"{digest}  {rel}\n".encode())
     if checksums.read_bytes() != expected:
         raise Problem("安装摘要不匹配，请重新安装同一版本的全部产物")
@@ -158,6 +160,11 @@ def installation(prefix, private=None):
             raise ValueError
     except (ValueError, TypeError):
         raise Problem("版本清单无效或不兼容，请重新安装匹配的版本")
+    hashes["SHA256SUMS"] = hashlib.sha256(expected).hexdigest()
+    return data, programs, hashes
+
+
+def program_version(programs):
     # CLI has no --version. Never execute anything before verifying the full inventory.
     builds = set()
     for program in programs[:2]:
@@ -168,6 +175,12 @@ def installation(prefix, private=None):
         builds.add(match[1])
     if len(builds) != 1:
         raise Problem("程序版本混装，请重新安装同一版本")
+    return builds.pop()
+
+
+def installation(prefix, private=None):
+    _, programs, _ = inventory(prefix, private)
+    program_version(programs)
     print("安装产物通过", flush=True)
 
 
