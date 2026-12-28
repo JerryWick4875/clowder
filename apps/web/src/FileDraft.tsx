@@ -1,5 +1,6 @@
 import { Badge, Button } from '@clowder/ui'
-import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type RefObject } from 'react'
+import { memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type RefObject } from 'react'
+import { fileDraftDiff } from './fileDraftDiff'
 import styles from './SessionFiles.module.css'
 
 const maxBytes = 512 * 1024
@@ -111,6 +112,8 @@ export function FileDraft({ path, original, cancel, guard }: {
   original: string
   cancel: () => void
 }) {
+  const editor = useRef<HTMLTextAreaElement>(null)
+  const [comparing, setComparing] = useState(false)
   const [text, setText] = useState(original)
   const [error, setError] = useState('')
   const initial = useMemo(() => normalize(original), [original])
@@ -141,6 +144,11 @@ export function FileDraft({ path, original, cancel, guard }: {
     setText(next)
   }
 
+  // Keep the textarea mounted so selection and native undo survive a round trip.
+  useEffect(() => {
+    if (!comparing) editor.current?.focus()
+  }, [comparing])
+
   // Only expose the leave decision to the surrounding navigation, never the text.
   useImperativeHandle(guard, () => dirty, [dirty])
   useEffect(() => {
@@ -153,6 +161,7 @@ export function FileDraft({ path, original, cancel, guard }: {
     <>
       <div className={styles.previewHeader}>
         <p className={styles.previewPath}><code>{path}</code></p>
+        <Button onClick={() => setComparing(!comparing)}>{comparing ? '返回编辑' : '查看改动'}</Button>
         <Button onClick={cancel}>取消编辑</Button>
       </div>
       <div className={styles.previewHeader} role="status">
@@ -170,10 +179,41 @@ export function FileDraft({ path, original, cancel, guard }: {
         autoComplete="off"
         autoCapitalize="off"
         spellCheck={false}
-        autoFocus
+        ref={editor}
+        hidden={comparing}
         value={value}
         onChange={event => change(event.currentTarget, (event.nativeEvent as InputEvent).inputType)}
       />
+      {comparing && <DraftDiff original={original} draft={text} />}
     </>
   )
 }
+
+const DraftDiff = memo(function DraftDiff({ original, draft }: { original: string; draft: string }) {
+  const { changes, limit } = fileDraftDiff(original, draft)
+  const boundary = limit === 'bytes' ? '增删行合计 512 KiB' : '每份文本 2000 行'
+  if (!changes) return (
+    <p className={styles.truncationNote} role="status">
+      超出预览上限（{boundary}），未显示改动。可返回编辑。
+    </p>
+  )
+  if (!changes.length) return <p role="status">与读取时的原文相同。</p>
+  return (
+    <section className={styles.draftDiff} aria-label="读取时原文与临时副本的改动">
+      <p className={styles.meta}>− 读取时原文　+ 临时副本（仅显示改动行）</p>
+      {limit && <p role="status">已达到预览上限（{boundary}），改动已完整显示。</p>}
+      <ul tabIndex={0} aria-label="改动行">
+        {changes.map(({ side, number, line }) => {
+          const ending = line.endsWith('\r\n') ? 'CRLF' : line.endsWith('\r') ? 'CR' : line.endsWith('\n') ? 'LF' : '末尾无换行'
+          return (
+            <li key={side + number} className={styles[side]}>
+              <span>{side === 'removed' ? '−' : '+'} {number} </span>
+              <code>{line.replace(/\r?\n$|\r$/, '')}</code>
+              <span className={styles.meta}> {ending}</span>
+            </li>
+          )
+        })}
+      </ul>
+    </section>
+  )
+})
