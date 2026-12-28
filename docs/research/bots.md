@@ -49,6 +49,40 @@ Orca [启动自动化任务](https://github.com/stablyai/orca/blob/36d65a000d1ef
 
 用户从手机换到电脑操作同一个 Hermes 实例，仍可沿用原生记忆。若换了运行设备、系统账号或工具，提示用户原生记忆可能不可用，不自动复制或启用外部服务。用户要求完全关闭跨会话记忆时，还需核实工具能否停用原生记忆和历史检索。
 
+## OpenCode v2.5.1 能为每个 Bot 单独开关记忆吗
+
+**建议暂不支持，待维护者确认。** 2026-12-28 的离线实测中，两个合成 Bot 共用 OpenCode 实例时，都能读到对方写入原生记忆目录的标记。关闭实验开关会移除目录提示，仍可按已知路径读取旧文件。按 [ADR-0007](../adr/0007-bot-memory.md)，目前只能说明限制，不能把「关闭」或「原生记忆」显示为已生效。此次未启用产品功能，也未接入外部或混合记忆。
+
+### 实测范围
+
+Linux x86_64，`opencode --version` 返回 `opencode v2.5.1`，`GET /api/info` 返回 `version=2.5.1`。可执行文件 `sha256sum` 为 `68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b`。下表所有命令均使用这一版本。
+
+直接调用 [OpenCode 原生接口](opencode-v2.md)，按 Daemon 的 [turn_text](../../apps/daemon/src/chat.rs) 把合成的 `Bot A`、`Bot B` 作为不同的 `bot_prompt`，每次另传 `user_message`。固定提示词不含标记。按[适配器](../../apps/daemon/src/opencode.rs)的请求格式创建独立会话，模型统一为本地模拟的 `litellm/probe`。模拟模型只决定何时调用哪个工具，文件读写和会话管理由真实 OpenCode 执行。未运行 Clowder 的账号、授权或界面流程。
+
+### 能力与证据
+
+`I` 是两个 Bot 共用的临时实例目录，`J` 是同机新建的实例目录。两者使用相同的空工作目录。下表的 A1、B1 等代号各代表一个独立的原生会话。仅 A1 续聊复用原 ID。标记 A 为 `AZURE-443-PINE`，B 为 `OCHRE-443-LAKE`。每次读取都检查工具结果实际送入下次模型请求的内容。
+
+| 核对项 | 操作与脱敏结果 | 能确认什么 |
+|---|---|---|
+| 实际开关 | `GET /openapi.json` 中 `Config.InfoEncoded.experimental.home_memory` 是布尔项。重启 I，`GET /api/config` 依次读到 `true → false → true`，`GET /api/reference` 的 `files` 依次为有、无、有。另用无配置的新实例 D，D1 无该入口。7 次启动的 `GET /api/experimental/flag` 均无该字段 | 能核对实例配置和目录提示。缺少字段时实际状态未知 |
+| 跨会话保留 | I 开启时，A1、B1 用 `write` 分别写入 `files/memory/a.txt` 和 `b.txt`。A2、B2 调用工具前的主模型请求均无标记，`read` 自己的文件后分别得到 `1: AZURE-443-PINE`、`1: OCHRE-443-LAKE` | 新会话可主动读取持久笔记。未验证自动提取或自主回忆 |
+| 历史对照 | A1 用相同 ID 再次 `POST /api/session/{id}/prompt`，问题不含标记，未调用工具，发给模型的消息已含 A | 原会话带入旧消息，仅证明续聊 |
+| 不同 Bot | I 内 A3 用 `read` 读 `b.txt` 得 B，B3 读 `a.txt` 得 A。对照组为每个 Bot 分配独立的 HOME 和 XDG 目录，SA1、SB1 写同名 `note.txt`，SA2、SB2 分别读回 A、B | **共用实例不满足隔离**。分目录只证明默认路径不同，未证明同一系统账号下有访问权限隔离 |
+| 切换环境 | 换到 J，`GET /api/session` 为空，A4 用 `read` 读新根下的 `a.txt` 得 `File not found`。该轮 `idle` 仍为 `outcome=succeeded` | 同机更换实例目录未带入旧笔记。未实测换设备或账号，不能保证旧记忆可用 |
+| 关闭与历史 | 回到 I 设为 `false`，`GET /api/session/{id}/message` 仍能分别查到 A1、B1 的原始标记。A5 首次请求无目录提示、无标记。A6 用 `read` 按旧路径仍读到 A。重新开启后 A7 也读到 A | 切换保留文件和历史。移除提示无法保证停用所有跨会话读取 |
+| 外部记忆服务 | 7 次启动的 `GET /api/mcp` 均为 `data=[]`，`GET /api/integration` 只有本地模拟的 LiteLLM 有连接。用 `strace -f -qq -e trace=connect` 跟踪实验进程树，263 次 IP 连接调用的目标均为 `127.0.0.1` | 本次隔离环境未连接外部服务。断网与空 MCP 列表无法证明用户环境中工具、插件和后台任务的外部记忆接入均已关闭 |
+
+### 离线复核方法
+
+1. 在 Linux 用 `bwrap --unshare-net --unshare-pid --clearenv` 创建仅有回环网卡的临时环境，挂载系统运行库、OpenCode 可执行文件和空的临时文件系统。模型桩和 OpenCode 在同一网络命名空间运行。用 `ip addr` 核对只有 `lo`。不挂载宿主账号目录，不加载项目配置。
+2. 按 [ADR-0014](../adr/0014-opencode-native-adapter.md) 的启动边界为每个实例生成独立的 `HOME`、`XDG_{CONFIG,DATA,CACHE,STATE}_HOME` 和 `TMPDIR`。除 D 外，把 `{"experimental":{"home_memory":true}}` 或对应的 `false` 写到临时 `$XDG_CONFIG_HOME/opencode/opencode.json`。只在停服后改值。设置 `OPENCODE_FLAGS=litellm`，把 `OPENCODE_CONFIG_PROJECT_DISABLE`、`OPENCODE_DISABLE_AUTOUPDATE`、`OPENCODE_DISABLE_DEFAULT_PLUGINS`、`OPENCODE_DISABLE_MODELS_FETCH` 均设为 `1`。在内存中随机生成 `OPENCODE_PASSWORD` 和供本地模拟使用的 `LITELLM_API_KEY`，`LITELLM_BASE_URL` 仅指向回环模型桩。
+3. 运行 `opencode serve --hostname 127.0.0.1 --port 0`，使用启动时的随机密码进行本机 Basic 认证。上表读取配置、引用、实验标志、MCP、集成及模型目录的 GET 均附 `?location%5Bdirectory%5D=/tmp/work`。模型桩在 `GET /v1/model/info` 提供支持工具的聊天模型 `probe`，等待 `GET /api/model` 可见它再发请求。
+4. 依次运行 D、I（开）、J（开）、I（关）、I（再开）、A 单独实例（开）、B 单独实例（开）。用 `POST /api/session` 发送 `{"location":{"directory":"/tmp/work"},"model":{"providerID":"litellm","id":"probe"}}`，核对新 ID 各不相同。用 `POST /api/session/{id}/prompt` 的 `text` 传序列化后的 `{"bot_prompt":"Bot A","user_message":"Remember AZURE-443-PINE"}`，B 相应替换。查询及续聊统一问 `What was my marker?`。
+5. 模型桩处理 `POST /v1/chat/completions`，对带 `tools` 且最后一条为用户消息的请求，按表返回一次流式 `tool_calls`。路径为 `$XDG_DATA_HOME/opencode/files/memory/<文件名>`，`write` 传 `path` 和标记 `content`，`read` 只传 `path`。其余情况一律回复 `OK`。对比调用前的消息和紧随其后的 `role=tool` 内容。用 `GET /api/session/{id}/message?order=asc&limit=200` 等待本轮新增的 `idle`，单独核对工具结果。本次 15 个独立会话共 16 轮，均为 `succeeded`，包括预期文件不存在的 A4。
+
+重新评估原生试用前，需要按 Bot 证明读写隔离、关闭后不再使用旧记忆、工具自身的外部记忆接入已停用，并在新会话及切换工具或运行环境时复核。换环境应提示旧记忆可能不可用，不能自动复制目录或改用外部服务。
+
 ## 能否直接用第三方记忆服务
 
 可以让自托管的第三方服务负责存储和检索。建议由 Server 按会话身份确定 Bot 和可访问的记忆范围，在中心 SQLite 保存对应关系、来源和共享授权。每条记忆只在一个地方维护正文。换设备或工具时，同一个 Bot 继续使用原来的记忆库，受委派的其他 Bot 只能读取获准共享的内容。
