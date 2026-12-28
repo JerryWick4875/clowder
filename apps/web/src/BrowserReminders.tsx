@@ -1,0 +1,168 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Dialog, Switch } from '@clowder/ui'
+
+function readPermission(): NotificationPermission | 'unsupported' {
+  try {
+    if (typeof window.Notification?.requestPermission === 'function') {
+      const permission = Notification.permission
+      if (permission === 'granted' || permission === 'denied' || permission === 'default') return permission
+    }
+  } catch {
+    // Some embedded browsers block access to the API.
+  }
+  return 'unsupported'
+}
+
+const guidance = {
+  unsupported: '当前浏览器不支持系统提醒，请在会话列表查看待办。',
+  denied: '浏览器已拒绝通知，请在网站设置中允许后再开启。',
+  default: '尚未授权，开启时将请求通知权限。',
+  granted: '浏览器已允许通知，可手动开启或关闭提醒。',
+}
+
+const key = 'clowder.reminders'
+const unavailable = '无法保存提醒设置，请允许浏览器使用本地存储。'
+
+export function useBrowserReminders(username?: string) {
+  const owner = useRef('')
+  const previousOwner = useRef('')
+  const [ready, setReady] = useState(false)
+  const [enabled, setEnabled] = useState(false)
+  const [revoked, setRevoked] = useState(false)
+  const [permission, setPermission] = useState<ReturnType<typeof readPermission>>('unsupported')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  // Before authentication or hashing finishes, only invalidate the owner observed
+  // when the request started. A late 401 must not erase a newer account's choice.
+  const rememberReminderOwner = useCallback(() => {
+    try {
+      const saved = localStorage.getItem(key) ?? ''
+      previousOwner.current = saved.slice(0, saved.indexOf(':') + 1)
+    } catch {
+      previousOwner.current = ''
+    }
+  }, [])
+
+  const clearReminders = useCallback(() => {
+    const prefix = owner.current || previousOwner.current
+    try {
+      if (prefix && localStorage.getItem(key)?.startsWith(prefix)) {
+        localStorage.removeItem(key)
+      }
+    } catch {
+      setError(unavailable)
+    }
+    owner.current = ''
+    previousOwner.current = ''
+  }, [])
+
+  const refresh = useCallback(() => {
+    const current = readPermission()
+    setPermission(current)
+    try {
+      const selected = localStorage.getItem(key) === owner.current + 'on'
+      setEnabled(selected && current === 'granted')
+      if (selected) {
+        setRevoked(current !== 'granted')
+        if (current !== 'granted') localStorage.removeItem(key)
+      }
+      setReady(true)
+    } catch {
+      setReady(false)
+      setEnabled(false)
+      setError(unavailable)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!username) return
+    setPermission(readPermission())
+    const controller = new AbortController()
+    const { signal } = controller
+    async function observe() {
+      try {
+        // Scope the single browser preference without storing a username or login data.
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(username))
+        if (signal.aborted) return
+        owner.current = btoa(String.fromCharCode(...new Uint8Array(digest))) + ':'
+      } catch {
+        setError('无法区分当前账号，请使用支持安全存储的浏览器。')
+        return
+      }
+      refresh()
+      window.addEventListener('storage', refresh, { signal })
+      window.addEventListener('focus', refresh, { signal })
+      window.addEventListener('pageshow', refresh, { signal })
+      document.addEventListener('visibilitychange', refresh, { signal })
+      try {
+        const status = await navigator.permissions?.query({ name: 'notifications' })
+        status?.addEventListener('change', refresh, { signal })
+      } catch {
+        // Focus and visibility events cover browsers without notification queries.
+      }
+    }
+    void observe()
+    return () => {
+      controller.abort()
+      owner.current = ''
+      previousOwner.current = ''
+    }
+  }, [username, refresh])
+
+  async function change(next: boolean) {
+    const prefix = owner.current
+    if (!prefix) return
+    setBusy(true)
+    setError('')
+    setRevoked(false)
+    try {
+      if (!next) {
+        if (localStorage.getItem(key) === prefix + 'on') localStorage.removeItem(key)
+        return
+      }
+      const current = readPermission()
+      if (current === 'granted') {
+        localStorage.setItem(key, prefix + 'on')
+        return
+      }
+      if (current !== 'default') return
+
+      // A newer choice or logout in any tab supersedes this permission prompt.
+      const request = prefix + crypto.randomUUID()
+      localStorage.setItem(key, request)
+      try {
+        const result = await Notification.requestPermission()
+        if (owner.current !== prefix || localStorage.getItem(key) !== request) return
+        if (result === 'granted' && readPermission() === 'granted') localStorage.setItem(key, prefix + 'on')
+      } finally {
+        if (localStorage.getItem(key) === request) localStorage.removeItem(key)
+      }
+    } catch {
+      setError('无法更改提醒，请检查网站设置后重试。')
+    } finally {
+      if (owner.current === prefix) refresh()
+      setBusy(false)
+    }
+  }
+  const reminderSettings = (
+    <Dialog
+      trigger="系统提醒"
+      title="系统提醒"
+      description="当前版本只保存开关，不发送系统提醒。请在会话列表查看待办。"
+    >
+      <p role="status">
+        {revoked && permission !== 'granted' && '通知权限已收回，提醒已关闭。'}
+        {busy ? '正在请求通知权限…' : guidance[permission]}
+        {permission !== 'unsupported' && error}
+      </p>
+      <Switch
+        label="在本浏览器开启"
+        checked={enabled}
+        onCheckedChange={change}
+        disabled={!ready || busy || permission === 'unsupported' || permission === 'denied'}
+      />
+    </Dialog>
+  )
+  return { reminderSettings, rememberReminderOwner, clearReminders }
+}
