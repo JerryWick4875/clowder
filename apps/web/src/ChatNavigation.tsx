@@ -82,7 +82,7 @@ export function useChatNavigation(viewport: RefObject<HTMLDivElement | null>) {
     )
   }
 
-  return { narrow, navigation, picking: panel === 'bots', close, cancel }
+  return { narrow, navigation, picking: panel === 'bots', close, cancel, open }
 }
 
 function NavigationDialog({

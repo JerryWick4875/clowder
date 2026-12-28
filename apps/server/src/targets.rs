@@ -660,6 +660,8 @@ pub struct TargetConnection {
 /// generation whose interrupt capability has not been confirmed.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SessionTargetCapabilitiesView {
+    #[serde(skip)]
+    pub(crate) unconfirmed: Vec<String>,
     pub interactions: Vec<String>,
     pub supports_interrupt: bool,
     pub interrupt_capability: &'static str,
@@ -879,9 +881,12 @@ impl SessionCapabilities {
     }
 }
 
-// Identity shared by all chunks of one target in the initial sync round.
+// Automatic checks share an identity across chunks. A manual check must
+// still match the selected interaction and controller on every retry.
 #[derive(Default)]
-pub(crate) struct PendingProbeGroup;
+pub(crate) struct PendingProbeGroup {
+    pub selection: Option<(String, Option<i64>)>,
+}
 
 pub(crate) struct PendingTurn {
     pub request_id: String,
@@ -903,7 +908,7 @@ pub(crate) struct PendingProbeCheck<'a> {
 pub(crate) enum PendingProbeUpdate<'a> {
     Reserve(&'a Arc<PendingProbeGroup>, &'a PendingTurn),
     Invalidate,
-    Confirm(&'a TargetResponse),
+    Confirm(&'a Arc<PendingProbeGroup>, &'a TargetResponse),
 }
 
 /// Session-level capability update from a `chat_ack` or `chat_sync_done`.
@@ -2785,9 +2790,12 @@ impl TargetBroker {
                     .capabilities
                     .entry(instance_id.to_owned())
                     .or_default();
-                if !record.recovery_superseded
+                if (!record.recovery_superseded || group.selection.is_some())
                     && !record.blocked
-                    && record.projection.is_none()
+                    && record
+                        .interaction_source(Some(session))
+                        .projection
+                        .is_none()
                     && record.interactions.is_empty()
                     && session.allows_pending(turn)
                 {
@@ -2801,8 +2809,12 @@ impl TargetBroker {
                 }
             }
             PendingProbeUpdate::Invalidate => session.pending_probe = None,
-            PendingProbeUpdate::Confirm(response) => {
-                let Some(slot) = session.pending_probe.as_deref_mut() else {
+            PendingProbeUpdate::Confirm(group, response) => {
+                let Some(slot) = session
+                    .pending_probe
+                    .as_deref_mut()
+                    .filter(|slot| Arc::ptr_eq(&slot.group, group))
+                else {
                     return false;
                 };
                 let record = &mut slot.capabilities;
@@ -3555,6 +3567,7 @@ impl TargetBroker {
             .connections
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut unconfirmed = Vec::new();
         let (projection, interactions, interrupt_capability) = match connections
             .get(environment_id)
             .filter(|entry| entry.generation == generation)
@@ -3570,6 +3583,17 @@ impl TargetBroker {
                         .session_capabilities
                         .get(&(instance_id.to_owned(), session_id.to_owned()))
                 });
+                let source = record.interaction_source(session);
+                if !source.blocked
+                    && source.projection.is_none()
+                    && source.interactions.is_empty()
+                    && !session.is_some_and(|scope| scope.blocked)
+                {
+                    unconfirmed = vec!["permission".into(), "question".into()];
+                    if let Some(scope) = session {
+                        scope.narrow_interactions(&mut unconfirmed);
+                    }
+                }
                 let (interactions, interrupt_capability) = record.session_effective(session);
                 (
                     record.effective_projection(instance_id, generation, session),
@@ -3584,6 +3608,7 @@ impl TargetBroker {
             ),
         };
         SessionTargetCapabilitiesView {
+            unconfirmed,
             interactions,
             supports_interrupt: interrupt_capability == Some(true),
             interrupt_capability: interrupt_capability_label(interrupt_capability),

@@ -1637,6 +1637,109 @@ const pendingDetail = (interactions: unknown[]) => detailA(interactions, {
   active_request_id: requestA.request_id, is_delegation_child: false,
 })
 
+const unconfirmed = {
+  ...activity(sessionA.id, []), needs_verification: true,
+  capability_checks: [{ ...approval, connection_generation: 7 }],
+}
+
+test('a capability check is separate from actionable approvals and never answers', async () => {
+  const calls: string[] = []
+  let confirmed = false
+  pendingChat(() => [confirmed ? activity(sessionA.id, [approval]) : unconfirmed], (url, init) => {
+    calls.push(url)
+    if (url.endsWith('/check')) {
+      expect(init?.method).toBe('POST')
+      expect(new Headers(init?.headers).get('X-CSRF-Token')).toBe(props.csrfToken)
+      expect(JSON.parse(String(init?.body))).toEqual({ connection_generation: 7 })
+      confirmed = true
+      return new Response(null, { status: 204 })
+    }
+    return json(200, pendingDetail([permissionInteraction()]))
+  })
+  const entry = await screen.findByRole('button', { name: /^待核对审批/ })
+  expect(screen.getByText('待办 0')).toBeTruthy()
+  expect(calls).toEqual([])
+  await userEvent.click(entry)
+  await screen.findByText('待办 1')
+  await waitFor(() => expect(screen.getByRole('button', { name: '仅允许这一次' })).toHaveProperty('disabled', false))
+  expect(document.activeElement).toBe(screen.getByRole('article', { name: '权限审批' }))
+  expect(calls).toEqual(['/api/sessions/clw_ses_a/interactions/permission%3Aper_1/check', '/api/sessions/clw_ses_a'])
+})
+
+test('unknown capabilities leave a safe return to the list and an explicit retry', async () => {
+  const calls: string[] = []
+  pendingChat(() => [unconfirmed], (url) => {
+    calls.push(url)
+    return url.endsWith('/check') ? new Response(null, { status: 204 })
+      : json(200, { ...pendingDetail([permissionInteraction()]), target_capabilities: { interactions: [] } })
+  })
+  await userEvent.click(await screen.findByRole('button', { name: /^待核对审批/ }))
+  await screen.findByText(/目标能力尚未确认/)
+  expect(screen.queryByRole('button', { name: '仅允许这一次' })).toBeNull()
+  await userEvent.click(screen.getByRole('button', { name: '返回会话列表' }))
+  expect(document.activeElement).toBe(screen.getByRole('complementary', { name: '会话导航' }))
+  expect(calls).toHaveLength(2)
+})
+
+test.each(['generation', 'instance', 'other session'])('late capability check cannot reopen a changed %s', async (change) => {
+  const gate = deferred<Response>()
+  let checked = false
+  const posts: string[] = []
+  const view = pendingChat(() => [checked ? activity(sessionA.id, [approval]) : unconfirmed], (url, init) => {
+    if (init?.method === 'POST') {
+      posts.push(url)
+      return gate.promise
+    }
+    if (url.endsWith(sessionB.id)) return json(200, detailA([], { session: sessionB, requests: [requestB], events: [] }))
+    const generation = change === 'generation' ? 8 : 7
+    const session = change === 'instance' ? { ...sessionA, instance_id: 'other' } : sessionA
+    return json(200, { ...pendingDetail([permissionInteraction({ connection_generation: generation })]), session })
+  })
+  await userEvent.click(await screen.findByRole('button', { name: /^待核对审批/ }))
+  await screen.findByText('正在核对目标和待办…')
+  if (change === 'generation') {
+    view.rerender(<Chat {...props} environments={environments.map(env => ({ ...env, connection_generation: 8 }))} />)
+  } else if (change === 'other session') {
+    await userEvent.click(screen.getByRole('button', { name: /另一个会话/ }))
+    await screen.findByText(requestB.text)
+  }
+  checked = true
+  gate.resolve(new Response(null, { status: 204 }))
+  if (change === 'other session') await screen.findByText(requestB.text)
+  else await screen.findByText(/已变化，请返回列表重新核对/)
+  expect(screen.queryByRole('button', { name: '拒绝' })).toBeNull()
+  expect(posts).toEqual(['/api/sessions/clw_ses_a/interactions/permission%3Aper_1/check'])
+})
+
+test.each(['applied', 'pending'])('a rechecked %s approval that left the list keeps the actual reason', async (state) => {
+  let checked = false
+  pendingChat(() => [checked ? activity(sessionA.id, []) : unconfirmed], (url) => {
+    if (url.endsWith('/check')) {
+      checked = true
+      return new Response(null, { status: 204 })
+    }
+    return json(200, { ...pendingDetail([permissionInteraction({ state })]), target_capabilities: { interactions: [] } })
+  })
+  await userEvent.click(await screen.findByRole('button', { name: /^待核对审批/ }))
+  await screen.findByText(state === 'applied' ? '已处理' : /当前目标未声明支持此待办/)
+  expect(screen.queryByText(/待办已处理或失效/)).toBeNull()
+  expect(screen.queryByRole('button', { name: '拒绝' })).toBeNull()
+})
+
+test('a refused check cannot expose controls even when a peer has restored the target', async () => {
+  let checked = false
+  pendingChat(() => [checked ? activity(sessionA.id, [approval]) : unconfirmed], (url) => {
+    if (url.endsWith('/check')) {
+      checked = true
+      return json(403, { error: 'forbidden' })
+    }
+    return json(200, pendingDetail([permissionInteraction()]))
+  })
+  await userEvent.click(await screen.findByRole('button', { name: /^待核对审批/ }))
+  await screen.findByText(/无权核对此待办/)
+  expect(screen.queryByRole('button', { name: '拒绝' })).toBeNull()
+})
+
 test('jump_to_exact_interaction', async () => {
   const user = userEvent.setup()
   pendingChat(
