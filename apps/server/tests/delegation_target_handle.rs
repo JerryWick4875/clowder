@@ -2985,7 +2985,7 @@ async fn group10_and_group12_shared_rate_ledger_three_way_429_frames_and_secret_
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let schema_dump: String = conn
         .prepare("SELECT COALESCE(sql, '') FROM sqlite_master")
         .unwrap()

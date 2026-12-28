@@ -2123,13 +2123,13 @@ async fn chat_reference_idempotency_hit_rechecks_files_and_bot_scope_before_conf
 async fn chat_reference_schema_v7_rejects_old_future_and_invalid_without_mutation() {
     use clowder_server::db::{SCHEMA_VERSION, Store, StoreError};
 
-    assert_eq!(SCHEMA_VERSION, 8);
+    assert_eq!(SCHEMA_VERSION, 9);
     let fixture = Fixture::new();
     let conn = rusqlite::Connection::open(&fixture.db).unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     let columns = conn
         .prepare("PRAGMA table_info(\"chat_requests\")")
         .unwrap()
@@ -2168,9 +2168,9 @@ async fn chat_reference_schema_v7_rejects_old_future_and_invalid_without_mutatio
     assert!(!sql.contains("references_json TEXT NOT NULL DEFAULT"));
     drop(conn);
 
-    // Old v6 and v7 headers are rejected untouched.
+    // Old v6, v7 and v8 headers are rejected untouched.
     let old_dir = fixture.dir.path();
-    for old_version in [6i64, 7i64] {
+    for old_version in [6i64, 7i64, 8i64] {
         let old = old_dir.join(format!("old-v{old_version}.db"));
         std::fs::copy(&fixture.db, &old).unwrap();
         {
@@ -2187,16 +2187,16 @@ async fn chat_reference_schema_v7_rejects_old_future_and_invalid_without_mutatio
     }
 
     // Future version is rejected untouched.
-    let future = old_dir.join("future-v9.db");
+    let future = old_dir.join("future-v10.db");
     std::fs::copy(&fixture.db, &future).unwrap();
     {
         let conn = rusqlite::Connection::open(&future).unwrap();
-        conn.execute_batch("PRAGMA user_version = 9;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 10;").unwrap();
     }
     let before = std::fs::read(&future).unwrap();
     assert!(matches!(
         Store::open_initialized(&future),
-        Err(StoreError::UnsupportedSchema(9))
+        Err(StoreError::UnsupportedSchema(10))
     ));
     assert_eq!(std::fs::read(&future).unwrap(), before);
 

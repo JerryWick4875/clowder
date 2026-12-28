@@ -24,6 +24,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::CheckDb(path) => clowder_server::db::Store::check_snapshot(&path),
+        Command::MigrateDb { snapshot, output } => {
+            clowder_server::db::migrate_snapshot(&snapshot, &output)
+        }
         Command::Version => {
             println!("{}", Command::version_line());
             ExitCode::SUCCESS

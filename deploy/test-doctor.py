@@ -32,7 +32,7 @@ class Doctor(unittest.TestCase):
         (self.prefix / "web/index.html").write_text("<html></html>")
         self.manifest = self.prefix / "manifest.json"
         self.manifest.write_text(json.dumps(dict(commit="a" * 40, protocol_version=1,
-                                                server_schema=8, daemon_chat_schema=4)))
+                                                server_schema=9, daemon_chat_schema=4)))
         self.write_sums()
         self.root = base / "cold ?#"
         self.root.mkdir(mode=0o700)
@@ -100,7 +100,7 @@ class Doctor(unittest.TestCase):
         args = self.upgrade("server", self.server_backup())
         report = self.check(0, "本机预检通过", args)
         self.assertEqual(report.count("数据库结构通过"), 2)
-        for label in ("a" * 40, "b" * 40, "协议 1", "Server 库 8", "Daemon 库 4",
+        for label in ("a" * 40, "b" * 40, "协议 1", "Server 库 9", "Daemon 库 4",
                       "两侧", "停机", "原版本", "切换后"):
             self.assertIn(label, report)
 
@@ -133,7 +133,7 @@ class Doctor(unittest.TestCase):
         args = self.server_backup()
         (self.root / "ca.key").touch()
         report = self.check(0, "数据库结构通过", args, cold=False)
-        for label in ("a" * 40, "协议 1", "Server 库 8", "旧身份", "独立目录"):
+        for label in ("a" * 40, "协议 1", "Server 库 9", "旧身份", "独立目录"):
             self.assertIn(label, report)
         cold = self.output / "server"
         self.assertEqual(set(self.output.iterdir()), {cold})
@@ -204,6 +204,57 @@ class Doctor(unittest.TestCase):
             db.executescript(f"CREATE TABLE unrelated (id); PRAGMA user_version={version}")
         self.db.chmod(0o600)
 
+    def test_migrate_server_cold_copy_preserves_history_and_leaves_v8_untouched(self):
+        self.server_backup()
+        with sqlite3.connect(self.db) as db:
+            db.executescript("""
+                DROP TABLE session_organization;
+                PRAGMA user_version=8;
+                VACUUM;
+                INSERT INTO chat_sessions VALUES
+                    ('root',1,'env','instance','/work','/work','provider','model','',1,1,NULL,NULL);
+                INSERT INTO chat_events VALUES ('root','request',1,NULL,NULL,'message','history',1);
+            """)
+            account = db.execute("SELECT * FROM accounts").fetchone()
+        self.check(1, "版本不兼容")
+        output = self.root.parent / "new"
+        args = [self.server, "migrate-db", "--snapshot", self.db, "--output", output]
+        self.check(1, "只读挂载", args, cold=False)
+        sidecar = self.root / "clowder.db-journal"
+        sidecar.touch()
+        self.check(1, "旁文件", args)
+        sidecar.unlink()
+        # Permit copying the compact v8 file but fail the SQLite commit when it grows.
+        limit = self.db.stat().st_size // 512
+        self.check(1, "升级失败", ["/bin/sh", "-c", f"trap '' XFSZ && ulimit -f {limit} && exec \"$@\"", "sh", *args])
+        self.assertFalse(output.exists())
+        self.assertFalse(list(output.parent.glob(".clowder-migrate-*")))
+        self.check(0, "v9", args)
+        target = output / "clowder.db"
+        self.assertEqual(set(output.iterdir()), {target})
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        with sqlite3.connect(target) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (9,))
+            self.assertTrue(db.execute("SELECT * FROM accounts").fetchone() == account)
+            self.assertEqual(db.execute("SELECT session_id, payload FROM chat_events").fetchall(),
+                             [("root", "history")])
+            self.assertEqual(db.execute("SELECT * FROM session_organization").fetchall(), [])
+        before = digest(target)
+        self.check(1, "输出", args)
+        self.assertEqual(digest(target), before)
+        self.root = output
+        self.check(0, "数据库结构通过", [self.server, "check-db", "--snapshot", target])
+
+    def test_migrate_rejects_invalid_or_unsupported_copies_without_publishing(self):
+        output = self.root.parent / "new"
+        args = [self.server, "migrate-db", "--snapshot", self.db, "--output", output]
+        self.check(2, "参数无效", args[:-2])
+        for version in (7, 8, 9, 10):
+            self.database(version)
+            self.check(1, "结构" if version == 8 else "仅支持从 v8", args)
+            self.assertFalse(output.exists())
+            self.db.unlink()
+
     def test_doctor_rejects_old_schema(self):
         self.database(7)
         self.check(1, "版本不兼容")
@@ -215,7 +266,7 @@ class Doctor(unittest.TestCase):
         self.check(1, "结构不兼容")
 
     def test_same_version_invalid_structure(self):
-        self.database(8)
+        self.database(9)
         self.check(1, "结构不兼容")
         self.db.unlink()
         self.db = self.root / "chat.sqlite"
@@ -224,11 +275,11 @@ class Doctor(unittest.TestCase):
                                     "check-db", "--snapshot", self.db])
 
     def test_active_db_refused(self):
-        self.database(8)
+        self.database(9)
         self.check(1, "未检查", cold=False)
 
     def test_sidecars_untouched(self):
-        self.database(8)
+        self.database(9)
         for suffix in ("-journal", "-wal", "-shm"):
             sidecar = self.db.with_name(self.db.name + suffix)
             sidecar.symlink_to("missing")
@@ -240,7 +291,7 @@ class Doctor(unittest.TestCase):
 
     def test_permissions_and_missing_db(self):
         self.check(1, "缺失")
-        self.database(8)
+        self.database(9)
         self.db.chmod(0)
         self.check(1, "不可读")
 
@@ -279,9 +330,9 @@ class Doctor(unittest.TestCase):
         cmd = self.args[:5]
         self.assertIn("安装产物通过", self.check(1, "未检查", cmd))
         original = self.manifest.read_text()
-        for invalid in ('{"server_schema": 8,' + original[1:],
+        for invalid in ('{"server_schema": 9,' + original[1:],
                         original.replace(": 1", ": true"),
-                        original.replace(": 8", ": 7"),
+                        original.replace(": 9", ": 8"),
                         original.replace(": 4", ": 4.0"),
                         original.replace("a" * 40, "A" * 40)):
             self.manifest.write_text(invalid)
@@ -318,7 +369,7 @@ class Doctor(unittest.TestCase):
             self.check(2, "用法", ["deploy/doctor.sh", *args])
 
     def test_server_inputs(self):
-        self.database(8)
+        self.database(9)
         self.cert.write_text("bad")
         self.check(1, "证书格式")
         self.cert.unlink()
@@ -598,7 +649,7 @@ class Doctor(unittest.TestCase):
         self.assertNotIn(str(self.prefix), output)
 
     def test_snapshot_aliases_and_wal_header(self):
-        self.database(8)
+        self.database(9)
         with self.db.open("r+b") as database:
             database.seek(18)
             database.write(bytes([2, 2]))

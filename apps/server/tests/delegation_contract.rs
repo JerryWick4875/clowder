@@ -4601,19 +4601,19 @@ fn delegation_stale_generation_and_late_events_do_not_regress_terminal() {
 }
 
 // =========================================================================
-// 30. G5: Schema v8 validates 5 delegation tables, unchanged chat_sessions,
+// 30. G5: Schema v9 validates 5 delegation tables, unchanged chat_sessions,
 // and rejects v7/v6 untouched with identical SHA-256 & mode
 // =========================================================================
 #[test]
-fn server_schema_v8_validates_5_delegation_tables_unchanged_chat_sessions_and_rejects_v7_and_v6_sha256()
+fn server_schema_v9_validates_5_delegation_tables_unchanged_chat_sessions_and_rejects_v7_and_v6_sha256()
  {
-    assert_eq!(SCHEMA_VERSION, 8);
+    assert_eq!(SCHEMA_VERSION, 9);
     let fixture = Fixture::new();
     let conn = Connection::open(&fixture.db).unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 
     // Verify chat_sessions still has exact 7 target columns and NO system_account column.
     let cols: Vec<String> = conn
@@ -4673,8 +4673,8 @@ fn server_schema_v8_validates_5_delegation_tables_unchanged_chat_sessions_and_re
     assert_eq!(set_null_count, 0);
     drop(conn);
 
-    // Reject v7, v6, and future v9 untouched with exact SHA-256 and Unix mode preserved!
-    for ver in [6i64, 7i64, 9i64] {
+    // Reject v8, v7, v6, and future v10 untouched with exact SHA-256 and Unix mode preserved!
+    for ver in [6i64, 7i64, 8i64, 10i64] {
         let copy = fixture.dir.path().join(format!("schema-v{ver}.db"));
         std::fs::copy(&fixture.db, &copy).unwrap();
         {
@@ -26895,4 +26895,122 @@ async fn lookup_requires_current_browser_and_delegation_permission() {
     assert_lookup_error(browser(), 500, "internal_error").await;
     db.execute("DELETE FROM login_sessions", []).unwrap();
     assert_lookup_error(browser(), 401, "unauthenticated").await;
+}
+
+#[test]
+fn session_organization_checks_owner_and_root_before_reading_or_creating_a_revision() {
+    use clowder_server::db::{OrganizationChange::Pinned, OrganizationWrite, SessionOrganization};
+
+    let fixture = DatabaseFixture::new();
+    let db = &fixture.db;
+    let root = "root_session_1234";
+    let child = "child_session_1234";
+    seed_parent_session(db, root, 1, "env", "work", "/workspace");
+    seed_delegation_fixture(
+        db,
+        "delegation_123456",
+        1,
+        root,
+        "request_id_123456",
+        child,
+        "request",
+        "env",
+        "user",
+        "task",
+        "[]",
+        100,
+    );
+    let store = Store::open_initialized(db).unwrap();
+    let before = std::fs::read(db).unwrap();
+    assert_eq!(
+        store.session_organization(1, root).unwrap(),
+        Some(SessionOrganization {
+            title: None,
+            pinned: false,
+            archived: false,
+            revision: 0,
+        })
+    );
+    for (owner, id) in [(2, root), (1, child), (1, "missing")] {
+        assert_eq!(store.session_organization(owner, id).unwrap(), None);
+        assert_eq!(
+            store
+                .update_session_organization(owner, id, 0, Pinned(true))
+                .unwrap(),
+            OrganizationWrite::NotFound
+        );
+    }
+    assert_eq!(
+        store
+            .update_session_organization(1, root, 1, Pinned(true))
+            .unwrap(),
+        OrganizationWrite::Conflict
+    );
+    assert_eq!(std::fs::read(db).unwrap(), before);
+    assert_eq!(
+        store
+            .update_session_organization(1, root, 0, Pinned(true))
+            .unwrap(),
+        OrganizationWrite::Updated(1)
+    );
+    assert!(store.session_organization(1, root).unwrap().unwrap().pinned);
+    assert_eq!(store.session_organization(2, root).unwrap(), None);
+}
+
+#[test]
+fn session_organization_competing_connections_share_one_revision_without_losing_fields() {
+    use clowder_server::db::{OrganizationChange::*, OrganizationWrite::*, SessionOrganization};
+    let fixture = DatabaseFixture::new();
+    let root = "root_session_1234";
+    seed_parent_session(&fixture.db, root, 1, "env", "work", "/workspace");
+    let barrier = std::sync::Barrier::new(2);
+    let titles = ["first", "second"];
+    let results = std::thread::scope(|scope| {
+        titles
+            .map(|title| (title, Store::open_initialized(&fixture.db).unwrap()))
+            .map(|(title, store)| {
+                let start = &barrier;
+                scope.spawn(move || {
+                    start.wait();
+                    store
+                        .update_session_organization(1, root, 0, Title(Some(title)))
+                        .unwrap()
+                })
+            })
+            .map(|handle| handle.join().unwrap())
+    });
+    let winner = match results {
+        [Updated(1), Conflict] => titles[0],
+        [Conflict, Updated(1)] => titles[1],
+        other => panic!("unexpected outcomes {other:?}"),
+    };
+    let store = Store::open_initialized(&fixture.db).unwrap();
+    let write = |rev, change| {
+        store
+            .update_session_organization(1, root, rev, change)
+            .unwrap()
+    };
+    assert_eq!(write(1, Pinned(true)), Updated(2));
+    assert_eq!(write(1, Title(None)), Conflict);
+    assert_eq!(write(2, Archived(true)), Updated(3));
+    let read = || store.session_organization(1, root).unwrap().unwrap();
+    assert_eq!(
+        read(),
+        SessionOrganization {
+            title: Some(winner.to_owned()),
+            pinned: true,
+            archived: true,
+            revision: 3,
+        }
+    );
+    assert_eq!(write(3, Title(None)), Updated(4));
+    assert_eq!(
+        read(),
+        SessionOrganization {
+            title: None,
+            pinned: true,
+            archived: true,
+            revision: 4,
+        }
+    );
 }

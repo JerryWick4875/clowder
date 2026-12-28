@@ -14,6 +14,7 @@ pub enum Command {
     Help(HelpTopic),
     Version,
     CheckDb(PathBuf),
+    MigrateDb { snapshot: PathBuf, output: PathBuf },
     Init(InitArgs),
     Serve(ServeArgs),
 }
@@ -22,6 +23,7 @@ pub enum Command {
 pub enum HelpTopic {
     Main,
     CheckDb,
+    MigrateDb,
     Init,
     Serve,
 }
@@ -37,6 +39,9 @@ impl Command {
             HelpTopic::CheckDb => format!(
                 "用法：{NAME} check-db --snapshot <绝对路径>\n仅核对停写后独立复制并只读挂载的 clowder.db。通过退出 0，未检查或不兼容退出 1，参数错误退出 2。"
             ),
+            HelpTopic::MigrateDb => format!(
+                "用法：{NAME} migrate-db --snapshot <绝对路径> --output <新目录绝对路径>\n仅在 Linux 升级停写后隔离且只读挂载的 v8 clowder.db，在新目录生成 v9 副本。成功退出 0，失败退出 1，参数错误退出 2。"
+            ),
             HelpTopic::Init => init_help(),
             HelpTopic::Serve => serve_help(),
         }
@@ -46,14 +51,15 @@ impl Command {
 fn main_help() -> String {
     format!(
         "Clowder 中心服务，负责管理运行环境和会话。\n\
-用法：{NAME} [--help | --version | init [选项] | serve [选项]]\n\
+用法：{NAME} [--help | --version | init [选项] | serve [选项] | check-db [选项] | migrate-db [选项]]\n\
 \n\
 子命令：\n\
+  migrate-db  从只读挂载的 v8 冷备创建独立 v9 副本（Linux）\n\
   check-db --snapshot <绝对路径>  仅检查停写后独立复制并只读挂载的数据库\n\
   init   在本机初始化登录账号和 SQLite 数据库（只接受本机操作）\n\
   serve  启动 HTTPS 服务，同源提供 Web 与 API\n\
 \n\
-运行 {NAME} init --help 或 {NAME} serve --help 查看子命令选项。"
+运行 {NAME} <子命令> --help 查看选项。"
     )
 }
 
@@ -89,7 +95,7 @@ fn serve_help() -> String {
   --pairing-ttl-secs <秒> 配对邀请有效期秒数（默认取 CLOWDER_PAIRING_TTL_SECS，否则 300）\n\
   --help                显示本帮助\n\
 \n\
-单个 --database SQLite 文件保存账号、owner 能力、外部 token、登录会话、配对邀请、运行环境身份与目录，以及直聊会话/请求/事件/交互/恢复状态与引用投影（当前 schema v8）。\n\
+单个 --database SQLite 文件保存账号、owner 能力、外部 token、登录会话、配对邀请、运行环境身份与目录，以及直聊会话/请求/事件/交互/恢复状态与引用投影（当前 schema v9）。\n\
 本地配置与数据在同一文件中，不需要任何额外的数据库文件；旧版本库会原样拒绝，不自动迁移或改写。\n\
 环境变量：CLOWDER_DATABASE、CLOWDER_BIND、CLOWDER_PORT、CLOWDER_TLS_CERT、\n\
 CLOWDER_TLS_KEY、CLOWDER_WEB_DIR、CLOWDER_SESSION_TTL_SECS、\n\
@@ -114,6 +120,24 @@ where
                 return Err(ParseError);
             }
             Ok(Command::Help(HelpTopic::Main))
+        }
+        "migrate-db" => {
+            let args = args.collect::<Vec<_>>();
+            match args.as_slice() {
+                [help] if help == "--help" => Ok(Command::Help(HelpTopic::MigrateDb)),
+                [input, snapshot, dest, output]
+                    if input == "--snapshot"
+                        && dest == "--output"
+                        && std::path::Path::new(snapshot).is_absolute()
+                        && std::path::Path::new(output).is_absolute() =>
+                {
+                    Ok(Command::MigrateDb {
+                        snapshot: snapshot.into(),
+                        output: output.into(),
+                    })
+                }
+                _ => Err(ParseError),
+            }
         }
         "check-db" if args.peek().is_some_and(|arg| arg == "--help") => {
             if args.count() == 1 {

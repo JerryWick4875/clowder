@@ -93,6 +93,8 @@ python3 -B deploy/backup.py --role daemon --prefix "$CLOWDER" \
 
 ## 切换前只读预检
 
+`upgrade.py` 只接受协议和两个库版本一致的安装。当前清单为协议 1、Server 9、Daemon 4。v8 与 v9 之间预检会失败。需要单独升级数据库时，按[从 Server v8 冷备生成 v9 副本](../docs/self-hosting.md#从-server-v8-冷备生成-v9-副本)执行，不要改动原安装或冷备。
+
 只在隔离环境用合成数据演练。分别在 Server 和每个 Daemon 所在的机器上，按上文安装两个可信的不同提交，保留原安装和配套源码。核对各自的独立摘要。先[停写并分开保存](../docs/self-hosting.md#停写并分开保存)，确认两侧同一停写时点的 `backup.py` 都成功。保留原账号、绝对路径、工具环境和每份冷备的版本记录。不要拿在线目录代替冷备。
 
 在含此预检脚本的可信源码目录运行。沿用原安装根 `CLOWDER`，把 `candidate` 设为候选安装根，`copy` 设为本机备份时的 `--output` 目录。三者用互不重叠的绝对路径，保持无人改动。需要[离线诊断](#linux-离线诊断)的依赖和 bubblewrap。
