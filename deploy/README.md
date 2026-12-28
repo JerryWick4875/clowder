@@ -2,19 +2,26 @@
 
 ## 从本地包安装
 
-适用于与构建环境兼容的 Linux x86_64。准备 Bash、GNU coreutils、findutils、flock 和 Python 3.11+（含 ssl），无需 Git、Rust、Node.js 或联网。核对维护者提供的 `versions.json` 中的运行库和 glibc 要求。只使用可信来源的包和配套的 `deploy/` 目录，另从独立的可信渠道取得整个包的 64 位十六进制 SHA-256，勿从包旁的文件直接取值。安装器将在校验后运行包内三个程序检查兼容性。
+目前没有正式版下载。请向打包者取得本地包及配套材料，或[从源码安装](../docs/self-hosting.md#从源码安装)。
+
+本地包适用于与构建环境兼容的 Linux x86_64。准备 Bash、GNU coreutils、findutils、flock 和 Python 3.11+（含 ssl），无需 Git、Rust、Node.js 或联网。核对维护者提供的 `versions.json` 中的运行库和 glibc 要求。只使用可信来源的包和配套的 `deploy/` 目录，另从独立的可信渠道取得整个包的 64 位十六进制 SHA-256，勿从包旁的文件直接取值。安装器将在校验后运行包内三个程序检查兼容性。
 
 以普通用户在 `deploy/` 的上一级目录执行。选择已存在、可信、可写的本地父目录和**尚不存在**的安装路径，不使用符号链接，安装期间不要并发修改相关文件。
 
 ```bash
 CLOWDER="$HOME/clowder-local"
 read -r -p '请输入独立取得的预期 SHA-256 ' expected
+```
+
+输入预期摘要并回车，再执行安装。
+
+```bash
 deploy/install.sh --prefix "$CLOWDER" --package ./clowder-linux-x86_64.tar.gz --sha256 "$expected"
 ```
 
 安装器在同一父目录的私有临时目录核对外部摘要和目标架构，只解出允许的文件，再校验内部清单、摘要和程序启动情况。全部通过后一次移入安装路径。重复运行仅复用文件、权限和版本均一致的目录。退出码 0 表示已安装或复用，1 表示校验失败或路径冲突，2 表示用法错误。遇到错误先核对来源、摘要、运行库和目录权限。已有其他版本时另选新路径，不覆盖或升级。
 
-将配置、身份、证书及数据保存在安装根外。接下来可按[证书与启动 Server](../docs/self-hosting.md#证书与启动-server)准备可信 HTTPS 并启动服务，后续命令中的 `CLOWDER` 始终指向实际安装根。
+记下 `printf '%s\n' "$CLOWDER"` 输出的安装根绝对路径。将配置、身份、证书及数据保存在安装根外。接下来可按[证书与启动 Server](../docs/self-hosting.md#证书与启动-server)准备可信 HTTPS 并启动服务，后续命令中的 `CLOWDER` 始终指向实际安装根。
 
 ## 生成 Linux 离线包
 
@@ -38,13 +45,13 @@ cat "$out/versions.json"
 
 ## systemd 用户服务
 
-从源码安装后，按[自用启动说明](../docs/self-hosting.md#systemd-用户服务)分别启用 [Server](clowder-server.service.in) 和 [Daemon](clowder-daemon.service.in)。`render-service.py` 只读取模板并向标准输出写入单元，不注册服务。
+源码或离线安装后，用与安装版本匹配的源码目录，按[自用启动说明](../docs/self-hosting.md#systemd-用户服务)分别启用 [Server](clowder-server.service.in) 和 [Daemon](clowder-daemon.service.in)。`render-service.py` 只读取模板并向标准输出写入单元，不注册服务。
 
 回归测试**仅限隔离虚拟机的临时普通账号**，需要运行中的 systemd 用户管理器、可读的本用户服务日志、空闲的回环端口 8443、Python 3.11+ 和 OpenSSL 3。把本次安装根传给 `python3 deploy/test-services.py --isolated-user "$CLOWDER"`。测试校验安装摘要，在临时目录创建独立证书、账号和配对身份，加载随机命名的用户单元并执行 `daemon-reload`、启停和重启，结束时停掉并移除测试单元。不要在日常账号下运行。
 
 ## Linux 离线诊断
 
-从与安装版本匹配的源码目录，用原系统账号运行 `deploy/doctor.sh`。需要 Python 3.11 及以上（含 ssl）、支持 openat2 的 Linux 和 /proc。只检查自己从可信源码构建的安装目录。脚本先逐项比对 `SHA256SUMS`、清单和目录，再运行安装的 Server、Daemon 核对协议和版本。CLI 没有版本入口，只检查可执行权限和摘要。清单能发现混装或损坏，无法证明发布者身份。
+从与安装版本匹配的源码目录，用原系统账号运行 `deploy/doctor.sh`。需要 Python 3.11 及以上（含 ssl）、支持 openat2 的 Linux 和 /proc。只检查可信的安装目录。使用本地包时，先确认来源并核对独立取得的整包摘要。脚本先逐项比对 `SHA256SUMS`、清单和目录，再运行安装的 Server、Daemon 核对协议和版本。CLI 没有版本入口，只检查可执行权限和摘要。清单能发现混装或损坏，无法证明发布者身份。
 
 ## 准备冷备
 

@@ -1,42 +1,28 @@
-# 自用启动说明（Linux + 本机 OpenCode v2）
+# Linux 快速开始
 
-面向单个维护者在本机或可信局域网内自用：一个 Server、一个与当前系统账号一致的 Daemon，以及真实的 OpenCode v2.5.x（验收时为 v2.5.1）。示例只在新建的临时目录里运行，不读取生产数据库或现有 OpenCode 会话；不要把密码、邀请代码、Daemon 凭据或模型密钥写进仓库、URL 或日志。
+用普通账号在同一台 Linux x86_64 机器上打开两个 Bash 终端。终端一运行 Server，浏览器通过 `https://127.0.0.1:8443` 登录。终端二运行 Daemon，接入这个系统账号下的工具。只试登录可以在第 3 步结束。
 
-## 前置
+## 1. 选择一种安装方式
 
-- Linux 普通用户，Git、Bash、GNU coreutils、findutils、diffutils、tar、flock、C 编译工具链、Rust 稳定版、Node.js 24.15+（24.x）、npm 11 与 OpenSSL 3.x。安装、登录、首次配对都不需要模型或 Agent 工具。
-- 要接入实例并聊天时，另备当前账号可执行的 `opencode` v2.5.x（`opencode --version` 核对）。OpenCode 使用真实模型 provider（本说明按 Clowder 的 LiteLLM 适配路径，Daemon 进程环境提供 `LITELLM_API_KEY` 与 `LITELLM_BASE_URL`，例如从自己的受限环境文件在启动 shell 中加载；不要写入仓库、实例配置或命令行参数）。
-- 浏览器要信任本机 Server 的 HTTPS 证书。下面用 `openssl` 生成一个临时 CA 与 `127.0.0.1` 服务器证书，并把 `ca.pem` 导入你的浏览器/系统信任库；也可以用已经受信的 `mkcert` 证书替换。
+在终端一安装，成功后留在这个终端。当前只支持本地交付，没有正式版下载。安装器不会注册服务或自动更新。
 
-## 从源码安装
+- **有本地包**　按[本地包安装说明](../deploy/README.md#从本地包安装)核对运行库、可信来源和独立取得的整包 SHA-256，离线安装。看到「已安装」或「复用现有」后返回这里。校验失败就停下，重新核对交付材料或换新路径。
+- **没有包**　按[从源码安装](#从源码安装)构建。确认清单和文件校验均通过再继续。
 
-在干净的 Git 检出中执行。选择已存在、可信且可写的本地父目录，安装目录名可含空格。
-
-```bash
-cd /path/to/clowder
-CLOWDER="$HOME/clowder-$(git rev-parse HEAD)"
-deploy/install.sh --prefix "$CLOWDER"
-cat "$CLOWDER/manifest.json"
-(cd "$CLOWDER" && sha256sum --strict --check SHA256SUMS)
-```
-
-安装器只构建当前 Git 提交，未提交的改动不参与。它在临时目录解包源码，用 `Cargo.lock` 和 `package-lock.json` 构建，Rust release 缓存留在源码树的 `target/install-<提交号>/`。首次安装到空目录或新路径，先校验再整目录发布。重复执行会重新构建，内容完全一致时复用。构建失败、产物有差异、路径为符号链接或同一父目录正在安装时返回非零。保留原目录，排除原因后重试，或另选新路径。可用 `deploy/test-install.sh` 在隔离临时目录做安装冒烟测试。
-
-`bin/` 中是 `clowder-server`、`clowder-daemon` 和 `clowder-cli`，Web 入口是 `web/index.html`。`manifest.json` 记录完整提交号、协议版本（当前 1）、Server 数据库版本（8）和 Daemon 聊天库版本（4）。`SHA256SUMS` 覆盖清单、三个程序和所有 Web 文件，可检查损坏或混装，不能证明发布者身份。不要把配置、数据库、证书、私钥、身份或 CLI profile 放在安装目录内。
-
-**更换版本与回退**。先停写、退出 Server 和 Daemon，保存原程序与匹配的整套私有状态备份。新版本另选目录安装。回退时再次停机，将 `CLOWDER` 指回旧安装并在隔离目录恢复与它匹配的备份，不能同时运行两份相同身份。安装不迁移数据库，未知版本会被程序拒绝，切勿为继续启动而删除旧库。
+两种方式都用 `CLOWDER` 指向实际安装根。记下 `printf '%s\n' "$CLOWDER"` 输出的绝对路径，终端二还要用。证书、数据库、身份和配置均放在安装根外。不要将密码、私钥、邀请代码或工具凭据放进仓库、网址、命令行参数或日志。
 
 ## 证书与启动 Server
 
-以下 Server 相关命令都在 `$HOME/clowder-self` 下执行。在仓库外的私有目录准备运行状态（示例路径 `$HOME/clowder-self`）：
+**2. 准备可信 HTTPS。** 以下示例使用新的私有目录。若 `$HOME/clowder-self` 已存在，请先停下，避免覆盖原有证书或状态。
 
 ```bash
-install -d -m 700 "$HOME/clowder-self" "$HOME/clowder-self/daemon-state" "$HOME/clowder-self/work" "$HOME/clowder-self/opencode-instance"
-cd "$HOME/clowder-self"
+umask 077
+mkdir -m 700 "$HOME/clowder-self" && cd "$HOME/clowder-self" &&
+mkdir daemon-state work opencode-instance &&
 printf '示例内容 %s\n' "$(date +%s)" > work/example.txt
 ```
 
-生成本地 CA 与 `127.0.0.1` 服务器证书，并把 `ca.pem` 导入浏览器信任库：
+上一步报错就停下，确认目录新建成功后再继续。已有适用于 `127.0.0.1` 的受信证书时，在此准备 `server.pem`、`server.key` 和签发它的 `ca.pem`，跳过生成命令。也可以用 OpenSSL 3 生成仅供本次体验的证书。
 
 ```bash
 openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
@@ -51,41 +37,49 @@ openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key \
   -CAcreateserial -days 365 -sha256 -copy_extensions copy -out server.pem
 ```
 
-初始化并启动 Server（数据库留在 `$HOME/clowder-self`，权限自动为 `0600`；密码只从标准输入或无回显终端读取）：
+运行 `openssl verify -CAfile ca.pem -verify_ip 127.0.0.1 server.pem`，应显示 `server.pem: OK`。失败时检查签发链、有效期和证书中的 IP。若使用临时 CA，请在测试浏览器的证书设置里手动导入并信任自己生成的 `ca.pem`，私钥留在本机。Clowder 不会自动添加信任。
+
+**3. 创建内置账号并登录。** 在终端一运行以下命令，按提示无回显输入两次密码（至少 8 个字符）。
 
 ```bash
 "$CLOWDER/bin/clowder-server" init --database ./clowder.db --username admin
+```
+
+看到「已初始化本机账号 admin」后启动服务，保持终端一运行。提示已有账号时沿用原账号，其他错误先核对[密码要求和数据库路径](../apps/server/README.md#本机首次初始化)，不要删库。
+
+```bash
 "$CLOWDER/bin/clowder-server" serve \
   --database ./clowder.db --bind 127.0.0.1 --port 8443 \
   --cert ./server.pem --key ./server.key --web-dir "$CLOWDER/web"
 ```
 
-浏览器打开 `https://127.0.0.1:8443`，用刚初始化的账号登录。需要从可信局域网另一台电脑访问时，把 `--bind` 改为本机的局域网 IP，并为证书补充实际访问 IP/主机名的 SAN，同时只放行可信网络；如果 Daemon 也运行在另一台电脑，在该机完成上面的目录准备与 `instances.json`，把 `pair`/`connect` 的 `--server` 改为 `https://服务器IP:8443`，并把 `ca.pem` 复制到该机。
+在本机浏览器打开 `https://127.0.0.1:8443`，应直接看到登录页。打不开先检查终端一的端口、证书和 Web 目录报错。证书告警请返回第 2 步，不要跳过验证。使用 `admin` 和刚设置的密码登录，看到对话页即可。登录失败时核对账号和服务使用的数据库，遇到限流按提示稍后再试。
 
 ## 首次配对
 
-在 Web 选择「环境与配对」→「创建接入邀请」。在目标系统账号下打开另一个 Bash 终端，填写刚才的安装目录。关闭命令跟踪，避免邀请进入日志。
+**4. 邀请、认领和批准。** 在 Web 点「环境与配对」→「创建接入邀请」。邀请代码只显示一次，创建失败按页面提示重试。用目标系统账号在终端二运行下面的命令，输入第 1 步记下的安装根。
 
 ```bash
-CLOWDER="$HOME/clowder-<替换为完整提交号>"
 set +x
-printf '邀请代码: '; read -r -s INVITE; echo   # 从终端无回显读入一行邀请代码；或按 apps/daemon/README.md 用标准输入管道传入
+read -r -p '安装根绝对路径 ' CLOWDER
 ```
 
-实际配对与接入（`$INVITE` 只在内存中使用；`--ca-cert` 指向签发 `server.pem` 的 `ca.pem`）：
+接着运行 `pair`。等出现邀请代码提示后粘贴代码并回车，输入不会回显。
 
 ```bash
-printf '%s\n' "$INVITE" | "$CLOWDER/bin/clowder-daemon" pair \
-  --server https://127.0.0.1:8443 --ca-cert "$HOME/clowder-self/ca.pem" \
-  --device "$(hostname)" --account "$USER" --state-dir "$HOME/clowder-self/daemon-state"
-unset INVITE
+{ read -rs -p '邀请代码 ' invite && printf '%s\n' "$invite"; } | \
+  "$CLOWDER/bin/clowder-daemon" pair \
+    --server https://127.0.0.1:8443 --ca-cert "$HOME/clowder-self/ca.pem" \
+    --device "$(hostname)" --account "$(id -un)" --state-dir "$HOME/clowder-self/daemon-state"
 ```
 
-回到 Web 核对设备与系统账号，确认一致后点击「批准」。等待 `pair` 成功退出，此时运行环境已登记，但在启动 `connect` 前仍显示离线。保留私有的 `daemon-state/identity.json`，后续启动无需重新配对。
+终端二提示已登记候选设备后，在 Web 核对设备名与系统账号。相符才点「批准」，不符就拒绝。邀请过期或已用请重新创建。连接失败先核对服务地址和 `ca.pem`。等终端二显示「已配对运行环境」，此时目录显示「离线」是正常的。保留 `daemon-state/identity.json`，重启时直接连接。
 
 ## 配置 Daemon 与真实 OpenCode 实例
 
-实例配置只描述可执行文件、根目录和允许的工作目录；`root` 与 `allowed_directories` 必须是绝对路径，`binary` 指向真实 `opencode`（不要填脚本或模拟端点）。离线诊断会拒绝路径中的符号链接，所以下面先解析 npm 等安装方式创建的链接。核对结果确实是预期版本的可执行文件。
+**5. 让运行环境上线。** 工具和模型服务需自备。在终端二用 `opencode --version` 确认已安装 OpenCode v2.5.x（本例用 2.5.1）。准备可访问的 LiteLLM 服务。在自己创建、仅本人可读的 `$HOME/.config/litellm/client.env` 中，按提供方说明分别写入 `LITELLM_API_KEY` 和 `LITELLM_BASE_URL`，每行一个 `名称=值`。
+
+在终端二声明实例。工具、实例根和允许的工作目录都用绝对路径。下面用 `realpath` 解析安装时创建的链接，请核对它指向预期的 `opencode`。
 
 ```bash
 cat > "$HOME/clowder-self/instances.json" <<JSON
@@ -96,21 +90,58 @@ cat > "$HOME/clowder-self/instances.json" <<JSON
     "binary": "$(realpath -e -- "$(command -v opencode)")",
     "root": "$HOME/clowder-self/opencode-instance",
     "allowed_directories": ["$HOME/clowder-self/work"],
-    "system_account": "$USER"
+    "system_account": "$(id -un)"
   }]
 }
 JSON
 ```
 
-配对后启动 `connect`。`connect` 进程需要在当前 shell 加载模型环境变量，Daemon 会用隔离的 XDG 根启动真实 `opencode serve`：
+记下以下命令输出的工作目录绝对路径。若工具找不到或配置文件加载失败，修正后再运行 `connect`。
 
 ```bash
+realpath -e "$HOME/clowder-self/work"
 set -a; . "$HOME/.config/litellm/client.env"; set +a
+```
+
+```bash
 "$CLOWDER/bin/clowder-daemon" connect \
   --server https://127.0.0.1:8443 --ca-cert "$HOME/clowder-self/ca.pem" \
   --state-dir "$HOME/clowder-self/daemon-state" \
   --instances "$HOME/clowder-self/instances.json"
 ```
+
+保持两个终端运行，Web 中原环境应变成「在线」。仍离线时查看终端二提示，核对配对时的地址、CA、状态目录权限和实例路径，详见 [Daemon 接入说明](../apps/daemon/README.md#配对与接入)。
+
+## 发送第一条消息
+
+**6. 校验目标。** 点「返回对话」，选择刚上线的运行环境和实例 `opencode-work`，粘贴第 5 步输出的绝对路径（不要直接填 `$HOME`），点「校验目录」。看不到实例或校验失败，检查实例配置、工具执行权限和允许目录。核对返回的目录，选择一个支持工具调用的模型，按提示选择思考强度。
+
+首次校验目录成功但模型列表为空时，页面约 2 秒后自动复查一次。仍为空就检查该实例的模型提供方配置和登录状态，再点「重试读取模型」，无需重填目录。离线、校验失败、切换目标或关闭页面都会停止复查。复查不会自动选模型或发送消息。
+
+**7. 发送并核对回复。** 用终端一准备的示例文件试聊。输入“请只读取当前目录的 example.txt，原样回复文件内容”，点「发送」。需要审批时先核对动作和路径。重连后若会话列表出现「待核对审批」，该项暂不计入可处理的待办。点开只会核对当前操作，确认可用后仍须自己决定。核对未通过可返回列表重试。
+
+看到读取记录、回复与示例文件内容相符且本轮成功，才算完成。失败时按会话提示检查工具和模型服务。结果不明时先[核对原会话](../apps/web/README.md#正式入口)，不要重复发送。体验结束后等任务完成，先在终端二、再在终端一按 Ctrl-C，移除临时 CA 信任。
+
+## 从源码安装
+
+准备 Git、Bash、GNU coreutils、findutils、diffutils、tar、flock、C 编译工具链、Rust 稳定版、Node.js 24.15+（24.x）、npm 11 及构建所需的依赖。在可信、干净的 Git 仓库根目录执行。选择已存在、可信且可写的本地父目录，安装目录名可含空格。
+
+```bash
+CLOWDER="$HOME/clowder-$(git rev-parse HEAD)"
+deploy/install.sh --prefix "$CLOWDER"
+cat "$CLOWDER/manifest.json"
+(cd "$CLOWDER" && sha256sum --strict --check SHA256SUMS)
+```
+
+安装器只构建当前 Git 提交，未提交的改动不参与。它在临时目录解包源码，用 `Cargo.lock` 和 `package-lock.json` 构建，Rust release 缓存留在源码树的 `target/install-<提交号>/`。首次安装到空目录或新路径，先校验再整目录发布。重复执行会重新构建，内容完全一致时复用。构建失败、产物有差异、路径为符号链接或同一父目录正在安装时返回非零。保留原目录，排除原因后重试，或另选新路径。可用 `deploy/test-install.sh` 在隔离临时目录做安装冒烟测试。
+
+`bin/` 中是 `clowder-server`、`clowder-daemon` 和 `clowder-cli`，Web 入口是 `web/index.html`。`manifest.json` 记录完整提交号、协议版本（当前 1）、Server 数据库版本（8）和 Daemon 聊天库版本（4）。`SHA256SUMS` 覆盖清单、三个程序和所有 Web 文件，可检查损坏或混装，不能证明发布者身份。不要把配置、数据库、证书、私钥、身份或 CLI profile 放在安装目录内。
+
+[继续准备 HTTPS](#证书与启动-server)或[制作本地离线包](../deploy/README.md#生成-linux-离线包)。
+
+## 更换版本与回退
+
+只试用已核实协议和两端数据库结构一致的版本。先[停写并分开保存](#停写并分开保存)原程序和配套状态，新版本另装新目录。回退前再次停机，用原程序在隔离目录[恢复匹配的备份](#先诊断再用副本恢复)，禁止同时运行两份相同身份。没有自动回退、在线热备或跨结构迁移，遇到版本不符保留原库。
 
 ## systemd 用户服务
 
@@ -123,7 +154,7 @@ set -a; . "$HOME/.config/litellm/client.env"; set +a
   set -eu
   umask 077
   role=server  # 在运行环境所在账号下改为 daemon
-  CLOWDER="$HOME/clowder-$(git rev-parse HEAD)"
+  : "${CLOWDER:?请先设置实际安装根}"
   data="$HOME/clowder-self"
   unit="clowder-$role.service"
   dest="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -160,26 +191,25 @@ systemctl --user restart "$unit"
 
 ## 验收与日常使用
 
-- Web 目标选择：选择在线运行环境、实例 `opencode-work`、`$HOME/clowder-self/work`，校验目录后选择真实模型（如 GLM 5.4）。只使用正式入口；没有模拟会话或虚构进度。隔离的 OpenCode 首次启动时插件仍在加载，第一次立即校验可能暂时返回 0 个模型，稍等约 1 秒再点一次「校验目录」即会返回真实模型目录。
-- 发送一条要求读取 `example.txt` 的消息，确认页面出现真实 `read` 工具记录与模型回复；再继续提问，确认仍沿用同一 Clowder 会话。关闭当前浏览器后，用另一个独立浏览器登录应能从列表找回同一会话、历史与结果。
+- [完成首次对话](#发送第一条消息)后，再继续提问，确认仍沿用同一 Clowder 会话。关闭当前浏览器后，用另一个独立浏览器登录应能从列表找回同一会话、历史与结果。
 - 如需验证真实审批交互：先完成一次目标选择，让真实 `opencode serve` 启动并生成隔离实例目录。停止 `connect`（Ctrl-C），用最近生成的当前模型实例目录创建隔离配置（首次只校验一个模型时只有一个目录；目录名由实例 id 与所选模型决定）：
 
   ```bash
   INST=$(ls -dt "$HOME/clowder-self/opencode-instance"/chat-opencode-work-* | head -n 1)
-  mkdir -p "$INST/config/opencode"
-  printf '%s\n' '{"permission":{"bash":"ask"}}' > "$INST/config/opencode/opencode.json"
+  test -d "$INST" && mkdir -p "$INST/config/opencode" &&
+  (set -C; printf '%s\n' '{"permission":{"bash":"ask"}}' > "$INST/config/opencode/opencode.json")
   ```
 
-  Clowder 不会写入该配置。重新运行上面的 `connect` 命令并再次校验目录，再要求模型运行一个 `bash` 命令：真实 OpenCode 会进入等待授权，在第二个独立浏览器中应看到待办卡片，并明确点击「仅允许这一次」；Clowder 不会自动回复审批。验证后删除该文件并重启 `connect` 即恢复默认审批行为。
+  重新运行上面的 `connect` 命令并再次校验目录，再请模型用 `bash` 执行 `pwd`。出现审批时，在第二个独立浏览器中查看待办卡片，核对命令和路径后再决定是否「仅允许这一次」。遇到「待核对审批」按[首次对话](#发送第一条消息)处理。验证后只删除本次新建的配置文件并重启 `connect`。
 - 正常退出时分别终止 `clowder-daemon` 与 `clowder-server`；需要清理时删除 `$HOME/clowder-self`（数据库、证书、Daemon 状态与临时工作目录），并把临时 CA 从浏览器/系统信任库移除。不要把 `clowder.db`、`identity.json`、密钥环境文件或邀请代码提交到仓库。
 
-## 双 Daemon 与第二台物理机验收环境
+## 多个运行环境与两套独立系统
 
-跨设备场景可以在同一 Server 下同时接入多个 Daemon：
+同一个 Server 可以接入多个 Daemon。同机双 Daemon 可验证多个运行环境的调度。验证独立重启与恢复时需要两套独立系统。
 
-- 本机双 Daemon：为每个 Daemon 使用独立的 `state-dir`、`instances.json`（实例根目录、允许目录）、模型凭据环境和不同 `--device`（如 `workstation` 与 `workstation-b`），分别完成一次配对和 `connect`。`--device` 是 Server 区分运行环境的依据（运行环境 = 设备 + 系统账号）；配对后的 `connect` 不再接受 `--device`，身份随各自 `state-dir`，因此同一个 `identity.json` 不能被两个进程共用。
-- 第二台物理机：只部署同版本 `clowder-daemon` 与 `ca.pem`，使用该机自己的 `instances.json`（绝对本地路径、真实 `opencode` 与该机系统账号）和模型凭据环境；不要复制 `ca.key`、`server.key`、数据库、Daemon 身份或 token。Server 证书的 SAN 需要包含第二台机器访问用的局域网地址，Daemon 的 `--server` 使用该地址。
-- 环境 smoke：所有 Daemon 启动后，Web「环境与配对」页（标题「运行环境」）应显示全部环境在线；再回到对话页『目标选择』对每个环境执行一次目录校验，确认返回规范目录和真实模型目录。首次启动的 OpenCode 目录为空时稍等约 1 秒重试。
+- 本机双 Daemon：为每个 Daemon 使用独立的 `state-dir`、`instances.json`（实例根目录、允许目录）、模型凭据环境和不同的设备显示名 `--device`（如 `workstation` 与 `workstation-b`），分别完成一次配对和 `connect`。设备名和系统账号用于人工核对，每次成功配对得到独立的运行环境标识。配对后的 `connect` 不再接受 `--device`，身份随各自 `state-dir`，因此同一个 `identity.json` 不能被两个进程共用。
+- 第二套系统：Server 的 `--bind` 和证书 SAN 使用可信局域网地址，只向可信网络开放。浏览器和 Daemon 用该地址访问。在第二套系统安装同一版产物，复制公开的 `ca.pem`，只启动 Daemon，使用该机自己的 `instances.json`（绝对本地路径、真实 `opencode` 与该机系统账号）和模型凭据环境；不要复制 `ca.key`、`server.key`、数据库、Daemon 身份或 token。把 `pair` 和 `connect` 的 `--server` 都改为实际的 HTTPS 地址。
+- 检查上线情况：所有 Daemon 启动后，Web「环境与配对」页（标题「运行环境」）应显示全部环境在线；再回到对话页『目标选择』对每个环境执行一次目录校验，确认返回规范目录和真实模型目录。模型列表为空时按[首次对话](#发送第一条消息)中的提示复查。
 - 清理时可分两层检查：先在各机停止并禁用 Server/Daemon（前台进程用 Ctrl-C 退出；若以用户级服务单元运行，用 `systemctl --user disable --now <单元名>`），再删除本次验收使用的运行目录（数据库、证书、状态目录、实例根和临时工作目录）并移除临时 CA 信任；不要把数据库、`identity.json`、密钥或邀请码提交到仓库。
 
 运行检查与脱敏验收记录见仓库 PR #49 评论；截图和证据只使用临时账号、临时目录与合成示例文件。
@@ -192,7 +222,7 @@ systemctl --user restart "$unit"
 
 ### 建立对照并逐台重启
 
-1. 把系统 A 登记为 Server，B 登记为 Daemon。记录实际拓扑，私下保存各自的系统账号和 UID、安装根、数据根、HTTPS 源地址、OpenCode 版本及原目标。两侧按上文安装同一套产物，分别核对完整提交号、协议与两个库版本，检查 `SHA256SUMS` 并比对两侧清单。保留可信的原安装包、摘要清单和对应源码。只看协议号无法判断是否同版。
+1. 在系统 A 运行 Server，在 B 运行 Daemon。记录实际拓扑，私下保存各自的系统账号和 UID、安装根、数据根、HTTPS 源地址、OpenCode 版本及原目标。两侧按上文安装同一套产物，分别核对完整提交号、协议与两个库版本，检查 `SHA256SUMS` 并比对两侧清单。保留可信的原安装包、摘要清单和对应源码。只看协议号无法判断是否同版。
 2. 用独立测试网络和受信证书按上文登录、配对并启用各自的用户服务。创建启用的 Bot，绑定 B 上已校验的实例、规范目录、模型和思考强度。用该 Bot 新建一个会话，告诉它一个随机测试标记，让它只回复“记住了”。等到任务成功，重新登录，记下原运行环境、Bot 和会话标识以及历史条数，确认没有其他会话。
 3. 确认无在途任务、不会中断他人工作，记下两侧的系统启动标识（`/proc/sys/kernel/random/boot_id`）和服务主进程 PID。先在 B 重启 Daemon，再在 A 重启 Server。核对相应服务的 PID 变化，两侧启动标识均不变。接着依次对 B、A 做一次已获授权的正常系统重启，每次只有重启侧的启动标识应改变。进程重启不能代替系统重启。
 4. 每次操作都要确认另一侧服务持续运行且 PID 不变，重启侧的服务由原系统账号运行。若要求无人登录自启，核对上文的 linger 和挂载条件，区分开机启动与登录后启动。用原内置账号重新登录，确认原环境已在线、标识不变且数量未增加、Bot 配置和原会话历史仍在，再进行下一次操作。
