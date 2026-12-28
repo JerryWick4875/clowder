@@ -1,9 +1,12 @@
 """Run against a local build in a private Linux mount namespace."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import secrets
+import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -296,6 +299,139 @@ class Doctor(unittest.TestCase):
         self.args = ["deploy/doctor.sh", "--role", "daemon", "--prefix", self.prefix,
                      "--offline-snapshot", self.root, "--ca-cert", self.cert,
                      "--instances", self.instances, "--state-dir", self.state]
+
+    def daemon_backup(self):
+        self.daemon()
+        self.state = self.state.rename(self.root / "daemon-state")
+        self.identity = self.state / "identity.json"
+        self.db = self.state / "chat.sqlite"
+        self.cert = self.cert.rename(self.root / "ca.pem")
+        self.native = self.root / "native"
+        self.workspace = self.root / "projects/one"
+        self.other = self.root / "projects/two"
+        for path in (self.native, self.workspace, self.other):
+            path.mkdir(mode=0o700, parents=True)
+        self.definition.update(root=str(self.native), allowed_directories=[str(self.workspace.parent)])
+        self.instances.write_text(json.dumps(dict(instances=[self.definition])))
+        self.output = self.root.parent / "backup"
+        return ["python3", "-B", "deploy/backup.py", "--role", "daemon", "--prefix", self.prefix,
+                "--data", self.root, "--instance", "work", "--workspace", self.workspace,
+                "--output", self.output, "--confirm-stopped"]
+
+    def test_daemon_backup_keeps_only_selected_trees_and_private_restore_paths(self):
+        args = self.daemon_backup()
+        # Let the real daemon initialize its schema before the first isolated reconnect.
+        origin = "https://127.0.0.1:8443"
+        self.identity.write_text(json.dumps(dict(server=origin, environment_id="test", device_name="test",
+                                                 system_account="test", credential=secrets.token_hex())))
+        command = ["bwrap", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/",
+                   "--bind", self.state, self.state, "--unsetenv", "XDG_RUNTIME_DIR",
+                   self.server.with_name("clowder-daemon"), "connect", "--server", origin,
+                   "--ca-cert", self.cert, "--state-dir", self.state]
+        with subprocess.Popen(command, stderr=subprocess.PIPE, start_new_session=True) as process:
+            try:
+                self.assertTrue(select.select([process.stderr], [], [], 5)[0])
+                self.assertTrue(self.db.exists())
+            finally:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=5)
+        (self.native / "history").write_text("native")
+        (self.workspace / "run").write_text("project")
+        (self.workspace / "run").chmod(0o750)
+        (self.other / "excluded").touch()
+        (self.root / "client.env").touch()
+        report = self.check(0, "数据库结构通过", args, cold=False)
+        for label in ("restore.json", "旧身份", "独立目录", "Daemon 库 4"):
+            self.assertIn(label, report)
+        self.assertEqual(set(p.name for p in self.output.iterdir()), {"daemon", "native", "work", "restore.json"})
+        self.assertEqual(set(p.name for p in (self.output / "daemon").iterdir()),
+                         {"daemon-state", "instances.json", "ca.pem"})
+        paths = json.loads((self.output / "restore.json").read_text())
+        for rel, source in (("daemon/daemon-state", self.state), ("daemon/ca.pem", self.cert),
+                            ("daemon/instances.json", self.instances), ("native", self.native),
+                            ("work", self.workspace)):
+            self.assertEqual(paths[rel], str(source))
+            for item in [source, *source.rglob("*")]:
+                copy = self.output / rel / item.relative_to(source)
+                self.assertFalse(copy.samefile(item))
+                if item.is_file():
+                    self.assertTrue(copy.read_bytes() == item.read_bytes())
+        self.assertEqual(list((self.output / "work").iterdir()), [self.output / "work/run"])
+        self.assertEqual((self.output / "work/run").stat().st_mode & 0o777, 0o700)
+        for path in [self.output, *self.output.rglob("*")]:
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+
+    def test_daemon_backup_rejects_ambiguous_roots_or_identity_before_publication(self):
+        args = self.daemon_backup()
+        self.database(4)
+        self.identity.write_bytes(secrets.token_bytes(32))
+        self.check(2, "停写", args[:-1], cold=False)
+        self.check(1, "授权", [*args[:-4], self.native, *args[-3:]], cold=False)
+        self.instances.write_text("[[]]")
+        self.check(1, "实例配置", args, cold=False)
+        other = dict(self.definition, id="other")
+        for definitions, reason in (
+            ([self.definition, self.definition], "实例配置"),
+            ([self.definition, other], "重叠"),
+            ([dict(self.definition, root=str(self.workspace))], "重叠"),
+            ([dict(self.definition, root=str(self.state))], "重叠"),
+            ([self.definition, dict(other, root=str(self.workspace))], "重叠"),
+        ):
+            self.instances.write_text(json.dumps(dict(instances=definitions)))
+            self.check(1, reason, args, cold=False)
+        self.instances.write_text(json.dumps(dict(instances=[self.definition])))
+        for path, reason in ((self.workspace / "identity.json", "身份"), (self.state / "identity.json.old", "身份"),
+                             (self.state / "chat.sqlite-wal", "旁文件")):
+            path.touch()
+            self.check(1, reason, args, cold=False)
+            path.unlink()
+        self.check(1, "只读诊断", args, cold=False)
+        self.cert.unlink()
+        self.check(1, "缺失", args, cold=False)
+        self.assertFalse(self.output.exists())
+        self.output.mkdir()
+        saved = self.output / "old"
+        saved.write_text("kept")
+        self.check(1, "已存在", args, cold=False)
+        self.assertEqual(saved.read_text(), "kept")
+
+    def test_daemon_backup_does_not_follow_links_or_write_into_another_instance(self):
+        args = self.daemon_backup()
+        self.database(4)
+        self.identity.write_bytes(secrets.token_bytes(32))
+        other = self.root.parent / "other"
+        other.mkdir(mode=0o700)
+        catalog = [self.definition, dict(self.definition, id="other", root=str(other))]
+        self.instances.write_text(json.dumps(dict(instances=catalog)))
+        link = self.workspace / "outside"
+        link.symlink_to(other)
+        self.check(1, "链接", args, cold=False)
+        link.unlink()
+        link.hardlink_to(self.cert)
+        self.check(1, "链接", args, cold=False)
+        link.unlink()
+        nested = ["bwrap", "--ro-bind", "/", "/", "--bind", self.root.parent, self.root.parent,
+                  "--ro-bind", self.other, self.workspace]
+        self.check(1, "挂载", [*nested, *args], cold=False)
+        child = self.native / "child"
+        child.mkdir(mode=0o700)
+        self.definition.update(allowed_directories=[str(self.workspace)])
+        self.instances.write_text(json.dumps(dict(instances=catalog)))
+        self.check(1, "重叠", [*nested[:-2], child, self.workspace, *args], cold=False)
+        self.check(1, "重叠", [*args[:-2], other / "new", args[-1]], cold=False)
+        self.assertEqual(list(other.iterdir()), [])
+        self.assertFalse(self.output.exists())
+
+        # A root can alias a descendant of a tree that must never be scanned.
+        private = other / "private"
+        private.mkdir(mode=0o700)
+        (private / "unselected").touch()
+        before = self.output.parent.stat().st_mtime_ns
+        for target in (self.workspace, self.native):
+            with self.subTest(target=target.name):
+                self.check(1, "重叠", [*nested[:-2], private, target, *args], cold=False)
+                self.assertEqual(self.output.parent.stat().st_mtime_ns, before)
+                self.assertFalse(self.output.exists())
 
     def test_before_first_connect_no_create(self):
         self.daemon()
