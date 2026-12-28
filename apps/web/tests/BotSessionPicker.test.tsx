@@ -240,6 +240,101 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+test('到期提醒保留 UTC 日期，只有手动发送才提交普通 Bot 新会话', async () => {
+  const user = userEvent.setup()
+  const server = chatServer((text) => botSession('clw_ses_new', text))
+  const due = {
+    bot_id: 'bot_ops', name: '运维助手', environment_id: 'env_laptop_alice',
+    status: 'enabled', revision: 2, due_at: 1704067200,
+  }
+  const calls = installFetch((url, init) => {
+    if (url === '/api/session-activity') return json(200, { items: [], due_reminders: [due] })
+    return server.handle(url, init) ?? json(500, { error: 'unexpected' })
+  })
+  render(<Harness />)
+  const list = await screen.findByRole('region', { name: '到期提醒' })
+  expect(screen.queryByRole('region', { name: '集中待办' })).toBeNull()
+  await user.click(within(list).getByRole('button', { name: /运维助手.*2024-01-01 00:00 UTC/ }))
+  expect(screen.getByText(/将用 Bot「运维助手」新建会话/)).toBeTruthy()
+  const message = screen.getByRole('textbox', { name: '消息' })
+  expect(message).toHaveProperty('value', '')
+  await user.type(message, '核对日志')
+  expect(calls.map((call) => call.url)).toEqual(['/api/sessions', '/api/session-activity'])
+  await user.click(screen.getByRole('button', { name: '发送' }))
+  expect(posts(calls)).toHaveLength(1)
+  expect(bodyOf(posts(calls)[0])).toStrictEqual({
+    request_id: expect.any(String), bot_id: 'bot_ops', choice: 'new_session', text: '核对日志',
+  })
+})
+
+test.each([202, 409])('切到第二条提醒后，第一条迟到的 %i 不会清除新选择和草稿', async (status) => {
+  const due = { environment_id: 'env_laptop_alice', status: 'enabled', revision: 2, due_at: 1704067200 }
+  const first = deferred<Response>()
+  const calls = installFetch((url, init) => {
+    if (url === '/api/session-activity') return json(200, { items: [], due_reminders: [
+      { ...due, bot_id: 'bot_ops', name: '运维助手' }, { ...due, bot_id: 'bot_b', name: '备份助手' },
+    ] })
+    if (url === '/api/sessions') return init?.method === 'POST' ? first.promise : json(200, { sessions: [] })
+    if (url === '/api/bots') return json(200, { bots: [bot()] })
+    throw Error('unexpected request')
+  })
+  render(<Harness />)
+  const list = within(await screen.findByRole('region', { name: '到期提醒' }))
+  const message = screen.getByRole('textbox', { name: '消息' })
+  fireEvent.click(list.getByRole('button', { name: /运维助手/ }))
+  fireEvent.change(message, { target: { value: '核对日志' } })
+  fireEvent.click(screen.getByRole('button', { name: '发送' }))
+  const { request_id } = bodyOf(posts(calls)[0])
+  fireEvent.click(list.getByRole('button', { name: /备份助手/ }))
+  fireEvent.change(message, { target: { value: '备份草稿' } })
+  await act(async () => first.resolve(json(status, status === 202
+    ? { session: botSession(sessionA.id, '核对日志'), request: requestRecord(sessionA.id, String(request_id), '核对日志') }
+    : { error: 'bot_disabled', state: 'failed' })))
+  expect(screen.getByText(/将用 Bot「备份助手」新建会话/)).toBeTruthy()
+  expect(screen.queryByText(/上一次提交/)).toBeNull()
+  expect(screen.getByRole('textbox', { name: '消息' })).toHaveProperty('value', '备份草稿')
+  expect(screen.getByRole('button', { name: '发送' })).toHaveProperty('disabled', false)
+  expect(posts(calls)).toHaveLength(1)
+})
+
+test('禁用或离线的提醒不可选，迟到的摘要不能恢复旧修订，切换后草稿仍保留', async () => {
+  const due = {
+    bot_id: 'bot_ops', name: '运维助手', environment_id: 'env_laptop_alice',
+    status: 'enabled', revision: 2, due_at: 1704067200,
+  }
+  const old = deferred<Response>()
+  const snapshot = { items: [], due_reminders: [
+    due, { ...due, bot_id: 'bot_other', name: '备份助手', status: 'disabled' },
+    { ...due, bot_id: 'bot_off', name: '离线助手', environment_id: 'env_remote_bob' },
+  ] }
+  let reads = 0
+  const calls = installFetch((url) => {
+    if (url === '/api/sessions') return json(200, { sessions: [] })
+    if (url !== '/api/session-activity') throw Error('unexpected request')
+    if (++reads === 1) return json(200, snapshot)
+    if (reads === 2) return old.promise
+    return json(200, { items: [], due_reminders: [{ ...due, revision: 4, due_at: 1704153600 }] })
+  })
+  const view = render(<Harness environments={offlineEnvironments} />)
+  const list = within(await screen.findByRole('region', { name: '到期提醒' }))
+  expect(list.getByRole('button', { name: /备份助手.*已禁用/ })).toHaveProperty('disabled', true)
+  expect(list.getByRole('button', { name: /离线助手.*运行环境离线/ })).toHaveProperty('disabled', true)
+  fireEvent.click(list.getByRole('button', { name: /运维助手/ }))
+  const message = screen.getByRole('textbox', { name: '消息' })
+  fireEvent.change(message, { target: { value: '待确认' } })
+  const send = screen.getByRole('button', { name: '发送' })
+  expect(send).toHaveProperty('disabled', false)
+  view.rerender(<Harness environments={[{ ...environments[0]!, status: 'offline', connection_generation: null }]} />)
+  expect(send).toHaveProperty('disabled', true)
+  view.rerender(<Harness environments={offlineEnvironments} />)
+  await act(async () => old.resolve(json(200, snapshot)))
+  expect(list.getAllByRole('button')).toHaveLength(1)
+  expect(list.getByText('2024-01-02 00:00 UTC')).toBeTruthy()
+  expect(send).toHaveProperty('disabled', true)
+  expect(message).toHaveProperty('value', '待确认')
+  expect(posts(calls)).toHaveLength(0)
+})
+
 test('bot_session_picker_requires_explicit_choice', async () => {
   const user = userEvent.setup()
   const server = chatServer((text) => botSession('clw_ses_new', text))

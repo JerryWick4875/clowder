@@ -21,6 +21,15 @@ export interface BotSessionSnapshot {
   prompt: string
 }
 
+export interface DueReminder {
+  bot_id: string
+  name: string
+  environment_id: string
+  status: 'enabled' | 'disabled'
+  revision: number
+  due_at: number
+}
+
 export type BotSessionChoice = 'new_session' | 'recent_session'
 
 /** The explicit choice a Bot entry submits with the first message. */
@@ -37,7 +46,7 @@ export type BotChatSelection =
 export type BotChatEntry =
   | { mode: 'normal' }
   | { mode: 'picking' }
-  | { mode: 'ready'; selection: BotChatSelection }
+  | { mode: 'ready'; selection: BotChatSelection; reminder?: DueReminder }
 
 /** The exact first-message body a Bot entry submits. */
 export type BotChatSubmitBody =

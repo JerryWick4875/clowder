@@ -1052,6 +1052,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
               }
             />
           }
+          managingBots={route === 'bots'}
           botEntry={botEntry}
           botPanel={
             <BotSessionPicker

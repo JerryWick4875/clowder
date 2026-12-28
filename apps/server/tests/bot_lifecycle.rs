@@ -2833,6 +2833,32 @@ async fn bot_owner_only_reminder_and_cross_owner_get_and_foreign_environment_cre
         .await
         .unwrap();
     assert_eq!(list["bots"][0]["reminder"]["enabled"], true);
+
+    // Make the plan effective before yesterday, independently of the test run's UTC date.
+    Connection::open(&fixture.db)
+        .unwrap()
+        .execute(
+            "UPDATE bot_reminders SET effective_at = 1 WHERE bot_id = ?1",
+            [&bot_id],
+        )
+        .unwrap();
+    let activity = |cookie: &str| {
+        let request = client
+            .get(server.url("/api/session-activity"))
+            .header("Cookie", cookie);
+        async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let snapshot = activity(&alice_cookie).await;
+    let at = snapshot["due_reminders"][0]["due_at"].as_i64().unwrap();
+    assert_eq!(at % 86_400, 86_340);
+    assert_eq!(
+        snapshot,
+        json!({"items": [], "due_reminders": [{
+            "bot_id": bot_id, "name": "alice-bot", "environment_id": environment_id,
+            "status": "enabled", "revision": 2, "due_at": at
+        }]})
+    );
+    assert_eq!(activity(&bob_cookie).await, json!({"items": []}));
     pause["expected_version"] = json!(2);
     let paused = save(owner, pause).await;
     assert_eq!(paused.status(), 200);
@@ -2840,6 +2866,7 @@ async fn bot_owner_only_reminder_and_cross_owner_get_and_foreign_environment_cre
         paused.json::<Value>().await.unwrap()["bot"]["reminder"],
         json!({"hour":23, "minute":59, "enabled":false, "next_at":null})
     );
+    assert_eq!(activity(&alice_cookie).await, json!({"items": []}));
     assert_eq!(table_count(&fixture.db, "chat_requests"), 0);
 
     let foreign_get = client

@@ -124,6 +124,8 @@ cargo run --locked -p clowder-server -- serve --help
 
 成功返回 `{"bot": ...}`。浏览器的 Bot 列表、详情和写入结果包含 `reminder`，未设置为 null，已设置为 `{hour, minute, enabled, next_at}`。Server 按读取时的 UTC 计算下一次到期的 Unix 秒，暂停或 Bot 未启用时为 null。Bearer 无权调用此写接口，原有响应也不增加该字段。见 [ADR-0036](../../docs/adr/0036-bot-reminder.md)。
 
+浏览器的 `GET /api/session-activity` 在同一读快照中另列当前账号的 `due_reminders`。有 Bot 能力且存在到期提醒时返回该数组，每项为 `{bot_id, name, environment_id, status, revision, due_at}`。按 Server UTC 计算，`due_at` 为提醒修订生效后最近一次已到期的 Unix 秒，错过多日也只列一次。暂停或删除后不列出，Bot 禁用时返回 `disabled` 供界面说明。提醒不计入会话活动和待办，不另存记录。新旧 Web 和 Server 之间可忽略缺失或新增的字段。
+
 ### Bot 会话与首次直聊
 
 `GET /api/bots/{id}/sessions` 返回当前 owner 的 Bot 会话，跨 owner 或未知 Bot 返回 `404 not_found`。`POST /api/sessions` 可带 `bot_id` 和 `choice`。`choice` 只能是 `new_session` 或 `recent_session`。新会话会在写入前重新在线校验 Bot 默认目标，并在同一事务写入 `bot_id` 与不可变 `bot_snapshot`。校验失败不创建 session。多会话时 `recent_session` 必须显式提供 `session_id`，省略 `session_id` 仅在恰好一个历史会话时选中，多会话返回 `409 choice_required`，无会话返回 `409 no_session`。`new_session` 不接受目标覆盖字段。续聊读取 session snapshot，Bot 后续配置变化不会漂移。Bearer Bot 提交同时需要 `write_sessions` 与 `bot` 有效 scope，缺少任一 scope 返回 `403 forbidden`，撤销后返回 `401`。禁用和删除的新提交（含新 `request_id` 续聊）分别返回 `409 bot_disabled` 与 `409 bot_deleted`，均带 `state: failed`；同一 `request_id` 重传已存在的 `submitting`/`uncertain` 请求时，预检及事务窗口内命中禁用/删除（事务回滚、不改请求行）返回 `409` 且 `state: uncertain`，保留请求 ID 供显式重试。幂等键和 request-state 继续复用现有 chat 写链。

@@ -1,5 +1,5 @@
 import { Button } from '@clowder/ui'
-import { Bot, ChevronLeft, MessagesSquare } from 'lucide-react'
+import { AlarmClock, Bot, ChevronLeft, MessagesSquare } from 'lucide-react'
 import {
   cloneElement,
   type ReactElement,
@@ -12,7 +12,7 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 import type { BotSessionPickerProps } from './BotSessionPicker'
-import type { BotChatSelection } from './Chat'
+import type { BotChatSelection, DueReminder } from './botChatContract'
 import styles from './App.module.css'
 
 export type BotPanel = ReactElement<BotSessionPickerProps>
@@ -152,8 +152,40 @@ function PickerSlot({
   )
 }
 
+function reminderDate(item: DueReminder) {
+  return new Date(item.due_at * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+}
+
+export function DueReminders({ items, blocked, open }: {
+  items: DueReminder[]
+  blocked: (item: DueReminder) => string | null
+  open: (item: DueReminder) => void
+}) {
+  if (!items.length) return null
+  return (
+    <section className={`${styles.inbox} ${styles.dueReminders}`} aria-label="到期提醒">
+      <strong>到期提醒 · {items.length}</strong>
+      {items.map((item) => {
+        const reason = blocked(item)
+        return (
+          <button type="button" key={JSON.stringify([item.bot_id, item.revision, item.due_at])}
+            disabled={!!reason} className={styles.sessionButton} onClick={() => open(item)}>
+            <AlarmClock aria-hidden />
+            <span className={styles.sessionText}>
+              <strong>{item.name}</strong>
+              <small>{reminderDate(item)}</small>
+              <small>{reason ?? '新建会话 · 手动发送'}</small>
+            </span>
+          </button>
+        )
+      })}
+    </section>
+  )
+}
+
 export function BotSetup({
   panel,
+  reminder,
   active,
   hidden,
   picking,
@@ -162,6 +194,7 @@ export function BotSetup({
   confirm,
 }: {
   panel?: BotPanel
+  reminder?: DueReminder
   active: boolean
   hidden: boolean
   picking: boolean
@@ -187,7 +220,13 @@ export function BotSetup({
     <>
       {active && panel && (
         <PickerSlot key={generation} hidden={hidden}>
-          {panel}
+          {reminder ? (
+            <section className={`${styles.panel} ${styles.reminderPreview}`} aria-label="Bot 会话">
+              <h2>到期提醒 · {reminderDate(reminder)}</h2>
+              <p>将用 Bot「{reminder.name}」新建会话。手动发送后才会开始，发送时由服务端重新校验目标。</p>
+              <Button onClick={panel.props.onExit}>改用普通目标</Button>
+            </section>
+          ) : panel}
         </PickerSlot>
       )}
       {picking && panel && (
