@@ -1147,24 +1147,33 @@ async fn git_submodule_dirty_worktree_filter_never_executes_while_gitlink_change
 #[tokio::test]
 async fn git_timeout_kills_process_group_and_releases_permit_after_reap() {
     let fx = DaemonGitFixture::new();
+    // An unborn repository runs the same status command without copying the index,
+    // refs and objects into the shadow Git directory inside the 200 ms deadline.
     run_git_setup(&fx.workspace, &["init", "-b", "main"]);
-    std::fs::write(fx.workspace.join("a.txt"), "hello\n").unwrap();
-    run_git_setup(&fx.workspace, &["add", "a.txt"]);
-    run_git_setup(&fx.workspace, &["commit", "-m", "init"]);
 
     let pid_file = fx.outside.join("grandchild.pid");
     let fake_git = fx.outside.join("slow-git.sh");
-    // Spawn a background grandchild in the same process group, record its PID, and sleep forever.
+    // The grandchild signals readiness itself, while still in the fake Git's group.
+    // In a POSIX subshell $$ is the parent shell's PID. exec preserves the child's PID.
     std::fs::write(
         &fake_git,
         format!(
-            "#!/bin/sh\nsleep 60 &\necho $! > '{}'\nwait\n",
+            r#"#!/bin/sh
+(
+    read -r pid comm state parent group rest < /proc/self/stat || exit 1
+    [ "$parent" = "$$" ] && [ "$group" = "$$" ] || exit 1
+    echo "$pid" > '{}' || exit 1
+    exec sleep 60
+) &
+wait "$!"
+"#,
             pid_file.display()
         ),
     )
     .unwrap();
     std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o700)).unwrap();
 
+    let timeout = Duration::from_millis(200);
     let git = GitService::new(
         &fx.environment_id,
         &fx.account,
@@ -1172,17 +1181,20 @@ async fn git_timeout_kills_process_group_and_releases_permit_after_reap() {
         Arc::clone(&fx.chat),
     )
     .with_git_binary(fake_git)
-    .with_timeout(Duration::from_millis(200));
+    .with_timeout(timeout);
 
+    let started = std::time::Instant::now();
     let resp = git
         .handle(fx.status_req("git_timeout_pgid_0001", 1), Some(1))
         .await;
     assert!(validate_git_response(&resp));
     assert!(!resp.ok);
     assert_eq!(resp.error.as_deref(), Some("timeout"));
+    assert!(started.elapsed() >= timeout);
 
     // Confirm the grandchild process in the killed process group is dead.
-    let pid_text = std::fs::read_to_string(&pid_file).expect("grandchild pid recorded");
+    let pid_text = std::fs::read_to_string(&pid_file)
+        .expect("grandchild must join the Git process group before timeout");
     let grandchild_pid: libc::pid_t = pid_text.trim().parse().expect("valid pid");
     let mut alive = true;
     for _ in 0..20 {
