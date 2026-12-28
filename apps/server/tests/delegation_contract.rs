@@ -11648,7 +11648,8 @@ async fn stale_controller_interaction_reply_rejected_before_arbitration() {
     daemon.task.abort();
 }
 
-#[tokio::test]
+// Keep the interactive Daemon answering pings even when the test thread stalls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn non_delegation_chat_and_reply_remain_epoch_free() {
     let fixture = Fixture::new();
     let server = fixture.start();
@@ -12796,7 +12797,8 @@ async fn stale_controller_fenced_across_http_send_stop_and_nested_delegate() {
     daemon.task.abort();
 }
 
-#[tokio::test]
+// Let all three Daemons answer pings while the test thread reads SQLite between calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nested_wss_depth2_and_depth3_legacy_auth_and_takeover_fencing() {
     let fixture = Fixture::new();
     let server = fixture.start();
