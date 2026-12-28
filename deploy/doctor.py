@@ -152,13 +152,16 @@ def inventory(prefix, private=None):
         expected.extend(f"{digest}  {rel}\n".encode())
     if checksums.read_bytes() != expected:
         raise Problem("安装摘要不匹配，请重新安装同一版本的全部产物")
-    versions = {"protocol_version": 1, "server_schema": 8, "daemon_chat_schema": 4}
+    versions = {"protocol_version": (1, "协议"), "server_schema": (8, "Server 库"),
+                "daemon_chat_schema": (4, "Daemon 库")}
     try:
         data = json.loads(manifest.read_text("utf-8"), object_pairs_hook=unique)
         if (not isinstance(data, dict) or data.keys() != versions.keys() | {"commit"}
-                or not re.fullmatch("[a-f0-9]{40}", data["commit"])
-                or any(type(data[k]) is not int or data[k] != v for k, v in versions.items())):
+                or not re.fullmatch("[a-f0-9]{40}", data["commit"])):
             raise ValueError
+        for field, (supported, label) in versions.items():
+            if type(data[field]) is not int or data[field] != supported:
+                raise Problem(f"版本清单的{label}版本不兼容，请重新安装匹配的版本")
     except (ValueError, TypeError):
         raise Problem("版本清单无效或不兼容，请重新安装匹配的版本")
     hashes["SHA256SUMS"] = hashlib.sha256(expected).hexdigest()
@@ -180,9 +183,10 @@ def program_version(programs):
 
 
 def installation(prefix, private=None):
-    _, programs, _ = inventory(prefix, private)
+    manifest, programs, _ = inventory(prefix, private)
     program_version(programs)
     print("安装产物通过", flush=True)
+    return manifest
 
 
 def mount_id(path):
@@ -283,7 +287,7 @@ def role_checks(options, prefix):
         paths = [identity, cert, db, options["--instances"]]
     if len(set(paths)) != len(paths):
         raise Problem("路径重叠，请分开存放凭据、配置和数据库")
-    installation(prefix, private)
+    manifest = installation(prefix, private)
     snapshot.check(cert, "证书")
     certificate(cert)
     if role == "daemon":
@@ -296,10 +300,10 @@ def role_checks(options, prefix):
             if any(db.name + suffix in entries for suffix in ("-wal", "-shm", "-journal")):
                 raise Problem("数据库未检查，请核对旁文件和冷备完整性")
             print("聊天库未初始化，按首次连接声明跳过结构检查")
-            return 0
+            return manifest
     binary = prefix / "bin" / f"clowder-{role}"
     inspect([binary, "check-db", "--snapshot", db], "数据库结构通过")
-    return 0
+    return manifest
 
 
 def main():
@@ -317,7 +321,8 @@ def main():
     if SNAPSHOT not in options:
         installation(prefix)
         raise Problem("数据库未检查，请提供只读冷备和角色参数")
-    return role_checks(options, prefix)
+    role_checks(options, prefix)
+    return 0
 
 
 if __name__ == "__main__":

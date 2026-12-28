@@ -11,7 +11,7 @@ Clowder 是个人自托管的 Agent 工作台。你可以从浏览器连接自�
 - 已有可信的 Linux x86_64 本地包和独立取得的预期摘要，可[离线安装](deploy/README.md#从本地包安装)，无需 Rust 或 Node.js。目前没有正式版下载或自动更新。
 - 没有包时，可[从源码安装](docs/self-hosting.md#从源码安装)。维护者可将本地安装[打包交付](deploy/README.md#生成-linux-离线包)。
 
-需要常驻时，可分别启用 [systemd 用户服务](docs/self-hosting.md#systemd-用户服务)。更换版本前请先阅读[备份与回退说明](docs/self-hosting.md#更换版本与回退)。
+需要常驻时，可分别启用 [systemd 用户服务](docs/self-hosting.md#systemd-用户服务)。更换版本前请在两侧执行[只读预检](deploy/README.md#切换前只读预检)，按步骤[试用与回退](docs/self-hosting.md#更换版本与回退)。
 
 **开发源码**　按[开发环境](#开发环境)安装依赖并运行全仓检查。
 

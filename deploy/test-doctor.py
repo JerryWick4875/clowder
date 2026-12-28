@@ -47,10 +47,11 @@ class Doctor(unittest.TestCase):
         self.args = ["deploy/doctor.sh", "--role", "server", "--prefix", self.prefix,
                      "--offline-snapshot", self.root, "--cert", self.cert, "--key", self.key]
 
-    def write_sums(self):
-        sums = self.prefix / "SHA256SUMS"
-        sums.write_text("".join(f"{digest(p)}  {p.relative_to(self.prefix)}\n"
-                                for p in sorted(self.prefix.rglob("*"), key=str)
+    def write_sums(self, prefix=None):
+        prefix = prefix or self.prefix
+        sums = prefix / "SHA256SUMS"
+        sums.write_text("".join(f"{digest(p)}  {p.relative_to(prefix)}\n"
+                                for p in sorted(prefix.rglob("*"), key=str)
                                 if p.is_file() and p != sums))
 
     def inventory(self):
@@ -83,6 +84,50 @@ class Doctor(unittest.TestCase):
         self.output = self.root.parent / "backup"
         return ["python3", "-B", "deploy/backup.py", "--role", "server", "--prefix", self.prefix,
                 "--data", self.root, "--output", self.output, "--confirm-stopped"]
+
+    def upgrade(self, role, args):
+        self.check(0, "冷备完成", args, cold=False)
+        self.candidate = self.root.parent / "candidate"
+        shutil.copytree(self.prefix, self.candidate)
+        self.new_manifest = self.candidate / "manifest.json"
+        self.new_manifest.write_text(self.manifest.read_text().replace("a" * 40, "b" * 40))
+        self.write_sums(self.candidate)
+        self.root = self.output
+        return ["python3", "-B", "deploy/upgrade.py", "--role", role, "--current", self.prefix,
+                "--candidate", self.candidate, "--backup", self.output]
+
+    def test_upgrade_checks_server_backup_with_both_installations(self):
+        args = self.upgrade("server", self.server_backup())
+        report = self.check(0, "本机预检通过", args)
+        self.assertEqual(report.count("数据库结构通过"), 2)
+        for label in ("a" * 40, "b" * 40, "协议 1", "Server 库 8", "Daemon 库 4",
+                      "两侧", "停机", "原版本", "切换后"):
+            self.assertIn(label, report)
+
+    def test_upgrade_stops_on_each_incompatibility_or_unverified_input(self):
+        args = self.upgrade("server", self.server_backup())
+        self.check(1, "只读", args, cold=False)
+        self.check(1, "缺失", [*args[:-1], self.root / "missing"])
+        self.check(1, "不同", [*args[:8], self.prefix, *args[9:]])
+        valid = json.loads(self.new_manifest.read_text())
+        for field, label in (("protocol_version", "协议"), ("server_schema", "Server 库"),
+                             ("daemon_chat_schema", "Daemon 库"), ("commit", "不同")):
+            with self.subTest(field=field):
+                broken = dict(valid)
+                broken[field] = "a" * 40 if field == "commit" else 99
+                self.new_manifest.write_text(json.dumps(broken))
+                self.write_sums(self.candidate)
+                report = self.check(1, "停止预检", args)
+                self.assertIn(label, report.split("停止预检")[-1])
+                self.assertNotIn("本机预检通过", report)
+        self.new_manifest.write_text(json.dumps(valid))
+        self.check(1, "摘要", args)
+        self.write_sums(self.candidate)
+        key = self.output / "server/server.key"
+        key.write_bytes(b"")
+        self.check(1, "私钥", args)
+        (self.output / "server/clowder.db-wal").touch(mode=0o600)
+        self.check(1, "旁文件", args)
 
     def test_server_backup_checks_private_copy_and_reports_recovery(self):
         args = self.server_backup()
@@ -318,7 +363,7 @@ class Doctor(unittest.TestCase):
                 "--data", self.root, "--instance", "work", "--workspace", self.workspace,
                 "--output", self.output, "--confirm-stopped"]
 
-    def test_daemon_backup_keeps_only_selected_trees_and_private_restore_paths(self):
+    def initialized_daemon(self):
         args = self.daemon_backup()
         # Let the real daemon initialize its schema before the first isolated reconnect.
         origin = "https://127.0.0.1:8443"
@@ -340,6 +385,37 @@ class Doctor(unittest.TestCase):
         (self.workspace / "run").chmod(0o750)
         (self.other / "excluded").touch()
         (self.root / "client.env").touch()
+        return args
+
+    def test_upgrade_requires_matching_daemon_restore_record_and_trees(self):
+        backup = self.initialized_daemon()
+        self.definition["root"] += "/"
+        self.instances.write_text(json.dumps(dict(instances=[self.definition])))
+        args = self.upgrade("daemon", backup)
+        report = self.check(0, "本机预检通过", args)
+        self.assertEqual(report.count("数据库结构通过"), 2)
+        self.assertIn("实例根和工作区", report)
+        extra = self.output / "daemon/identity.json"
+        extra.touch(mode=0o600)
+        self.check(1, "额外", args)
+        extra.unlink()
+        run = self.output / "work/run"
+        run.unlink()
+        run.symlink_to(self.workspace / "run")
+        self.check(1, "链接", args)
+        run.unlink()
+        restore = self.output / "restore.json"
+        original = restore.read_text()
+        restore.write_text(original.replace("a" * 40, "c" * 40))
+        self.check(1, "恢复记录", args)
+        restore.write_text(json.dumps(dict(json.loads(original), native=str(self.other))))
+        self.check(1, "恢复记录", args)
+        restore.write_text(original)
+        (self.output / "native").rename(self.root.parent / "removed")
+        self.check(1, "缺失", args)
+
+    def test_daemon_backup_keeps_only_selected_trees_and_private_restore_paths(self):
+        args = self.initialized_daemon()
         report = self.check(0, "数据库结构通过", args, cold=False)
         for label in ("restore.json", "旧身份", "独立目录", "Daemon 库 4"):
             self.assertIn(label, report)
