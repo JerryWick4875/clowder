@@ -53,7 +53,7 @@ class Doctor(unittest.TestCase):
     def inventory(self):
         return [(p, p.lstat().st_mode, p.lstat().st_mtime_ns,
                  digest(p) if not p.is_symlink() and p.is_file() and p.stat().st_nlink == 1
-                 and p.name not in ("key", "identity.json") and p.stat().st_mode & 0o400 else None)
+                 and p.name not in ("key", "server.key", "ca.key", "identity.json") and p.stat().st_mode & 0o400 else None)
                 for p in sorted(self.root.rglob("*"))]
 
     def check(self, code, message, args=None, cold=True, timeout=10):
@@ -65,8 +65,86 @@ class Doctor(unittest.TestCase):
         output = (result.stdout + result.stderr).decode()
         self.assertNotIn(str(self.root), output)
         self.assertEqual(result.returncode, code, output)
+        if code:
+            self.assertNotIn("冷备完成", output)
         self.assertIn(message, output)
         return output
+
+    def server_backup(self):
+        subprocess.run([self.server, "init", "--database", self.db], check=True,
+                       input=secrets.token_hex().encode(), capture_output=True)
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                        "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=localhost",
+                        "-addext", "basicConstraints=CA:FALSE", "-keyout", self.root / "server.key",
+                        "-out", self.root / "server.pem"], check=True, capture_output=True)
+        self.output = self.root.parent / "backup"
+        return ["python3", "-B", "deploy/backup.py", "--role", "server", "--prefix", self.prefix,
+                "--data", self.root, "--output", self.output, "--confirm-stopped"]
+
+    def test_server_backup_checks_private_copy_and_reports_recovery(self):
+        args = self.server_backup()
+        (self.root / "ca.key").touch()
+        report = self.check(0, "数据库结构通过", args, cold=False)
+        for label in ("a" * 40, "协议 1", "Server 库 8", "旧身份", "独立目录"):
+            self.assertIn(label, report)
+        cold = self.output / "server"
+        self.assertEqual(set(self.output.iterdir()), {cold})
+        for path in (self.output, cold):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(set(p.name for p in cold.iterdir()), {"clowder.db", "server.pem", "server.key"})
+        for path in cold.iterdir():
+            original = self.root / path.name
+            self.assertFalse(path.samefile(original))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(path.read_bytes() == original.read_bytes())
+
+    def test_server_backup_requires_stopped_writers_and_new_destination(self):
+        args = self.server_backup()
+        self.check(2, "停写", args[:-1], cold=False)
+        for suffix in ("-journal", "-wal", "-shm"):
+            sidecar = self.root / ("clowder.db" + suffix)
+            sidecar.symlink_to("missing")
+            self.check(1, "旁文件", args, cold=False)
+            sidecar.unlink()
+        self.assertFalse(self.output.exists())
+        self.output.mkdir()
+        self.check(1, "已存在", args, cold=False)
+        self.assertEqual(list(self.output.iterdir()), [])
+        self.check(1, "目录重叠", [*args[:-2], self.root / "copy", args[-1]], cold=False)
+        limited = ["bwrap", "--ro-bind", "/", "/", "--size", "65536", "--tmpfs", self.output]
+        command = [*limited, *args[:-2], self.output / "copy", args[-1]]
+        self.check(1, "空间不足", command, cold=False)
+
+    def test_server_backup_rejects_signing_or_unprotected_keys(self):
+        args = self.server_backup()
+        key = self.root / "server.key"
+        key.chmod(0o644)
+        self.check(1, "权限", args, cold=False)
+        key.chmod(0o400)
+        self.key.unlink()
+        key.rename(self.key)
+        key.symlink_to(self.key)
+        self.check(1, "链接", args, cold=False)
+        key.unlink()
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                        "ec_paramgen_curve:P-256", "-nodes", "-subj", "/CN=local-ca",
+                        "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", key,
+                        "-out", self.cert], check=True, capture_output=True)
+        self.check(1, "匹配", args, cold=False)
+        signing = key.read_bytes()
+        key.write_bytes(self.key.read_bytes() + signing)
+        self.check(1, "只提供一把", args, cold=False)
+        key.write_bytes(signing)
+        self.cert.replace(self.root / "server.pem")
+        self.check(1, "CA", args, cold=False)
+        self.assertFalse(self.output.exists())
+
+    def test_server_backup_does_not_publish_rejected_snapshot(self):
+        args = self.server_backup()
+        with sqlite3.connect(self.db) as db:
+            db.execute("PRAGMA user_version=99")
+        self.check(1, "只读诊断", args, cold=False)
+        self.assertEqual(set(self.root.parent.iterdir()), {self.root, self.prefix})
 
     def test_doctor_valid_role(self):
         subprocess.run([self.server, "init", "--database", self.db], check=True,

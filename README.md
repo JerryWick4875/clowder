@@ -66,7 +66,7 @@ cargo run --locked -p clowder-daemon -- connect --server https://127.0.0.1:8443 
 
 ## Linux 离线诊断
 
-从匹配版本的源码目录运行 [deploy/doctor.sh](deploy/README.md#linux-离线诊断)，分别核对安装产物、角色配置和冷备。两个程序共用 [packages/offline](docs/adr/0033-offline-snapshot.md) 的只读检查入口。开发环境自检仍用 `just doctor`。
+确认停写后，可用 [deploy/backup.py](deploy/README.md#生成-server-冷备) 保存并只读检查 Server 冷备。从匹配版本的源码目录运行 [deploy/doctor.sh](deploy/README.md#linux-离线诊断)，分别核对安装产物、角色配置和冷备。两个程序共用 [packages/offline](docs/adr/0033-offline-snapshot.md) 的只读检查入口。开发环境自检仍用 `just doctor`。
 
 按[双系统重启与同版本恢复](docs/self-hosting.md#双系统重启与同版本恢复)验证原配对、历史和真实续聊。只备份 Server 无法找回 Daemon 的原生会话映射和工具数据。
 
