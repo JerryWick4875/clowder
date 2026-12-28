@@ -234,6 +234,7 @@ test('device confirmation route keeps top navigation exits working', async () =>
 })
 
 async function openReminders(username = 'alice') {
+  const pending = [{ interaction_id: 'one', kind: 'permission' }]
   window.history.replaceState(null, '', '/')
   vi.stubGlobal('crypto', webcrypto)
   const fallback = targetFetch()
@@ -246,7 +247,7 @@ async function openReminders(username = 'alice') {
     }] })
     if (url === '/api/session-activity') return json(200, { items: [{
       session_id: 's', updated_at: 1, phase: 'waiting', needs_verification: false, processing_count: 0,
-      pending: [{ interaction_id: 'one', kind: 'permission' }],
+      pending,
     }] })
     return fallback(url, init)
   })
@@ -254,8 +255,111 @@ async function openReminders(username = 'alice') {
   const user = userEvent.setup()
   await user.click(await screen.findByRole('button', { name: '系统提醒' }))
   const toggle = await screen.findByRole('switch', { name: '在本浏览器开启' })
-  return { toggle, user, unmount }
+  return { toggle, user, unmount, pending }
 }
+
+async function startReminders() {
+  localStorage.clear()
+  const show = vi.fn()
+  class BrowserNotification {
+    static permission = 'granted'
+    static requestPermission = vi.fn()
+    constructor(...args: unknown[]) { show(...args) }
+  }
+  vi.stubGlobal('Notification', BrowserNotification)
+  const { toggle, user, pending } = await openReminders()
+  await user.click(toggle)
+  await user.keyboard('{Escape}')
+  const inbox = within(screen.getByRole('region', { name: '集中待办' }))
+  expect(inbox.getByText('待办 1')).toBeTruthy()
+  const refresh = () => act(async () => {
+    FakeWebSocket.instances[0]!.serverMessage({ type: 'chat_resync' })
+  })
+  return { show, pending, inbox, refresh, user, BrowserNotification }
+}
+
+test('系统提醒首次同步只记基线，新增审批只发送通用文案，重复摘要不重发', async () => {
+  vi.stubGlobal('navigator', { locks: { request: async (_: string, _options: LockOptions, grant: () => void) => grant() } })
+  const { refresh, pending, show, inbox } = await startReminders()
+  await refresh()
+  expect(show).not.toHaveBeenCalled()
+  pending.push({ interaction_id: 'private-item', kind: 'permission' })
+  await refresh()
+  expect(inbox.getByText('待办 2')).toBeTruthy()
+  await waitFor(() => expect(show.mock.calls).toEqual([['Clowder 有新待办']]))
+  await refresh()
+  expect(show).toHaveBeenCalledTimes(1)
+  expect(JSON.stringify(localStorage)).not.toMatch(/alice|private-item/)
+  localStorage.clear()
+})
+
+test('系统提醒无法协调标签页时只保留站内待办并说明原因', async () => {
+  vi.stubGlobal('navigator', { locks: undefined })
+  const { refresh, pending, show, inbox, user } = await startReminders()
+  pending.push({ interaction_id: 'private-item', kind: 'question' })
+  await refresh()
+  expect(inbox.getByText('待办 2')).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: '系统提醒' }))
+  expect(await screen.findByText(/本次未能发送提醒/)).toBeTruthy()
+  expect(show).not.toHaveBeenCalled()
+  localStorage.clear()
+})
+
+test('系统提醒获得锁时页面刚隐藏，回前台核对后仍可处理才提醒', async () => {
+  const hidden = vi.spyOn(document, 'hidden', 'get')
+  let grants = 0
+  try {
+    vi.stubGlobal('navigator', { locks: {
+      request: async (_: string, _options: LockOptions, grant: () => void) => {
+        if (++grants === 1) hidden.mockReturnValue(true)
+        grant()
+      },
+    } })
+    const { pending, refresh, show } = await startReminders()
+    pending.push({ interaction_id: 'hidden', kind: 'permission' })
+    await refresh()
+    await waitFor(() => expect(grants).toBe(1))
+    expect(show).not.toHaveBeenCalled()
+    fireEvent(document, new Event('visibilitychange'))
+    hidden.mockReturnValue(false)
+    await act(async () => fireEvent(document, new Event('visibilitychange')))
+    await waitFor(() => expect(show).toHaveBeenCalledTimes(1))
+  } finally {
+    hidden.mockRestore()
+    localStorage.clear()
+  }
+})
+
+test('系统提醒等待跨标签页协调时，已处理、权限收回或退出都取消投递', async () => {
+  const waiting: (() => void)[] = []
+  vi.stubGlobal('navigator', { locks: {
+    request: (_: string, _options: LockOptions, grant: () => void) => new Promise<void>((resolve) => {
+      waiting.push(() => { grant(); resolve() })
+    }),
+  } })
+  const { refresh, pending, show, inbox, user, BrowserNotification } = await startReminders()
+  for (const action of ['已处理', '权限收回', '退出']) {
+    pending.push({ interaction_id: action, kind: 'question' })
+    await refresh()
+    expect(inbox.getByText('待办 2')).toBeTruthy()
+    await waitFor(() => expect(waiting).toHaveLength(1))
+    pending.pop()
+    if (action === '已处理') await refresh()
+    if (action === '权限收回') BrowserNotification.permission = 'denied'
+    if (action === '退出') await user.click(screen.getByRole('button', { name: '退出登录' }))
+    await act(async () => waiting.shift()!())
+    expect(show).not.toHaveBeenCalled()
+    if (action === '权限收回') {
+      BrowserNotification.permission = 'granted'
+      fireEvent.focus(window)
+      await user.click(screen.getByRole('button', { name: '系统提醒' }))
+      const toggle = screen.getByRole('switch', { name: '在本浏览器开启' })
+      expect(toggle.getAttribute('aria-checked')).toBe('false')
+      await user.click(toggle)
+      await user.keyboard('{Escape}')
+    }
+  }
+})
 
 test('系统提醒默认关闭，只有点击开启才请求权限，关闭后站内待办仍可用', async () => {
   const browser = {

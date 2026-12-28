@@ -423,7 +423,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
     return () => window.removeEventListener('popstate', handlePopState)
   }, [])
 
-  const { reminderSettings, rememberReminderOwner, clearReminders } = useBrowserReminders(account?.username)
+  const { reminderSettings, rememberReminderOwner, clearReminders, remind } = useBrowserReminders(account?.username)
   const expireSession = useCallback(() => {
     clearReminders()
     endLogin(SESSION_EXPIRED)
@@ -1018,6 +1018,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
 
       <main hidden={route !== 'chat' || managing} className={styles.desk}>
         <Chat
+          remind={loggingOut ? undefined : remind}
           revalidate={revalidate}
           handshakeFailures={handshakeFailures}
           environments={environments}
