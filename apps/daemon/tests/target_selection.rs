@@ -7079,6 +7079,7 @@ for line in sys.stdin:
             parent_pid_file: &Path,
             child_pid_file: &Path,
             app_marker: &Path,
+            start_new_session: bool,
         ) {
             let body = format!(
                 r#"#!/usr/bin/python3
@@ -7088,7 +7089,7 @@ if '--version' in sys.argv:
         handle.write(str(os.getpid()))
     subprocess.Popen(
         [sys.executable, '-c', 'import os,sys,time\nopen(sys.argv[1], "w").write(str(os.getpid()))\ntime.sleep(120)\n', {child:?}],
-        start_new_session=True,
+        start_new_session={new_session},
     )
     deadline = time.time() + 5
     while not os.path.exists({child:?}) and time.time() < deadline:
@@ -7100,11 +7101,22 @@ with open({app:?}, 'w', encoding='utf-8') as handle:
     handle.write('launched')
 time.sleep(120)
 "#,
+                new_session = if start_new_session { "True" } else { "False" },
                 parent = parent_pid_file.display().to_string(),
                 child = child_pid_file.display().to_string(),
                 app = app_marker.display().to_string()
             );
-            write_script(path, &body);
+            // The version probe execs the script directly. Let a separate process
+            // open it for writing so concurrent forks cannot inherit a writable
+            // descriptor and make exec fail with ETXTBSY.
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
+                .arg(body)
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "writing version fixture failed: {status}");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
         async fn wait_file_text(path: &Path, what: &str) -> i32 {
@@ -7138,7 +7150,13 @@ time.sleep(120)
             let child_pid_file = work.path().join("ver-cancel-child.pid");
             let app_marker = work.path().join("ver-cancel-app");
             let script = work.path().join("ver-cancel.py");
-            version_descendant_script(&script, &parent_pid_file, &child_pid_file, &app_marker);
+            version_descendant_script(
+                &script,
+                &parent_pid_file,
+                &child_pid_file,
+                &app_marker,
+                true,
+            );
             let (def, _) = codex_def(&work, "codex-ver-cancel", &script);
             let registry = Arc::new(
                 TargetRegistry::new("env_pair", effective_account(), vec![def])
@@ -7214,7 +7232,13 @@ time.sleep(120)
             let child_pid_file = work.path().join("ver-timeout-child.pid");
             let app_marker = work.path().join("ver-timeout-app");
             let script = work.path().join("ver-timeout.py");
-            version_descendant_script(&script, &parent_pid_file, &child_pid_file, &app_marker);
+            version_descendant_script(
+                &script,
+                &parent_pid_file,
+                &child_pid_file,
+                &app_marker,
+                true,
+            );
             let (def, _) = codex_def(&work, "codex-ver-timeout", &script);
             let registry = Arc::new(
                 TargetRegistry::new("env_pair", effective_account(), vec![def])
@@ -7293,13 +7317,7 @@ time.sleep(120)
             let app = path.join("app");
             let leader = path.join("leader");
             let child = path.join("child");
-            version_descendant_script(&script, &leader, &child, &app);
-            write_script(
-                &script,
-                &std::fs::read_to_string(&script)
-                    .unwrap()
-                    .replace("start_new_session=True", "start_new_session=False"),
-            );
+            version_descendant_script(&script, &leader, &child, &app, false);
             let (def, _) = codex_def(&work, "managed", &script);
             let registry = Arc::new(
                 TargetRegistry::new("env_pair", effective_account(), vec![def])
