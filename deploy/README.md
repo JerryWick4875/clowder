@@ -1,5 +1,21 @@
 # Linux 部署
 
+## 从本地包安装
+
+适用于与构建环境兼容的 Linux x86_64。准备 Bash、GNU coreutils、findutils、flock 和 Python 3.11+（含 ssl），无需 Git、Rust、Node.js 或联网。核对维护者提供的 `versions.json` 中的运行库和 glibc 要求。只使用可信来源的包和配套的 `deploy/` 目录，另从独立的可信渠道取得整个包的 64 位十六进制 SHA-256，勿从包旁的文件直接取值。安装器将在校验后运行包内三个程序检查兼容性。
+
+以普通用户在 `deploy/` 的上一级目录执行。选择已存在、可信、可写的本地父目录和**尚不存在**的安装路径，不使用符号链接，安装期间不要并发修改相关文件。
+
+```bash
+CLOWDER="$HOME/clowder-local"
+read -r -p '请输入独立取得的预期 SHA-256 ' expected
+deploy/install.sh --prefix "$CLOWDER" --package ./clowder-linux-x86_64.tar.gz --sha256 "$expected"
+```
+
+安装器在同一父目录的私有临时目录核对外部摘要和目标架构，只解出允许的文件，再校验内部清单、摘要和程序启动情况。全部通过后一次移入安装路径。重复运行仅复用文件、权限和版本均一致的目录。退出码 0 表示已安装或复用，1 表示校验失败或路径冲突，2 表示用法错误。遇到错误先核对来源、摘要、运行库和目录权限。已有其他版本时另选新路径，不覆盖或升级。
+
+将配置、身份、证书及数据保存在安装根外。接下来可按[证书与启动 Server](../docs/self-hosting.md#证书与启动-server)准备可信 HTTPS 并启动服务，后续命令中的 `CLOWDER` 始终指向实际安装根。
+
 ## 生成 Linux 离线包
 
 在 Linux x86_64 上，用普通账号从可信的干净检出[完成源码安装](../docs/self-hosting.md#从源码安装)。打包还需要 Python 3.11+ 和 GNU binutils 的 `readelf`。只使用自己刚从当前提交构建的安装目录，打包时不要修改它。脚本会运行其中的 Server 和 Daemon 查询版本。配置、证书、身份和状态始终单独存放。

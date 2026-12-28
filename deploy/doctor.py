@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 
+PROGRAMS = ("clowder-server", "clowder-daemon", "clowder-cli")
 ROLES = {"server": {"--cert", "--key"}, "daemon": {"--ca-cert", "--instances", "--state-dir"}}
 FIRST = "--before-first-connect"
 SNAPSHOT = "--offline-snapshot"
@@ -128,7 +129,7 @@ def inventory(prefix, private=None):
     checksums = prefix / "SHA256SUMS"
     metadata(bins, "程序目录", directory=True)
     metadata(web, "Web", directory=True)
-    programs = [bins / f"clowder-{role}" for role in ("server", "daemon", "cli")]
+    programs = [bins / name for name in PROGRAMS]
     for program in programs:
         metadata(program, program.name, executable=True)
     metadata(web / "index.html", "Web")
