@@ -3,13 +3,14 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { readJsonBody } from './botChatContract'
 import styles from './App.module.css'
 
-export type SessionOrganization = { title: string | null; revision: number }
+export type SessionOrganization = { title: string | null; pinned?: boolean; revision: number }
 
 export function parseOrganization(value: unknown): SessionOrganization | undefined {
   if (!value || typeof value !== 'object' || !('title' in value) || !('revision' in value)) return
   const { title, revision } = value
+  const pinned = 'pinned' in value && typeof value.pinned === 'boolean' ? value.pinned : undefined
   if ((title === null || typeof title === 'string') && typeof revision === 'number' &&
-    Number.isSafeInteger(revision) && revision >= 0) return { title, revision }
+    Number.isSafeInteger(revision) && revision >= 0) return { title, pinned, revision }
 }
 
 export type TitleEdit = { id: string; organization: SessionOrganization }
@@ -67,7 +68,7 @@ export function SessionTitleEditor({ edit, csrfToken, onExpired, refresh, update
         setError('无法确认保存结果，请重试。')
         return
       }
-      update(saved)
+      update({ ...base, title: saved.title, revision: saved.revision })
       close()
     } catch {
       setError('无法连接服务器，请重试。')

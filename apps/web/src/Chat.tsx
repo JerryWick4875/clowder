@@ -29,6 +29,7 @@ import {
   Monitor,
   Network,
   Pencil,
+  Pin,
   Plus,
   ShieldAlert,
   Wrench,
@@ -55,6 +56,7 @@ import {
   botSelectionBindingKey,
   buildBotChatSubmitBody,
   parseBotSnapshot,
+  readJsonBody,
   sessionTitle,
   type BotChatEntry,
   type BotSessionSnapshot,
@@ -4837,6 +4839,52 @@ export function Chat({
     void supplement()
     return () => controller.abort()
   }, [byId, missing, phase, readSessions])
+  function updateOrganization(id: string, organization: SessionOrganization) {
+    setSessions((current) => current && current.map((session) =>
+      session.id === id && (session.organization?.revision ?? -1) < organization.revision
+        ? { ...session, organization } : session,
+    ))
+  }
+
+  const [pinning, setPinning] = useState<string | null>(null)
+  const [pinError, setPinError] = useState('')
+  const pinRequest = useRef<AbortController | null>(null)
+  useLayoutEffect(() => () => pinRequest.current?.abort(), [])
+
+  async function setPinned({ id, organization }: ChatSession, pinned: boolean) {
+    if (pinRequest.current || organization?.pinned === undefined) return
+    const controller = new AbortController()
+    pinRequest.current = controller
+    setPinning(id)
+    setPinError('')
+    try {
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
+      const response = await fetch('/api/sessions/' + encodeURIComponent(id) + '/pinned', {
+        method: 'POST', credentials: 'same-origin', signal,
+        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+        body: JSON.stringify({ pinned, expected_revision: organization.revision }),
+      })
+      signal.throwIfAborted()
+      if (response.status === 401) return expireSession()
+      if (response.status === 403) return setPinError('置顶操作未获授权，请重新登录。')
+      if (response.status === 409) {
+        const latest = (await readSessions(signal))?.find((s) => s.id === id)?.organization
+        if (latest) updateOrganization(id, latest)
+        return setPinError(latest ? '会话已在别处更新，请核对后再操作。' : '会话已在别处更新，请刷新后重新核对。')
+      }
+      const saved = await readJsonBody(response)
+      if (!response.ok || !isRecord(saved) || saved.pinned !== pinned || saved.revision !== organization.revision + 1) {
+        return setPinError('无法确认置顶状态，请刷新后核对。')
+      }
+      updateOrganization(id, { ...organization, pinned, revision: saved.revision })
+    } catch {
+      setPinError('无法连接服务器，请刷新后核对置顶状态。')
+    } finally {
+      pinRequest.current = null
+      setPinning(null)
+    }
+  }
+
   const sessionFilter = useSessionFilter(sessions, expireSession, activity)
 
   // Register every queued WSS event in order; a render batch can contain more
@@ -6126,6 +6174,7 @@ export function Chat({
           </section>
         )}
         {!sessionsError && sessions?.length ? sessionFilter.controls : null}
+        {pinError && <small role="alert" className={styles.error}>{pinError}</small>}
         {sessionsError ? (
           <div className={styles.environmentError}>
             <p role="note" aria-live="polite" className={styles.error}>
@@ -6182,6 +6231,13 @@ export function Chat({
                     <Pencil aria-hidden />
                   </IconButton>
                 )}
+                {session.organization?.pinned !== undefined && (
+                  <IconButton label={(session.organization.pinned ? '取消置顶' : '置顶会话') + ' · ' + sessionTitle(session)}
+                    busy={pinning === session.id} disabled={pinning !== null}
+                    onClick={() => setPinned(session, !session.organization?.pinned)}>
+                    {pinning !== session.id && <Pin aria-hidden fill={session.organization.pinned ? 'currentColor' : 'none'} />}
+                  </IconButton>
+                )}
               </li>
             ))}
           </ul>
@@ -6199,10 +6255,7 @@ export function Chat({
         <SessionTitleEditor edit={titleEdit} csrfToken={csrfToken} onExpired={expireSession}
           close={() => setTitleEdit(null)}
           refresh={async (signal) => (await readSessions(signal))?.find((s) => s.id === titleEdit.id)?.organization}
-          update={(organization) => setSessions((current) => current && current.map((session) =>
-            session.id === titleEdit.id && (session.organization?.revision ?? -1) < organization.revision
-              ? { ...session, organization } : session,
-          ))}
+          update={(organization) => updateOrganization(titleEdit.id, organization)}
         />
       )}
       <div className={styles.conversation}>

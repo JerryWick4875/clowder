@@ -26,3 +26,9 @@
 登录浏览器读取会话目录、Bot 历史目录或收到聊天成功回执时，根会话附加 `organization: {title, revision}`，无标题为 null。子会话、Bearer 和旧版 Server 缺少该字段，Web 只展示原摘要，不提供编辑。详情、聊天提交请求和 Daemon 协议保持原样。目录刷新、聊天回执与本地保存相遇时，保留较新的整理修订。
 
 同源浏览器带 CSRF 向 `POST /api/sessions/{id}/title` 提交 `{title, expected_revision}`，成功返回新标题与修订。提交原文含控制字符时拒绝，去掉首尾空白后按 Unicode 标量计数，最多 80 个，空串清除。非空标题只有空白、格式字符、默认可忽略码位或盲文空格时拒绝写入。保留文字和组合表情内部的连接符。旧修订返回 409，保留草稿，由用户刷新并核对后决定是否再提交。先部署 Server，再更新 Web，回退时先撤掉 Web 入口。
+
+## Web 置顶（#434）
+
+上述浏览器根会话的 `organization` 增加布尔值 `pinned`。同源浏览器带 CSRF 向 `POST /api/sessions/{id}/pinned` 提交 `{pinned, expected_revision}`，只设置目标布尔值，返回该值与新修订。标题和置顶共用修订，成功时 Web 只合并对应字段，冲突时提示重新核对，不自动重试。旧 Server 没有 `pinned` 时保留标题编辑，隐藏置顶入口。
+
+Web 只对常规会话列表的筛选结果排序，置顶组在前，组内按 [ADR-0032](0032-session-activity.md) 的活动时间降序、会话 ID 升序。缺少活动摘要时使用目录更新时间。整批活动不可用时，同秒会话保留目录原序。集中待办、Bot 历史选择器和 Server 目录仍沿用原序。

@@ -198,7 +198,7 @@ test('session_title：冲突时刷新服务端标题，保留输入并等待确�
   mockDialog()
   const user = userEvent.setup()
   const writes: unknown[] = []
-  let organization = { title: '原标题', revision: 1 }
+  let organization = { title: '原标题', pinned: false, revision: 1 }
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     if (url === '/api/sessions') return json(200, { sessions: [{ ...sessionA, organization }, sessionB] })
     if (url === '/api/sessions/clw_ses_a/title') {
@@ -213,7 +213,7 @@ test('session_title：冲突时刷新服务端标题，保留输入并等待确�
   expect(field.value).toBe('原标题')
   await user.clear(field)
   await user.type(field, '新标题')
-  organization = { title: '另一端', revision: 2 }
+  organization = { title: '另一端', pinned: true, revision: 2 }
   await user.click(screen.getByRole('button', { name: '保存标题' }))
   await user.click(await screen.findByRole('button', { name: '刷新标题' }))
   expect(field.value).toBe('新标题')
@@ -222,6 +222,39 @@ test('session_title：冲突时刷新服务端标题，保留输入并等待确�
   await user.click(screen.getByRole('button', { name: '保存标题' }))
   expect(await screen.findByText('新标题')).toBeTruthy()
   expect(writes[1]).toEqual({ title: '新标题', expected_revision: 2 })
+  expect(screen.getByRole('button', { name: '取消置顶 · 新标题' })).toBeTruthy()
+})
+
+test('session_pin：旧修订冲突后核对新标题，置顶和取消只提交目标值并恢复原序', async () => {
+  const user = userEvent.setup()
+  const writes: unknown[] = []
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (url === '/api/sessions') {
+      const organization = { title: writes.length ? '另一端' : '原标题', pinned: false, revision: writes.length }
+      return json(200, { sessions: [sessionA, { ...sessionB, organization }] })
+    }
+    if (url === '/api/sessions/clw_ses_b/pinned') {
+      writes.push(JSON.parse(String(init?.body)))
+      return writes.length === 1 ? json(409, { error: 'revision_conflict' })
+        : json(200, { pinned: writes.length === 2, revision: writes.length })
+    }
+    return json(200, { items: [activity(sessionA.id, 'waiting'), activity(sessionB.id, 'waiting')] })
+  })
+  render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  const order = () => nav.getAllByRole('listitem').map((row) => within(row).getByText(/^clw_ses_/).textContent)
+  const inbox = () => within(nav.getByRole('region', { name: '集中待办' })).getAllByText(/^clw_ses_/).map((el) => el.textContent)
+  await user.click(await nav.findByRole('button', { name: '置顶会话 · 原标题' }))
+  expect(await nav.findByText(/会话已在别处更新.*核对/)).toBeTruthy()
+  expect(writes).toEqual([{ pinned: true, expected_revision: 0 }])
+  expect(order()).toEqual([sessionA.id, sessionB.id])
+  await user.click(nav.getByRole('button', { name: '置顶会话 · 另一端' }))
+  expect(order()).toEqual([sessionB.id, sessionA.id])
+  expect(inbox()).toEqual([sessionA.id, sessionA.id, sessionB.id, sessionB.id])
+  await user.click(nav.getByRole('button', { name: '取消置顶 · 另一端' }))
+  expect(order()).toEqual([sessionA.id, sessionB.id])
+  expect(inbox()).toEqual([sessionA.id, sessionA.id, sessionB.id, sessionB.id])
+  expect(writes.slice(1)).toEqual([{ pinned: true, expected_revision: 1 }, { pinned: false, expected_revision: 2 }])
 })
 
 test('intersect_device_bot：按稳定 ID 区分同名设备与 Bot，和搜索取交集，可单选普通会话', async () => {
@@ -364,19 +397,23 @@ test('Bot 目录无权限时仅显示身份不可用，不查询详情或显示�
 })
 
 test('换账号后不沿用筛选，忽略上次登录的迟到结果，只响应当前登录的 401', async () => {
-  const sessions = [{ ...sessionA, bot_id: 'bot_a' }]
+  const sessions = [{ ...sessionA, bot_id: 'bot_a', organization: { title: null, pinned: false, revision: 0 } }]
+  const pin = deferred<Response>()
   const old = deferred<Response>()
   const current = deferred<Response>()
   const expire = vi.fn()
   let reads = 0
   vi.stubGlobal('fetch', async (url: string) => url === '/api/sessions'
     ? json(200, { sessions })
+    : url.endsWith('/pinned') ? pin.promise
     : url === '/api/session-activity' ? json(200, { items: [] }) : ++reads === 1 ? old.promise : current.promise)
   const first = render(<Chat {...props} onSessionExpired={expire} />)
+  await userEvent.click(await screen.findByRole('button', { name: /置顶会话/ }))
   await userEvent.type(await screen.findByRole('searchbox'), '前一账号')
   first.unmount()
   render(<Chat {...props} onSessionExpired={expire} />)
   expect(await screen.findByRole('searchbox')).toHaveProperty('value', '')
+  await act(async () => pin.resolve(json(401, {})))
   await act(async () => old.resolve(json(401, {})))
   expect(expire).not.toHaveBeenCalled()
   await act(async () => current.resolve(json(401, {})))
@@ -7830,10 +7867,15 @@ function activity(session_id: string, phase: string) {
 
 test('activity_group_counts：十个会话按状态计数，待核对优先，离线和处理中独立展示', async () => {
   const phases = ['waiting', 'running', 'running', 'completed', 'failed', 'interrupted', 'unknown', 'idle', 'waiting', 'unknown']
-  const sessions = phases.map((_, i) => session('task_' + i, '任务' + i))
+  const sessions = phases.map((_, i) => ({
+    ...session('task_' + i, '任务' + i),
+    organization: { title: null, pinned: i === 2 || i === 8, revision: 1 },
+  }))
   sessions[2]!.environment_id = 'offline'
+  sessions.reverse()
   const items = phases.map((phase, i) => activity('task_' + i, phase))
   items[8]!.needs_verification = true
+  items[8]!.updated_at = 3
   items[1]!.processing_count = 2
   vi.stubGlobal('fetch', async (url: string) =>
     json(200, url === '/api/session-activity' ? { items } : { sessions }))
@@ -7847,6 +7889,13 @@ test('activity_group_counts：十个会话按状态计数，待核对优先，�
   expect(nav.getByRole('button', { name: /任务2.*运行中.*离线/ })).toBeTruthy()
   expect(nav.getByRole('button', { name: /任务5.*已中断/ })).toBeTruthy()
   expect(nav.getByRole('button', { name: /任务8.*待核对/ })).toBeTruthy()
+  const order = () => nav.getAllByRole('listitem').map((row) => within(row).getByText(/^task_/).textContent)
+  expect(order()).toEqual(['task_8', 'task_2', 'task_0', 'task_1', 'task_3', 'task_4', 'task_5', 'task_6', 'task_7', 'task_9'])
+  const inbox = within(nav.getByRole('region', { name: '集中待办' }))
+  expect(inbox.getByText('待办 4')).toBeTruthy()
+  expect(inbox.getAllByText(/^task_/).map((el) => el.textContent)).toEqual(['task_8', 'task_8', 'task_0', 'task_0'])
+  await userEvent.selectOptions(groups, 'running')
+  expect(order()).toEqual(['task_2', 'task_1'])
 })
 
 test('stale_refresh_ignored：同一次读取中的多条事件合并补查，失效结果不闪现', async () => {
