@@ -1,3 +1,4 @@
+import { webcrypto } from 'node:crypto'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { flushSync } from 'react-dom'
@@ -232,6 +233,140 @@ test('device confirmation route keeps top navigation exits working', async () =>
   expect(await screen.findByText('Token 管理')).toBeTruthy()
 })
 
+async function openReminders(username = 'alice') {
+  window.history.replaceState(null, '', '/')
+  vi.stubGlobal('crypto', webcrypto)
+  const fallback = targetFetch()
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (url === '/api/auth/session') return json(200, { ...session, account: { username } })
+    if (url === '/api/auth/logout') return new Response(null, { status: 204 })
+    if (url === '/api/sessions') return json(200, { sessions: [{
+      id: 's', environment_id: 'env_laptop_alice', device_name: 'laptop', system_account: 'alice',
+      instance_id: 'test', directory: '/work', canonical_directory: '/work', provider_id: '', model_id: '', variant: '',
+    }] })
+    if (url === '/api/session-activity') return json(200, { items: [{
+      session_id: 's', updated_at: 1, phase: 'waiting', needs_verification: false, processing_count: 0,
+      pending: [{ interaction_id: 'one', kind: 'permission' }],
+    }] })
+    return fallback(url, init)
+  })
+  const { unmount } = render(<App />)
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: '系统提醒' }))
+  const toggle = await screen.findByRole('switch', { name: '在本浏览器开启' })
+  return { toggle, user, unmount }
+}
+
+test('系统提醒默认关闭，只有点击开启才请求权限，关闭后站内待办仍可用', async () => {
+  const browser = {
+    permission: 'default',
+    requestPermission: vi.fn(async () => (browser.permission = 'granted')),
+  }
+  vi.stubGlobal('Notification', browser)
+  const { toggle, user } = await openReminders()
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
+  expect(screen.getByText(/尚未授权/)).toBeTruthy()
+  expect(browser.requestPermission).not.toHaveBeenCalled()
+  await user.click(toggle)
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+  await user.click(toggle)
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
+  expect(screen.getByText(/浏览器已允许/)).toBeTruthy()
+  expect(browser.requestPermission).toHaveBeenCalledTimes(1)
+  await user.keyboard('{Escape}')
+  expect(within(screen.getByRole('region', { name: '集中待办' })).getByText('待办 1')).toBeTruthy()
+})
+
+test('系统提醒在不支持或拒绝时提示下一步，恢复授权不会重开已撤权的提醒', async () => {
+  const { user, toggle } = await openReminders()
+  expect(screen.getByText(/不支持系统提醒/)).toBeTruthy()
+  expect(toggle.getAttribute('aria-disabled')).toBe('true')
+
+  const browser = {
+    permission: 'default',
+    requestPermission: vi.fn(async () => (browser.permission = 'denied')),
+  }
+  vi.stubGlobal('Notification', browser)
+  fireEvent.focus(window)
+  await user.click(toggle)
+  expect(screen.getByText(/已拒绝.*网站设置/)).toBeTruthy()
+  await user.click(toggle)
+  expect(browser.requestPermission).toHaveBeenCalledTimes(1)
+
+  browser.permission = 'granted'
+  fireEvent.focus(window)
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
+  await user.click(toggle)
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+  browser.permission = 'default'
+  fireEvent(document, new Event('visibilitychange'))
+  expect(screen.getByText(/权限已收回/)).toBeTruthy()
+  browser.permission = 'granted'
+  fireEvent(window, new Event('pageshow'))
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
+  expect(browser.requestPermission).toHaveBeenCalledTimes(1)
+})
+
+test('系统提醒只为当前账号在本浏览器保存，退出后清除', async () => {
+  vi.stubGlobal('Notification', { permission: 'granted', requestPermission: vi.fn() })
+  const alice = await openReminders()
+  await alice.user.click(alice.toggle)
+  expect(JSON.stringify(localStorage)).not.toMatch(/alice|csrf-token/)
+  alice.unmount()
+  const reload = await openReminders()
+  expect(reload.toggle.getAttribute('aria-checked')).toBe('true')
+  reload.unmount()
+  const bob = await openReminders('bob')
+  expect(bob.toggle.getAttribute('aria-checked')).toBe('false')
+  await bob.user.click(bob.toggle)
+  expect(bob.toggle.getAttribute('aria-checked')).toBe('true')
+  await bob.user.keyboard('{Escape}')
+  await bob.user.click(screen.getByRole('button', { name: '退出登录' }))
+  await screen.findByRole('textbox', { name: '账号' })
+  bob.unmount()
+  const again = await openReminders('bob')
+  expect(again.toggle.getAttribute('aria-checked')).toBe('false')
+  expect(Notification.requestPermission).not.toHaveBeenCalled()
+})
+
+test('系统提醒请求尚未返回时，另一个标签页清除选择，迟到的授权不会重新开启', async () => {
+  let grant!: (result: NotificationPermission) => void
+  const browser = {
+    permission: 'default',
+    requestPermission: vi.fn(() => new Promise<NotificationPermission>((resolve) => { grant = resolve })),
+  }
+  vi.stubGlobal('Notification', browser)
+  const { user, toggle } = await openReminders()
+  await user.click(toggle)
+  await user.click(toggle)
+  expect(browser.requestPermission).toHaveBeenCalledTimes(1)
+  localStorage.clear()
+  fireEvent(window, new StorageEvent('storage'))
+  browser.permission = 'granted'
+  await act(async () => grant('granted'))
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
+  expect(screen.getByText(/浏览器已允许/)).toBeTruthy()
+  expect(localStorage.length).toBe(0)
+})
+
+test.each(['退出', '首次检查未登录'])('系统提醒在账号摘要完成前%s也会清除已有选择', async (action) => {
+  localStorage.clear()
+  vi.stubGlobal('Notification', { permission: 'granted', requestPermission: vi.fn() })
+  const first = await openReminders()
+  await first.user.click(first.toggle)
+  expect(first.toggle.getAttribute('aria-checked')).toBe('true')
+  first.unmount()
+
+  vi.stubGlobal('crypto', { subtle: { digest: () => new Promise(() => {}) } })
+  if (action === '首次检查未登录') vi.stubGlobal('fetch', async () => json(401, {}))
+  const next = render(<App />)
+  if (action === '退出') await first.user.click(await screen.findByRole('button', { name: '退出登录' }))
+  await screen.findByRole('textbox', { name: '账号' })
+  next.unmount()
+  const again = await openReminders()
+  expect(again.toggle.getAttribute('aria-checked')).toBe('false')
+})
+
 test('窄屏对话默认收起管理入口，展开后可管理运行环境并带草稿返回', async () => {
   window.history.replaceState(null, '', '/')
   vi.stubGlobal('matchMedia', () => ({
@@ -265,6 +400,7 @@ test('窄屏对话默认收起管理入口，展开后可管理运行环境并�
   await user.keyboard('{Enter}')
   expect(button('Token 管理')).toBeTruthy()
   expect(button('Bot 管理')).toBeTruthy()
+  expect(button('系统提醒')).toBeTruthy()
   expect(button('退出登录')).toBeTruthy()
   await user.tab()
   expect(document.activeElement).toBe(button('环境与配对'))

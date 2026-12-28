@@ -8,6 +8,7 @@ import { TokenManagement } from './TokenManagement'
 import { BotManagement } from './BotManagement'
 import { BotSessionPicker } from './BotSessionPicker'
 import { DeviceConfirmation } from './DeviceConfirmation'
+import { useBrowserReminders } from './BrowserReminders'
 import { parseRoute, ROUTE_PATHS, type AppRoute } from './routes'
 import styles from './App.module.css'
 
@@ -422,7 +423,11 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
     return () => window.removeEventListener('popstate', handlePopState)
   }, [])
 
-  const expireSession = useCallback(() => endLogin(SESSION_EXPIRED), [endLogin])
+  const { reminderSettings, rememberReminderOwner, clearReminders } = useBrowserReminders(account?.username)
+  const expireSession = useCallback(() => {
+    clearReminders()
+    endLogin(SESSION_EXPIRED)
+  }, [clearReminders, endLogin])
 
   // The Bot entry replaces the normal target selection. A previously validated
   // target is dropped on entry so a stale selection can neither bypass the
@@ -444,6 +449,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
     }
     let cancelled = false
     async function checkSession() {
+      rememberReminderOwner()
       try {
         const response = await fetch('/api/auth/session', { credentials: 'same-origin' })
         if (cancelled) return
@@ -466,6 +472,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
           return
         }
         if (response.status === 401) {
+          clearReminders()
           setFaultMessage(SYSTEM_FAULT)
           setPhase('login')
           return
@@ -482,7 +489,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
     return () => {
       cancelled = true
     }
-  }, [sessionCheck, initialNotice])
+  }, [sessionCheck, initialNotice, rememberReminderOwner, clearReminders])
 
   useEffect(() => {
     if (phase !== 'ready' || !account) return
@@ -715,6 +722,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
   }
 
   async function handleLogout() {
+    rememberReminderOwner()
     setLoggingOut(true)
     setLogoutError('')
     try {
@@ -724,6 +732,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
         headers: { 'X-CSRF-Token': csrfToken },
       })
       if (response.ok || response.status === 401) {
+        clearReminders()
         endLogin('已退出登录')
       } else {
         setLogoutError(LOGOUT_FAULT)
@@ -993,6 +1002,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
             {route === 'bots' ? <MessagesSquare aria-hidden /> : <Bot aria-hidden />}
             {route === 'bots' ? '返回对话' : 'Bot 管理'}
           </Button>
+          {reminderSettings}
           <span className={styles.username}>{account.username}</span>
           <Switch label="深色模式" checked={dark} onCheckedChange={setDark} />
           <Button onClick={handleLogout} busy={loggingOut}>
