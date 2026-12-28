@@ -45,6 +45,7 @@
 | ACP | Agent Client Protocol，客户端与 Agent 工具交互的协议 |
 | MCP | Model Context Protocol，Agent 可通过它发现和调用 Clowder 提供的调度工具 |
 | Session | 会话，承载一次任务的消息、执行过程和结果 |
+| Session Organization | 会话整理信息，按账号和根会话保存的标题、置顶和归档偏好，共用独立修订号 |
 | SubAgent | 受另一个 Agent 委派、在子会话中完成部分工作的 Agent |
 | Delegation | 委派，由已认证父会话或获准 HTTP 调用方在目标运行环境中发起、带幂等指纹、配额上限、独立生命周期与结果投递状态的跨工具子会话调度记录 |
 | Controller Epoch | 控制权代次，委派记录中单调递增的整数版本（起始为 1），用于栅栏校验控制权移交、取消与补充消息操作 |

@@ -3,6 +3,11 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+mod migration;
+mod organization;
+pub use migration::migrate_snapshot;
+pub use organization::{OrganizationChange, OrganizationWrite, SessionOrganization};
+
 #[derive(Debug)]
 pub(crate) enum ControlWriteError {
     Store(StoreError),
@@ -29,16 +34,17 @@ impl From<crate::delegation_db::DelegationDbError> for ControlWriteError {
 
 /// Current Clowder database schema version stored in SQLite `user_version`.
 ///
-/// Version 8 is the single current schema: it preserves all v7 tables (accounts,
-/// owner capabilities, external tokens, login sessions, environments, environment
-/// identities, pairing invitations, owner-scoped bots, persisted chat state
-/// including `chat_requests.references_json` and unchanged 7-target-column
-/// `chat_sessions`) and adds the 5 delegation tables (`delegations`,
-/// `delegation_events`, `cancel_operations`, `cancel_operation_targets`,
-/// `queued_supplements`) with 14 `ON DELETE CASCADE` foreign keys. Databases
-/// with any other version are rejected as-is; there is no migration or
-/// rollback path between schema versions.
-pub const SCHEMA_VERSION: i64 = 8;
+/// Version 9 preserves v8 and adds independent root session preferences.
+/// Normal opens never migrate.
+pub const SCHEMA_VERSION: i64 = 9;
+
+const SESSION_ORGANIZATION_SQL: &str = "CREATE TABLE session_organization (
+    session_id TEXT PRIMARY KEY REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    title TEXT,
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    revision INTEGER NOT NULL CHECK (revision > 0)
+) STRICT";
 
 const V1_SCHEMA_SQL: &str = "
     CREATE TABLE IF NOT EXISTS accounts (
@@ -494,7 +500,12 @@ pub fn invalid_schema_message(path: &Path) -> String {
 
 /// Operator-facing message for databases whose schema version is not supported.
 pub fn unsupported_schema_message(path: &Path, found: i64) -> String {
-    if found > SCHEMA_VERSION {
+    if found == 8 {
+        format!(
+            "拒绝打开数据库 {}：schema 版本为 8，当前支持版本 {SCHEMA_VERSION}。现有数据库文件保持不变。请使用匹配版本，或先停写并核对独立冷备，再用 clowder-server migrate-db --help 查看副本升级步骤。",
+            path.display()
+        )
+    } else if found > SCHEMA_VERSION {
         format!(
             "拒绝打开数据库 {}：其 schema 版本为 {found}，高于当前支持的版本 {SCHEMA_VERSION}，可能由更新版本的 Clowder 创建。请使用匹配版本的 Clowder，或备份后重新运行 clowder-server init 创建新数据库；现有数据库文件保持不变。",
             path.display()
@@ -1408,6 +1419,7 @@ impl Store {
 
     fn validate_current_schema(conn: &Connection) -> Result<(), StoreError> {
         let mut allowed = vec![
+            "session_organization",
             "accounts",
             "login_sessions",
             "environments",
@@ -1732,6 +1744,7 @@ impl Store {
                 ("chat_requests", "request_id", "request_id", "CASCADE"),
             ],
         )?;
+        Self::validate_chat_indexes(conn, "session_organization", &["session_id"], &[])?;
         Self::validate_chat_definitions(conn)?;
         crate::delegation_db::validate_delegation_schema(conn)?;
         Ok(())
@@ -1763,6 +1776,7 @@ impl Store {
 
     fn validate_chat_definitions(conn: &Connection) -> Result<(), StoreError> {
         for (table, expected) in [
+            ("session_organization", SESSION_ORGANIZATION_SQL),
             ("chat_sessions", CHAT_SESSIONS_TABLE_DEF),
             ("chat_requests", CHAT_REQUESTS_TABLE_DEF),
             ("chat_events", CHAT_EVENTS_TABLE_DEF),
@@ -2125,6 +2139,27 @@ impl Store {
         }
     }
 
+    fn create_v8_tables(conn: &Connection) -> Result<(), StoreError> {
+        for sql in [
+            V1_SCHEMA_SQL,
+            V2_SCHEMA_SQL,
+            V3_SCHEMA_SQL,
+            V4_SCHEMA_SQL,
+            V5_SCHEMA_SQL,
+            V6_SCHEMA_SQL,
+            crate::delegation_db::V8_SCHEMA_SQL,
+        ] {
+            conn.execute_batch(sql)?;
+        }
+        Ok(())
+    }
+
+    fn install_session_organization(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+        tx.execute_batch(SESSION_ORGANIZATION_SQL)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        Self::validate_current_schema(tx)
+    }
+
     /// Open an existing database for `init` or atomically create a fresh
     /// current-schema database without treating an existing stranger, empty
     /// file, old version or symlink as new. Existing files and permissions are
@@ -2155,15 +2190,8 @@ impl Store {
             let mut conn = Self::connect(&tmp, false)?;
             {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                tx.execute_batch(V1_SCHEMA_SQL)?;
-                tx.execute_batch(V2_SCHEMA_SQL)?;
-                tx.execute_batch(V3_SCHEMA_SQL)?;
-                tx.execute_batch(V4_SCHEMA_SQL)?;
-                tx.execute_batch(V5_SCHEMA_SQL)?;
-                tx.execute_batch(V6_SCHEMA_SQL)?;
-                tx.execute_batch(crate::delegation_db::V8_SCHEMA_SQL)?;
-                tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
-                Self::validate_current_schema(&tx)?;
+                Self::create_v8_tables(&tx)?;
+                Self::install_session_organization(&tx)?;
                 tx.commit()?;
             }
             match std::fs::hard_link(&tmp, path) {

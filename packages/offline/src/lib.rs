@@ -39,7 +39,21 @@ fn open(_: &Path, _: &str) -> Result<Connection, &'static str> {
 
 #[cfg(target_os = "linux")]
 fn open(path: &Path, name: &str) -> Result<Connection, &'static str> {
-    use rusqlite::OpenFlags;
+    use std::os::fd::AsRawFd;
+    let source = snapshot_file(path, name)?;
+    Connection::open_with_flags(
+        format!(
+            "file:/proc/self/fd/{}?mode=ro&immutable=1",
+            source.as_raw_fd()
+        ),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(|_| STRUCTURE)
+}
+
+/// Pin a stopped, separately copied snapshot for read-only inspection or copying.
+#[cfg(target_os = "linux")]
+pub fn snapshot_file(path: &Path, name: &str) -> Result<std::fs::File, &'static str> {
     use rustix::fs::{self, Mode, OFlags, ResolveFlags, StatVfsMountFlags};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{FileExt, MetadataExt};
@@ -107,11 +121,7 @@ fn open(path: &Path, name: &str) -> Result<Connection, &'static str> {
     if header[18..].contains(&2) {
         return Err(UNSAFE);
     }
-    Connection::open_with_flags(
-        format!("file:{fd}?mode=ro&immutable=1"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-    )
-    .map_err(|_| STRUCTURE)
+    Ok(source)
 }
 
 /// Inspect declared instance paths without opening a tool or credential for reading.

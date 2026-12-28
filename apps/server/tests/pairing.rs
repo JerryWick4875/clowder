@@ -409,7 +409,7 @@ fn file_mode(path: &Path) -> u32 {
 }
 
 #[tokio::test]
-async fn current_v8_schema_is_created_by_init_with_auth_chat_token_tables_indexes_and_no_sidecar() {
+async fn current_v9_schema_is_created_by_init_with_auth_chat_token_tables_indexes_and_no_sidecar() {
     let fixture = Fixture::new();
     let db = &fixture.db;
     #[cfg(unix)]
@@ -453,7 +453,7 @@ async fn current_v8_schema_is_created_by_init_with_auth_chat_token_tables_indexe
         assert_eq!(has_claim_token, 2);
         (version, tables, indexes)
     };
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     assert_eq!(
         tables,
         vec![
@@ -476,6 +476,7 @@ async fn current_v8_schema_is_created_by_init_with_auth_chat_token_tables_indexe
             "login_sessions",
             "pairing_invitations",
             "queued_supplements",
+            "session_organization",
         ]
     );
     assert_eq!(
@@ -570,7 +571,7 @@ async fn current_v8_schema_is_created_by_init_with_auth_chat_token_tables_indexe
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
     drop(conn);
     assert!(!fixture.dir.path().join("clowder.db.pairing").exists());
 }
@@ -706,7 +707,7 @@ async fn foreign_malformed_and_unsafe_database_paths_are_rejected_without_writin
         conn.execute_batch(
             "CREATE TABLE accounts (id INTEGER PRIMARY KEY, username TEXT);
              INSERT INTO accounts (id, username) VALUES (1, 'keep');
-             PRAGMA user_version = 8;",
+             PRAGMA user_version = 9;",
         )
         .unwrap();
     }
