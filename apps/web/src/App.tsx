@@ -192,6 +192,39 @@ function parseCreatedInvitation(value: unknown): CreatedInvitation | null {
   }
 }
 
+function pairingHint(invitations: Invitation[] | null) {
+  if (invitations?.some((item) => item.status === 'claimed')) {
+    return '设备已认领邀请。请核对设备名与系统账号，确认相符后再批准。'
+  }
+  if (invitations?.some((item) => item.status === 'approved')) {
+    return '已批准，设备尚未上线。请等目标设备完成配对，再启动 Daemon。'
+  }
+  if (invitations?.some((item) => item.status === 'pending')) {
+    return '等待目标设备认领。请用目标系统账号运行配对命令。'
+  }
+  return '先配对一台设备，接入要运行 Agent 的系统账号。'
+}
+
+function PairingGuide({ server, expanded }: { server: string; expanded: boolean }) {
+  const command = String.raw`set +x
+read -r -p '安装根绝对路径 ' CLOWDER
+{ read -rs -p '邀请代码 ' invite && printf '%s\n' "$invite"; } | \
+  "$CLOWDER/bin/clowder-daemon" pair \
+    --server '${server.replaceAll("'", "'\\''")}' \
+    --ca-cert "$HOME/clowder-self/ca.pem" \
+    --device "$(hostname)" --account "$(id -un)" \
+    --state-dir "$HOME/clowder-self/daemon-state"`
+
+  return (
+    <details className={styles.pairingGuide} open={expanded}>
+      <summary>在目标设备上配对 · Linux / Bash</summary>
+      <p>服务地址 <code>{server}</code>。请确认目标设备能通过此地址访问服务，并信任对应的 CA。</p>
+      <p>在目标设备上用运行工具的系统账号打开终端。核对路径后运行示例，只在提示时输入一次性邀请代码。</p>
+      <pre aria-label="配对命令示例"><code>{command}</code></pre>
+    </details>
+  )
+}
+
 function Brand() {
   return (
     <div className={styles.brand}>
@@ -288,6 +321,8 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
     initialNotice ? 'chat' : parseRoute(location.pathname ?? window.location.pathname),
   )
   const [managing, setManaging] = useState(false)
+  const pairingPanel = useRef<HTMLElement>(null)
+  const pairingSource = useRef<HTMLButtonElement>(null)
   const managementTrigger = useRef<HTMLButtonElement>(null)
   const returnSource = useRef<HTMLButtonElement>(null)
 
@@ -298,6 +333,14 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
   useLayoutEffect(() => {
     const source = returnSource.current
     returnSource.current = null
+    if (pairingSource.current) {
+      if (managing) {
+        pairingPanel.current?.focus()
+        return
+      }
+      if (source && pairingSource.current.isConnected) pairingSource.current.focus()
+      pairingSource.current = null
+    }
     if (source && !source.isConnected && document.activeElement === document.body) {
       managementTrigger.current?.focus({ preventScroll: true })
     }
@@ -345,6 +388,14 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
   // A REST request that started before a newer WSS update must be discarded.
   const directoryEpoch = useRef(0)
   const environmentRead = useRef(0)
+
+  useEffect(() => {
+    if (createdInvitation && invitations?.some(
+      (item) => item.id === createdInvitation.id && item.status !== 'pending',
+    )) {
+      setCreatedInvitation(null)
+    }
+  }, [createdInvitation, invitations])
 
   useDocumentTheme(dark ? 'dark' : 'light')
 
@@ -868,6 +919,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
     )
   }
 
+  const nextStep = pairingHint(invitations)
   const managementNotice =
     environmentError || invitationError
       ? '加载失败'
@@ -969,6 +1021,20 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
               connection={connection}
               onSessionExpired={expireSession}
               onTargetChange={setChatTarget}
+              emptyContent={
+                <>
+                  <span>{nextStep}</span>
+                  <Button
+                    variant="primary"
+                    onClick={(event) => {
+                      pairingSource.current = event.currentTarget
+                      navigate('chat', true)
+                    }}
+                  >
+                    配对设备
+                  </Button>
+                </>
+              }
             />
           }
           botEntry={botEntry}
@@ -1008,7 +1074,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
             <p className={styles.note}>正在加载运行环境…</p>
           ) : environments.length === 0 ? (
             <Empty title="暂无运行环境">
-              <span>还没有运行环境接入。创建接入邀请后，目标账号下的 Daemon 可以主动接入。</span>
+              <span>{nextStep}</span>
             </Empty>
           ) : (
             <ul className={styles.environments}>
@@ -1018,6 +1084,12 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
                     <strong>{environment.device_name}</strong>
                     <span>系统账号：{environment.system_account || '未知'}</span>
                     <code>{environment.id}</code>
+                    {environment.status === 'offline' && (
+                      <span>已配对。请在此设备的对应账号下启动 Daemon，沿用原状态目录。</span>
+                    )}
+                    {environment.status === 'online' && (
+                      <span>已上线。点「返回对话」选择目标，校验工作目录。</span>
+                    )}
                   </div>
                   <div className={styles.rowActions}>
                     <Badge tone={ENVIRONMENT_STATUS_TONE[environment.status]}>
@@ -1044,17 +1116,26 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
           )}
         </section>
 
-        <section className={`${styles.panel} ${styles.pairingPanel}`} aria-label="配对邀请">
+        <section
+          ref={pairingPanel}
+          tabIndex={-1}
+          className={`${styles.panel} ${styles.pairingPanel}`}
+          aria-label="配对邀请"
+        >
           <div className={styles.statusRow}>
             <span>接入邀请</span>
             <Button variant="primary" onClick={createInvitation} busy={creatingInvitation}>
               创建接入邀请
             </Button>
           </div>
-          <p className={styles.note}>
-            邀请有时限且只能使用一次。在目标账号下运行 Daemon
-            提交邀请代码后，先核对设备与系统账号再批准。
-          </p>
+          <p className={styles.note}>创建邀请后，请在有效期内完成配对。批准前请核对设备名与系统账号。</p>
+          <PairingGuide
+            server={`https://${location.host}`}
+            expanded={Boolean(createdInvitation) || (
+              environments?.every((item) => item.status === 'revoked') === true &&
+              !invitations?.some((item) => item.status === 'claimed' || item.status === 'approved')
+            )}
+          />
           {invitationActionError && (
             <p role="alert" className={styles.error}>
               {invitationActionError}
@@ -1077,9 +1158,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
           ) : invitations === null ? (
             <p className={styles.note}>正在加载配对邀请…</p>
           ) : invitations.length === 0 ? (
-            <Empty title="暂无配对邀请">
-              <span>创建接入邀请后，这里会显示候选设备和系统账号。</span>
-            </Empty>
+            <p className={styles.note}>暂无配对邀请</p>
           ) : (
             <ul className={styles.environments}>
               {invitations.map((invitation) => (

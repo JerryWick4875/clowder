@@ -387,6 +387,7 @@ export function TargetSelection({
   onSessionExpired,
   onTargetChange,
   onHasSelectionChange,
+  emptyContent,
   hasBotPrompt,
   renderDelegationPreview,
 }: {
@@ -394,6 +395,7 @@ export function TargetSelection({
   csrfToken: string
   connection: 'connecting' | 'connected' | 'reconnecting'
   onSessionExpired: () => void
+  emptyContent?: ReactNode
   hasBotPrompt?: boolean
   renderDelegationPreview?: (target: ChatTarget, tool: string) => ReactNode
   onTargetChange?: (target: ChatTarget | null) => void
@@ -874,7 +876,7 @@ export function TargetSelection({
         <p className={styles.note}>正在加载可选运行环境…</p>
       ) : selectableEnvironments.length === 0 ? (
         <Empty title="暂无可选运行环境">
-          <span>当前没有已配对且未撤销的运行环境，接入 Daemon 后可在这里选择目标。</span>
+          {emptyContent ?? <span>当前没有已配对且未撤销的运行环境，接入 Daemon 后可在这里选择目标。</span>}
         </Empty>
       ) : (
         <ChoiceSelect
