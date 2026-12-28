@@ -11,6 +11,10 @@
   gap: var(--space-1);
 }
 
+.status {
+  flex: 1;
+}
+
 .results {
   display: flex;
   gap: var(--space-1);
@@ -54,7 +58,6 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .status,
   .row,
   .results {
     grid-column: 1 / -1;

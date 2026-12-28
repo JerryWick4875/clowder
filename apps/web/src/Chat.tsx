@@ -12,6 +12,8 @@ import {
   type ReactNode,
 } from 'react'
 import {
+  Archive,
+  ArchiveRestore,
   ArrowDown,
   ArrowUp,
   Bot,
@@ -4846,42 +4848,49 @@ export function Chat({
     ))
   }
 
-  const [pinning, setPinning] = useState<string | null>(null)
-  const [pinError, setPinError] = useState('')
-  const pinRequest = useRef<AbortController | null>(null)
-  useLayoutEffect(() => () => pinRequest.current?.abort(), [])
+  const [saving, setSaving] = useState<{ id: string; field: 'pinned' | 'archived' } | null>(null)
+  const [flagError, setFlagError] = useState('')
+  const flagRequest = useRef<AbortController | null>(null)
+  useLayoutEffect(() => () => flagRequest.current?.abort(), [])
 
-  async function setPinned({ id, organization }: ChatSession, pinned: boolean) {
-    if (pinRequest.current || organization?.pinned === undefined) return
+  async function toggleFlag({ id, organization }: ChatSession, field: 'pinned' | 'archived') {
+    if (flagRequest.current || organization?.[field] === undefined) return
+    const value = !organization[field]
+    const label = field === 'archived' ? '归档' : '置顶'
     const controller = new AbortController()
-    pinRequest.current = controller
-    setPinning(id)
-    setPinError('')
+    flagRequest.current = controller
+    setSaving({ id, field })
+    setFlagError('')
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
-      const response = await fetch('/api/sessions/' + encodeURIComponent(id) + '/pinned', {
+      const response = await fetch('/api/sessions/' + encodeURIComponent(id) + '/' + field, {
         method: 'POST', credentials: 'same-origin', signal,
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
-        body: JSON.stringify({ pinned, expected_revision: organization.revision }),
+        body: JSON.stringify({ [field]: value, expected_revision: organization.revision }),
       })
       signal.throwIfAborted()
       if (response.status === 401) return expireSession()
-      if (response.status === 403) return setPinError('置顶操作未获授权，请重新登录。')
+      if (response.status === 403) return setFlagError(label + '操作未获授权，请重新登录。')
       if (response.status === 409) {
+        const conflict = await readJsonBody(response)
+        if (field === 'archived') activity.refresh()
+        if (isRecord(conflict) && conflict.error === 'session_not_ended') {
+          return setFlagError('会话状态已变化，仅已结束的会话可以归档。')
+        }
         const latest = (await readSessions(signal))?.find((s) => s.id === id)?.organization
         if (latest) updateOrganization(id, latest)
-        return setPinError(latest ? '会话已在别处更新，请核对后再操作。' : '会话已在别处更新，请刷新后重新核对。')
+        return setFlagError(latest ? '会话已在别处更新，请核对后再操作。' : '会话已在别处更新，请刷新后重新核对。')
       }
       const saved = await readJsonBody(response)
-      if (!response.ok || !isRecord(saved) || saved.pinned !== pinned || saved.revision !== organization.revision + 1) {
-        return setPinError('无法确认置顶状态，请刷新后核对。')
+      if (!response.ok || !isRecord(saved) || saved[field] !== value || saved.revision !== organization.revision + 1) {
+        return setFlagError('无法确认' + label + '状态，请刷新后核对。')
       }
-      updateOrganization(id, { ...organization, pinned, revision: saved.revision })
+      updateOrganization(id, { ...organization, [field]: value, revision: saved.revision })
     } catch {
-      setPinError('无法连接服务器，请刷新后核对置顶状态。')
+      setFlagError('无法连接服务器，请刷新后核对' + label + '状态。')
     } finally {
-      pinRequest.current = null
-      setPinning(null)
+      flagRequest.current = null
+      setSaving(null)
     }
   }
 
@@ -6174,7 +6183,7 @@ export function Chat({
           </section>
         )}
         {!sessionsError && sessions?.length ? sessionFilter.controls : null}
-        {pinError && <small role="alert" className={styles.error}>{pinError}</small>}
+        {flagError && <small role="alert" className={styles.error}>{flagError}</small>}
         {sessionsError ? (
           <div className={styles.environmentError}>
             <p role="note" aria-live="polite" className={styles.error}>
@@ -6192,7 +6201,7 @@ export function Chat({
           </Empty>
         ) : (
           <ul className={styles.sessionItems}>
-            {sessionFilter.visible.map(({ session, item, status }) => (
+            {sessionFilter.visible.map(({ session, item, status, ended }) => (
               <li key={session.id}>
                 <button
                   type="button"
@@ -6233,9 +6242,18 @@ export function Chat({
                 )}
                 {session.organization?.pinned !== undefined && (
                   <IconButton label={(session.organization.pinned ? '取消置顶' : '置顶会话') + ' · ' + sessionTitle(session)}
-                    busy={pinning === session.id} disabled={pinning !== null}
-                    onClick={() => setPinned(session, !session.organization?.pinned)}>
-                    {pinning !== session.id && <Pin aria-hidden fill={session.organization.pinned ? 'currentColor' : 'none'} />}
+                    busy={saving?.id === session.id && saving.field === 'pinned'} disabled={saving !== null}
+                    onClick={() => toggleFlag(session, 'pinned')}>
+                    {(saving?.id !== session.id || saving.field !== 'pinned') && <Pin aria-hidden fill={session.organization.pinned ? 'currentColor' : 'none'} />}
+                  </IconButton>
+                )}
+                {session.organization?.archived !== undefined && (session.organization.archived || ended) && (
+                  <IconButton label={(session.organization.archived ? '移回常规列表' : '归档会话') + ' · ' + sessionTitle(session)}
+                    busy={saving?.id === session.id && saving.field === 'archived'}
+                    disabled={saving !== null || (!session.organization.archived && activity.stale)}
+                    onClick={() => toggleFlag(session, 'archived')}>
+                    {(saving?.id !== session.id || saving.field !== 'archived') &&
+                      (session.organization.archived ? <ArchiveRestore aria-hidden /> : <Archive aria-hidden />)}
                   </IconButton>
                 )}
               </li>

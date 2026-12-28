@@ -26992,6 +26992,14 @@ fn session_organization_competing_connections_share_one_revision_without_losing_
     };
     assert_eq!(write(1, Pinned(true)), Updated(2));
     assert_eq!(write(1, Title(None)), Conflict);
+    assert_eq!(write(2, Archived(true)), NotEnded);
+    Connection::open(&fixture.db).unwrap().execute_batch(
+        "INSERT INTO chat_requests
+         SELECT 'completed',id,account_id,environment_id,instance_id,directory,canonical_directory,
+                provider_id,model_id,variant,'task','[]','accepted',NULL,'attempt',100,100 FROM chat_sessions;
+         INSERT INTO chat_events(session_id,request_id,seq,kind,payload,created_at)
+         SELECT id,'completed',1,'terminal','{\"kind\":\"terminal\",\"status\":\"succeeded\"}',101 FROM chat_sessions",
+    ).unwrap();
     assert_eq!(write(2, Archived(true)), Updated(3));
     let read = || store.session_organization(1, root).unwrap().unwrap();
     assert_eq!(

@@ -257,6 +257,60 @@ test('session_pin：旧修订冲突后核对新标题，置顶和取消只提交
   expect(writes.slice(1)).toEqual([{ pinned: true, expected_revision: 1 }, { pinned: false, expected_revision: 2 }])
 })
 
+test('session_archive：归档隐藏置顶会话，在归档区查看历史并移回，保留置顶', async () => {
+  const user = userEvent.setup()
+  const writes: unknown[] = []
+  const refreshed = deferred<Response>()
+  const items = [activity(sessionA.id, 'completed')]
+  let reads = 0
+  const organization = { title: '巡检', pinned: true, archived: false, revision: 2 }
+  vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+    if (url === '/api/sessions') return json(200, { sessions: [sessionB, { ...sessionA, organization }] })
+    if (url === '/api/session-activity') return ++reads === 1 ? json(200, { items }) : refreshed.promise
+    if (url === '/api/sessions/clw_ses_a/archived') {
+      writes.push(JSON.parse(String(init?.body)))
+      return json(200, { archived: writes.length === 1, revision: writes.length + 2 })
+    }
+    return json(200, detailA)
+  })
+  const view = render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  const archive = await nav.findByRole('button', { name: '归档会话 · 巡检' })
+  view.rerender(<Chat {...props} chatResync={1} />)
+  expect(nav.getByRole('button', { name: '归档会话 · 巡检' })).toHaveProperty('disabled', true)
+  await act(async () => refreshed.resolve(json(200, { items })))
+  await user.click(archive)
+  expect(nav.queryByText('巡检')).toBeNull()
+  expect(nav.getByRole('option', { name: '全部状态 · 1' })).toBeTruthy()
+  await user.click(nav.getByRole('button', { name: /归档区/ }))
+  expect(nav.queryByText(sessionB.first_message)).toBeNull()
+  await user.click(nav.getByRole('button', { name: /巡检.*已结束/ }))
+  expect(await screen.findByText('甲的中文回答')).toBeTruthy()
+  await user.click(nav.getByRole('button', { name: '移回常规列表 · 巡检' }))
+  expect(nav.getByText('没有匹配的会话')).toBeTruthy()
+  await user.click(nav.getByRole('button', { name: '清空筛选' }))
+  expect(nav.getByRole('button', { name: '取消置顶 · 巡检' })).toBeTruthy()
+  expect(writes).toEqual([{ archived: true, expected_revision: 2 }, { archived: false, expected_revision: 3 }])
+})
+
+test('session_archive：提交前出现新活动，拒绝归档并刷新待办，不自动重试', async () => {
+  const organization = { title: '巡检', pinned: false, archived: false, revision: 0 }
+  let writes = 0
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url === '/api/sessions') return json(200, { sessions: [{ ...sessionA, organization }] })
+    if (url === '/api/session-activity') return json(200, { items: [activity(sessionA.id, writes ? 'waiting' : 'completed')] })
+    writes++
+    return json(409, { error: 'session_not_ended' })
+  })
+  render(<Chat {...props} />)
+  const nav = within(screen.getByRole('complementary', { name: '会话导航' }))
+  await userEvent.click(await nav.findByRole('button', { name: '归档会话 · 巡检' }))
+  expect(await nav.findByRole('alert')).toHaveProperty('textContent', '会话状态已变化，仅已结束的会话可以归档。')
+  expect(await nav.findByText('待办 2')).toBeTruthy()
+  expect(nav.queryByRole('button', { name: /归档会话/ })).toBeNull()
+  expect(writes).toBe(1)
+})
+
 test('intersect_device_bot：按稳定 ID 区分同名设备与 Bot，和搜索取交集，可单选普通会话', async () => {
   const user = userEvent.setup()
   const sessions = [
@@ -7869,7 +7923,7 @@ test('activity_group_counts：十个会话按状态计数，待核对优先，�
   const phases = ['waiting', 'running', 'running', 'completed', 'failed', 'interrupted', 'unknown', 'idle', 'waiting', 'unknown']
   const sessions = phases.map((_, i) => ({
     ...session('task_' + i, '任务' + i),
-    organization: { title: null, pinned: i === 2 || i === 8, revision: 1 },
+    organization: { title: null, pinned: i === 2 || i === 8, archived: [0, 2, 8].includes(i), revision: 1 },
   }))
   sessions[2]!.environment_id = 'offline'
   sessions.reverse()
@@ -7885,6 +7939,7 @@ test('activity_group_counts：十个会话按状态计数，待核对优先，�
   await waitFor(() => expect(within(groups).getAllByRole('option').map((o) => o.textContent)).toEqual([
     '全部状态 · 10', '待核对 · 1', '等待处理 · 1', '运行中 · 2', '已结束 · 2', '异常 · 1', '空闲 · 1', '未知 · 2', '未核对 · 0',
   ]))
+  expect(nav.getAllByRole('button', { name: /归档会话/ })).toHaveLength(2)
   expect(nav.getByRole('button', { name: /任务1.*运行中.*处理中 2/ })).toBeTruthy()
   expect(nav.getByRole('button', { name: /任务2.*运行中.*离线/ })).toBeTruthy()
   expect(nav.getByRole('button', { name: /任务5.*已中断/ })).toBeTruthy()
