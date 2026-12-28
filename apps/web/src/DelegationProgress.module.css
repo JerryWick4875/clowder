@@ -13,7 +13,15 @@
   border-radius: var(--radius);
 }
 
-.progress header {
+.progress summary {
+  cursor: pointer;
+}
+
+.progress article > button {
+  margin-top: var(--space-2);
+}
+
+.progress article > header {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -22,7 +30,7 @@
   font-size: var(--size-caption);
 }
 
-.progress p {
+.progress article > p {
   margin: var(--space-2) 0 0;
   white-space: pre-wrap;
 }

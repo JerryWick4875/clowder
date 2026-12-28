@@ -530,7 +530,7 @@ async function readDelegationById(id: string, signal: AbortSignal) {
   let data: unknown
   try {
     const response = await fetch(`/api/delegations/${encodeURIComponent(id)}/tree`, {
-      credentials: 'same-origin', signal,
+      credentials: 'same-origin', cache: 'no-store', signal,
     })
     if (response.status === 401) return 'expired' as const
     if (response.status === 403) return 'forbidden' as const
@@ -554,6 +554,15 @@ async function readDelegationById(id: string, signal: AbortSignal) {
   }
   if (!visit(root)) return null
   return nodes.get(id) ?? null
+}
+
+export async function readResultChild(sessionId: string, result: ParentResult, signal: AbortSignal) {
+  const node = await readDelegationById(result.id, signal)
+  if (!node || typeof node === 'string') return node
+  if (node.parent_session_id !== sessionId || !isBoundChild(node, sessionId) ||
+      node.child_session_id !== result.childId || node.child_request_id !== result.requestId ||
+      node.state !== result.state) return null
+  return node
 }
 
 export async function readPendingChild(
@@ -697,15 +706,19 @@ function mergeRoots(
 
 export type ConfirmedChild = DelegationNode & { child_session_id: string }
 
+function isBoundChild(node: DelegationNode, sessionId: string): node is ConfirmedChild {
+  return !!node.child_session_id && /^[A-Za-z0-9_-]+$/.test(node.child_session_id) &&
+    node.child_session_id !== sessionId && node.child_session_id !== node.parent_session_id &&
+    node.state !== 'submitting'
+}
+
 function hasConfirmedPath(
   node: DelegationNode,
   sessionId: string,
   roots: DelegationNode[],
   index: Map<string, DelegationNode>,
 ): node is ConfirmedChild {
-  if (!node.child_session_id || !/^[A-Za-z0-9_-]+$/.test(node.child_session_id) ||
-      node.child_session_id === sessionId || node.child_session_id === node.parent_session_id ||
-      node.state === 'submitting') return false
+  if (!isBoundChild(node, sessionId)) return false
   if (node.parent_delegation_id === null) {
     return roots.includes(node) && node.parent_session_id === sessionId &&
       node.depth === 1 && node.root_delegation_id === node.delegation_id
@@ -834,6 +847,7 @@ export function DelegationTree({
   controllerSnapshots = {},
   tombstonedChildSessionIds = [],
 }: DelegationTreeProps) {
+  const [technical, setTechnical] = useState(false)
   const [awaitingSnapshot, setAwaitingSnapshot] = useState(false)
   const checking = suspended || awaitingSnapshot
   const [roots, setRoots] = useState<DelegationNode[]>([])
@@ -1255,6 +1269,7 @@ export function DelegationTree({
           <strong>调用树</strong>
         </div>
         <Badge tone="neutral">调用树只读查看</Badge>
+        <Button variant="quiet" aria-expanded={technical} onClick={() => setTechnical(!technical)}>{technical ? '折叠' : '展开'}技术详情</Button>
         {selectedNode && renderChild && !error && !takeoverUnavailable && (
           hasConfirmedPath(selectedNode, sessionId, roots, nodeIndex)
             ? renderChild(selectedNode, LIFECYCLE_LABEL[selectedNode.state], loading || checking)
@@ -1380,10 +1395,13 @@ export function DelegationTree({
                           </span>
                         )}
                         <span className={styles.nodeMeta}>
-                          <span>深度 {node.depth}</span>
+                          <span>{node.target_snapshot.instance_id} · {node.target_snapshot.canonical_directory}</span>
                           {node.needs_verification && (
                             <Badge tone="warning">待核对</Badge>
                           )}
+                        </span>
+                        <span className={styles.nodeMeta} hidden={!technical}>
+                          <span>深度 {node.depth}</span>
                           {node.next_action !== null && (
                             <span>下一步 {node.next_action}</span>
                           )}
@@ -1447,7 +1465,7 @@ export function DelegationTree({
             <DelegationProgress results={[selectedResult]} />
           ) : (
             <div className={styles.detailContent}>
-              <dl className={styles.detailList}>
+              <dl className={styles.detailList} hidden={!technical}>
                 <DetailField label="delegation_id">
                   <code>{selectedNode.delegation_id}</code>
                 </DetailField>
@@ -1511,7 +1529,7 @@ export function DelegationTree({
                 ))}
               </dl>
               <section className={styles.detailGroup} aria-label="result_summary">
-                <h4>result_summary</h4>
+                <h4>委派结果</h4>
                 {selectedNode.result_summary === null ? (
                   <p className={styles.hint}>暂无结果摘要。</p>
                 ) : (
@@ -1524,18 +1542,18 @@ export function DelegationTree({
                       )}
                     </p>
                     <div className={styles.inlineMeta}>
-                      <span>truncated：{selectedNode.result_summary.truncated ? '是' : '否'}</span>
+                      <span hidden={!technical}>truncated：{selectedNode.result_summary.truncated ? '是' : '否'}</span>
                       {selectedNode.result_summary.truncated && (
                         <Badge tone="warning">已截断</Badge>
                       )}
-                      <span>
+                      <span hidden={!technical}>
                         error_code：{selectedNode.result_summary.error_code ?? '无'}
                       </span>
                     </div>
                   </>
                 )}
               </section>
-              <section className={styles.detailGroup} aria-label="target_snapshot">
+              <section className={styles.detailGroup} aria-label="target_snapshot" hidden={!technical}>
                 <h4>target_snapshot</h4>
                 <dl className={styles.detailList}>
                   <DetailField label="environment_id">
@@ -1624,6 +1642,7 @@ export function DelegationTree({
               )}
               <div className={styles.supplementGroup}>
                 <DelegationSupplement
+                  technical={technical}
                   key={`supplement-${selectedNode.delegation_id}`}
                   node={selectedNode}
                   targetEnvironmentId={selectedNode.target_snapshot.environment_id || null}
@@ -1660,7 +1679,7 @@ export function DelegationTree({
                   broadcastSource={broadcastSourceRef.current}
                 />
               </div>
-              <section className={styles.detailGroup} aria-label="cancel_operations">
+              <section className={styles.detailGroup} aria-label="cancel_operations" hidden={!technical}>
                 <h4>cancel_operations</h4>
                 {selectedNode.cancel_operations.length === 0 ? (
                   <p className={styles.hint}>无取消操作记录。</p>

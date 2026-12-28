@@ -1205,16 +1205,24 @@ export function SessionDiff({
     )
   }
 
+  const excerpt = referenceCandidate && (onCopy || renderExcerpt) && (
+    <ExcerptRange source={diff} reference={referenceCandidate} render={renderExcerpt} onCopy={onCopy} />
+  )
   return (
-    <aside id="session-diff-panel" className={styles.panel} aria-label="Git 差异面板">
+    <aside id={childTarget ? undefined : 'session-diff-panel'} className={styles.panel} aria-label="Git 差异面板">
       <header className={styles.header}>
         <div className={styles.titleRow}>
           <GitBranch aria-hidden />
           <strong>差异</strong>
         </div>
-        <span className={styles.generation}>
-          连接代次：{generationValid ? connectionGeneration : '未知'}
-        </span>
+        {childTarget ? (
+          <details className={styles.generation}>
+            <summary>连接信息</summary>
+            连接代次：{generationValid ? connectionGeneration : '未知'}
+          </details>
+        ) : (
+          <span className={styles.generation}>连接代次：{generationValid ? connectionGeneration : '未知'}</span>
+        )}
       </header>
       {directory && (
         <p className={styles.rootPath} title={directory}>
@@ -1428,9 +1436,7 @@ export function SessionDiff({
                 </Button>
               )}
             </div>
-            {referenceCandidate && (onCopy || renderExcerpt) && (
-              <ExcerptRange source={diff} reference={referenceCandidate} render={renderExcerpt} onCopy={onCopy} />
-            )}
+            {!childTarget && excerpt}
             {diff.status === 'loading' && (
               <div className={styles.stateBox}>
                 <p role="status">
@@ -1517,6 +1523,7 @@ export function SessionDiff({
                 )}
               </>
             )}
+            {childTarget && excerpt}
           </section>
         )}
       </div>

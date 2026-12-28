@@ -21,6 +21,7 @@ export type SupplementNode = Pick<
 
 export interface DelegationSupplementProps {
   node: SupplementNode
+  technical?: boolean
   targetEnvironmentId: string | null
   environmentStatuses: Readonly<Record<string, 'online' | 'offline' | 'revoked'>>
   /** Defensive unit-test input; Tree never fabricates this from projection. */
@@ -384,6 +385,7 @@ function computeIdentityKey(node: SupplementNode): string {
 
 export function DelegationSupplement({
   node,
+  technical = false,
   targetEnvironmentId,
   environmentStatuses,
   unsupported = false,
@@ -895,24 +897,24 @@ export function DelegationSupplement({
           sortedSupplements.map((item) => (
             <li key={item.queue_id} className={styles.item}>
               <div className={styles.itemMeta}>
-                <span>seq {item.seq}</span>
+                <span hidden={!technical}>seq {item.seq}</span>
                 <span>{queueStateLabel(item.state)}</span>
                 {item.state === 'uncertain' && (
                   <span className={styles.uncertainNote}>阻塞后续队列项，需人工核对</span>
                 )}
-                <span>epoch {item.controller_epoch}</span>
+                <span hidden={!technical}>epoch {item.controller_epoch}</span>
               </div>
               <p className={styles.safeText}>{item.text}</p>
               <div className={styles.itemFoot}>
-                <code>{item.queue_id}</code>
+                <code hidden={!technical}>{item.queue_id}</code>
                 {item.error_code !== null && (
                   <span>错误：{safeQueueItemErrorCopy(item.error_code)}</span>
                 )}
                 {item.materialized_request_id !== null && (
-                  <span>materialized_request_id：{item.materialized_request_id}</span>
+                  <span hidden={!technical}>materialized_request_id：{item.materialized_request_id}</span>
                 )}
-                <span>created_at：{item.created_at}</span>
-                <span>updated_at：{item.updated_at}</span>
+                <span hidden={!technical}>created_at：{item.created_at}</span>
+                <span hidden={!technical}>updated_at：{item.updated_at}</span>
               </div>
             </li>
           ))

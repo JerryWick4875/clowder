@@ -381,3 +381,133 @@ test.each(['preview', 'copy'])('浏览器断网清除已打开的 %s，重连后
   expect(screen.queryAllByText(/子文件|带回副本并预览|确认片段消息/)).toHaveLength(0)
   expect(requests.mock.calls.every(([, init]) => (init?.method ?? 'GET') === 'GET')).toBe(true)
 })
+
+const returned = [root, {
+  ...root, delegation_id: 'delegation-b', root_delegation_id: 'delegation-b',
+  child_session_id: 'child_0000000002', child_request_id: 'second_request',
+  target_snapshot: { ...target, directory: '/second', canonical_directory: '/second' },
+}].map(node => ({
+  ...node, state: 'succeeded', result_delivery_state: 'delivered', terminal_at: 3, result_delivered_at: 4,
+  result_summary: { text: node.target_snapshot.directory + ' 已完成', truncated: false, error_code: null },
+}))
+
+async function showResults() {
+  const events = returned.map((node, index) => ({
+    seq: index + 1, request_id: node.child_request_id, event: {
+      kind: 'delegation_result', delegation_id: node.delegation_id, state: node.state,
+      child_session_id: node.child_session_id, summary: node.result_summary,
+    },
+  }))
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+    const url = String(input)
+    if (url === '/api/sessions') return Response.json({ sessions: [parent] })
+    if (url === '/api/sessions/parent') return Response.json({ session: parent, requests: [], events })
+    for (const node of returned) {
+      if (url === '/api/delegations/' + node.delegation_id + '/tree') {
+        return Response.json({ root_delegation_id: node.delegation_id, tree: node })
+      }
+      const base = '/api/sessions/' + node.child_session_id
+      const session = { ...child, ...node.target_snapshot, id: node.child_session_id }
+      if (url === base) return Response.json({ session, requests: [], events: [] })
+      const source = { ...binding, session_id: session.id, root: session.canonical_directory }
+      if (url === base + '/git/status?expected_generation=7') return Response.json({ ...gitStatus, binding: source })
+      if (url === base + '/git/diff?expected_generation=7&scope=unstaged') {
+        return Response.json({ ...gitDiff, binding: source, content: '+' + source.root + '\n' })
+      }
+    }
+    throw new Error(url)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const environments = [parent, child].map(s => ({
+    id: s.environment_id, status: 'online' as const, connection_generation: s === child ? 7 : 5,
+    system_account: s.system_account, device_name: s.device_name,
+  }))
+  const props = { environments, connection: 'connected' as const, target: null, csrfToken: 'test',
+    onSessionExpired: vi.fn(), chatResync: 0, chatEvents: [] }
+  const { rerender } = render(<Chat {...props} />)
+  fireEvent.click(await screen.findByRole('button', { name: /父任务/ }))
+  const entries = await screen.findAllByRole('button', { name: '查看实时差异' })
+  function update(childGeneration: number, parentGeneration: number | null = 5) {
+    rerender(<Chat {...props} environments={[
+      { ...environments[0]!, status: parentGeneration ? 'online' : 'offline', connection_generation: parentGeneration },
+      { ...environments[1]!, connection_generation: childGeneration },
+    ]} />)
+  }
+  return { entries, fetchMock, update }
+}
+
+test('同一设备的两次回传分别按委派核对树和子目录，返回原位且副本须确认', async () => {
+  const { entries, fetchMock } = await showResults()
+  const draft = screen.getByRole('textbox', { name: '消息' })
+  fireEvent.change(draft, { target: { value: '父草稿 ' } })
+  const history = screen.getByRole('region', { name: '消息历史' })
+  history.scrollTop = 320
+  for (const [index, directory] of ['/demo', '/second'].entries()) {
+    const entry = entries[index]!
+    fireEvent.click(entry)
+    const dialog = within(screen.getByRole('dialog'))
+    await dialog.findByText('+' + directory)
+    expect(dialog.getByText(directory)).toBeTruthy()
+    expect(dialog.getByText(/Laptop.*demo.*codex/)).toBeTruthy()
+    expect(dialog.getByText(/工作区实时差异/)).toBeTruthy()
+    if (!index) fireEvent.click(dialog.getByText('返回父会话'))
+    else {
+      fireEvent.click(dialog.getByText('带回副本并预览'))
+      expect(screen.getByLabelText('完整消息').textContent).toContain('+/second')
+      fireEvent.click(screen.getByText('取消发送'))
+    }
+    expect(history.scrollTop).toBe(320)
+    expect(draft).toHaveProperty('value', '父草稿 ')
+  }
+  expect(fetchMock.mock.calls.every(([, init]) => (init?.method ?? 'GET') === 'GET')).toBe(true)
+  expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/git/'))).toHaveLength(4)
+})
+
+test('委派节点消失、子目标不符或连接代次改变时停止读取，仍可返回父会话', async () => {
+  const { entries, fetchMock, update } = await showResults()
+  const openResult = () => fireEvent.click(entries[0]!)
+  const back = () => fireEvent.click(screen.getByText('返回父会话'))
+  const read = fetchMock.getMockImplementation()!
+  fetchMock.mockImplementation((url, init) => String(url).endsWith('/tree')
+    ? Promise.resolve(new Response(null, { status: 404 })) : read(url, init))
+  openResult()
+  await screen.findByText(/委派节点不存在/)
+  back()
+  fetchMock.mockImplementation((url, init) => url === childBase
+    ? Promise.resolve(Response.json({ ...history, session: parent })) : read(url, init))
+  openResult()
+  await screen.findByText(/无法核对子会话详情/)
+  back()
+  fetchMock.mockImplementation(read)
+  openResult()
+  await screen.findByText('+/demo')
+  update(8)
+  await screen.findByText(/连接代次已变化/)
+  expect(screen.queryByText('+/demo')).toBeNull()
+  back()
+  expect(fetchMock.mock.calls.map(([url]) => url).filter(url => String(url).includes('/git/'))).toEqual([
+    childBase + '/git/status?expected_generation=7', childBase + '/git/diff?expected_generation=7&scope=unstaged',
+  ])
+})
+
+test.each([
+  [8, 5, /子环境连接代次已变化/],
+  [7, null, /父会话.*不可用/],
+  [7, 6, /父会话.*代次已变化/],
+] as const)('确认摘录期间连接变化时清空副本并保留原因和返回入口（子 %s，父 %s）', async (childGeneration, parentGeneration, reason) => {
+  const { entries, fetchMock, update } = await showResults()
+  fireEvent.click(entries[0]!)
+  fireEvent.click(await screen.findByText('带回副本并预览'))
+  expect(screen.getByLabelText('完整消息').textContent).toContain('+/demo')
+  const start = fetchMock.mock.calls.length
+  update(childGeneration, parentGeneration)
+  expect(screen.getByRole('dialog').textContent).toMatch(reason)
+  update(7)
+  expect(screen.getByRole('dialog').textContent).toMatch(reason)
+  expect(screen.queryByText('确认发送')).toBeNull()
+  expect(screen.queryByText(/\+\/demo/)).toBeNull()
+  fireEvent.click(screen.getByText('返回父会话'))
+  expect(document.activeElement).toBe(entries[0])
+  expect(fetchMock.mock.calls.slice(start).some(([url, init]) =>
+    (init?.method ?? 'GET') !== 'GET' || /delegations|child_|\/git\//.test(String(url)))).toBe(false)
+})

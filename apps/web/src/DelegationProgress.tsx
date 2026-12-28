@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { Badge } from '@clowder/ui'
 import styles from './DelegationProgress.module.css'
 
@@ -30,6 +31,8 @@ export function parseResultSummary(value: unknown): DelegationResultSummary | nu
 }
 
 export interface ParentResult {
+  childId: string | null
+  requestId: string
   id: string
   seq: number
   created_at?: number
@@ -42,14 +45,15 @@ function isTerminal(value: unknown): value is ParentResult['state'] {
 }
 
 // The server records the child request ID, which has no matching parent turn.
-export function parentResults(events: { event: unknown; seq: number; created_at?: number }[]) {
+export function parentResults(events: { event: unknown; request_id: string; seq: number; created_at?: number }[]) {
   const results = new Map<string, ParentResult>()
-  for (const { event, seq, created_at } of events) {
+  for (const { event, seq, created_at, request_id } of events) {
     if (!isRecord(event) || event.kind !== 'delegation_result') continue
     const { delegation_id: id, state } = event
     if (typeof id !== 'string' || !id || !isTerminal(state)) continue
     const summary = parseResultSummary(event.summary)
-    if (summary !== undefined) results.set(id, { id, seq, created_at, state, summary })
+    const childId = typeof event.child_session_id === 'string' ? event.child_session_id : null
+    if (summary !== undefined) results.set(id, { id, seq, created_at, state, summary, childId, requestId: request_id })
   }
   return [...results.values()].sort((a, b) => a.seq - b.seq)
 }
@@ -91,24 +95,31 @@ export function withParentResults<T extends { request_id: string; created_at?: n
   return timeline
 }
 
-export function DelegationProgress({ results }: { results: ParentResult[] }) {
+export function DelegationProgress({ results, renderDiff }: {
+  results: ParentResult[]
+  renderDiff?: (result: ParentResult) => ReactNode
+}) {
   if (!results.length) return null
   return (
     <section className={styles.progress} aria-label="委派结果">
       <strong>委派结果</strong>
-      {results.map(({ id, state, summary }) => (
-        <article key={id}>
-          <header>
-            <code>{id}</code>
-            <Badge tone={state === 'succeeded' ? 'success' : state === 'failed' ? 'danger' : 'neutral'}>
-              {TERMINAL_LABEL[state]}
-            </Badge>
-            <span>已回传到父会话</span>
-          </header>
-          <p>{summary?.text || '暂无结果摘要。'}</p>
-          {summary?.truncated && <Badge tone="warning">摘要已截断</Badge>}
-        </article>
-      ))}
+      {results.map(result => {
+        const { id, state, summary } = result
+        return (
+          <article key={id}>
+            <header>
+              <details><summary>委派编号</summary><code>{id}</code></details>
+              <Badge tone={state === 'succeeded' ? 'success' : state === 'failed' ? 'danger' : 'neutral'}>
+                {TERMINAL_LABEL[state]}
+              </Badge>
+              <span>已回传到父会话</span>
+            </header>
+            <p>{summary?.text || '暂无结果摘要。'}</p>
+            {summary?.truncated && <Badge tone="warning">摘要已截断</Badge>}
+            {renderDiff?.(result)}
+          </article>
+        )
+      })}
       <small>这里显示回传时的结果。摘要不会自动发送给父 Agent，最新进度请查看调用树。</small>
     </section>
   )
