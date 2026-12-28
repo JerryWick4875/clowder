@@ -280,6 +280,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/session-activity", get(session_activity::list))
         .route(
+            "/api/sessions/{id}/pinned",
+            post(set_session_pinned).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/sessions/{id}/title",
             post(set_session_title).layer(DefaultBodyLimit::max(4096)),
         )
@@ -2725,7 +2729,8 @@ fn listed_session(
     if context.browser().is_some()
         && let Some(org) = organization
     {
-        value["organization"] = json!({"title": org.title, "revision": org.revision});
+        value["organization"] =
+            json!({"title": org.title, "pinned": org.pinned, "revision": org.revision});
     }
     value
 }
@@ -2744,7 +2749,7 @@ fn accepted_session(
         {
             Ok(org) => org,
             Err(_) => {
-                tracing::error!("session title lookup failed");
+                tracing::error!("session organization lookup failed");
                 None
             }
         }
@@ -2779,6 +2784,69 @@ struct SessionTitle {
     expected_revision: i64,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionPin {
+    pinned: bool,
+    expected_revision: i64,
+}
+
+fn organization_request<T>(
+    context: &AuthContext,
+    headers: &HeaderMap,
+    uri: &Uri,
+    payload: Result<Json<T>, JsonRejection>,
+) -> Result<T, Response> {
+    if context.browser().is_none() {
+        return Err(error_response(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    require_browser_mutation(headers, uri, context)?;
+    invalid_json(payload)
+}
+
+fn write_organization(
+    state: &AppState,
+    context: &AuthContext,
+    id: &str,
+    expected_revision: i64,
+    change: crate::db::OrganizationChange<'_>,
+) -> Result<i64, Response> {
+    use crate::db::OrganizationWrite;
+    match state
+        .store
+        .update_session_organization(context.account_id, id, expected_revision, change)
+    {
+        Ok(OrganizationWrite::Updated(revision)) => Ok(revision),
+        Ok(OrganizationWrite::NotFound) => Err(error_response(StatusCode::NOT_FOUND, "not_found")),
+        Ok(OrganizationWrite::Conflict) => {
+            Err(error_response(StatusCode::CONFLICT, "revision_conflict"))
+        }
+        Err(_) => Err(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+        )),
+    }
+}
+
+async fn set_session_pinned(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<SessionPin>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let request = organization_request(&context, &headers, &uri, payload)?;
+    let revision = write_organization(
+        &state,
+        &context,
+        &id,
+        request.expected_revision,
+        crate::db::OrganizationChange::Pinned(request.pinned),
+    )?;
+    Ok(Json(json!({"pinned":request.pinned,"revision":revision})))
+}
+
 async fn set_session_title(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -2786,17 +2854,8 @@ async fn set_session_title(
     headers: HeaderMap,
     uri: Uri,
     payload: Result<Json<SessionTitle>, JsonRejection>,
-) -> Response {
-    use crate::db::{OrganizationChange, OrganizationWrite};
-    if context.browser().is_none() {
-        return error_response(StatusCode::FORBIDDEN, "forbidden");
-    }
-    if let Err(response) = require_browser_mutation(&headers, &uri, &context) {
-        return response;
-    }
-    let Ok(Json(request)) = payload else {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
-    };
+) -> Result<Json<serde_json::Value>, Response> {
+    let request = organization_request(&context, &headers, &uri, payload)?;
     let title = request.title.trim();
     // Require visible content without stripping joiners from text or emoji.
     static VISIBLE: std::sync::LazyLock<regex_automata::dfa::regex::Regex> =
@@ -2810,24 +2869,17 @@ async fn set_session_title(
         || title.chars().count() > 80
         || (!title.is_empty() && !VISIBLE.is_match(title))
     {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_title");
+        return Err(error_response(StatusCode::BAD_REQUEST, "invalid_title"));
     }
     let title = (!title.is_empty()).then_some(title);
-    match state.store.update_session_organization(
-        context.account_id,
+    let revision = write_organization(
+        &state,
+        &context,
         &id,
         request.expected_revision,
-        OrganizationChange::Title(title),
-    ) {
-        Ok(OrganizationWrite::Updated(revision)) => {
-            Json(json!({"title":title, "revision":revision})).into_response()
-        }
-        Ok(OrganizationWrite::NotFound) => error_response(StatusCode::NOT_FOUND, "not_found"),
-        Ok(OrganizationWrite::Conflict) => {
-            error_response(StatusCode::CONFLICT, "revision_conflict")
-        }
-        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
-    }
+        crate::db::OrganizationChange::Title(title),
+    )?;
+    Ok(Json(json!({"title":title,"revision":revision})))
 }
 
 fn chat_events_json(events: Vec<crate::db::ChatEventRecord>) -> Vec<serde_json::Value> {

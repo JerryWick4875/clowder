@@ -100,6 +100,12 @@ export function useSessionFilter(
     if (!value.status || status === value.status) visible.push({ session, item, status })
     counts.set(status, (counts.get(status) ?? 0) + 1)
   }
+  // Only order these rows. The inbox follows the server directory, independent of pins.
+  visible.sort((a, b) =>
+    Number(b.session.organization?.pinned === true) - Number(a.session.organization?.pinned === true) ||
+    (b.item?.updated_at ?? b.session.updated_at) - (a.item?.updated_at ?? a.session.updated_at) ||
+    (!activity.byId.size ? 0 : a.session.id < b.session.id ? -1 : a.session.id > b.session.id ? 1 : 0),
+  )
   counts.set('', matches.length)
   return {
     botLabel,

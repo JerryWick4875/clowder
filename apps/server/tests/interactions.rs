@@ -2201,7 +2201,7 @@ async fn session_activity_questions_require_a_possible_decision() {
 }
 
 #[tokio::test]
-async fn session_title_validates_before_writing_and_rejects_stale_changes() {
+async fn session_title_and_pin_validate_before_writing_and_share_one_revision() {
     let setup = setup(&[]).await;
     let list = || async {
         let body = setup
@@ -2229,7 +2229,10 @@ async fn session_title_validates_before_writing_and_rejects_stale_changes() {
             .json(&json!({"title": title, "expected_revision": revision}))
     };
     let original = list().await;
-    assert_eq!(original["organization"], json!({"title":null,"revision":0}));
+    assert_eq!(
+        original["organization"],
+        json!({"title":null,"pinned":false,"revision":0})
+    );
     assert_eq!(write("x", 0).send().await.unwrap().status(), 403);
     let save = |title: &str, revision| {
         write(title, revision)
@@ -2248,7 +2251,7 @@ async fn session_title_validates_before_writing_and_rejects_stale_changes() {
     );
     assert_eq!(save("", 0).await.unwrap().status(), 409);
     let mut expected = original;
-    expected["organization"] = json!({"title":limit,"revision":1});
+    expected["organization"] = json!({"title":limit,"pinned":false,"revision":1});
     assert_eq!(list().await, expected);
     for invisible in [
         "\u{200b}",
@@ -2265,9 +2268,51 @@ async fn session_title_validates_before_writing_and_rejects_stale_changes() {
     }
     assert_eq!(list().await, expected);
     assert_eq!(save("　", 1).await.unwrap().status(), 200);
-    expected["organization"] = json!({"title":null,"revision":2});
+    expected["organization"] = json!({"title":null,"pinned":false,"revision":2});
     assert_eq!(list().await, expected);
     let joined = "👩\u{200d}💻 می\u{200c}نویسم";
     assert_eq!(save(joined, 2).await.unwrap().status(), 200);
     assert_eq!(list().await["organization"]["title"], joined);
+
+    let pin = |body: Value| {
+        setup
+            .client
+            .post(
+                setup
+                    .server
+                    .url(&format!("/api/sessions/{}/pinned", setup.session_id)),
+            )
+            .header("Cookie", &setup.cookie)
+            .header("Origin", setup.server.origin())
+            .header("X-CSRF-Token", &setup.csrf)
+            .json(&body)
+            .send()
+    };
+    for invalid in [
+        json!({"expected_revision":3}),
+        json!({"pinned":"false","expected_revision":3}),
+        json!({"pinned":true,"title":"other","expected_revision":3}),
+    ] {
+        assert_eq!(pin(invalid).await.unwrap().status(), 400);
+    }
+    assert_eq!(
+        pin(json!({"pinned":true,"expected_revision":2}))
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    for (rev, pinned) in [(3, true), (4, true), (5, false)] {
+        let result = pin(json!({"pinned":pinned,"expected_revision":rev}))
+            .await
+            .unwrap();
+        assert_eq!(result.status(), 200);
+        assert_eq!(
+            result.json::<Value>().await.unwrap(),
+            json!({"pinned":pinned,"revision":rev+1})
+        );
+        assert_eq!(save("", rev).await.unwrap().status(), 409);
+        expected["organization"] = json!({"title":joined,"pinned":pinned,"revision":rev+1});
+        assert_eq!(list().await, expected);
+    }
 }
