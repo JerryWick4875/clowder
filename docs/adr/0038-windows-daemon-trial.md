@@ -1,0 +1,90 @@
+# ADR-0038: 分步验证 Windows 普通账号下的原生 Daemon
+
+- 状态：proposed
+- 日期：2026-12-28
+
+## 背景
+
+**暂不开放 Windows 试用。** 建议先准备隔离的原生构建和离线自检。即便补齐编译工具，当前进程回收代码、账号识别和 Linux Server 的目录校验也会阻止直聊。下文只提出取舍，待维护者确认。没有操作任何 Windows 系统。
+
+目标限定为 Windows 11 x64、本地普通账号、前台 Daemon、一个 OpenCode 实例。按 [ADR-0003](0003-server-and-daemons.md) 和 [ADR-0009](0009-https-websocket.md)，Server 仍在 Linux，Daemon 主动通过 HTTPS/WSS 接入。WSL、Windows 上的 ADB 连接点和 Linux 测试都不能证明原生支持。
+
+### 交叉检查
+
+在 Linux x86_64、提交 `1664297bcb64a67567e65876713a2d27614e3212`、rustc 1.100.1、Cargo 1.100.1 上，从仓库根目录用临时 Rust 工具链副本和独立的 `CARGO_TARGET_DIR` 检查。只向临时 `RUSTUP_HOME` 添加官方目标。复查时先确认 `RUSTUP_HOME` 指向临时副本，`CARGO_TARGET_DIR` 指向空目录。
+
+```bash
+test -n "$RUSTUP_HOME" && test -n "$CARGO_TARGET_DIR" || exit 1
+rustup target add x86_64-pc-windows-msvc
+cargo tree --locked -p clowder-daemon --target x86_64-pc-windows-msvc -e normal,build
+cargo check --locked -p clowder-protocol --target x86_64-pc-windows-msvc
+cargo check --locked -p clowder-daemon --target x86_64-pc-windows-msvc
+```
+
+目标安装、依赖树和协议包检查各退出 0。Daemon 退出 101。`ring 0.17.14` 和 `libsqlite3-sys 0.41.0` 的构建脚本均提示 GNU 编译器不适用，`cc-rs` 找不到 `lib.exe`。检查停在依赖，尚未检查完整 Daemon、链接或运行。[Rust 的 MSVC 目标说明](https://doc.rust-lang.org/rustc/platform-support/windows-msvc.html)未承诺支持从非 Windows 主机交叉构建。
+
+再分别取两个原函数，排除上述 C 工具链的影响。以下是临时检查，只编译元数据或在 Linux 上执行纯路径判断。
+
+```bash
+for t in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+  cargo check --locked -p libc --target "$t"
+  lib=$(find "$CARGO_TARGET_DIR/$t/debug" -name 'liblibc-*.rmeta' -print -quit)
+  sed -n '/^fn child_exited(/,/^}/p' apps/daemon/src/adapter.rs |
+    rustc --crate-type lib --edition 2024 --emit metadata --target "$t" \
+      --extern libc="$lib" --out-dir "$CARGO_TARGET_DIR/$t" -
+done
+
+{ sed -n '/^pub(crate) fn valid_canonical_directory(/,/^}/p' apps/server/src/server.rs
+  cat <<'RS'
+#[test] fn linux() { assert!(valid_canonical_directory("/sandbox")); }
+#[test] fn drive() { assert!(!valid_canonical_directory(r"C:\sandbox")); }
+#[test] fn verbatim() { assert!(!valid_canonical_directory(r"\\?\C:\sandbox")); }
+RS
+} | rustc --test --edition 2024 -o "$CARGO_TARGET_DIR/paths" -
+"$CARGO_TARGET_DIR/paths"
+```
+
+- `libc 0.2.191` 两个目标均退出 0。`child_exited` 在 Linux 退出 0，在 Windows 目标退出 1，6 个 `E0425` 分别对应 `siginfo_t`、`waitid`、`P_PID`、`WEXITED`、`WNOWAIT`、`WNOHANG`。
+- 路径检查编译与运行各退出 0，3 项通过。Linux Server 接受 `/sandbox`，拒绝普通盘符和扩展长度形式。这会影响目标检查和直聊提交，不能仅修改 Daemon。
+
+## 决策
+
+### 平台能力表
+
+表中“拒绝”是建议保留的边界，其余未验证项也默认拒绝。`FAIL` 指已复现的问题，`BLOCKED` 指缺少验证条件。下表注明源码所处的限制，运行结果只以上述检查为准。
+
+| 能力 | 当前结论 | 证据和缺口 |
+|---|---|---|
+| 目标依赖与构建 | 协议包 PASS，Daemon 交叉检查 FAIL，原生构建 BLOCKED | [依赖](../../apps/daemon/Cargo.toml)含 rustls 的 ring 和 rusqlite 的 bundled SQLite。上面的两个构建脚本都需要目标 C 工具链。 |
+| 进程归属与清理 | 核心函数编译 FAIL，运行 BLOCKED | [adapter.rs](../../apps/daemon/src/adapter.rs) 无条件编译 `child_exited`，`configure_isolated_process_group` 在非 Unix 返回 false。[connection.rs](../../apps/daemon/src/connection.rs) 的非 Unix 退出信号只等待 Ctrl+C。 |
+| 账号与自检 | BLOCKED | [targets.rs](../../apps/daemon/src/targets.rs) 的 `current_system_account` 在非 Unix 返回错误，`checked_instances` 会先拒绝。[readable](../../packages/offline/src/lib.rs) 在非 Linux 恒为 false。另有一项不足，`executable_present` 的非 Unix 分支仅确认普通文件，无法证明能启动。 |
+| 配对与本地状态 | BLOCKED | [pairing.rs](../../apps/daemon/src/pairing.rs) 认领时采用传入的账号名。[state.rs](../../apps/daemon/src/state.rs) 默认查 XDG/HOME，先写临时 JSON 再用硬链接防覆盖发布，属主和权限位检查限 Unix。[chat.rs](../../apps/daemon/src/chat.rs) 的 `chat.sqlite` 权限位同样仅在 Unix 检查，连接前就会打开。 |
+| 工作目录与跨端绑定 | Linux 校验 Windows 样例 FAIL，真机 BLOCKED | `normalized_absolute_path` 不接收 [Windows 路径前缀](https://doc.rust-lang.org/std/path/enum.Prefix.html)。`validate_allowed_directory` 规范化后按根目录匹配，[Windows 规范化结果](https://doc.rust-lang.org/std/fs/fn.canonicalize.html)可能带扩展前缀。[Server](../../apps/server/src/server.rs) 用宿主的 `Path::is_absolute` 检查返回值，目标探测可能报 `target_mismatch`。 |
+| 一个 OpenCode 实例 | BLOCKED | [opencode.rs](../../apps/daemon/src/opencode.rs) 的 `launch` 使用 HOME/XDG 隔离，`random_token` 直接读 `/dev/urandom`，非 Unix 快照权限设置为空操作。需核实 Windows 安装包、随机源、配置隔离和实际模型。 |
+| 远程文件、Git、冷备、MCP bridge | 拒绝 | [文件](../../apps/daemon/src/files.rs)和 [Git](../../apps/daemon/src/git.rs) 保留非 Linux 的 `unsupported_platform` 分支，冷备 [open](../../packages/offline/src/lib.rs) 拒绝，[bridge](../../apps/daemon/src/mcp_bridge.rs) 有非 Linux 限制。均未在 Windows 运行。 |
+| 测试环境 | BLOCKED | [CI](../../.github/workflows/ci.yml) 使用 Ubuntu。[自检测试](../../apps/daemon/tests/cli.rs) 限 Linux，[配对测试](../../apps/daemon/tests/pairing_cli.rs) 直接依赖 Unix 权限和 shell，[真实工具测试](../../apps/daemon/tests/opencode_real.rs) 默认忽略。本次没有获准的独立 Windows 环境。 |
+
+### 建议的保护措施
+
+1. **先核实执行账号。** 通过进程访问令牌的 [TokenUser](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_user) 取得用户 SID，限定本机普通账号。用系统解析的账号名供 Web 核对，本地绑定 SID，不能凭 `--account`、环境变量或实例配置确定身份。配对、重连和启动工具前复核，按 [ADR-0015](0015-target-selection.md) 校验 Server 预期账号、配对账号与实际执行账号。拒绝提权、身份不明或不一致的操作。
+2. **先保护状态，再认领邀请。** 在本机私有 NTFS 目录核对所有者、祖先目录是否可被替换以及有效 [DACL](https://learn.microsoft.com/en-us/windows/win32/secauthz/dacls-and-aces)，拒绝其他普通账号可读、可写或可替换的目录、文件和旁文件。新文件从创建起就受限，不修改既有权限。建议用[当前用户范围的 DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 保护身份内容，禁用机器范围，临时文件也只写密文，保留原子发布且不覆盖。聊天库、日志文件和工具配置也须限制访问。若 Server 已签发而本机保存失败，停止接入，提示用户撤销该身份后重新配对。此方案不能隔离同账号恶意进程，首轮只用专用测试账号。
+3. **只允许预先指定的本地合成目录。** 核对盘符、卷与文件标识，逐段拒绝[重解析点](https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-points)（含目录联接）、网络共享、设备路径、相对路径和越界访问。固定目录句柄，工具启动前核对仍指向同一目录，无法排除检查后替换就拒绝。目录选择不能限制工具随后能访问的全部资源。建议单独评审如何让 Linux Server 按已确认的目标平台校验规范目录，并在探测、提交、续聊保持同一绑定。禁止伪造 Unix 路径或放宽所有平台的校验。未确定前停止在配对阶段。
+4. **只管理自己启动的进程。** 建议创建子进程时以 [PROC_THREAD_ATTRIBUTE_JOB_LIST](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute) 加入专有的 [Job Object](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)，禁止脱离与继承 Job 句柄，设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，异常退出时由最后一个句柄关闭触发清理。无法加入 Job 或不能确保子孙进程受控时拒绝启动。按 [ADR-0024](0024-daemon-adapter-seam-and-process-lifecycle.md) 分开探测进程和执行进程，短暂断线仅清探测进程并清空旧代次能力。退出、撤销或致命错误时先有界停止，再终止所属 Job 并核实无残留。超时或仍有残留报失败，禁止按进程名或裸 PID 清扫。
+5. **逐项确认工具能力。** 以 [ADR-0014](0014-opencode-native-adapter.md) 的 OpenCode 2.5.1 为首个待核实版本。仅启动已核对的原生可执行文件，使用绝对路径、明确参数和最少环境，禁止 shell 包装和接管已有服务。用系统安全随机源生成临时认证信息，仅监听本机回环地址。核实配置和缓存都落在独立目录，并实测原生接口、模型与会话归属。仅发布本代次已验证能力，失败时报告安全的错误类别，不回显原始输出、邀请或凭据。
+
+沿用 [ADR-0022](0022-safe-workspace-file-access.md)、[ADR-0023](0023-safe-readonly-git-access.md) 和 [ADR-0029](0029-mcp-bridge-ipc-and-ownership.md) 的限制。首轮同时关闭其他适配器、委派、工具注入和未验证的交互能力。不涵盖 Windows Server、服务安装、签名发布、ADB 控制或既有桌面配置变更。
+
+## 备选方案
+
+- 直接从 Linux 交叉构建发布。即便链接成功，也测不到普通账号权限、工具发现和异常退出后的子进程。
+- 用共享明文状态目录、复用已有 OpenCode 服务或依赖进程名清理。无法保证账号隔离和进程归属，可能影响用户原有程序。
+
+## 影响
+
+**[#455](https://github.com/JerryWick4875/clowder/issues/455) 暂不具备独立启动条件。** 建议先拆出两项平级工作，分别隔离构建时引入的 Unix 进程代码，以及提供 Windows 账号与路径的只读检查。后者不要复用冷备的 Linux 专属检查，也不能将无法判断的可执行性报为通过。两项可在不启用配对和工具启动的前提下验证。跨端目录绑定另行决策，仅阻塞后续直聊。
+
+以下三步真机验证均为 **BLOCKED**。先由维护者确认 Windows 11 x64 具体版本并单独授权独立测试系统。每步开始前确认相关保护方案，不使用现有桌面。每步留存提交、系统构建号、工具版本、命令、退出码和脱敏结果，前一步未通过就不进入下一步。
+
+1. **原生构建和离线自检。** 使用预装 MSVC x64 C++ 工具和 Windows SDK 的环境，以普通账号运行 `cargo build --locked -p clowder-daemon --target x86_64-pc-windows-msvc`。单独验证前台版本、平台、有效及缺失实例、账号不符、不可用目录和拒绝项。自检不配对、不联网、不启动工具、不改服务，退出无残留。与 Linux 自检对照。
+2. **配对和重连。** 独立验证另一个普通账号、宽权限、目录替换、并发写入、解密失败都不能取得或覆盖身份。依 [ADR-0013](0013-pairing-and-environment-identity.md) 用显式 CA 和主机名验证 HTTPS/WSS，从标准输入读取一次性邀请，Web 人工核对批准，重启后核对同一运行环境标识。验证错误证书、拒绝、过期、重放和撤销均不得接单，撤销后不能重连。此步不开放工具。
+3. **单实例直聊。** 先确认跨平台目录契约，通过含中文和空格的本地目录、目录联接、越界和替换测试。独立验证启动失败、短暂断线、Ctrl+C、窗口关闭、撤销、异常退出与子孙进程清理，以无关测试进程存活为对照。再用获准的模型在 Web 明确选择实例，核对真实回复、续聊和关闭首个浏览器后的第二端历史。复查未开放文件或 Git，身份与工具配置无泄漏，退出无残留。
