@@ -8162,6 +8162,17 @@ int unlinkat(int dirfd, const char *path, int flags) {
     library
 }
 
+fn approval_evidence_dir() -> TempDir {
+    // The Linux loader splits LD_PRELOAD on spaces, even inside a library path.
+    if cfg!(target_os = "linux") && std::env::temp_dir().to_string_lossy().contains(' ') {
+        return tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("create private approval test directory in /tmp");
+    }
+    TempDir::new().unwrap()
+}
+
 fn run_injected_child_test(test_name: &str, evidence_dir: &Path, extra_env: &[(&str, String)]) {
     let library = build_test_inject_library(evidence_dir);
     let stdout_path = evidence_dir.join("child.stdout");
@@ -8580,7 +8591,7 @@ impl CodexTransport for ApprovalPauseTransport {
 #[tokio::test]
 async fn codex_adapter_cancel_after_approval_permit_blocks_final_stdin_write() {
     if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
-        let evidence = TempDir::new().unwrap();
+        let evidence = approval_evidence_dir();
         run_injected_child_test(
             "codex_adapter_cancel_after_approval_permit_blocks_final_stdin_write",
             evidence.path(),
@@ -9893,7 +9904,7 @@ async fn codex_adapter_spawn_stderr_drain_failure_retains_and_reaps() {
 #[tokio::test]
 async fn codex_adapter_sync_approval_deadline_checked_inside_commit_lock() {
     if std::env::var_os("CLOWDER_TEST_CHILD_ACTIVE").is_none() {
-        let evidence = TempDir::new().unwrap();
+        let evidence = approval_evidence_dir();
         run_injected_child_test(
             "codex_adapter_sync_approval_deadline_checked_inside_commit_lock",
             evidence.path(),
