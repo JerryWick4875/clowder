@@ -176,8 +176,13 @@ beforeEach(() => {
   window.history.replaceState(null, '', '/')
 })
 
-afterEach(() => {
+afterEach(async () => {
   cleanup()
+  // Drain jsdom rendering callbacks before restoring the clock for later pickers.
+  if (vi.isFakeTimers()) {
+    await vi.runOnlyPendingTimersAsync()
+    vi.useRealTimers()
+  }
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -271,6 +276,118 @@ function installCreateApi(stored: Bot[], create: (init: RequestInit) => Response
     throw new Error('unexpected request ' + url)
   })
 }
+
+function catalog(size = 0, directory = '/work') {
+  return json(200, {
+    target: {
+      environment_id: 'env_laptop_alice', instance_id: 'opencode-work',
+      directory, canonical_directory: `/real${directory}`, connection_generation: 1,
+    },
+    models: Array.from({ length: size }, (_, i) => ({
+      provider_id: 'lab', id: String(i), name: `Model ${i}`, tools: true,
+    })),
+  })
+}
+
+async function checkEmptyCatalog(next: () => Response | Promise<Response>) {
+  const user = userEvent.setup()
+  let checks = 0
+  const calls = installFetch((url, init) => {
+    if (url === '/api/bots') return json(200, { bots: [] })
+    if (url.endsWith('/target/check')) return ++checks === 1 ? catalog() : next()
+    return targetApi(url, init)!
+  })
+  const page = renderPage()
+  await user.click(await screen.findByRole('button', { name: '新建 Bot' }))
+  await selectEnvironment(user)
+  await enterDirectory(user, '/work')
+  vi.useFakeTimers()
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '校验目录' })) })
+  return { ...page, user, checks: () => writes(calls) }
+}
+
+test('empty_model_catalog_rechecks_once_and_offers_all_models_without_auto_selection', async () => {
+  const { checks, user } = await checkEmptyCatalog(() => catalog(19))
+  await act(() => vi.advanceTimersByTimeAsync(1999))
+  expect(checks()).toHaveLength(1)
+  await act(() => vi.advanceTimersByTimeAsync(1))
+  expect(checks()).toHaveLength(2)
+  expect(checks()[1]?.init?.body).toEqual(checks()[0]?.init?.body)
+  expect((screen.getByLabelText('工作目录') as HTMLInputElement).value).toBe('/work')
+  await act(() => vi.runOnlyPendingTimersAsync())
+  vi.useRealTimers()
+  await user.click(screen.getByRole('combobox', { name: '模型' }))
+  expect(await screen.findAllByRole('option')).toHaveLength(19)
+  expect(screen.queryByRole('option', { selected: true })).toBeNull()
+  await user.click(screen.getByRole('option', { name: /Model 18/ }))
+  expect(screen.getByText(/已选模型：提供方 lab · 模型 ID 18/)).toBeTruthy()
+})
+
+test.each([true, false])('empty_model_catalog_stops_after_one_retry_manual=%s', async (manual) => {
+  const { checks } = await checkEmptyCatalog(() => catalog())
+  expect(screen.getByText(/2 秒后自动复查/)).toBeTruthy()
+  if (manual) {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重试读取模型' })) })
+  } else {
+    await act(() => vi.advanceTimersByTimeAsync(2000))
+  }
+  expect(screen.getByText(/检查.*提供方/)).toBeTruthy()
+  await act(() => vi.advanceTimersByTimeAsync(6000))
+  expect(checks()).toHaveLength(2)
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重试读取模型' })) })
+  await act(() => vi.advanceTimersByTimeAsync(6000))
+  expect(checks()).toHaveLength(3)
+})
+
+test.each(['offline', 'pagehide', 'directory'])('empty_model_catalog_cancels_pending_retry_on_%s', async (reason) => {
+  const { checks } = await checkEmptyCatalog(() => catalog(0, '/other'))
+  if (reason === 'directory') {
+    fireEvent.change(screen.getByLabelText('工作目录'), { target: { value: '/other' } })
+  } else {
+    fireEvent(window, new Event(reason))
+  }
+  await act(() => vi.advanceTimersByTimeAsync(3000))
+  expect(checks()).toHaveLength(1)
+  expect(screen.queryByText(/自动复查/)).toBeNull()
+  if (reason === 'directory') {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '校验目录' })) })
+    await act(() => vi.advanceTimersByTimeAsync(2000))
+    expect(checks()).toHaveLength(3)
+    expect(screen.getByText(/检查.*提供方/)).toBeTruthy()
+  }
+})
+
+test('empty_model_catalog_stops_when_recheck_fails', async () => {
+  const { checks } = await checkEmptyCatalog(() => json(504, { error: 'target_timeout' }))
+  await act(() => vi.advanceTimersByTimeAsync(2000))
+  expect(screen.getByRole('alert').textContent).toContain('目录校验超时')
+  await act(() => vi.advanceTimersByTimeAsync(6000))
+  expect(checks()).toHaveLength(2)
+})
+
+test.each(['close', 'offline', 'pagehide'])('empty_model_catalog_discards_inflight_recheck_on_%s', async (reason) => {
+  const late = deferred<Response>()
+  const next = vi.fn(async () => catalog()).mockImplementationOnce(() => late.promise)
+  const { onSessionExpired, checks } = await checkEmptyCatalog(next)
+  await act(() => vi.advanceTimersByTimeAsync(2000))
+  expect(checks()).toHaveLength(2)
+  if (reason === 'close') {
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(screen.queryByLabelText('工作目录')).toBeNull()
+  } else {
+    fireEvent(window, new Event(reason))
+  }
+  await act(async () => late.resolve(json(401, { error: 'unauthenticated' })))
+  expect(onSessionExpired).not.toHaveBeenCalled()
+  if (reason === 'close') return
+
+  fireEvent(window, new Event(reason === 'offline' ? 'online' : 'pageshow'))
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: '校验目录' })) })
+  await act(() => vi.advanceTimersByTimeAsync(4000))
+  expect(checks()).toHaveLength(3)
+  expect(checks()[2]?.init?.body).toEqual(checks()[0]?.init?.body)
+  expect(screen.getByText(/检查.*提供方/)).toBeTruthy()
+})
 
 test('bot_management_creates_bot_from_trimmed_target_payload', async () => {
   const user = userEvent.setup()

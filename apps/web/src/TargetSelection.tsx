@@ -1,5 +1,5 @@
 import { Badge, Button, ChoiceSelect, Empty, Input } from '@clowder/ui'
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import styles from './App.module.css'
 import {
   TargetCapabilityMatrix,
@@ -73,6 +73,7 @@ type Validation =
       binding: ValidationBinding
       canonicalDirectory: string
       models: ModelView[]
+      recheckPending: boolean
       capabilities: ParsedTargetCapabilities | null
       supportsBotPrompt: boolean
     }
@@ -417,6 +418,9 @@ export function TargetSelection({
 
   const instancesEpoch = useRef(0)
   const checkEpoch = useRef(0)
+  const lastCheckedTarget = useRef<string | null>(null)
+  const directoryForm = useRef<HTMLFormElement>(null)
+  const activeCheck = useRef<AbortController | null>(null)
   const previousEnvironmentSignature = useRef('')
   const previousConnection = useRef(connection)
   const realtimeUsable = connection !== 'reconnecting'
@@ -448,9 +452,26 @@ export function TargetSelection({
 
   const invalidateSelection = useCallback(() => {
     checkEpoch.current += 1
+    activeCheck.current?.abort()
     setValidation({ status: 'idle' })
     setSelectedModel(null)
     setSelectedVariant(null)
+  }, [])
+
+  const cancelPending = useEffectEvent(() => {
+    if (validation.status === 'validating' || (validation.status === 'valid' && validation.recheckPending)) {
+      invalidateSelection()
+    }
+  })
+  useLayoutEffect(() => {
+    window.addEventListener('offline', cancelPending)
+    window.addEventListener('pagehide', cancelPending)
+    return () => {
+      checkEpoch.current += 1
+      activeCheck.current?.abort()
+      window.removeEventListener('offline', cancelPending)
+      window.removeEventListener('pagehide', cancelPending)
+    }
   }, [])
 
   // Losing the realtime channel invalidates any in-flight or previously
@@ -461,7 +482,6 @@ export function TargetSelection({
     previousConnection.current = connection
     if (connection === 'reconnecting' && previous !== 'reconnecting') {
       instancesEpoch.current += 1
-      checkEpoch.current += 1
       setCatalog(null)
       setInstancesError('')
       setInstancesLoading(false)
@@ -484,7 +504,6 @@ export function TargetSelection({
 
   useEffect(() => {
     if (selectedEnvironmentId && environments && !selectedEnvironment) {
-      checkEpoch.current += 1
       instancesEpoch.current += 1
       setSelectedEnvironmentId(null)
       setSelectedInstanceId(null)
@@ -585,8 +604,7 @@ export function TargetSelection({
     setSelectedInstanceId(next)
   }
 
-  async function validateDirectory(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
+  async function validateDirectory() {
     if (!realtimeUsable || !selectedEnvironment || !selectedInstance) return
     if (!currentCatalog) return
     if (
@@ -611,7 +629,15 @@ export function TargetSelection({
       setValidation({ status: 'invalid', error: formatError })
       return
     }
+    // Cancelling a check does not make the same target eligible for a second automatic retry.
+    const key = JSON.stringify(binding)
+    const firstCheck = key !== lastCheckedTarget.current
+    lastCheckedTarget.current = key
     const seq = ++checkEpoch.current
+    activeCheck.current?.abort()
+    const controller = new AbortController()
+    activeCheck.current = controller
+    const { signal } = controller
     setValidation({ status: 'validating', binding })
     setSelectedModel(null)
     setSelectedVariant(null)
@@ -620,6 +646,7 @@ export function TargetSelection({
         `/api/environments/${encodeURIComponent(binding.environmentId)}/target/check`,
         {
           method: 'POST',
+          signal,
           credentials: 'same-origin',
           headers: {
             'Content-Type': 'application/json',
@@ -669,6 +696,8 @@ export function TargetSelection({
         binding,
         canonicalDirectory: parsed.canonicalDirectory,
         models: parsed.models,
+        recheckPending: firstCheck && parsed.models.length === 0 &&
+          !isTargetCapabilitiesFailClosed(parsed.capabilities),
         capabilities: parsed.capabilities,
         supportsBotPrompt: parsed.supportsBotPrompt,
       })
@@ -713,11 +742,30 @@ export function TargetSelection({
     validation.status === 'valid' && validationMatchesCurrent ? validation : null
   const activeValidating = validation.status === 'validating' && validationMatchesCurrent
 
+  const recheck = useEffectEvent(() => {
+    if (!visibleValidation?.recheckPending) return
+    // The chat workspace keeps the target form mounted behind other pages.
+    if (!navigator.onLine || directoryForm.current?.closest('[hidden]')) {
+      invalidateSelection()
+      return
+    }
+    void validateDirectory()
+  })
+  useEffect(() => {
+    if (!visibleValidation?.recheckPending) return
+    const seq = checkEpoch.current
+    const timer = window.setTimeout(() => {
+      if (seq === checkEpoch.current) recheck()
+    }, 2000)
+    return () => window.clearTimeout(timer)
+  }, [visibleValidation])
+
   const capabilitiesFailClosed = isTargetCapabilitiesFailClosed(
     visibleValidation?.capabilities ?? null,
   )
   const availableModels =
     visibleValidation && !capabilitiesFailClosed ? visibleValidation.models : []
+  const emptyCatalog = visibleValidation && !capabilitiesFailClosed && availableModels.length === 0
   const modelOptions = availableModels.map((model) => ({
     value: modelSelectionValue(model),
     label: model.name || model.id,
@@ -899,7 +947,14 @@ export function TargetSelection({
         realtimeUsable &&
         selectedInstance &&
         selectedInstance.status === 'available' && (
-          <form className={styles.directoryForm} onSubmit={validateDirectory}>
+          <form
+            ref={directoryForm}
+            className={styles.directoryForm}
+            onSubmit={(event) => {
+              event.preventDefault()
+              void validateDirectory()
+            }}
+          >
             <Input
               label="工作目录"
               name="directory"
@@ -922,7 +977,7 @@ export function TargetSelection({
               disabled={!canValidate}
               aria-describedby={!directory.trim() ? 'directory-hint' : undefined}
             >
-              校验目录
+              {emptyCatalog ? '重试读取模型' : '校验目录'}
             </Button>
           </form>
         )}
@@ -987,10 +1042,12 @@ export function TargetSelection({
             />
           )}
           {availableModels.length === 0 ? (
-            <p className={styles.note}>
+            <p role="status" className={styles.note}>
               {capabilitiesFailClosed
                 ? '当前能力未知或尚未确认，不提供模型或配置选项。'
-                : '该目录没有可用模型，未提供任何模拟选项。'}
+                : visibleValidation.recheckPending
+                  ? '暂未读取到可用模型，约 2 秒后自动复查一次。'
+                  : '仍未读取到可用模型。请检查该实例的模型提供方配置和登录状态，再点「重试读取模型」。'}
             </p>
           ) : (
             <>
