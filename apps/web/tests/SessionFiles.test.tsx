@@ -1174,9 +1174,9 @@ test('完整文本预览提供加入草稿引用（相对路径、完整 SHA-256
   expect(onAddReference).toHaveBeenCalledTimes(2)
 })
 
-test('完整文本可在页面内试改，取消后原文和引用不变，不发额外请求', async () => {
+test('完整文本可试改并按行对照，返回保留选区，取消后原文和引用不变，不发额外请求', async () => {
   const user = userEvent.setup()
-  const content = 'alpha\r\nbeta\n'
+  const content = 'alpha\r\nbeta\nkeep\rtail\n'
   const fetchMock = vi.fn(async (input: RequestInfo | URL) =>
     json(200, readPathFromUrl(input) ? readBody('README.md', { content }) : treeBody([fileNode()])))
   vi.stubGlobal('fetch', fetchMock)
@@ -1187,12 +1187,33 @@ test('完整文本可在页面内试改，取消后原文和引用不变，不�
   expect(screen.queryByRole('button', { name: '编辑临时副本' })).toBeNull()
   rerender(<SessionFiles {...defaultProps} onAddReference={add} />)
   await user.click(screen.getByRole('button', { name: '编辑临时副本' }))
-  const editor = screen.getByRole('textbox', { name: '临时副本' })
-  expect(editor).toHaveProperty('value', 'alpha\nbeta\n')
+  const editor = screen.getByRole<HTMLTextAreaElement>('textbox', { name: '临时副本' })
+  expect(editor).toHaveProperty('value', 'alpha\nbeta\nkeep\ntail\n')
   expect(screen.queryByText(/尚未保存/)).toBeNull()
   expect(screen.queryByRole('button', { name: '加入草稿引用' })).toBeNull()
-  fireEvent.change(editor, { target: { value: 'alpha\n中文\n' } })
+  const draft = 'alpha\n中文\nkeep\ntail'
+  fireEvent.change(editor, { target: { value: draft } })
   expect(screen.getByText(/尚未保存/)).toBeTruthy()
+  editor.setSelectionRange(6, 8, 'backward')
+  const compare = () => user.click(screen.getByRole('button', { name: '查看改动' }))
+  const resume = () => user.click(screen.getByRole('button', { name: '返回编辑' }))
+  await compare()
+  const diff = screen.getByRole('region', { name: '读取时原文与临时副本的改动' })
+  expect(within(diff).getAllByRole('listitem').map(row => row.textContent)).toEqual([
+    '− 2 beta LF', '+ 2 中文 LF', '− 4 tail LF', '+ 4 tail 末尾无换行',
+  ])
+  expect(screen.queryByRole('textbox', { name: '临时副本' })).toBeNull()
+  expect(screen.queryByRole('button', { name: '加入草稿引用' })).toBeNull()
+  await resume()
+  expect(document.activeElement).toMatchObject({
+    value: draft, selectionStart: 6, selectionEnd: 8, selectionDirection: 'backward',
+  })
+  fireEvent.change(editor, { target: { value: content } })
+  await compare()
+  expect(screen.getByText('与读取时的原文相同。')).toBeTruthy()
+  expect(screen.queryByText(/尚未保存/)).toBeNull()
+  await resume()
+  fireEvent.change(editor, { target: { value: '下一版' } })
   await user.click(screen.getByRole('button', { name: '取消编辑' }))
   expect(screen.getByRole('region', { name: /文件内容/ }).textContent).toBe(content)
   await user.click(screen.getByRole('button', { name: '加入草稿引用' }))
