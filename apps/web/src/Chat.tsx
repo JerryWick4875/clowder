@@ -63,7 +63,7 @@ export type {
 } from './botChatContract'
 import { BotSetup, useChatNavigation, type BotPanel } from './ChatNavigation'
 import styles from './App.module.css'
-import { ChildSession } from './ChildSession'
+import { ChildSession, ResultDiff } from './ChildSession'
 import type { ConfirmedChild } from './DelegationTree'
 
 const MAX_ACTIVE_PENDING_EVENTS = 100
@@ -3956,6 +3956,9 @@ export function Chat({
     () => parentResults(visibleDetail?.events ?? []),
     [visibleDetail?.events],
   )
+  const renderChildCopy = activeSession && activeEnvironment?.status === 'online' &&
+    activeEnvironment.connection_generation && activeEnvironment.connection_generation > 0
+    ? renderConfirmation : undefined
   const sessionInteractions = useMemo(
     () =>
       visibleDetail
@@ -6479,7 +6482,26 @@ export function Chat({
                 delegationsPanelOpen ? [] : delegationResults,
               ).map((request) => {
                 if (Array.isArray(request)) {
-                  return <DelegationProgress key={`results:${request[0]!.seq}`} results={request} />
+                  return (
+                    <DelegationProgress
+                      key={`results:${visibleDetail.session.id}:${request[0]!.seq}`}
+                      results={request}
+                      renderDiff={result => (
+                        <ResultDiff
+                          key={result.seq}
+                          sessionId={visibleDetail.session.id}
+                          result={result}
+                          environments={environments}
+                          connection={connection}
+                          refreshing={checking}
+                          readHistory={readChildHistory}
+                          parentGeneration={activeEnvironment?.connection_generation}
+                          renderCopy={renderChildCopy}
+                          onSessionExpired={expireSession}
+                        />
+                      )}
+                    />
+                  )
                 }
                 const stateInfo = requestStateLabel(request.state)
                 const events = visibleDetail.events.filter(
@@ -6987,9 +7009,7 @@ export function Chat({
                 status={status}
                 connection={connection}
                 refreshing={refreshing}
-                renderCopy={activeSession && activeEnvironment?.status === 'online' &&
-                  activeEnvironment.connection_generation && activeEnvironment.connection_generation > 0
-                  ? renderConfirmation : undefined}
+                renderCopy={renderChildCopy}
                 readHistory={readChildHistory}
                 onSessionExpired={expireSession}
               />
