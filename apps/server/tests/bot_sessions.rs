@@ -353,6 +353,20 @@ async fn bot_first_submit_is_atomic_and_snapshot_does_not_drift_on_continue() {
         "stable prompt"
     );
     let session_id = first_submit["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        accepted["session"]["organization"],
+        json!({"title":null,"revision":0})
+    );
+    let renamed = client
+        .post(server.url(&format!("/api/sessions/{session_id}/title")))
+        .header("Cookie", &cookie)
+        .header("X-CSRF-Token", &csrf)
+        .header("Origin", server.origin())
+        .json(&json!({"title":"manual label","expected_revision":0}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renamed.status(), 200);
     let retransmit = post_bot(
         &server,
         &client,
@@ -413,6 +427,7 @@ async fn bot_first_submit_is_atomic_and_snapshot_does_not_drift_on_continue() {
     answer_probe(&mut daemon, &probe, "/real/work").await;
     let second_submit = next_submit(&mut daemon).await;
     assert_eq!(second_submit["session_id"], session_id);
+    assert!(!second_submit.to_string().contains("manual label"));
     assert_eq!(second_submit["directory"], snapshot["canonical_directory"]);
     assert_eq!(second_submit["provider_id"], snapshot["provider_id"]);
     assert_eq!(second_submit["model_id"], snapshot["model_id"]);
@@ -516,6 +531,10 @@ async fn bot_first_submit_is_atomic_and_snapshot_does_not_drift_on_continue() {
     let listed: Value = listed.json().await.unwrap();
     assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(listed["sessions"][0]["bot_snapshot"], snapshot);
+    assert_eq!(
+        listed["sessions"][0]["organization"]["title"],
+        "manual label"
+    );
     let detail = client
         .get(server.url("/api/sessions"))
         .header("Cookie", &cookie)

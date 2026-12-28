@@ -13,6 +13,7 @@ axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 base64 = "0.22"
 rand = "0.8"
+regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "syntax", "unicode-bool", "unicode-gencat"] }
 rpassword = "7"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

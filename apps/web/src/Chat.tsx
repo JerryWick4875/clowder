@@ -1,4 +1,4 @@
-import { Badge, Button, Empty, Input, Textarea } from '@clowder/ui'
+import { Badge, Button, Empty, IconButton, Input, Textarea } from '@clowder/ui'
 import {
   useCallback,
   useEffect,
@@ -28,6 +28,7 @@ import {
   MessagesSquare,
   Monitor,
   Network,
+  Pencil,
   Plus,
   ShieldAlert,
   Wrench,
@@ -41,6 +42,7 @@ import { SessionDiff } from './SessionDiff'
 import { AgentReply } from './AgentReply'
 import { ExcerptConfirmation, type ExcerptSelection, type RenderExcerpt } from './Excerpt'
 import { SessionFiles } from './SessionFiles'
+import { parseOrganization, SessionTitleEditor, type SessionOrganization, type TitleEdit } from './SessionTitleEditor'
 import { useSessionFilter } from './SessionFilter'
 import type { ChatTarget, TargetEnvironment } from './TargetSelection'
 import { DelegationProgress, parentResults, withParentResults } from './DelegationProgress'
@@ -53,6 +55,7 @@ import {
   botSelectionBindingKey,
   buildBotChatSubmitBody,
   parseBotSnapshot,
+  sessionTitle,
   type BotChatEntry,
   type BotSessionSnapshot,
 } from './botChatContract'
@@ -114,6 +117,7 @@ export interface ChatSession {
   created_at: number
   updated_at: number
   first_message: string | null
+  organization?: SessionOrganization
   needs_verification: boolean
   verification_reason: string | null
   /** Null for regular sessions and for older Servers that omit the field. */
@@ -508,7 +512,9 @@ export function parseSession(value: unknown): ChatSession | null {
     'variant',
   ]
   if (required.some((key) => typeof value[key] !== 'string')) return null
+  const organization = parseOrganization(value.organization)
   return {
+    ...(organization && { organization }),
     id: value.id as string,
     environment_id: value.environment_id as string,
     device_name: value.device_name as string,
@@ -1378,6 +1384,17 @@ function formatInteractionTime(seconds: number): string {
   }
 }
 
+// A directory response or a chat acknowledgement can predate a local rename.
+function mergeSession(existing: ChatSession, fresh: ChatSession): ChatSession {
+  return {
+    ...existing,
+    ...fresh,
+    organization: (existing.organization?.revision ?? -1) > (fresh.organization?.revision ?? -1)
+      ? existing.organization : fresh.organization,
+    first_message: fresh.first_message ?? existing.first_message,
+  }
+}
+
 function mergeSessionLists(
   current: ChatSession[] | null,
   snapshot: ChatSession[],
@@ -1392,11 +1409,7 @@ function mergeSessionLists(
     if (seen.has(existing.id)) continue
     const fresh = snapshotById.get(existing.id)
     if (fresh) {
-      ordered.push({
-        ...existing,
-        ...fresh,
-        first_message: fresh.first_message ?? existing.first_message,
-      })
+      ordered.push(mergeSession(existing, fresh))
       seen.add(existing.id)
       continue
     }
@@ -3704,6 +3717,7 @@ export function Chat({
 }) {
   const [sessions, setSessions] = useState<ChatSession[] | null>(null)
   const [unavailableReasons, setUnavailableReasons] = useState<Record<string, string>>({})
+  const [titleEdit, setTitleEdit] = useState<TitleEdit | null>(null)
   const [sessionsError, setSessionsError] = useState('')
   const [reloadSessions, setReloadSessions] = useState(0)
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
@@ -5383,12 +5397,7 @@ export function Chat({
           const existing = list.findIndex((item) => item.id === session.id)
           const next = [...list]
           if (existing >= 0) {
-            const previous = list[existing]!
-            next[existing] = {
-              ...previous,
-              ...session,
-              first_message: session.first_message ?? previous.first_message,
-            }
+            next[existing] = mergeSession(list[existing]!, session)
           } else {
             next.unshift({ ...session, first_message: session.first_message ?? text })
           }
@@ -6108,7 +6117,7 @@ export function Chat({
                 {item.kind === 'permission' ? <ShieldAlert aria-hidden /> : <MessageSquare aria-hidden />}
                 {'connection_generation' in item && '待核对'}{item.kind === 'permission' ? '审批' : '提问'}
                 <span className={styles.sessionText}>
-                  <strong>{session.first_message?.trim() || session.id}</strong>
+                  <strong>{sessionTitle(session, session.id)}</strong>
                   <small>{item.interaction_id}</small>
                   <span className={styles.visuallyHidden}>{session.id}</span>
                 </span>
@@ -6139,7 +6148,7 @@ export function Chat({
                 <button
                   type="button"
                   className={styles.sessionButton}
-                  title={`${session.first_message ?? ''} · ${session.device_name} · ${session.system_account} · ${session.instance_id} · ${session.id}`}
+                  title={`${sessionTitle(session)} · ${session.device_name} · ${session.system_account} · ${session.instance_id} · ${session.id}`}
                   aria-current={session.id === activeSessionId ? 'page' : undefined}
                   onClick={() => {
                     nav.close()
@@ -6152,7 +6161,7 @@ export function Chat({
                     <MessageSquare aria-hidden />
                   )}
                   <span className={styles.sessionText}>
-                    <strong>{session.first_message?.trim() || '尚无消息'}</strong>
+                    <strong>{sessionTitle(session)}</strong>
                     <small>
                       {session.device_name} · {session.system_account} · {session.instance_id}
                     </small>
@@ -6167,6 +6176,12 @@ export function Chat({
                   </span>
                   {drafts[session.id]?.text && <small>草稿</small>}
                 </button>
+                {session.organization && (
+                  <IconButton label={'修改会话标题 · ' + sessionTitle(session)} aria-haspopup="dialog"
+                    onClick={() => setTitleEdit({ id: session.id, organization: session.organization! })}>
+                    <Pencil aria-hidden />
+                  </IconButton>
+                )}
               </li>
             ))}
           </ul>
@@ -6180,6 +6195,16 @@ export function Chat({
       aria-label="对话"
     >
       {nav.navigation(sessionList, Boolean(botPanel && onBotEntryChange), jumpButton)}
+      {titleEdit && (
+        <SessionTitleEditor edit={titleEdit} csrfToken={csrfToken} onExpired={expireSession}
+          close={() => setTitleEdit(null)}
+          refresh={async (signal) => (await readSessions(signal))?.find((s) => s.id === titleEdit.id)?.organization}
+          update={(organization) => setSessions((current) => current && current.map((session) =>
+            session.id === titleEdit.id && (session.organization?.revision ?? -1) < organization.revision
+              ? { ...session, organization } : session,
+          ))}
+        />
+      )}
       <div className={styles.conversation}>
         <TargetHeader
           narrow={nav.narrow}
