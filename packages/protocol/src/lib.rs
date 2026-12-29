@@ -24,6 +24,7 @@ pub const DAEMON_WS_PATH: &str = "/api/daemon/ws";
 
 /// Daemon -> Server WebSocket upgrade capability declaration header.
 pub const DAEMON_CAPABILITIES_HEADER: &str = "x-clowder-daemon-capabilities";
+pub const DAEMON_CAPABILITY_BOT_MEMORY: &str = "bot_memory";
 pub const DAEMON_CAPABILITY_BOT_PROMPT: &str = "bot_prompt";
 pub const DAEMON_CAPABILITY_DELEGATION_SUPPLEMENT: &str = "delegation_supplement";
 pub const DAEMON_CAPABILITY_CHAT_REFERENCES: &str = "chat_references";
@@ -742,6 +743,9 @@ pub struct TargetResponse {
     /// check_directory can authorize a prompt for this specific target.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_bot_prompt: bool,
+    /// Opaque identity for the verified memory implementation on this target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_memory_proof: Option<String>,
     /// Tri-state capability projection for `check_directory`. Omitted by older
     /// Daemons and by every `!ok` response; consumers project `blocked`.
     #[serde(
@@ -797,6 +801,32 @@ fn deserialize_delegation_generation<'de, D: serde::Deserializer<'de>>(
     std::num::NonZeroU64::deserialize(input).map(|generation| Some(generation.get()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotMemoryMode {
+    Native,
+    Off,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotMemory {
+    pub mode: BotMemoryMode,
+    pub scope: String,
+    pub proof: String,
+}
+
+impl BotMemory {
+    pub fn is_valid(&self) -> bool {
+        [&self.scope, &self.proof].into_iter().all(|key| {
+            key.len() == 64
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatSubmit {
     /// Set only for a queued delegation supplement on the negotiated connection.
@@ -812,6 +842,8 @@ pub struct ChatSubmit {
         deserialize_with = "deserialize_bot_prompt"
     )]
     pub bot_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_memory: Option<BotMemory>,
     #[serde(rename = "type")]
     pub message_type: String,
     pub request_id: String,
@@ -4091,6 +4123,18 @@ mod capability_tests {
     }
 
     #[test]
+    fn bot_memory_rejects_unknown_modes_and_noncanonical_directory_keys() {
+        let mut data =
+            serde_json::json!({"mode":"native","scope":"a".repeat(64),"proof":"b".repeat(64)});
+        let parse = |v| serde_json::from_value::<BotMemory>(v);
+        assert!(parse(data.clone()).unwrap().is_valid());
+        data["scope"] = "../other".into();
+        assert!(!parse(data.clone()).unwrap().is_valid());
+        data["mode"] = "external".into();
+        assert!(parse(data).is_err());
+    }
+
+    #[test]
     fn capability_frames_project_tri_state_and_fail_closed() {
         // Tri-state wire names and `#[serde(other)]` folding of unknown states.
         for (state, name) in [
@@ -4238,6 +4282,7 @@ mod capability_tests {
 
         // TargetResponse: additive optional field, omitted when absent or !ok.
         let mut response = TargetResponse {
+            bot_memory_proof: None,
             supports_bot_prompt: false,
             message_type: TARGET_RESPONSE_TYPE.into(),
             request_id: "tgt_abc".into(),

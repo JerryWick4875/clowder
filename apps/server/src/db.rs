@@ -34,9 +34,16 @@ impl From<crate::delegation_db::DelegationDbError> for ControlWriteError {
 
 /// Current Clowder database schema version stored in SQLite `user_version`.
 ///
-/// Version 10 preserves v9 and adds one daily reminder per Bot.
+/// Version 11 adds optional Bot memory settings without changing existing sessions.
 /// Normal opens never migrate.
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
+
+const BOT_MEMORY_SQL: &str = "CREATE TABLE bot_memory (
+    bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
+    native INTEGER NOT NULL CHECK (native IN (0, 1)),
+    scope TEXT NOT NULL CHECK (length(scope) = 64 AND scope NOT GLOB '*[^a-f0-9]*'),
+    proof TEXT NOT NULL CHECK (length(proof) = 64 AND proof NOT GLOB '*[^a-f0-9]*')
+) STRICT";
 
 const BOT_REMINDERS_SQL: &str = "CREATE TABLE bot_reminders (
     bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
@@ -508,7 +515,7 @@ pub fn invalid_schema_message(path: &Path) -> String {
 
 /// Operator-facing message for databases whose schema version is not supported.
 pub fn unsupported_schema_message(path: &Path, found: i64) -> String {
-    if matches!(found, 8 | 9) {
+    if matches!(found, 8..=10) {
         format!(
             "拒绝打开数据库 {}：schema 版本为 {found}，当前支持版本 {SCHEMA_VERSION}。现有数据库文件保持不变。请使用匹配版本，或先停写并核对独立冷备，再用 clowder-server migrate-db --help 查看副本升级步骤。",
             path.display()
@@ -787,6 +794,7 @@ impl BotReminder {
 
 #[derive(Clone)]
 pub struct BotRecord {
+    pub memory: Option<clowder_protocol::BotMemory>,
     pub reminder: Option<BotReminder>,
     pub id: String,
     pub account_id: i64,
@@ -1463,6 +1471,7 @@ impl Store {
 
     fn validate_current_schema(conn: &Connection) -> Result<(), StoreError> {
         let mut allowed = vec![
+            "bot_memory",
             "bot_reminders",
             "session_organization",
             "accounts",
@@ -1789,6 +1798,7 @@ impl Store {
                 ("chat_requests", "request_id", "request_id", "CASCADE"),
             ],
         )?;
+        Self::validate_chat_indexes(conn, "bot_memory", &["bot_id"], &[])?;
         Self::validate_chat_indexes(conn, "bot_reminders", &["bot_id"], &[])?;
         Self::validate_chat_indexes(conn, "session_organization", &["session_id"], &[])?;
         Self::validate_chat_definitions(conn)?;
@@ -1822,6 +1832,7 @@ impl Store {
 
     fn validate_chat_definitions(conn: &Connection) -> Result<(), StoreError> {
         for (table, expected) in [
+            ("bot_memory", BOT_MEMORY_SQL),
             ("bot_reminders", BOT_REMINDERS_SQL),
             ("session_organization", SESSION_ORGANIZATION_SQL),
             ("chat_sessions", CHAT_SESSIONS_TABLE_DEF),
@@ -2201,8 +2212,8 @@ impl Store {
         Ok(())
     }
 
-    fn install_bot_reminders(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
-        tx.execute_batch(BOT_REMINDERS_SQL)?;
+    fn install_bot_memory(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+        tx.execute_batch(BOT_MEMORY_SQL)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Self::validate_current_schema(tx)
     }
@@ -2239,7 +2250,8 @@ impl Store {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 Self::create_v8_tables(&tx)?;
                 tx.execute_batch(SESSION_ORGANIZATION_SQL)?;
-                Self::install_bot_reminders(&tx)?;
+                tx.execute_batch(BOT_REMINDERS_SQL)?;
+                Self::install_bot_memory(&tx)?;
                 tx.commit()?;
             }
             match std::fs::hard_link(&tmp, path) {
@@ -3175,6 +3187,18 @@ impl Store {
             )
         })?;
         Ok(BotRecord {
+            memory: match row.get::<_, Option<bool>>(21)? {
+                Some(native) => Some(clowder_protocol::BotMemory {
+                    mode: if native {
+                        clowder_protocol::BotMemoryMode::Native
+                    } else {
+                        clowder_protocol::BotMemoryMode::Off
+                    },
+                    scope: row.get(22)?,
+                    proof: row.get(23)?,
+                }),
+                None => None,
+            },
             reminder: match row.get(17)? {
                 None => None,
                 Some(minute_utc) => Some(BotReminder {
@@ -3227,8 +3251,9 @@ impl Store {
     const BOT_SELECT: &str = "SELECT id, account_id, name, environment_id, instance_id, directory,
                 canonical_directory, connection_generation, provider_id, model_id,
                 variant, prompt, status, version, deleted_at, created_at, updated_at,
-                r.minute_utc, r.enabled, r.revision, r.effective_at
-         FROM bots LEFT JOIN bot_reminders r ON r.bot_id = bots.id";
+                r.minute_utc, r.enabled, r.revision, r.effective_at, m.native, m.scope, m.proof
+         FROM bots LEFT JOIN bot_reminders r ON r.bot_id = bots.id
+         LEFT JOIN bot_memory m ON m.bot_id = bots.id";
 
     fn read_bot_for_account(
         conn: &Connection,
@@ -3242,6 +3267,42 @@ impl Store {
                 Self::read_bot,
             )
             .optional()?)
+    }
+
+    pub(crate) fn set_bot_memory(
+        &self,
+        account_id: i64,
+        id: &str,
+        expected_version: i64,
+        memory: &clowder_protocol::BotMemory,
+        now: i64,
+    ) -> Result<BotRecord, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current =
+            Self::read_bot_for_account(&tx, id, account_id)?.ok_or(StoreError::BotNotFound)?;
+        if current.deleted_at.is_some() || current.status == "deleted" {
+            return Err(StoreError::BotDeleted);
+        }
+        if current.version != expected_version {
+            return Err(StoreError::BotVersionConflict);
+        }
+        if !Self::bot_environment_active_owned_tx(&tx, &current.environment_id, account_id)? {
+            return Err(StoreError::EnvironmentNotFound);
+        }
+        if current.memory.as_ref() != Some(memory) {
+            tx.execute("INSERT INTO bot_memory (bot_id,native,scope,proof) VALUES (?1,?2,?3,?4)
+                ON CONFLICT(bot_id) DO UPDATE SET native=excluded.native, scope=excluded.scope, proof=excluded.proof",
+                params![id, memory.mode==clowder_protocol::BotMemoryMode::Native,memory.scope,memory.proof])?;
+            tx.execute(
+                "UPDATE bots SET version=version+1, updated_at=?1 WHERE id=?2 AND account_id=?3",
+                params![now, id, account_id],
+            )?;
+        }
+        let updated =
+            Self::read_bot_for_account(&tx, id, account_id)?.ok_or(StoreError::BotNotFound)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn set_bot_reminder(

@@ -1,4 +1,4 @@
-import type { Bot as BotRecord, BotStatus } from './BotManagement'
+import type { Bot as BotRecord, BotStatus, MemoryMode } from './botApi'
 import type { TargetEnvironment } from './TargetSelection'
 
 /**
@@ -8,6 +8,7 @@ import type { TargetEnvironment } from './TargetSelection'
  * `model_id` and `variant` at the top level, so the two need separate parsers.
  */
 export interface BotSessionSnapshot {
+  memory_mode?: MemoryMode
   bot_id: string
   version: number
   environment_id: string
@@ -127,6 +128,7 @@ export function parseBotSnapshot(value: unknown): BotSessionSnapshot | null {
     return null
   }
   return {
+    ...(value.memory_mode === 'native' || value.memory_mode === 'off' ? { memory_mode: value.memory_mode } : {}),
     bot_id: value.bot_id as string,
     version: value.version,
     environment_id: value.environment_id as string,
@@ -277,7 +279,7 @@ export function botChatErrorReason(code: string): string | null {
     case 'choice_conflict':
       return '新建会话不能再指定历史会话，请重新选择。'
     case 'capability_unsupported':
-      return '当前目标不支持 Bot 职责说明。请升级运行环境，或修改 Bot 目标或清空提示词后新建会话。'
+      return '当前目标不支持 Bot 职责说明，或记忆能力未通过核验。请检查目标与提示词，如已选择记忆模式，请在 Bot 管理中重新核验并保存后新建会话。'
     case 'bot_disabled':
       return '该 Bot 已禁用，不能用于新会话；请先在 Bot 管理中启用。'
     case 'bot_deleted':

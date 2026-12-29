@@ -252,7 +252,7 @@ describe('botChatErrorReason', () => {
       no_session: '该 Bot 没有可继续的历史会话，请改为新建会话。',
       choice_conflict: '新建会话不能再指定历史会话，请重新选择。',
       capability_unsupported:
-        '当前目标不支持 Bot 职责说明。请升级运行环境，或修改 Bot 目标或清空提示词后新建会话。',
+        '当前目标不支持 Bot 职责说明，或记忆能力未通过核验。请检查目标与提示词，如已选择记忆模式，请在 Bot 管理中重新核验并保存后新建会话。',
       bot_disabled: '该 Bot 已禁用，不能用于新会话；请先在 Bot 管理中启用。',
       bot_deleted: '该 Bot 已删除，不能用于新会话；历史会话仍可查看。',
       not_found: 'Bot 或会话不存在，或不属于当前账号。',

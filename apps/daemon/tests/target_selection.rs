@@ -2131,8 +2131,8 @@ fn s6_1b_preserves_sqlite_schema_versions_without_migration() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(
-        version, 4,
-        "Daemon chat.sqlite schema is v4; references are part of the strict schema"
+        version, 5,
+        "Daemon chat.sqlite schema is v5; references are part of the strict schema"
     );
     let mut objects = db.prepare("SELECT type, name FROM sqlite_master").unwrap();
     let names: Vec<(String, String)> = objects

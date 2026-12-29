@@ -71,8 +71,10 @@ pub const ACP_FRAME_CHANNEL_CAPACITY: usize = 128;
 const ALLOWED_NOTIFICATION_METHODS: &[&str] = &["session/cancel"];
 
 /// Result of a successful `initialize` handshake.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpInitialize {
+    pub agent_name: Option<String>,
+    pub agent_version: Option<String>,
     pub protocol_version: u32,
     pub load_session: bool,
 }
@@ -684,6 +686,14 @@ impl AcpClient {
                         .await?;
                     self.inner.initialized.store(true, Ordering::SeqCst);
                     return Ok(AcpInitialize {
+                        agent_name: result
+                            .pointer("/agentInfo/name")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        agent_version: result
+                            .pointer("/agentInfo/version")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                         protocol_version: ACP_PROTOCOL_VERSION,
                         load_session,
                     });

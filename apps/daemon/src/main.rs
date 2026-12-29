@@ -44,6 +44,9 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::MigrateDb { snapshot, output } => {
+            clowder_daemon::chat::migrate_snapshot(&snapshot, &output)
+        }
         Command::CheckDb(path) => clowder_daemon::chat::check_snapshot(&path),
         Command::Version => {
             println!("{}", Command::version_line());

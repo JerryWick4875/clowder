@@ -26,6 +26,8 @@
 //! `supports_tool_injection=false`. `session/close` is never sent (it is a
 //! no-op upstream) and the adapter never claims it.
 
+mod memory;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt, PermissionsExt, symlink};
@@ -1362,6 +1364,8 @@ impl Drop for HermesWriteGuard<'_> {
 }
 
 struct HermesAdapterInner {
+    probe_identity: Option<String>,
+    bot_memory: Option<clowder_protocol::BotMemory>,
     worker: crate::adapter::CleanupWorker,
     client: AcpClient,
     allowed_directories: Vec<PathBuf>,
@@ -1716,6 +1720,14 @@ impl HermesAdapter {
         directory: &Path,
     ) -> Result<AdapterDirectoryProbe, AdapterError> {
         let canonical = self.canonical_directory(directory).await?;
+        // Recovery only needs the live initialize capabilities here. Never
+        // create a probe session inside a memory-bound chat home.
+        if self.inner.bot_memory.is_some() {
+            return Ok(AdapterDirectoryProbe {
+                models: Vec::new(),
+                capabilities: Some(self.capabilities(&[])),
+            });
+        }
         let Some(directory_text) = canonical.to_str().map(ToOwned::to_owned) else {
             return Err(AdapterError::InvalidDirectory(
                 "directory is not valid UTF-8".into(),
@@ -3933,6 +3945,24 @@ impl AdapterTurn for HermesActiveTurn {
 }
 
 impl AgentAdapter for HermesAdapter {
+    fn bot_memory(&self) -> Option<&clowder_protocol::BotMemory> {
+        self.inner.bot_memory.as_ref()
+    }
+
+    fn bot_memory_proof<'a>(&'a self, def: &'a InstanceDef) -> AdapterFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let proof = self.inner.probe_identity.as_ref()?;
+            if memory::identity(def).await.as_ref() == Some(proof)
+                && memory::can_mount(&self.inner.hermes_home).await
+                && !self.process_exited()
+            {
+                Some(proof.clone())
+            } else {
+                None
+            }
+        })
+    }
+
     fn process_exited(&self) -> bool {
         self.inner
             .teardown_started
@@ -4220,6 +4250,21 @@ pub async fn launch_hermes_with(
         ));
     };
 
+    let bot_memory = request.launch_options.bot_memory.as_ref();
+    let launch_identity = if request.purpose == AdapterPurpose::Probe || bot_memory.is_some() {
+        memory::identity(def).await
+    } else {
+        None
+    };
+    if let Some(memory) = bot_memory
+        && (request.purpose != AdapterPurpose::Chat
+            || !memory.is_valid()
+            || launch_identity.as_ref() != Some(&memory.proof))
+    {
+        return Err(AdapterError::Unsupported(
+            "Hermes Bot memory proof unavailable".into(),
+        ));
+    }
     let worker = crate::adapter::CleanupWorker::reserve().await?;
     let layout = build_layout(def, &request, &installs_source)?;
     // From here on this launch is the current generation of the isolated
@@ -4244,6 +4289,10 @@ pub async fn launch_hermes_with(
         )
         .await;
     }
+    let mut cmd = match bot_memory {
+        Some(binding) => memory::command(def, &layout.hermes_home, binding)?,
+        None => Command::new(&def.binary),
+    };
     let requested_model = request.model.cloned();
     if let Some(model) = &requested_model {
         validate_model_shape(model)?;
@@ -4302,18 +4351,21 @@ pub async fn launch_hermes_with(
         }
     };
     let config_path = layout.hermes_home.join("config.yaml");
-    let config_text = hermes_config_text(
+    let mut config_text = hermes_config_text(
         &base_url,
         &placeholder,
         default_model.as_deref(),
         clarify_explicit,
     );
+    if let Some(binding) = bot_memory {
+        let enabled = binding.mode == clowder_protocol::BotMemoryMode::Native;
+        config_text.push_str(&format!("memory:\n  memory_enabled: {enabled}\n  user_profile_enabled: {enabled}\n  provider: \"\"\n"));
+    }
     if let Err(error) = write_private_config(&config_path, &config_text) {
         stop_broker(broker).await;
         return Err(error);
     }
 
-    let mut cmd = Command::new(&def.binary);
     cmd.args(&def.args);
     cmd.current_dir(&layout.work);
     cmd.env_clear();
@@ -4397,10 +4449,22 @@ pub async fn launch_hermes_with(
     };
     let client =
         AcpClient::with_probe_mode(process, stdout, request.purpose == AdapterPurpose::Probe);
-    if let Err(error) = client
+    let initialized = client
         .initialize_with_elicitation_form(question_mode.declares_elicitation_form())
-        .await
-    {
+        .await;
+    let supported = initialized.as_ref().is_ok_and(memory::supported);
+    let probe_identity =
+        launch_identity.filter(|_| supported && request.purpose == AdapterPurpose::Probe);
+    let initialized = initialized.map_err(map_acp_error).and_then(|_| {
+        if bot_memory.is_some() && !supported {
+            Err(AdapterError::Unsupported(
+                "Hermes Bot memory version unavailable".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(error) = initialized {
         let _ = client.shutdown().await;
         stop_broker(broker).await;
         let cleanup_home = layout.hermes_home.clone();
@@ -4412,7 +4476,7 @@ pub async fn launch_hermes_with(
         )
         .await;
         launch_guard.mark_cleaned();
-        return Err(map_acp_error(error));
+        return Err(error);
     }
     // The persisted replay ledger lives in the per-session isolated root so
     // cancelled-turn projections survive daemon restarts. A malformed ledger
@@ -4435,6 +4499,8 @@ pub async fn launch_hermes_with(
         }
     };
     let inner = Arc::new(HermesAdapterInner {
+        probe_identity,
+        bot_memory: bot_memory.cloned(),
         worker: launch_guard.worker.clone(),
         client,
         allowed_directories: def.allowed_directories.clone(),
@@ -5399,6 +5465,8 @@ mod tests {
             .insert("turn-1".into(), HashSet::from(["fixture-request".into()]));
         let cancel = Arc::clone(&state.active_cancels["turn-1"]);
         let inner = Arc::new(HermesAdapterInner {
+            probe_identity: None,
+            bot_memory: None,
             worker,
             client,
             allowed_directories: vec![home.path().to_owned()],

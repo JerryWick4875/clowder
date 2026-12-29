@@ -76,6 +76,7 @@ fn submit_with_allow(
     allow_create_session: bool,
 ) -> ChatSubmit {
     ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
@@ -1031,7 +1032,8 @@ fn local_chat_state_rejects_wrong_index_uniqueness_partial_and_check_definition(
                     model_id TEXT NOT NULL,
                     variant TEXT NOT NULL,
                     created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
+                    updated_at INTEGER NOT NULL,
+                    bot_memory TEXT CHECK (length(bot_memory) <= 256)
                  );
                  CREATE TABLE chat_requests (
                     request_id TEXT PRIMARY KEY,
@@ -1049,11 +1051,12 @@ fn local_chat_state_rejects_wrong_index_uniqueness_partial_and_check_definition(
                     status TEXT NOT NULL {check_clause},
                     error TEXT,
                     created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
+                    updated_at INTEGER NOT NULL,
+                    bot_memory TEXT CHECK (length(bot_memory) <= 256)
                  );
                  CREATE INDEX idx_chat_requests_session ON chat_requests(clowder_session_id);
                  {CURRENT_AUXILIARY_SCHEMA}
-                 PRAGMA user_version = 4;"
+                 PRAGMA user_version = 5;"
             );
             conn.execute_batch(&ddl).unwrap();
         }
@@ -1120,7 +1123,7 @@ fn local_chat_state_creation_mode_and_rejection_are_safe() {
         let conn = rusqlite::Connection::open(&future_db).unwrap();
         conn.execute_batch(
             "CREATE TABLE keep_me (id INTEGER PRIMARY KEY);
-             PRAGMA user_version = 5;",
+             PRAGMA user_version = 6;",
         )
         .unwrap();
     }
@@ -1141,7 +1144,7 @@ fn local_chat_state_creation_mode_and_rejection_are_safe() {
              CREATE TABLE chat_requests (id TEXT PRIMARY KEY);
              CREATE INDEX idx_chat_requests_session ON chat_requests(id);
              {CURRENT_AUXILIARY_SCHEMA}
-             PRAGMA user_version = 4;",
+             PRAGMA user_version = 5;",
         ))
         .unwrap();
     }
@@ -1169,7 +1172,8 @@ fn local_chat_state_creation_mode_and_rejection_are_safe() {
                 model_id TEXT NOT NULL,
                 variant TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                bot_memory TEXT CHECK (length(bot_memory) <= 256)
              );
              CREATE TABLE chat_requests (
                 request_id TEXT PRIMARY KEY,
@@ -1187,11 +1191,12 @@ fn local_chat_state_creation_mode_and_rejection_are_safe() {
                 status TEXT NOT NULL,
                 error TEXT,
                 created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                bot_memory TEXT CHECK (length(bot_memory) <= 256)
              );
              CREATE INDEX idx_chat_requests_session ON chat_requests(clowder_session_id);
              {CURRENT_AUXILIARY_SCHEMA}
-             PRAGMA user_version = 4;",
+             PRAGMA user_version = 5;",
         ))
         .unwrap();
     }
@@ -2033,6 +2038,7 @@ if launch == 1:
     let req = "req_codex_chat_stop_1";
     let session = "clw_ses_codex_stop";
     let submit = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
@@ -2117,6 +2123,7 @@ if launch == 1:
         "clw_ses_codex_recover"
     };
     let second = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
@@ -2343,6 +2350,7 @@ if launch == 1:
     let req = "req_hermes_chat_stop_1";
     let session = "clw_ses_hermes_stop";
     let submit = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
@@ -2444,6 +2452,7 @@ if launch == 1:
         "clw_ses_hermes_recover"
     };
     let second = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
@@ -2499,7 +2508,7 @@ if launch == 1:
 }
 
 #[tokio::test]
-async fn bot_prompt_rejected_before_native_session() {
+async fn invalid_bot_prompt_or_unsupported_memory_rejected_before_native_session() {
     let work = TempDir::new().unwrap();
     let fake = start_fake().await;
     let (chat, canonical, state_dir) = start_chat(&fake, &work).await;
@@ -2521,6 +2530,19 @@ async fn bot_prompt_rejected_before_native_session() {
         assert_eq!(ack["ok"], false);
         assert_eq!(db_count(&state_dir, "chat_sessions"), 0);
     }
+    let id = "req_opencode_memory";
+    let mut request = submit(id, "clw_ses_bot", &canonical, "user");
+    request.bot_memory = Some(clowder_protocol::BotMemory {
+        mode: clowder_protocol::BotMemoryMode::Off,
+        scope: "a".repeat(64),
+        proof: "b".repeat(64),
+    });
+    spawn_submit(&chat, &tx, request);
+    assert_eq!(
+        recv_ack(&mut rx, id).await["error"],
+        "capability_unsupported"
+    );
+    assert_eq!(db_count(&state_dir, "chat_sessions"), 0);
     chat.shutdown().await;
 }
 

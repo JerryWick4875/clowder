@@ -131,6 +131,11 @@ export function BotEditor({
                 <p className={styles.note}>
                   重新校验后会用新目标覆盖原配置；也可以保留原目标。
                 </p>
+                {editing.memory_mode && (
+                  <p className={styles.notice}>
+                    更换运行环境或实例会保留记忆选择。请在「跨会话记忆」中重新核验并保存，未通过核验或新目标不支持时不能新建会话。
+                  </p>
+                )}
                 <div className={styles.rowActions}>
                   <Button onClick={onKeepExistingTarget} disabled={editorSubmitting}>
                     保留原目标

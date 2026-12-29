@@ -37,7 +37,7 @@ if (protocol_version !== protocol('clowder-daemon')) throw new Error('协议版�
 const server_schema = version(readFileSync('apps/server/src/db.rs', 'utf8'),
   /^pub const SCHEMA_VERSION: i64 = ([1-9]\d*);$/gm)
 const chat = readFileSync('apps/daemon/src/chat.rs', 'utf8')
-const daemon_chat_schema = version(chat, /^ +if version != ([1-9]\d*) \{$/gm)
+const daemon_chat_schema = version(chat.split('fn validate_schema(').at(1) ?? '', /^ +if version != ([1-9]\d*) \{$/gm)
 if (daemon_chat_schema !== version(chat, /PRAGMA user_version = ([1-9]\d*);/g)) {
   throw new Error('Daemon 聊天库的创建与校验版本不一致')
 }

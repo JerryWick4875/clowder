@@ -267,6 +267,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/bots", get(list_bots).post(create_bot))
         .route("/api/bots/{id}/sessions", get(list_bot_sessions))
+        .route("/api/bots/{id}/memory/check", post(check_bot_memory))
+        .route("/api/bots/{id}/memory", post(set_bot_memory))
         .route("/api/bots/{id}/reminder", post(set_bot_reminder))
         .route("/api/bots/{id}/disable", post(disable_bot))
         .route("/api/bots/{id}/enable", post(enable_bot))
@@ -1767,6 +1769,7 @@ fn bot_json(bot: &crate::db::BotRecord, context: &AuthContext, now: i64) -> serd
         "updated_at": bot.updated_at,
     });
     if context.browser().is_some() {
+        value["memory_mode"] = json!(bot.memory.as_ref().map(|m| m.mode));
         value["reminder"] = json!(bot.reminder.map(|plan| {
             let next = if bot.status == "enabled" {
                 plan.next_at(now)
@@ -1778,6 +1781,121 @@ fn bot_json(bot: &crate::db::BotRecord, context: &AuthContext, now: i64) -> serd
         }));
     }
     value
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryCheck {
+    expected_version: u64,
+    connection_generation: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryChoice {
+    expected_version: u64,
+    connection_generation: u64,
+    mode: clowder_protocol::BotMemoryMode,
+}
+
+async fn check_bot_memory(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<MemoryCheck>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let input = browser_write_request(&context, &headers, &uri, payload)?;
+    verify_bot_memory(&state, &context, &id, input, None).await
+}
+
+async fn set_bot_memory(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<MemoryChoice>, JsonRejection>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let input = browser_write_request(&context, &headers, &uri, payload)?;
+    verify_bot_memory(
+        &state,
+        &context,
+        &id,
+        MemoryCheck {
+            expected_version: input.expected_version,
+            connection_generation: input.connection_generation,
+        },
+        Some(input.mode),
+    )
+    .await
+}
+
+async fn verify_bot_memory(
+    state: &AppState,
+    context: &AuthContext,
+    id: &str,
+    input: MemoryCheck,
+    mode: Option<clowder_protocol::BotMemoryMode>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let expected = expected_bot_version(input.expected_version)?;
+    let failure = |error| bot_lifecycle_store_error(error, context.account_id, id);
+    let bot = state
+        .store
+        .find_bot_for_account(id, context.account_id)
+        .map_err(failure)?
+        .ok_or_else(|| failure(StoreError::BotNotFound))?;
+    if bot.deleted_at.is_some() {
+        return Err(failure(StoreError::BotDeleted));
+    }
+    if bot.version != expected {
+        return Err(failure(StoreError::BotVersionConflict));
+    }
+    let unsupported = || error_response(StatusCode::UNPROCESSABLE_ENTITY, "capability_unsupported");
+    // Re-check the target itself even when the saved proof has expired.
+    let mut snapshot = BotSessionSnapshot::from_bot(&bot);
+    snapshot.memory = None;
+    let probe = probe_bot_chat_target(state, context, &snapshot, Some(input.connection_generation))
+        .await
+        .map_err(|e| e.response(None))?;
+    let proof = probe.response.bot_memory_proof.ok_or_else(unsupported)?;
+    let scope = snapshot.memory_scope(context.account_id);
+    let binding = clowder_protocol::BotMemory {
+        scope,
+        proof,
+        mode: mode.unwrap_or(clowder_protocol::BotMemoryMode::Off),
+    };
+    if !binding.is_valid() {
+        return Err(unsupported());
+    }
+    state
+        .targets
+        .with_generation_current(&bot.environment_id, probe.generation, || {
+            if mode.is_none() {
+                let current = state
+                    .store
+                    .find_bot_for_account(id, context.account_id)
+                    .map_err(failure)?
+                    .ok_or_else(|| failure(StoreError::BotNotFound))?;
+                if current.version != expected {
+                    return Err(failure(StoreError::BotVersionConflict));
+                }
+                return Ok(Json(json!({"supported":true})));
+            }
+            let saved = state
+                .store
+                .set_bot_memory(
+                    context.account_id,
+                    id,
+                    expected,
+                    &binding,
+                    auth::now_unix_secs(),
+                )
+                .map_err(failure)?;
+            Ok(bot_envelope(&saved, context))
+        })
+        .ok_or_else(|| bot_connection_changed(state, context, &bot.environment_id).response(None))?
 }
 
 #[derive(serde::Deserialize)]
@@ -2686,7 +2804,12 @@ fn chat_session_json(session: &crate::db::ChatSessionRecord) -> serde_json::Valu
         "bot_id": session.bot_id,
         "bot_snapshot": session.bot_snapshot.as_deref().map(|value| {
             match serde_json::from_str::<BotSessionSnapshot>(value) {
-                Ok(snapshot) => serde_json::to_value(snapshot).unwrap_or(serde_json::Value::Null),
+                Ok(mut snapshot) => {
+                    let mode = snapshot.memory.take().map(|memory| memory.mode);
+                    let mut value = json!(snapshot);
+                    if let Some(mode) = mode { value["memory_mode"]=json!(mode); }
+                    value
+                },
                 Err(_) => {
                     tracing::error!(session_id = %session.id, "invalid bot session snapshot");
                     serde_json::Value::Null
@@ -4741,6 +4864,8 @@ struct SendChatModel {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct BotSessionSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory: Option<clowder_protocol::BotMemory>,
     bot_id: String,
     version: i64,
     environment_id: String,
@@ -4846,8 +4971,36 @@ fn new_chat_attempt_id() -> String {
 }
 
 impl BotSessionSnapshot {
-    fn prompt(self) -> Option<String> {
-        (!self.prompt.is_empty()).then_some(self.prompt)
+    fn needs_capability_check(&self) -> bool {
+        !self.prompt.is_empty() || self.memory.is_some()
+    }
+
+    fn from_bot(bot: &crate::db::BotRecord) -> Self {
+        Self {
+            memory: bot.memory.clone(),
+            bot_id: bot.id.clone(),
+            version: bot.version,
+            environment_id: bot.environment_id.clone(),
+            instance_id: bot.instance_id.clone(),
+            directory: bot.directory.clone(),
+            canonical_directory: bot.canonical_directory.clone(),
+            connection_generation: bot.connection_generation,
+            provider_id: bot.provider_id.clone(),
+            model_id: bot.model_id.clone(),
+            variant: bot.variant.clone(),
+            prompt: bot.prompt.clone(),
+        }
+    }
+
+    fn memory_scope(&self, account_id: i64) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(account_id.to_be_bytes());
+        for part in [&self.bot_id, &self.environment_id, &self.instance_id] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        format!("{:x}", hash.finalize())
     }
 }
 
@@ -4916,14 +5069,16 @@ async fn probe_bot_chat_target(
         status: StatusCode::UNPROCESSABLE_ENTITY,
         code: "capability_unsupported",
     };
-    if !snapshot.prompt.is_empty()
-        && !state
+    if snapshot.needs_capability_check() {
+        let caps = state
             .targets
             .daemon_capabilities(&snapshot.environment_id, generation)
-            .map_err(|_| bot_connection_changed(state, context, &snapshot.environment_id))?
-            .bot_prompt
-    {
-        return Err(unsupported);
+            .map_err(|_| bot_connection_changed(state, context, &snapshot.environment_id))?;
+        if (!snapshot.prompt.is_empty() && !caps.bot_prompt)
+            || (snapshot.memory.is_some() && !caps.bot_memory)
+        {
+            return Err(unsupported);
+        }
     }
     let model = SendChatModel {
         provider_id: snapshot.provider_id.clone(),
@@ -4955,6 +5110,13 @@ async fn probe_bot_chat_target(
     let probe = probe?;
     if probe.canonical_directory != snapshot.canonical_directory {
         return Err(target_error_failure(TargetError::Mismatch));
+    }
+    if snapshot.memory.as_ref().is_some_and(|memory| {
+        !memory.is_valid()
+            || memory.scope != snapshot.memory_scope(context.account_id)
+            || probe.response.bot_memory_proof.as_ref() != Some(&memory.proof)
+    }) {
+        return Err(unsupported);
     }
     if !snapshot.prompt.is_empty() && !probe.response.supports_bot_prompt {
         return Err(unsupported);
@@ -5971,19 +6133,7 @@ async fn send_chat(
             if payload_has_references {
                 return chat_error_with_state(StatusCode::CONFLICT, "request_conflict", "failed");
             }
-            let mut snapshot = BotSessionSnapshot {
-                bot_id: bot.id.clone(),
-                version: bot.version,
-                environment_id: bot.environment_id.clone(),
-                instance_id: bot.instance_id.clone(),
-                directory: bot.directory.clone(),
-                canonical_directory: bot.canonical_directory.clone(),
-                connection_generation: bot.connection_generation,
-                provider_id: bot.provider_id.clone(),
-                model_id: bot.model_id.clone(),
-                variant: bot.variant.clone(),
-                prompt: bot.prompt.clone(),
-            };
+            let mut snapshot = BotSessionSnapshot::from_bot(&bot);
             let probe = match probe_bot_chat_target(&state, &context, &snapshot, None).await {
                 Ok(probe) => probe,
                 Err(failure) => {
@@ -6255,15 +6405,7 @@ async fn send_chat(
     };
     match start_result {
         crate::db::StartChatRequestResult::Created(request) => {
-            dispatch_chat_request(
-                &state,
-                &context,
-                &request,
-                generation,
-                false,
-                snapshot.and_then(BotSessionSnapshot::prompt),
-            )
-            .await
+            dispatch_chat_request(&state, &context, &request, generation, false, snapshot).await
         }
         hit => {
             state.chat_attempts.finish(&attempt_id);
@@ -6354,7 +6496,7 @@ async fn resubmit_uncertain_chat(
             "uncertain",
         );
     }
-    let mut probe_failure = match snapshot.as_ref().filter(|s| !s.prompt.is_empty()) {
+    let mut probe_failure = match snapshot.as_ref().filter(|s| s.needs_capability_check()) {
         Some(snapshot) => probe_bot_chat_target(state, context, snapshot, Some(generation))
             .await
             .err(),
@@ -6449,15 +6591,7 @@ async fn resubmit_uncertain_chat(
         }
         return respond_existing_chat(state, context, row).await;
     }
-    dispatch_chat_request(
-        state,
-        context,
-        &row,
-        generation,
-        true,
-        snapshot.and_then(BotSessionSnapshot::prompt),
-    )
-    .await
+    dispatch_chat_request(state, context, &row, generation, true, snapshot).await
 }
 
 fn parse_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Response> {
@@ -6579,7 +6713,7 @@ async fn dispatch_chat_request(
     request: &crate::db::ChatRequestRecord,
     generation: u64,
     replayed_retry: bool,
-    bot_prompt: Option<String>,
+    snapshot: Option<BotSessionSnapshot>,
 ) -> Response {
     state.chat_attempts.register(&request.attempt_id);
     let mut guard = ChatDispatchGuard {
@@ -6596,7 +6730,7 @@ async fn dispatch_chat_request(
         request,
         generation,
         replayed_retry,
-        bot_prompt,
+        snapshot,
     )
     .await;
     let left_current_submitting = match state
@@ -6681,7 +6815,7 @@ async fn dispatch_chat_request_inner(
     request: &crate::db::ChatRequestRecord,
     generation: u64,
     replayed_retry: bool,
-    bot_prompt: Option<String>,
+    snapshot: Option<BotSessionSnapshot>,
 ) -> Response {
     let record = match state
         .store
@@ -6803,9 +6937,11 @@ async fn dispatch_chat_request_inner(
             }
         }
     }
+    let mut snapshot = snapshot;
     let submit = ChatSubmit {
+        bot_memory: snapshot.as_mut().and_then(|s| s.memory.take()),
         delegation_generation: None,
-        bot_prompt,
+        bot_prompt: snapshot.map(|s| s.prompt).filter(|p| !p.is_empty()),
         message_type: CHAT_SUBMIT_TYPE.to_owned(),
         request_id: request.request_id.clone(),
         session_id: request.session_id.clone(),
@@ -7201,6 +7337,7 @@ async fn daemon_websocket(
             clowder_protocol::DAEMON_CAPABILITY_DELEGATION_SUPPLEMENT,
         ),
         chat_references: daemon_supports(&headers, DAEMON_CAPABILITY_CHAT_REFERENCES),
+        bot_memory: daemon_supports(&headers, clowder_protocol::DAEMON_CAPABILITY_BOT_MEMORY),
         bot_prompt: daemon_supports(&headers, clowder_protocol::DAEMON_CAPABILITY_BOT_PROMPT),
     };
     upgrade
@@ -10240,6 +10377,7 @@ mod target_dispatch_tests {
 
     fn response_for(request_id: &str, environment_id: &str, action: &str) -> TargetResponse {
         TargetResponse {
+            bot_memory_proof: None,
             supports_bot_prompt: false,
             message_type: TARGET_RESPONSE_TYPE.into(),
             request_id: request_id.into(),
@@ -11691,6 +11829,7 @@ mod chat_outbound_cancel_tests {
     fn chat_submit(request_id: &str, session_id: &str) -> ChatSubmit {
         ChatSubmit {
             delegation_generation: None,
+            bot_memory: None,
             bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: request_id.into(),
@@ -14604,6 +14743,7 @@ mod daemon_connection_tests {
                 let request_id = parsed["request_id"].as_str().unwrap().to_owned();
                 let action = parsed["action"].as_str().unwrap().to_owned();
                 let response = clowder_protocol::TargetResponse {
+                    bot_memory_proof: None,
                     supports_bot_prompt: false,
                     message_type: clowder_protocol::TARGET_RESPONSE_TYPE.to_owned(),
                     request_id,
@@ -21532,6 +21672,7 @@ mod target_cancel_delivery_tests {
 
     fn list_response(request_id: &str, environment_id: &str) -> TargetResponse {
         TargetResponse {
+            bot_memory_proof: None,
             supports_bot_prompt: false,
             message_type: TARGET_RESPONSE_TYPE.to_owned(),
             request_id: request_id.to_owned(),

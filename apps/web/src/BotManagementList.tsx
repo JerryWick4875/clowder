@@ -1,13 +1,16 @@
+import { useState, type ReactNode } from 'react'
 import { AlertDialog, Badge, Button, Empty, Input, type Tone } from '@clowder/ui'
 import type { TargetEnvironment } from './TargetSelection'
 import {
   ENVIRONMENT_LABEL,
   ENVIRONMENT_TONE,
   formatTime,
+  MEMORY_LABEL,
   type Bot,
   type BotStatus,
   type LifecycleAction,
-  type ReminderInput,
+  type MemoryCheckResult,
+  type RowChange,
   type RowAction,
 } from './botApi'
 import styles from './BotManagement.module.css'
@@ -23,14 +26,14 @@ export interface BotManagementListProps {
   environments: TargetEnvironment[] | null
   listError: string
   listActionError: string
-  notice: string
+  notice: ReactNode
   dirty: boolean
   submitting: boolean
   pendingLifecycle: PendingLifecycleWrite | null
   onRetryLoad: () => void
   onOpenCreate: () => void
   onOpenEdit: (bot: Bot) => void
-  onRowAction: (bot: Bot, action: LifecycleAction | ReminderInput) => void
+  onRowAction: (bot: Bot, change: RowChange) => void
 }
 
 const STATUS_LABEL: Record<BotStatus, string> = {
@@ -46,6 +49,8 @@ const STATUS_TONE: Record<BotStatus, Tone> = {
 }
 
 const BUSY_LABEL: Record<RowAction, string> = {
+  'memory/check': '正在核验记忆能力…',
+  memory: '正在保存记忆选择…',
   reminder: '正在保存提醒…',
   disable: '正在禁用…',
   enable: '正在启用…',
@@ -67,7 +72,46 @@ function discardDialog(trigger: string, onConfirm: () => void) {
   )
 }
 
-function BotMemoryDetails({ bot, generation }: { bot: Bot; generation: number | null }) {
+type MemoryProps = Pick<BotManagementListProps, 'submitting' | 'onRowAction'> & { bot: Bot }
+
+function MemoryControls({ bot, generation, submitting, onRowAction }: MemoryProps & { generation: number }) {
+  // Results belong to this mounted target and connection, including late errors.
+  const [result, setResult] = useState<MemoryCheckResult | null>(null)
+  const input = { connection_generation: generation }
+  return (
+    <div className={styles.memoryActions}>
+      {result && !result.supported && <p className={styles.error} role="alert">{result.message}</p>}
+      {result?.supported && (
+        <p role="status" className={styles.note}>当前实例通过核验。保存后仅影响此 Bot 的新会话。</p>
+      )}
+      <Button
+        disabled={submitting}
+        onClick={() => {
+          setResult(null)
+          onRowAction(bot, { action: 'memory/check', input, onResult: setResult })
+        }}
+      >
+        核验记忆能力
+      </Button>
+      {result?.supported && (['native', 'off'] as const).map((mode) => (
+        <Button
+          key={mode}
+          disabled={submitting}
+          onClick={() => {
+            setResult(null)
+            onRowAction(bot, { action: 'memory', input: { ...input, mode } })
+          }}
+        >
+          保存为{MEMORY_LABEL[mode]}
+        </Button>
+      ))}
+    </div>
+  )
+}
+
+function BotMemoryDetails({
+  bot, generation, submitting, onRowAction,
+}: MemoryProps & { generation: number | null }) {
   const known = generation !== null && Number.isSafeInteger(generation) && generation > 0
   const connection = known ? `连接代次 ${generation}` : '连接代次未知'
   return (
@@ -83,24 +127,50 @@ function BotMemoryDetails({ bot, generation }: { bot: Bot; generation: number | 
             )}
           </dd>
         </div>
-        <div>
-          <dt>模式选择</dt>
-          <dd>未设置。暂不可选「关闭」「原生记忆」「外部记忆」或「混合记忆」。</dd>
-        </div>
-        <div>
-          <dt>实际状态</dt>
-          <dd>
-            <Badge tone="warning">未知</Badge> 缺少当前实例的记忆能力证明，未核实配置。
-            提示词不能证明记忆生效。
-          </dd>
-        </div>
-        <div>
-          <dt>原生记忆</dt>
-          <dd>
-            <Badge tone="warning">受限</Badge> 由工具自行管理。Clowder 无法保证关闭原生记忆或按 Bot 隔离，
-            也无法确认工具是否另接了记忆服务。
-          </dd>
-        </div>
+        {bot.memory_mode === undefined ? (
+          <>
+            <div>
+              <dt>模式选择</dt>
+              <dd>未设置。暂不可选「关闭」「原生记忆」「外部记忆」或「混合记忆」。</dd>
+            </div>
+            <div>
+              <dt>实际状态</dt>
+              <dd>
+                <Badge tone="warning">未知</Badge> 缺少当前实例的记忆能力证明，未核实配置。
+                提示词不能证明记忆生效。
+              </dd>
+            </div>
+            <div>
+              <dt>原生记忆</dt>
+              <dd>
+                <Badge tone="warning">受限</Badge> 由工具自行管理。Clowder 无法保证关闭原生记忆或按 Bot 隔离，
+                也无法确认工具是否另接了记忆服务。
+              </dd>
+            </div>
+          </>
+        ) : (
+          <>
+            <div>
+              <dt>模式选择</dt>
+              <dd>
+                {bot.memory_mode
+                  ? `已选择「${MEMORY_LABEL[bot.memory_mode]}」`
+                  : '未设置，沿用工具自身配置。提示词不能证明记忆生效或关闭，也不能保证按 Bot 隔离。'}
+              </dd>
+            </div>
+            <div>
+              <dt>实际状态</dt>
+              <dd>新会话会重新核验所选模式，实际状态见会话详情。旧会话沿用原配置，关闭不会清除历史。</dd>
+            </div>
+            <div>
+              <dt>试用范围</dt>
+              <dd>
+                仅限核验通过的 Linux Hermes 实例。原生模式按 Bot 分开加载和写入内置记忆，关闭时停用内置记忆。
+                两种模式都停用外部记忆提供方，不限制同一系统账号下的命令和文件工具。
+              </dd>
+            </div>
+          </>
+        )}
         <div>
           <dt>外部记忆</dt>
           <dd>Clowder 不提供外部记忆工具，也不检索、注入或写入外部记忆。</dd>
@@ -117,6 +187,17 @@ function BotMemoryDetails({ bot, generation }: { bot: Bot; generation: number | 
           </dd>
         </div>
       </dl>
+      {bot.memory_mode !== undefined && bot.status !== 'deleted' && (
+        known ? (
+          <MemoryControls
+            key={JSON.stringify([bot.version, bot.environment_id, bot.instance_id, generation])}
+            bot={bot}
+            generation={generation}
+            submitting={submitting}
+            onRowAction={onRowAction}
+          />
+        ) : <p className={styles.note}>请在运行环境和工作台都在线后核验记忆能力。</p>
+      )}
     </details>
   )
 }
@@ -146,7 +227,10 @@ function DailyReminder({
           event.preventDefault()
           const value = String(new FormData(event.currentTarget).get('time'))
           if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) return
-          onRowAction(bot, { hour: Number(value.slice(0, 2)), minute: Number(value.slice(3)), enabled: true })
+          onRowAction(bot, {
+            action: 'reminder',
+            input: { hour: Number(value.slice(0, 2)), minute: Number(value.slice(3)), enabled: true },
+          })
         }}
       >
         <Input label="提醒时间（UTC）" name="time" type="time" required defaultValue={time} disabled={submitting} />
@@ -154,7 +238,9 @@ function DailyReminder({
         {plan?.enabled && (
           <Button
             disabled={submitting}
-            onClick={() => onRowAction(bot, { hour: plan.hour, minute: plan.minute, enabled: false })}
+            onClick={() => onRowAction(bot, {
+              action: 'reminder', input: { hour: plan.hour, minute: plan.minute, enabled: false },
+            })}
           >
             暂停提醒
           </Button>
@@ -295,6 +381,8 @@ export function BotManagementList({
                 {!deleted && <DailyReminder bot={bot} submitting={submitting} onRowAction={onRowAction} />}
                 <BotMemoryDetails
                   bot={bot}
+                  submitting={submitting}
+                  onRowAction={onRowAction}
                   generation={
                     connected && environment?.status === 'online' ? environment.connection_generation : null
                   }
@@ -329,7 +417,7 @@ export function BotManagementList({
                       <Button onClick={() => onOpenEdit(bot)}>编辑</Button>
                     )}
                     <Button
-                      onClick={() => onRowAction(bot, lifecycleAction)}
+                      onClick={() => onRowAction(bot, { action: lifecycleAction })}
                       disabled={submitting}
                       busy={busy === lifecycleAction}
                     >
@@ -348,7 +436,7 @@ export function BotManagementList({
                         title={`删除 Bot「${bot.name}」？`}
                         description="删除后不能再编辑、启用或用于新会话；历史会话保留，名称继续占用、不能复用。"
                         confirm="确认删除"
-                        onConfirm={() => onRowAction(bot, 'delete')}
+                        onConfirm={() => onRowAction(bot, { action: 'delete' })}
                       />
                     )}
                   </div>

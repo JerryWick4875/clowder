@@ -956,6 +956,7 @@ pub struct DaemonCapabilities {
     pub delegation_supplement: bool,
     pub chat_references: bool,
     pub bot_prompt: bool,
+    pub bot_memory: bool,
 }
 
 struct ConnectionEntry {
@@ -1705,6 +1706,14 @@ impl TargetBroker {
                 "target directory response content mismatch"
             );
             return Err(TargetError::Mismatch);
+        }
+        if !response.ok
+            || capabilities_rejected
+            || !self
+                .daemon_capabilities(environment_id, generation)
+                .is_ok_and(|caps| caps.bot_memory)
+        {
+            response.bot_memory_proof = None;
         }
         response.supports_bot_prompt &= response.ok
             && !capabilities_rejected
@@ -5056,6 +5065,7 @@ mod chat_waiter_tests {
         } = connection;
         let submit = ChatSubmit {
             delegation_generation: None,
+            bot_memory: None,
             bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: "req_duplicate_waiter_01".into(),
@@ -5125,6 +5135,7 @@ mod chat_waiter_tests {
         } = connection;
         let submit = ChatSubmit {
             delegation_generation: None,
+            bot_memory: None,
             bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
             request_id: "req_downgrade_waiter_01".into(),
@@ -6669,6 +6680,7 @@ mod target_capacity_tests {
 
     fn list_response(request_id: &str, environment_id: &str) -> TargetResponse {
         TargetResponse {
+            bot_memory_proof: None,
             supports_bot_prompt: false,
             message_type: TARGET_RESPONSE_TYPE.to_owned(),
             request_id: request_id.to_owned(),

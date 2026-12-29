@@ -201,6 +201,15 @@
   overflow-wrap: anywhere;
 }
 
+.memoryActions {
+  margin-top: var(--space-3);
+}
+
+.memoryActions p {
+  flex-basis: 100%;
+}
+
+.memoryActions,
 .rowActions {
   display: flex;
   align-items: center;

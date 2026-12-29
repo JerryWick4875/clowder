@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { BotEditor, type BotEditorState } from './BotEditor'
 import { BotManagementList } from './BotManagementList'
 import type { ChatTarget, TargetEnvironment } from './TargetSelection'
@@ -20,8 +20,7 @@ import {
   writeBotRequest,
   type Bot,
   type BotConfigPayload,
-  type LifecycleAction,
-  type ReminderInput,
+  type RowChange,
   type RowAction,
   type WriteFailure,
 } from './botApi'
@@ -60,7 +59,7 @@ export function BotManagement({
   const [promptError, setPromptError] = useState('')
   const [formError, setFormError] = useState('')
   const [listActionError, setListActionError] = useState('')
-  const [notice, setNotice] = useState('')
+  const [notice, setNotice] = useState<ReactNode>('')
   const [pendingWrite, setPendingWrite] = useState<PendingWrite | null>(null)
   // State updates are asynchronous, so a ref lock is what actually keeps a
   // second submit in the same tick from sending a duplicate request.
@@ -309,7 +308,15 @@ export function BotManagement({
           return
         }
         mergeBot(updated)
-        setNotice(`已保存 Bot「${updated.name}」的修改。`)
+        const targetChanged = bot.environment_id !== updated.environment_id || bot.instance_id !== updated.instance_id
+        setNotice(
+          <>
+            已保存 Bot「{updated.name}」的修改。
+            {targetChanged && updated.memory_mode && (
+              <span>目标已更换，请在「跨会话记忆」中重新核验并保存记忆选择后再新建会话。</span>
+            )}
+          </>,
+        )
         resetEditor()
         return
       }
@@ -326,8 +333,16 @@ export function BotManagement({
     }
   }
 
-  async function changeBot(bot: Bot, change: LifecycleAction | ReminderInput) {
-    const action = typeof change === 'string' ? change : 'reminder'
+  async function changeBot(bot: Bot, change: RowChange) {
+    const { action } = change
+    function reportFailure(failure: WriteFailure) {
+      if (action === 'memory/check' && !failure.reload) {
+        change.onResult({ supported: false, message: failure.message })
+        return
+      }
+      applyFailure(failure, 'list')
+      if (failure.drop && editing?.id === bot.id) resetEditor()
+    }
     setListActionError('')
     setNotice('')
     const path =
@@ -337,7 +352,7 @@ export function BotManagement({
     try {
       const response = await writeBotRequest(path, action === 'delete' ? 'DELETE' : 'POST', csrfToken, {
         expected_version: bot.version,
-        ...(typeof change === 'string' ? {} : change),
+        ...('input' in change ? change.input : {}),
       })
       if (!mounted.current) return
       if (response.status === 401) {
@@ -345,17 +360,33 @@ export function BotManagement({
         return
       }
       if (response.ok) {
-        const updated = parseBotEnvelope(await readJson(response))
+        const data = await readJson(response)
         if (!mounted.current) return
-        if (!updated || (action === 'reminder' && !updated.reminder)) {
+        if (action === 'memory/check') {
+          if (data && typeof data === 'object' && 'supported' in data && data.supported === true) {
+            change.onResult({ supported: true })
+          } else {
+            change.onResult({ supported: false, message: '无法确认当前实例的记忆能力，请重新核验。' })
+          }
+          return
+        }
+        const updated = parseBotEnvelope(data)
+        if (!updated || updated.id !== bot.id ||
+          (action === 'reminder' && !updated.reminder) ||
+          (action === 'memory' && (updated.memory_mode !== change.input.mode || updated.version < bot.version ||
+            updated.environment_id !== bot.environment_id || updated.instance_id !== bot.instance_id))) {
           setListActionError(RESPONSE_UNREADABLE)
           setListReload((value) => value + 1)
           return
         }
         mergeBot(updated, bot.version)
-        setNotice(action === 'reminder'
-          ? `已保存「${updated.name}」的每日提醒。`
-          : SUCCESS_NOTICE[action](updated.name))
+        if (action === 'memory') {
+          setNotice(`已保存「${updated.name}」的记忆选择。新会话会重新核验，实际状态见会话详情。`)
+        } else if (action === 'reminder') {
+          setNotice(`已保存「${updated.name}」的每日提醒。`)
+        } else {
+          setNotice(SUCCESS_NOTICE[action](updated.name))
+        }
         return
       }
       const failure = classifyWriteError(
@@ -364,13 +395,10 @@ export function BotManagement({
         action,
       )
       if (!mounted.current) return
-      applyFailure(failure, 'list')
-      if (failure.drop && editing?.id === bot.id) resetEditor()
+      reportFailure(failure)
     } catch {
       if (!mounted.current) return
-      setListActionError(
-        `无法连接服务器，${ACTION_LABEL[action]} Bot 失败，请检查网络后重试。`,
-      )
+      reportFailure({ message: `无法连接服务器，${ACTION_LABEL[action]} Bot 失败，请检查网络后重试。` })
     }
   }
 
@@ -463,7 +491,7 @@ export function BotManagement({
         onOpenEdit={openEdit}
         onRowAction={(bot, change) => {
           void runWrite(
-            { kind: 'lifecycle', id: bot.id, action: typeof change === 'string' ? change : 'reminder' },
+            { kind: 'lifecycle', id: bot.id, action: change.action },
             () => changeBot(bot, change),
           )
         }}

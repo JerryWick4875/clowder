@@ -15,6 +15,7 @@ import {
   type SessionsFailure,
 } from './botChatContract'
 import type { TargetEnvironment } from './TargetSelection'
+import { MEMORY_LABEL } from './botApi'
 import { BotList } from './BotList'
 import { BotSessionChoice } from './BotSessionChoice'
 import { BotSessionList } from './BotSessionList'
@@ -298,6 +299,9 @@ export function BotSessionPicker({
       {chosenBot && choice === 'recent_session' && chosenSession?.bot_snapshot && (
         <p role="status" className={styles.notice}>
           {`将继续会话「${sessionTitle(chosenSession)}」，沿用该会话创建时的 Bot 快照（v${chosenSession.bot_snapshot.version}）。`}
+          {chosenSession.bot_snapshot.memory_mode && (
+            <span>续聊沿用记忆选择「{MEMORY_LABEL[chosenSession.bot_snapshot.memory_mode]}」。</span>
+          )}
         </p>
       )}
 

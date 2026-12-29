@@ -16,8 +16,8 @@ cp -a -- "$web" "$samples/good/web"
 {
   "commit": "$commit",
   "protocol_version": 1,
-  "server_schema": 10,
-  "daemon_chat_schema": 4
+  "server_schema": 11,
+  "daemon_chat_schema": 5
 }
 JSON
   find bin web manifest.json -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS

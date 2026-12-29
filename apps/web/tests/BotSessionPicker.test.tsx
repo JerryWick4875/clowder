@@ -394,6 +394,7 @@ test('bot_session_picker_requires_explicit_choice', async () => {
   expect(new Headers(init.headers).get('Content-Type')).toBe('application/json')
   // The session list and the opened conversation both carry the first message.
   await waitFor(() => expect(screen.getAllByText('帮我看看日志').length).toBeGreaterThanOrEqual(2))
+  expect(screen.getByText('跨会话记忆 · 实际状态未知')).toBeTruthy()
 })
 
 test('bot_session_picker_lists_owner_sessions', async () => {
@@ -482,7 +483,13 @@ test('bot_session_picker_uses_flat_snapshot_for_continue', async () => {
   const user = userEvent.setup()
   // The Bot was edited after the session was created; continuation must show
   // and keep the persisted snapshot, not the Bot's current nested model.
+  const original = botSession('clw_ses_a', '会话甲的问题', {
+    instance_id: 'hermes',
+    bot_snapshot: snapshot({ instance_id: 'hermes', memory_mode: 'native' }),
+  })
   const editedBot = bot({
+    memory_mode: 'off',
+    instance_id: 'hermes',
     model: { provider_id: 'litellm', id: 'claude-sonnet', variant: 'high' },
     version: 5,
   })
@@ -497,22 +504,25 @@ test('bot_session_picker_uses_flat_snapshot_for_continue', async () => {
   const calls = installFetch((url, init) => {
     if (url === '/api/bots') return json(200, { bots: [editedBot] })
     if (url === '/api/bots/bot_ops/sessions') {
-      return json(200, { sessions: [sessionA, nestedSnapshotSession] })
+      return json(200, { sessions: [original, nestedSnapshotSession] })
     }
     if (url === '/api/sessions' && init?.method === 'POST') {
       const body = JSON.parse(String(init.body)) as { request_id: string; text: string }
       posted.push(body)
       return json(202, {
-        session: sessionA,
+        session: original,
         request: requestRecord('clw_ses_a', body.request_id, body.text),
       })
     }
-    if (url === '/api/sessions') return json(200, { sessions: [sessionA] })
+    if (url === '/api/sessions') return json(200, { sessions: [original] })
     if (url === '/api/sessions/clw_ses_a') {
       return json(200, {
-        session: sessionA,
+        session: original,
         requests: posted.map((item) => requestRecord('clw_ses_a', item.request_id, item.text)),
-        events: [],
+        events: posted.length < 2 ? [] : [{
+          request_id: posted[1]!.request_id, seq: 1,
+          event: { kind: 'terminal', status: 'succeeded', error: null },
+        }],
       })
     }
     throw new Error('unexpected request ' + url)
@@ -535,6 +545,7 @@ test('bot_session_picker_uses_flat_snapshot_for_continue', async () => {
   expect(rowC.textContent).not.toContain('claude-sonnet')
 
   await user.click(history.getByRole('radio', { name: /会话甲的问题/ }))
+  expect(screen.getByText(/续聊沿用记忆选择「原生记忆」/)).toBeTruthy()
   await user.type(screen.getByRole('textbox', { name: '消息' }), '继续甲')
   await user.click(screen.getByRole('button', { name: '发送' }))
   await screen.findByText('继续甲')
@@ -549,6 +560,7 @@ test('bot_session_picker_uses_flat_snapshot_for_continue', async () => {
   // The opened session exposes the Server snapshot it continues with.
   const identifiers = screen.getByText('会话详情').closest('details')!
   expect(within(identifiers).getByText('Bot bot_ops')).toBeTruthy()
+  expect(identifiers.textContent).toContain('已选择「原生记忆」，实际状态待核实')
   expect(
     within(identifiers).getByText('Bot 快照：v2 · litellm / glm--glm-5.4 / low'),
   ).toBeTruthy()
@@ -566,6 +578,7 @@ test('bot_session_picker_uses_flat_snapshot_for_continue', async () => {
     connection_generation: 7,
     text: '第二句',
   })
+  expect(await screen.findByText('跨会话记忆 · 最近一轮已核实「原生记忆」')).toBeTruthy()
   expect(screen.queryByRole('region', { name: 'Bot 会话' })).toBeNull()
   expect(screen.queryByRole('button', { name: '用 Bot 开始' })).toBeNull()
 })
