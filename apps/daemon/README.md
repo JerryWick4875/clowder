@@ -6,7 +6,7 @@ Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](..
 
 ## Windows 交叉构建的范围
 
-Windows 目标仅供开发者检查构建，尚未开放试用。在装有相应 Rust 目标的 Linux 开发环境中，从仓库根目录分别检查库和可执行文件。
+Windows 目标仅供开发者检查构建和离线核验，尚未开放试用。在装有相应 Rust 目标的 Linux 开发环境中，从仓库根目录分别检查库和可执行文件。
 
 ```bash
 cargo check --locked -p clowder-daemon --target x86_64-pc-windows-gnu
@@ -15,7 +15,32 @@ cargo check --locked -p clowder-daemon --target x86_64-pc-windows-msvc
 
 GNU 目标还可用对应的 MinGW-w64 链接器运行 `cargo build --locked -p clowder-daemon --target x86_64-pc-windows-gnu`。交叉检查和链接都无法证明 Windows 上的原生构建、权限或进程行为。真机验证条件见 [ADR-0038](../../docs/adr/0038-windows-daemon-trial.md)。
 
-`src/targets/mod.rs` 与 `src/targets/launch.rs` 保留共享实例规则，`src/targets/runtime.rs` 及在线适配器仅在 Unix 构建。Windows 入口只允许查看帮助和版本。账号与路径尚未核验，`check-instances` 及下文的配对、连接、冷备和 MCP 命令均提示不可用并退出 1，不读取标准输入。文件、Git 和启动 Agent 也不可用。
+`src/targets/mod.rs` 与 `src/targets/launch.rs` 保留共享实例规则，`src/targets/runtime.rs` 及在线适配器仅在 Unix 构建。Windows 可查看帮助和版本。常规 `check-instances`、配对、连接、冷备和 MCP 命令均提示不可用并退出 1，不读取标准输入。文件、Git 和启动 Agent 也不可用。
+
+### Windows x64 离线核验
+
+仅限 ADR-0038 已获准的专用普通本机账号和本地合成目录。使用 MSVC x64 工具和 Windows SDK，在仓库根目录运行 `cargo build --locked -p clowder-daemon --target x86_64-pc-windows-msvc`。在该账号下用 cmd 运行下例，替换示例目录与账号。实例 JSON 用 UTF-8 无 BOM，最多 64 KiB。
+
+```cmd
+target\x86_64-pc-windows-msvc\debug\clowder-daemon.exe check-instances --inspect-root "C:\测试 目录" < instances.json
+```
+
+```json
+{
+  "instances": [{
+    "id": "work",
+    "system_account": "localtest",
+    "binary": "C:\\测试 目录\\probe.exe",
+    "root": "C:\\测试 目录\\runtime",
+    "allowed_directories": ["C:\\测试 目录\\workspace"]
+  }]
+}
+```
+
+- 只核验一个 OpenCode 实例。账号按系统返回的本机用户名精确匹配，不带域名。拒绝提权、管理员、额外启动参数、环境变量白名单、配置来源与 Git 元数据根目录。
+- 用 `--inspect-root` 单独指定普通固定 NTFS 卷上的合成目录。所有路径须在其内，用盘符绝对路径和原有大小写，不加尾部分隔符。拒绝网络、设备、重解析点、程序硬链接和检查期间的路径替换。
+- 实例根目录需可列出、进入、新建文件与子目录。至少一个工作目录，每个都需可列出、进入。程序须可读、有执行权限且为 x64 Windows EXE 映像。可在合成目录内复制本次构建的程序作为测试样本。
+- 通过退出 0，拒绝退出 1 并提示字段。核验不创建文件、不联网、不运行程序或检查模型。结果只反映当时的本地权限与映像格式，未验证程序身份、签名、依赖和实际启动能力。
 
 ## 连接前核对实例
 
