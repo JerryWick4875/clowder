@@ -6,7 +6,7 @@ Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](..
 
 ## Windows 交叉构建的范围
 
-Windows 11 x64 目前仅限获准的隔离试用，支持前台离线核验、配对、上线和单个 OpenCode 本机启动试用。Server 仍在 Linux 上运行。HTTPS/WSS 依赖 rustls 的 ring，需有目标平台的 C 构建工具。GNU 目标可用 MinGW-w64，在 Linux 开发环境从仓库根目录检查。MSVC 目标请在 Windows 上使用 MSVC x64 工具和 Windows SDK。
+Windows 11 x64 目前仅限获准的隔离试用，支持前台离线核验、配对、上线和单个 OpenCode 直聊。Server 仍在 Linux 上运行。HTTPS/WSS 和聊天库分别依赖 ring 与内置 SQLite，需有目标平台的 C 构建工具。GNU 目标可用 MinGW-w64，在 Linux 开发环境从仓库根目录检查。MSVC 目标请在 Windows 上使用 MSVC x64 工具和 Windows SDK。
 
 ```bash
 cargo check --locked -p clowder-daemon --target x86_64-pc-windows-gnu
@@ -15,7 +15,7 @@ cargo check --locked -p clowder-daemon --target x86_64-pc-windows-msvc
 
 GNU 目标还可用对应的 MinGW-w64 链接器运行 `cargo build --locked -p clowder-daemon --target x86_64-pc-windows-gnu`。交叉检查和链接都无法证明 Windows 上的原生构建、权限或进程行为。真机验证条件见 [ADR-0038](../../docs/adr/0038-windows-daemon-trial.md)。
 
-`src/targets/mod.rs` 与 `src/targets/launch.rs` 保留共享实例规则，`src/targets/runtime.rs` 及在线适配器仅在 Unix 构建。Windows 可查看帮助和版本。缺少 `--inspect-root` 的 `check-instances` 提示用法，冷备和 MCP 命令提示不可用，均退出 1 且不读取标准输入。文件、Git 和直聊也不可用。
+`src/targets/mod.rs` 与 `src/targets/launch.rs` 保留共享实例规则，Windows x64 与 Unix 共用目标探测、聊天投递、SQLite 和 OpenCode 的事件解析。Windows 只注册本次核实的 OpenCode。Windows 可查看帮助和版本。缺少 `--inspect-root` 的 `check-instances` 提示用法，冷备和 MCP 命令提示不可用，均退出 1 且不读取标准输入。远程文件、Git、审批、提问、停止、委派和 Bot 均不可用。
 
 ### Windows x64 离线核验
 
@@ -81,10 +81,20 @@ try {
 & $daemon connect @connection --inspect-root "C:\测试 目录" --opencode-instance "C:\测试 目录\instances.json"
 ```
 
-- 中心首次验证身份后，Daemon 核对本机账号、目录、程序和文件摘要，用指定工作目录启动本次进程。仅监听 IPv4 回环地址，临时密码由系统随机源生成。确认接口版本、进程、地址和临时目录后显示“OpenCode 2.5.1 已就绪”。这一步不检查模型，不向 Web 发布实例或能力。
+- 中心首次验证身份后，Daemon 核对本机账号、目录、程序和文件摘要，用指定工作目录启动本次进程。仅监听 IPv4 回环地址，临时密码由系统随机源生成。未提供模型设置时，确认接口版本、进程、地址和临时目录后显示“OpenCode 2.5.1 已就绪”，仅供本机试用，不发布实例或能力。
 - 就绪检查从等待监听开始，最多 30 秒。仅当 `GET /api/info` 完整返回 503 时，Daemon 等待 100 毫秒，重新核对同一进程、监听端口和连接归属，再检查一次。不会重置截止时间。进程退出、端口变化、其他 HTTP 错误或响应不完整时拒绝启动。不会重发工作请求。
 - 每次都在 `root` 内新建私有的 `run-` 子目录，隔离用户目录、数据、配置、缓存和临时文件。禁用项目配置、默认插件、自动更新与模型清单拉取。不继承宿主工具设置。无需模型时移除 `LITELLM_BASE_URL` 和 `LITELLM_API_KEY`。若已获准使用模型，只能通过 Daemon 的受控进程环境同时提供 `http://127.0.0.1:<非零端口>` 和一次性测试密钥，不在命令行、实例 JSON 或日志里填写。
 - 临时断线复用同一进程。按 Ctrl+C 或撤销后清理本次进程树。启动失败、进程意外退出或未能确认清空时返回非零退出码。前台进程异常终止时由 Windows 关闭专有 Job 并终止其中的进程。不会接管或停止已有服务。退出不自动删除运行目录，试用后随本次合成目录清理。目录约束无法隔离同账号的恶意程序。
+
+### Windows x64 前台直聊
+
+启动命令同上。仅在上述两个受控 LiteLLM 设置都存在时，Daemon 才查询工作目录下启用的 LiteLLM 模型。冷启动时模型清单可能暂时为空，最多等 10 秒。没有可用模型或无法核对私有聊天库时退出并提示原因。
+
+1. 等待控制台显示“OpenCode 2.5.1 已就绪，前台直聊已连接”。Daemon 会从仅上线的连接切换到声明 `windows_direct_chat` 的新连接。
+2. 在 Web 刷新运行环境，明确选择 Windows 账号和 OpenCode 实例。输入配置中唯一的工作目录，如 `C:\测试 目录\workspace`。保留原大小写、反斜杠和空格。检查通过后选择实际列出的模型和变体，发消息，再在同一会话续聊。
+3. 关闭第一个浏览器，在另一个浏览器用同一账号登录并查看会话历史。短暂断线会保留正在执行的轮次。重新连接后重新选择并检查目标。前台进程退出后可以查阅中心历史，下一次启动使用新的独立实例，不能接管上次的原生会话。
+
+只开放文字直聊。创建会话时禁止原生工具操作，发送前核对目录、模型和权限。私有状态目录下的 `chat\chat.sqlite` 保存本地映射、请求和待确认事件。它依靠 NTFS 私有权限保护，内容含消息明文。不要同时打开该库。若报告私有聊天库异常，先核对前台进程、目录权限与文件完整性。不要删除数据库或日志来绕过检查。试用结束后按上述要求撤销并清理专用目录。
 
 以下实例配置、Unix 本地状态、环境变量和工具使用说明仅适用于对应的 Unix 平台。
 

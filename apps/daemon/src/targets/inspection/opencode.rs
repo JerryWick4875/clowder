@@ -84,7 +84,7 @@ pub(super) async fn wait_ready(
     running: impl Fn() -> bool,
     mut listener: impl FnMut() -> Result<Option<u16>, &'static str>,
     mut info: impl AsyncFnMut(u16) -> Result<Option<serde_json::Value>, &'static str>,
-) -> Result<(), &'static str> {
+) -> Result<u16, &'static str> {
     use tokio::time::{Duration, Instant, sleep, timeout_at};
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut timeout_reason = "OpenCode 启动超时，无法确认就绪。";
@@ -114,7 +114,7 @@ pub(super) async fn wait_ready(
                     return Err("OpenCode 启动超时，无法确认就绪。");
                 }
                 if running() {
-                    return Ok(());
+                    return Ok(port);
                 }
                 break;
             }

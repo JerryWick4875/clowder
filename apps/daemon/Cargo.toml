@@ -21,8 +21,10 @@ url = "2"
 clowder-offline.workspace = true
 base64 = "0.22"
 libc = "0.2"
-rusqlite = { version = "0.44", features = ["bundled"] }
 sha2 = "0.10"
+
+[target.'cfg(any(unix, all(windows, target_arch = "x86_64")))'.dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }

@@ -131,6 +131,12 @@ pub const MCP_SHELL_METACHARACTERS: &[&str] = &["`", "$(", ">", "<", "|", ";", "
 
 /// Check executable permission for the effective OS identity (including ACLs
 /// and supplementary groups on Unix), not merely any execute bit.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn executable_present(_: &Path) -> bool {
+    // The Windows factory must prove availability from its live job.
+    false
+}
+
 #[cfg(unix)]
 pub fn executable_present(binary: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(binary) else {

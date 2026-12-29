@@ -6,6 +6,10 @@ mod opencode;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod account;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn current_account() -> Option<String> {
+    account::ordinary_user().map(|a| a.name)
+}
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod instance;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod job;
@@ -17,6 +21,8 @@ mod loopback;
 mod paths;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod storage;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use storage::ChatDirectory;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub use storage::WindowsState;
 
@@ -113,31 +119,7 @@ fn launch_directory<'a>(def: &'a InstanceDef, state: &str) -> Result<&'a str, &'
     Ok(work)
 }
 
-// Check the original spelling before any Path normalization, even on Windows.
-fn local_path(text: &str) -> bool {
-    matches!(text.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic())
-        && text.len() <= 4096
-        && text[3..].split('\\').all(|part| {
-            let base = part
-                .split('.')
-                .next()
-                .unwrap_or_default()
-                .trim_end()
-                .to_ascii_uppercase();
-            !part.is_empty()
-                && !part.ends_with([' ', '.'])
-                && !part.contains(['/', ':', '?', '*', '"', '<', '>', '|'])
-                && !part.chars().any(char::is_control)
-                && !matches!(
-                    base.as_str(),
-                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-                )
-                && !base
-                    .strip_prefix("COM")
-                    .or_else(|| base.strip_prefix("LPT"))
-                    .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
-        })
-}
+use clowder_protocol::is_windows_direct_chat_directory as local_path;
 
 #[cfg(test)]
 mod tests {

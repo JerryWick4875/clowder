@@ -90,10 +90,18 @@ RS
 
 ### 已确认的单实例试用范围
 
-[#453 v0.8](https://github.com/JerryWick4875/clowder/issues/453) 将跨端目录绑定、前台进程管理与真实直聊分开验收。[#520](https://github.com/JerryWick4875/clowder/issues/520) 只实现进程管理。Windows x64 的 `connect` 同时指定 `--inspect-root` 与 `--opencode-instance` 才在首次通过中心身份验证后启动一个本机实例。保持原有默认连接与离线检查，不发布能力或处理聊天请求。该进程属于此次前台运行，短暂断线不换进程。没有另起探测进程。
+[#453 v0.8](https://github.com/JerryWick4875/clowder/issues/453) 将跨端目录绑定、前台进程管理与真实直聊分开验收。[#520](https://github.com/JerryWick4875/clowder/issues/520) 只实现进程管理。Windows x64 的 `connect` 同时指定 `--inspect-root` 与 `--opencode-instance` 才在首次通过中心身份验证后启动一个本机实例。默认连接与离线检查仍不发布能力或处理聊天请求。该进程属于此次前台运行，短暂断线不换进程。没有另起探测进程。
 
 - 复用单实例离线声明和 NTFS 逐段检查，固定独立的工作目录、实例根目录与程序，核对官方 `@opencode/cli-windows-x64` 2.5.1 的文件摘要。每次在实例根目录下独占创建新的私有目录，隔离用户目录、配置、数据、缓存和临时文件。只允许受控环境中的一对 LiteLLM 设置，地址仅限显式端口的 IPv4 回环。
 - 使用下文第 4 项的 Job 创建进程。通过系统 TCP 表核对本次进程的回环监听与已建立连接，再在同一连接上认证并核对 `/api/info` 的进程号、版本、服务地址与临时路径。不会向其他监听者发送密码。启动失败、进程异常、退出和撤销均清理本次 Job。
+
+### 已确认的前台文字直聊范围
+
+[#457](https://github.com/JerryWick4875/clowder/issues/457) 沿用 v0.8 的受控实例和目录契约。未配置模型时保持 #520 的本机启动行为。启动后只在已提供受控 LiteLLM 回环设置、有可用模型且聊天库可用时切换到新的已认证 WSS 连接，单独声明 `windows_direct_chat`。沿用 [ADR-0024](0024-daemon-adapter-seam-and-process-lifecycle.md) 的适配器接口，探测和执行均使用前台进程持有的同一实例。每次连接重新核验身份，清空上一代能力。
+
+- 对模型目录、会话、事件流和消息请求，均在核对 Job、监听端口和 TCP 连接归属后通过该连接认证，无代理、重定向或自动重发。只采用该工作目录实时列出的已启用 LiteLLM 模型和匹配的变体。冷启动只在成功响应尚无可用模型时有界等待。
+- 沿用 [ADR-0014](0014-opencode-native-adapter.md) 的原生会话与轮次隔离。探测、首发、续聊复核本机账号、卷与文件标识及唯一目录。创建会话时通过 OpenCode 2.5.1 原生权限规则拒绝全部工具动作，创建后和每次发送前核对会话标识、目录、模型、变体和规则。只接受本次进程创建的原生会话。先接通 SSE，再发送一次文字消息，按会话和收件箱标识确认本轮。未确认的上游历史不作为成功证据。
+- 沿用 [ADR-0016](0016-web-direct-chat.md)、[ADR-0019](0019-daemon-disconnect-buffer.md) 和 [ADR-0020](0020-server-recovery-reconnect-sync.md) 的 SQLite 请求去重、事件缓冲、断线同步和确认清理。在状态目录的私有 `chat` 子目录内独占使用现有结构的 `chat.sqlite`。核对 NTFS 所有者、继承权限与路径，拒绝重解析、硬链接及已有旁文件。聊天数据依靠 NTFS 权限保护，只有配对身份另用 DPAPI 加密。重新启动后仅同步已保存的结果，不重建旧上下文。浏览器可从 Server 找回历史。
 
 ### 保护措施
 

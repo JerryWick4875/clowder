@@ -10,15 +10,17 @@ use serde::Deserialize;
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 mod inspection;
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use inspection::ChatDirectory;
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub use inspection::{WindowsOpenCode, WindowsState, inspect_windows_instance};
 pub(crate) mod launch;
 use launch::{
     MCP_SHELL_METACHARACTERS, normalized_absolute_path, rejected_command_flag, rejected_entry_path,
 };
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 mod runtime;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 pub use runtime::*;
 
 /// Controlled-launch limits for `InstanceDef` (§4.1).
@@ -109,7 +111,12 @@ pub fn current_system_account() -> Result<String, String> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn current_system_account() -> Result<String, String> {
+    inspection::current_account().ok_or_else(|| "无法核对本机普通账号。".to_owned())
+}
+
+#[cfg(not(any(unix, all(windows, target_arch = "x86_64"))))]
 pub fn current_system_account() -> Result<String, String> {
     Err("当前平台无法确认有效系统账号，已拒绝目标探测。".to_owned())
 }

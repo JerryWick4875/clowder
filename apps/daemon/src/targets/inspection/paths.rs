@@ -32,7 +32,7 @@ pub(super) fn verify(scope: &str, def: &InstanceDef) -> Result<(), &'static str>
     Ok(())
 }
 
-type Identity = (u32, u32, u32);
+pub(super) type Identity = (u32, u32, u32);
 
 pub(super) fn snapshot(
     scope: &str,

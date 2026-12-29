@@ -5,7 +5,7 @@ use super::{
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::ptr::null_mut;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use windows_sys::Win32::{
     Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
     System::SystemInformation::GetWindowsDirectoryW,
@@ -17,6 +17,12 @@ const CATALOG: &str = "请在合成目录内指定有效的 OpenCode 实例 JSON
 
 pub struct WindowsOpenCode {
     job: Job,
+    scope: String,
+    state: Arc<WindowsState>,
+    ids: Vec<paths::Identity>,
+    def: super::InstanceDef,
+    model_configured: bool,
+    port: OnceLock<u16>,
     _pins: Vec<File>,
     home: String,
     password: String,
@@ -66,11 +72,12 @@ impl WindowsState {
             Err(std::env::VarError::NotPresent) => Ok(None),
             Err(_) => Err("LiteLLM 设置无效。"),
         };
+        let base = settings("LITELLM_BASE_URL")?;
         let env = opencode::environment(
             &system_root()?,
             &home,
             &password,
-            settings("LITELLM_BASE_URL")?.as_deref(),
+            base.as_deref(),
             settings("LITELLM_API_KEY")?.as_deref(),
         )?;
         self.directory()?;
@@ -94,6 +101,12 @@ impl WindowsState {
         let job = Job::spawn(binary, "serve --hostname 127.0.0.1 --port 0", work, &env)?;
         Ok(WindowsOpenCode {
             job,
+            scope: scope.to_owned(),
+            ids,
+            state: self,
+            def,
+            model_configured: base.is_some(),
+            port: OnceLock::new(),
             _pins: pins,
             home,
             password,
@@ -145,19 +158,56 @@ fn system_root() -> Result<String, &'static str> {
 impl WindowsOpenCode {
     pub async fn wait_ready(&self) -> Result<(), &'static str> {
         use super::loopback;
-        opencode::wait_ready(
+        let port = opencode::wait_ready(
             self.job.pid,
             &self.home,
             || self.job.running(),
             || loopback::listener(self.job.pid),
             async |port| loopback::info(&self.job, port, &self.password).await,
         )
-        .await
+        .await?;
+        self.port.set(port).map_err(|_| "实例已就绪。")
     }
+
+    pub fn definition(&self) -> &super::InstanceDef {
+        &self.def
+    }
+
+    pub fn has_model_settings(&self) -> bool {
+        self.model_configured
+    }
+
+    pub(crate) fn work(&self) -> Result<&str, &'static str> {
+        let work = launch_directory(&self.def, &self.state.path)?;
+        self.state.directory()?;
+        if paths::snapshot(&self.scope, &self.def)?.1 != self.ids {
+            return Err(PRIVATE);
+        }
+        pinned(&self.state.account, work, false).ok_or(PRIVATE)?;
+        Ok(work)
+    }
+
+    pub(crate) async fn request<T>(
+        &self,
+        builder: hyper::http::request::Builder,
+        body: hyper::body::Bytes,
+        receive: impl AsyncFnOnce(hyper::Response<hyper::body::Incoming>) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        let port = *self.port.get().ok_or(PRIVATE)?;
+        self.work()?;
+        if !self.model_configured
+            || !self.job.running()
+            || super::loopback::listener(self.job.pid)? != Some(port)
+        {
+            return Err(PRIVATE);
+        }
+        super::loopback::request(&self.job, port, &self.password, builder, body, receive).await
+    }
+
     pub fn running(&self) -> bool {
         self.job.running()
     }
-    pub fn shutdown(self) -> Result<(), &'static str> {
+    pub fn shutdown(&self) -> Result<(), &'static str> {
         self.job.shutdown()
     }
 }

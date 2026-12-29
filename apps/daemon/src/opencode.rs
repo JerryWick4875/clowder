@@ -6,17 +6,28 @@
 //! interrupts and history into Clowder's adapter vocabulary. Credentials and complete environment
 //! configuration never appear in errors, logs or returned wire data.
 
+#[cfg(unix)]
 use base64::Engine as _;
-use serde_json::{Map, Value, json};
+#[cfg(unix)]
+use serde_json::json;
+use serde_json::{Map, Value};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(unix)]
+use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
+#[cfg(unix)]
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use crate::adapter::{
     AdapterCapabilities, AdapterDirectoryProbe, AdapterFactory, AdapterFuture,
     AdapterLaunchRequest, AdapterPurpose, AdapterTurn, AgentAdapter, DelegationSessionRequest,
@@ -27,7 +38,18 @@ use crate::adapter::{
     project_model_for_tool, rejected_entry_path, spawn_bounded_stderr_drain, stop_managed_child,
     validate_allowed_directory,
 };
+#[cfg(unix)]
 use crate::targets::{ConfigSource, ConfigSourceKind, opencode_static_config_allowed};
+
+#[cfg(windows)]
+use crate::adapter::{
+    AdapterCapabilities, AdapterDirectoryProbe, AdapterFuture, AdapterTurn, McpInjectionError,
+    NativeTurnHandle,
+};
+#[cfg(windows)]
+use crate::targets::ConfigSource;
+#[cfg(windows)]
+use std::time::Duration;
 
 pub const TOOL_OPENCODE: &str = "opencode";
 pub const TOOL_LABEL_OPENCODE: &str = "OpenCode";
@@ -117,6 +139,7 @@ impl ModelSelection {
         }
     }
 
+    #[cfg(unix)]
     fn native_variant(&self) -> &str {
         if self.variant.is_empty() {
             "default"
@@ -208,6 +231,7 @@ impl InstanceConfig {
 /// Value the controlled launcher produces for an allowlisted OpenCode
 /// environment name. `None` means the launcher has no value for it (the name
 /// is not in the tool table) and nothing is set.
+#[cfg(unix)]
 fn launcher_env_value(name: &str, root: &Path) -> Option<OsString> {
     match name {
         "LANG" => Some(OsString::from("C.UTF-8")),
@@ -260,6 +284,7 @@ pub type ProbedCapabilities = AdapterCapabilities;
 pub type DirectoryProbe = AdapterDirectoryProbe;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(unix)]
 struct ServerInfoCapabilities {
     supports_permission: bool,
     supports_question: bool,
@@ -270,6 +295,7 @@ struct ServerInfoCapabilities {
 /// `GET /api/mcp`. The raw `status.error` (child stderr) is folded into a
 /// private diagnostic class and never kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(unix)]
 enum McpUpstreamState {
     Connected,
     Pending,
@@ -280,6 +306,7 @@ enum McpUpstreamState {
     Absent,
 }
 
+#[cfg(unix)]
 fn unix_now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -677,29 +704,34 @@ pub struct WireEvent {
 }
 
 #[derive(Clone)]
+#[cfg(unix)]
 struct EndpointState {
     base_url: String,
     auth: String,
 }
 
 #[derive(Debug, Clone)]
+#[cfg(unix)]
 struct SessionBinding {
     directory: PathBuf,
     model: ModelRef,
 }
 
 #[derive(Default)]
+#[cfg(unix)]
 struct OpenCodeRuntime {
     endpoint: Option<EndpointState>,
     version: String,
     server_capabilities: Option<ServerInfoCapabilities>,
 }
 
+#[cfg(unix)]
 struct ManagedOpenCodeChild {
     child: Child,
     process_group: bool,
 }
 
+#[cfg(unix)]
 pub struct OpenCodeAdapter {
     cfg: InstanceConfig,
     runtime: Mutex<OpenCodeRuntime>,
@@ -715,6 +747,7 @@ pub struct OpenCodeAdapter {
     mcp_lock: tokio::sync::Mutex<()>,
 }
 
+#[cfg(unix)]
 impl OpenCodeAdapter {
     pub fn new(cfg: InstanceConfig) -> Self {
         // `no_proxy` avoids forwarding loopback requests through environment proxies.
@@ -2756,6 +2789,7 @@ impl OpenCodeAdapter {
     }
 }
 
+#[cfg(unix)]
 impl std::fmt::Debug for OpenCodeAdapter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (version, running) = self
@@ -2779,6 +2813,7 @@ impl std::fmt::Debug for OpenCodeAdapter {
     }
 }
 
+#[cfg(unix)]
 impl Drop for OpenCodeAdapter {
     fn drop(&mut self) {
         if let Some(mut managed) = self
@@ -2818,6 +2853,7 @@ impl AdapterTurn for ActiveTurn {
     }
 }
 
+#[cfg(unix)]
 impl OpenCodeAdapter {
     fn validate_session_model(
         &self,
@@ -2911,6 +2947,7 @@ impl OpenCodeAdapter {
     }
 }
 
+#[cfg(unix)]
 impl AgentAdapter for OpenCodeAdapter {
     fn process_exited(&self) -> bool {
         self.process_exited_shared()
@@ -3072,8 +3109,10 @@ impl AgentAdapter for OpenCodeAdapter {
 
 /// Built-in factory owning OpenCode v2 process strategy, isolated XDG root
 /// derivation, and `opencode serve` launch.
+#[cfg(unix)]
 pub struct OpenCodeAdapterFactory;
 
+#[cfg(unix)]
 impl OpenCodeAdapterFactory {
     fn build_config(request: &AdapterLaunchRequest<'_>) -> InstanceConfig {
         let def = request.def;
@@ -3118,6 +3157,7 @@ impl OpenCodeAdapterFactory {
     }
 }
 
+#[cfg(unix)]
 impl AdapterFactory for OpenCodeAdapterFactory {
     fn supports_bot_prompt(&self, def: &crate::targets::InstanceDef) -> bool {
         def.tool == self.tool_id()
@@ -3165,6 +3205,7 @@ impl AdapterFactory for OpenCodeAdapterFactory {
 
 /// FNV-1a is a fixed, cross-version stable tag for deriving an isolated
 /// OpenCode instance root from the model selection; Rust's DefaultHasher is not stable.
+#[cfg(unix)]
 fn stable_tag(input: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in input.as_bytes() {
@@ -3236,6 +3277,20 @@ impl ActiveTurn {
             }
             if is_round_scoped(&event) && (had_terminal || !self.accumulator.has_delivered()) {
                 continue;
+            }
+            #[cfg(windows)]
+            if matches!(
+                event,
+                AdapterEvent::PermissionAsked(_)
+                    | AdapterEvent::FormCreated(_)
+                    | AdapterEvent::ToolInputStarted { .. }
+                    | AdapterEvent::ToolCalled { .. }
+                    | AdapterEvent::ToolSuccess { .. }
+                    | AdapterEvent::ToolFailed { .. }
+            ) {
+                self.accumulator
+                    .mark_incomplete("unsupported tool or interaction");
+                return Err(AdapterError::Unsupported("text only".into()));
             }
             return Ok(Some(event));
         }
@@ -3319,7 +3374,10 @@ const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
 /// connected event observed while opening the stream. Frames are split on bytes and only then
 /// strictly decoded as UTF-8, so a multi-byte character split across HTTP chunks is preserved.
 struct EventStream {
+    #[cfg(unix)]
     response: reqwest::Response,
+    #[cfg(windows)]
+    response: windows::StreamBody,
     buffer: Vec<u8>,
     eof: bool,
     pending: Option<WireEvent>,
@@ -3819,6 +3877,7 @@ pub fn parse_form_detail(value: &Value) -> Result<FormDetail, AdapterError> {
     Ok(FormDetail { info, state })
 }
 
+#[cfg(unix)]
 fn validate_form_answer(form: &FormInfo, answer: &Map<String, Value>) -> Result<(), AdapterError> {
     for (key, value) in answer {
         let field = form
@@ -3852,12 +3911,14 @@ fn validate_form_answer(form: &FormInfo, answer: &Map<String, Value>) -> Result<
     Ok(())
 }
 
+#[cfg(unix)]
 fn is_supported_v2_version(version: &str) -> bool {
     version.split('.').next() == Some("2")
         && !version.is_empty()
         && version.bytes().all(|b| b.is_ascii_graphic())
 }
 
+#[cfg(unix)]
 fn parse_server_info_capabilities(info: &Value, version: &str) -> Option<ServerInfoCapabilities> {
     if !is_supported_v2_version(version) {
         return None;
@@ -3995,6 +4056,7 @@ fn parse_session_info(value: &Value) -> Result<SessionInfo, AdapterError> {
     })
 }
 
+#[cfg(unix)]
 fn parse_history_message(value: &Value) -> Result<HistoryMessage, AdapterError> {
     let obj = value
         .as_object()
@@ -4617,11 +4679,13 @@ pub fn permission_in_scope(workdir: &Path, request: &PermissionRequest) -> bool 
             .all(|r| resolve_resource_in_directory(workdir, r).is_some())
 }
 
+#[cfg(unix)]
 fn basic_auth(password: &str) -> String {
     let token = base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"));
     format!("Basic {token}")
 }
 
+#[cfg(unix)]
 fn random_token() -> Result<String, AdapterError> {
     use std::io::Read;
     let mut bytes = [0u8; 24];
@@ -4633,6 +4697,7 @@ fn random_token() -> Result<String, AdapterError> {
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
+#[cfg(unix)]
 fn validate_loopback_url(raw: &str) -> Result<String, AdapterError> {
     let trimmed = raw.trim_end_matches('/');
     let port = trimmed
@@ -4655,6 +4720,7 @@ fn validate_loopback_url(raw: &str) -> Result<String, AdapterError> {
     Ok(trimmed.to_string())
 }
 
+#[cfg(unix)]
 fn parse_listen_line(line: &str) -> Option<String> {
     let marker = "server listening on ";
     let idx = line.find(marker)?;
@@ -4667,6 +4733,7 @@ fn parse_listen_line(line: &str) -> Option<String> {
     }
 }
 
+#[cfg(unix)]
 fn classify_http_failure(status: u16, action: &str, _body: &str) -> AdapterError {
     match status {
         401 | 403 => AdapterError::LoginUnavailable("instance rejected credentials".into()),
@@ -4675,6 +4742,7 @@ fn classify_http_failure(status: u16, action: &str, _body: &str) -> AdapterError
     }
 }
 
+#[cfg(unix)]
 fn model_variant_key(model: &ModelRef) -> String {
     model
         .variant
@@ -4799,11 +4867,13 @@ pub fn sanitize_interrupt_reason(reason: &str) -> String {
 
 /// Owns a spawned child during launch so cancellation or early errors cannot leak it.
 /// Ownership moves into the adapter only after startup verification succeeds.
+#[cfg(unix)]
 struct ChildGuard {
     child: Option<Child>,
     process_group: bool,
 }
 
+#[cfg(unix)]
 impl ChildGuard {
     fn new(child: Child, process_group: bool) -> Self {
         Self {
@@ -4833,6 +4903,7 @@ impl ChildGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -4862,9 +4933,12 @@ fn url_encode_segment(input: &str) -> String {
     url_encode(input)
 }
 
+#[cfg(unix)]
 const CONFIG_SNAPSHOT_DIR: &str = "config-snapshots";
+#[cfg(unix)]
 const CONFIG_SNAPSHOT_FILE: &str = "opencode.json";
 
+#[cfg(unix)]
 fn config_snapshot_hash(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);
@@ -4876,6 +4950,7 @@ fn config_snapshot_hash(bytes: &[u8]) -> String {
     hash
 }
 
+#[cfg(unix)]
 fn static_config_bytes_allowed(bytes: &[u8]) -> bool {
     bytes.len() as u64 <= crate::targets::MAX_OPENCODE_STATIC_CONFIG_BYTES
         && matches!(
@@ -4886,6 +4961,7 @@ fn static_config_bytes_allowed(bytes: &[u8]) -> bool {
 
 /// Read a static OpenCode config through one file descriptor, bounded to the
 /// same size limit, and validate the bytes before they are copied.
+#[cfg(unix)]
 fn read_static_config_bytes(path: &Path) -> Option<Vec<u8>> {
     let file = std::fs::File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
@@ -4905,21 +4981,10 @@ fn set_snapshot_mode(path: &Path, mode: u32) -> Result<(), std::io::Error> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
-#[cfg(not(unix))]
-fn set_snapshot_mode(_path: &Path, _mode: u32) -> Result<(), std::io::Error> {
-    Ok(())
-}
-
+#[cfg(unix)]
 fn create_snapshot_dir(path: &Path) -> Result<(), std::io::Error> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(path)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir(path)
-    }
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
 }
 
 /// Write `bytes` as a content-addressed per-instance snapshot under
@@ -4927,6 +4992,7 @@ fn create_snapshot_dir(path: &Path) -> Result<(), std::io::Error> {
 /// root and hash directory are `0700`, the file is `0444`, writes use
 /// `create_new`, symlinked directories/files are rejected, and the result is
 /// verified to stay inside the canonical instance root.
+#[cfg(unix)]
 fn write_config_snapshot(root: &Path, bytes: &[u8]) -> Result<(PathBuf, PathBuf), ()> {
     let canonical_root = std::fs::canonicalize(root).map_err(|_| ())?;
     let snapshot_root = root.join(CONFIG_SNAPSHOT_DIR);
@@ -5017,6 +5083,7 @@ fn write_config_snapshot(root: &Path, bytes: &[u8]) -> Result<(PathBuf, PathBuf)
 /// Remove older content-addressed snapshot directories after a launch has
 /// written all current snapshots. Only real directories inside the owned
 /// snapshot root are removed; symlinks are never followed.
+#[cfg(unix)]
 fn cleanup_stale_config_snapshots(snapshot_root: &Path, keep: &HashSet<String>) {
     let Ok(entries) = std::fs::read_dir(snapshot_root) else {
         return;
@@ -5038,6 +5105,7 @@ fn cleanup_stale_config_snapshots(snapshot_root: &Path, keep: &HashSet<String>) 
     }
 }
 
+#[cfg(unix)]
 fn cleanup_config_snapshots(root: &Path) {
     let snapshot_root = root.join(CONFIG_SNAPSHOT_DIR);
     let Ok(meta) = std::fs::symlink_metadata(&snapshot_root) else {
@@ -5057,13 +5125,9 @@ fn create_symlink(target: &Path, link: &Path) -> Result<(), std::io::ErrorKind> 
     std::os::unix::fs::symlink(target, link).map_err(|error| error.kind())
 }
 
-#[cfg(not(unix))]
-fn create_symlink(_target: &Path, _link: &Path) -> Result<(), std::io::ErrorKind> {
-    Err(std::io::ErrorKind::Unsupported)
-}
-
 /// Map a cleanup report to its fail-closed result: a platform without `/proc`
 /// attribution or any residual process after SIGKILL is `ResidualProcess`.
+#[cfg(unix)]
 fn cleanup_report_result(report: McpProcessCleanupReport) -> Result<(), AdapterError> {
     if report.platform_supported && report.residual.is_empty() {
         Ok(())
@@ -5077,6 +5141,7 @@ fn cleanup_report_result(report: McpProcessCleanupReport) -> Result<(), AdapterE
 /// Decide the summary status and returned error of a failed injection attempt
 /// after cleanup ran: a residual tree always forces `Incomplete` and surfaces
 /// `ResidualProcess` instead of being swallowed by the primary failure.
+#[cfg(unix)]
 fn failed_injection_outcome(
     primary_status: McpInjectionStatus,
     primary_error: AdapterError,
@@ -5093,6 +5158,7 @@ fn failed_injection_outcome(
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 mod mcp_cleanup_tests {
     use super::*;
 
@@ -5149,3 +5215,9 @@ mod mcp_cleanup_tests {
         assert_eq!(cleanup_report_result(report(Vec::new(), true)), Ok(()));
     }
 }
+
+#[cfg(any(windows, test))]
+mod trial;
+
+#[cfg(windows)]
+mod windows;
