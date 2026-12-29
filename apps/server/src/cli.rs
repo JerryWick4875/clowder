@@ -57,7 +57,7 @@ fn main_help() -> String {
   migrate-db  从只读挂载的 v8、v9 或 v10 冷备创建独立 v11 副本（Linux）\n\
   check-db --snapshot <绝对路径>  仅检查停写后独立复制并只读挂载的数据库\n\
   init   在本机初始化登录账号和 SQLite 数据库（只接受本机操作）\n\
-  serve  启动 HTTPS 服务，同源提供 Web 与 API\n\
+  serve  默认启动 HTTPS 服务，同源提供 Web 与 API\n\
 \n\
 运行 {NAME} <子命令> --help 查看选项。"
     )
@@ -81,13 +81,15 @@ fn init_help() -> String {
 
 fn serve_help() -> String {
     format!(
-        "启动 Clowder HTTPS 服务（需要已初始化的数据库和显式配置的证书）。\n\
+        "启动 Clowder 服务（需要已初始化的数据库，默认 HTTPS 需显式指定证书）。\n\
 用法：{NAME} serve [选项]\n\
 \n\
 选项：\n\
   --database <路径>     SQLite 数据库文件（默认取 CLOWDER_DATABASE，否则 clowder.db）\n\
   --bind <地址>         监听地址（默认取 CLOWDER_BIND，否则 127.0.0.1）\n\
-  --port <端口>         监听端口（默认取 CLOWDER_PORT，否则 8443）\n\
+  --port <端口>         监听端口（默认取 CLOWDER_PORT，否则 HTTPS 8443、HTTP 8080）\n\
+  --http                仅限回环或私有 IPv4 直连，密码、会话与数据明文传输\n\
+  --https-port <端口>   与 --http 同用，另开 HTTPS 供 Daemon 等接入，须配置证书\n\
   --cert <路径>         PEM 证书链文件（默认取 CLOWDER_TLS_CERT）\n\
   --key <路径>          PEM 私钥文件（默认取 CLOWDER_TLS_KEY）\n\
   --web-dir <路径>      Web 构建目录（默认取 CLOWDER_WEB_DIR，否则 apps/web/dist）\n\
@@ -203,6 +205,8 @@ where
     let mut args = args.into_iter();
     let mut database = None;
     let mut bind = None;
+    let mut http = false;
+    let mut https_port = None;
     let mut port = None;
     let mut cert = None;
     let mut key = None;
@@ -217,6 +221,10 @@ where
             }
             return Ok(Command::Help(HelpTopic::Serve));
         }
+        if arg == "--http" {
+            http = true;
+            continue;
+        }
         let (name, inline) = split_option(&arg);
         let value = match inline {
             Some(value) => value.to_owned(),
@@ -226,6 +234,7 @@ where
             "--database" => database = Some(PathBuf::from(value)),
             "--bind" => bind = Some(value),
             "--port" => port = Some(value),
+            "--https-port" => https_port = Some(value),
             "--cert" => cert = Some(PathBuf::from(value)),
             "--key" => key = Some(PathBuf::from(value)),
             "--web-dir" => web_dir = Some(PathBuf::from(value)),
@@ -238,6 +247,8 @@ where
         database,
         bind,
         port,
+        http,
+        https_port,
         cert,
         key,
         web_dir,

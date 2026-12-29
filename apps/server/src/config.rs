@@ -15,6 +15,8 @@ pub struct ServeArgs {
     pub database: Option<PathBuf>,
     pub bind: Option<String>,
     pub port: Option<String>,
+    pub http: bool,
+    pub https_port: Option<String>,
     pub cert: Option<PathBuf>,
     pub key: Option<PathBuf>,
     pub web_dir: Option<PathBuf>,
@@ -22,14 +24,24 @@ pub struct ServeArgs {
     pub pairing_ttl_secs: Option<String>,
 }
 
-/// Validated runtime configuration for the HTTPS server.
+#[derive(Debug, Clone)]
+pub struct HttpsConfig {
+    pub port: u16,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+pub(crate) fn lan_address(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if v4.is_loopback() || v4.is_private())
+}
+
+/// Validated runtime configuration for one or both listeners.
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
     pub database: PathBuf,
     pub bind: IpAddr,
-    pub port: u16,
-    pub cert: PathBuf,
-    pub key: PathBuf,
+    pub http_port: Option<u16>,
+    pub https: Option<HttpsConfig>,
     pub web_dir: PathBuf,
     pub session_ttl: Duration,
     pub pairing_ttl: Duration,
@@ -64,16 +76,24 @@ impl ServeArgs {
             .bind
             .or_else(|| env_string("CLOWDER_BIND"))
             .unwrap_or_else(|| DEFAULT_BIND.to_owned());
-        let bind: IpAddr = bind_text.parse().map_err(|_| {
-            ConfigError(format!(
-                "监听地址无效：{bind_text}。请用 --bind 或 CLOWDER_BIND 指定 IP 地址，例如 127.0.0.1 或 0.0.0.0。"
-            ))
-        })?;
+        let bind: IpAddr = match bind_text.parse() {
+            Ok(ip) if !self.http || lan_address(ip) => ip,
+            _ if self.http => {
+                return Err(ConfigError(
+                    "--http 仅允许回环或 RFC1918 私有 IPv4 地址，例如 127.0.0.1。".into(),
+                ));
+            }
+            _ => {
+                return Err(ConfigError(format!(
+                    "监听地址无效：{bind_text}。请用 --bind 或 CLOWDER_BIND 指定 IP 地址，例如 127.0.0.1 或 0.0.0.0。"
+                )));
+            }
+        };
 
         let port_text = self
             .port
             .or_else(|| env_string("CLOWDER_PORT"))
-            .unwrap_or_else(|| DEFAULT_PORT.to_string());
+            .unwrap_or_else(|| if self.http { 8080 } else { DEFAULT_PORT }.to_string());
         let port: u16 = port_text.parse().map_err(|_| {
             ConfigError(format!(
                 "监听端口无效：{port_text}。请用 --port 或 CLOWDER_PORT 指定 1-65535 的端口。"
@@ -82,8 +102,30 @@ impl ServeArgs {
 
         let cert = self.cert.or_else(|| env_path("CLOWDER_TLS_CERT"));
         let key = self.key.or_else(|| env_path("CLOWDER_TLS_KEY"));
-        let (cert, key) = match (cert, key) {
-            (Some(cert), Some(key)) => (cert, key),
+        let tls_port = match (self.http, self.https_port) {
+            (false, None) => Some(port),
+            (false, Some(_)) => {
+                return Err(ConfigError("--https-port 只能与 --http 一起使用。".into()));
+            }
+            (true, None) => None,
+            (true, Some(value)) => Some(
+                value
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| *p > 0 && *p != port)
+                    .ok_or_else(|| {
+                        ConfigError("--https-port 应在 1-65535 之间且与 HTTP 端口不同。".into())
+                    })?,
+            ),
+        };
+        let https = match (tls_port, cert, key) {
+            (None, None, None) => None,
+            (None, _, _) => {
+                return Err(ConfigError(
+                    "配置证书或私钥时请通过 --https-port 同时启用 HTTPS，或移除 --http。".into(),
+                ));
+            }
+            (Some(port), Some(cert), Some(key)) => Some(HttpsConfig { port, cert, key }),
             _ => {
                 return Err(ConfigError(
                     "缺少 HTTPS 证书或私钥。请用 --cert/--key 或 CLOWDER_TLS_CERT/CLOWDER_TLS_KEY 显式指定可读的 PEM 证书链和私钥文件；未配置可用证书时不会启动服务。"
@@ -132,9 +174,8 @@ impl ServeArgs {
         Ok(ServeConfig {
             database,
             bind,
-            port,
-            cert,
-            key,
+            http_port: self.http.then_some(port),
+            https,
             web_dir,
             session_ttl: Duration::from_secs(ttl_secs),
             pairing_ttl: Duration::from_secs(pairing_ttl_secs),

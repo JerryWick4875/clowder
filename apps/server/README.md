@@ -34,7 +34,7 @@ printf '%s\n' "$TEST_PASSWORD" | cargo run --locked -p clowder-server -- init --
 `--database` 指向的 SQLite 数据库使用当前 schema v11（`PRAGMA user_version = 11`），同时保存账号与 owner 当前能力、外部 token、登录会话、运行环境、配对邀请、环境身份、Bot、直聊会话/请求/事件/交互/恢复状态与委派持久表和会话整理信息（保留 v8 的 `delegations`、`delegation_events`、`cancel_operations`、`cancel_operation_targets`、`queued_supplements` 共 5 张委派表、14 条 `ON DELETE CASCADE` 外键与 18 个显式索引，`chat_sessions` 保持原有 7 个目标列不变）。邀请代码、认领凭证、Daemon 长期凭据与外部 token secret 只保存 SHA-256 哈希。schema v11 严格校验全部表定义、`chat_requests.references_json`、`delegations.references_json TEXT NOT NULL DEFAULT '[]' CHECK (length(CAST(references_json AS BLOB)) BETWEEN 2 AND 32768 AND instr(CAST(references_json AS BLOB), X'00') = 0)`、状态 CHECK 精确约束与索引唯一性/来源/部分索引/键列及定义，任何约束或去重索引被替换、缺失或添加 DEFAULT 均原样拒绝；常规打开原样拒绝 v10 及更旧数据库。详见 [ADR-0006](../../docs/adr/0006-delegation-interfaces.md)、[ADR-0020](../../docs/adr/0020-server-recovery-reconnect-sync.md) 与 [ADR-0021](../../docs/adr/0021-external-token-authentication.md)。
 
 - 新数据库由 `init` 在单个 `IMMEDIATE` 事务中直接创建当前 v11 结构并设为 Unix `0600`；重复 `init` 只校验并报告已初始化，不改写文件或权限。
-- `serve` 打开数据库时严格校验当前 v11 结构和至少一个账号，不迁移、不创建新表、不改 header，也不修改已有账号或数据；并在监听对外端口之前，先以单个 `IMMEDIATE` 事务将重启前遗留的 `submitting` 请求与 `claimed` 审批收敛为 `uncertain`（原因 `server_restarted`，同时追加 `interaction_resolved` 事件）。委派启动恢复分两阶段、绝不嵌套 SQLite 事务或持锁重入：事务 A 在单个 `IMMEDIATE` 事务内检查终态行的唯一父事件 `chat_events("{delegation_id}:result")`，已有父事件即收敛为 `delivered`，缺失的 `pending`/`delivering` 标记为 `delivering` 候选，原本 `uncertain` 的行保留为本次启动唯一一次受控重试候选；`submitting` 与启动时无活跃连接的 `running`/`waiting` 收敛为 `uncertain(server_restarted)` 并写一次脱敏 `verification_required`（已有更具体的 `uncertain` 原因不覆盖、终态不改）；`result_delivery_state='failed'` 保持原态并脱敏记录；`queued_supplements` 的 `dispatching` 收敛为 `uncertain`。事务 A 提交并释放锁后逐行调用既有 `project_delegation_result_to_parent` 独立事务补投影；helper 失败用新的独立 `IMMEDIATE` 事务把 `delivering` 写为 `uncertain(result_delivery_unconfirmed)`，该写入失败时启动返回错误且在绑定监听端口前退出；原本 `uncertain` 的投递重试失败保持原态且不重复追加 `verification_required`。全部恢复绝不自动重发 child、submit、event 或结果。正常登录和配对写入同一个数据库。
+- `serve` 打开数据库时严格校验当前 v11 结构和至少一个账号，不迁移、不创建新表、不改 header，也不修改已有账号或数据；并在开始处理请求之前，先以单个 `IMMEDIATE` 事务将重启前遗留的 `submitting` 请求与 `claimed` 审批收敛为 `uncertain`（原因 `server_restarted`，同时追加 `interaction_resolved` 事件）。委派启动恢复分两阶段、绝不嵌套 SQLite 事务或持锁重入：事务 A 在单个 `IMMEDIATE` 事务内检查终态行的唯一父事件 `chat_events("{delegation_id}:result")`，已有父事件即收敛为 `delivered`，缺失的 `pending`/`delivering` 标记为 `delivering` 候选，原本 `uncertain` 的行保留为本次启动唯一一次受控重试候选；`submitting` 与启动时无活跃连接的 `running`/`waiting` 收敛为 `uncertain(server_restarted)` 并写一次脱敏 `verification_required`（已有更具体的 `uncertain` 原因不覆盖、终态不改）；`result_delivery_state='failed'` 保持原态并脱敏记录；`queued_supplements` 的 `dispatching` 收敛为 `uncertain`。事务 A 提交并释放锁后逐行调用既有 `project_delegation_result_to_parent` 独立事务补投影；helper 失败用新的独立 `IMMEDIATE` 事务把 `delivering` 写为 `uncertain(result_delivery_unconfirmed)`，该写入失败时启动返回错误且在开始处理请求前退出；原本 `uncertain` 的投递重试失败保持原态且不重复追加 `verification_required`。全部恢复绝不自动重发 child、submit、event 或结果。正常登录和配对写入同一个数据库。
 - `serve` 和 `init` 都会拒绝旧版本库（含 #10 的 schema v1）、未知或更高版本、结构不匹配、含非 Clowder 对象、空文件、无关 SQLite 文件，以及符号链接、目录等非常规路径；拒绝时保持文件内容、header 与权限原样。已有文件权限不会被擅自修改。
 - 当前只支持 SQLite 默认回滚日志模式，不支持外部 WAL 模式或从 WAL 转换。在任何只读预检和可写打开之前，`serve` 与 `init` 会结合主文件 header 的读写版本及相邻 `-wal`/`-shm` 元数据保守识别 WAL 模式，即使主文件本身看似当前 v11 schema，也会以可操作错误拒绝，且不 checkpoint、不修改或删除主文件和 `-wal`/`-shm` 文件、不改变权限。请保持现有文件原样，并使用尚不存在的新路径重新运行 `clowder-server init` 创建新数据库。
 - 不提供原地升级或降级。`--database` 只有一个 SQLite 文件，不创建 `<database>.pairing` 或其他配对库，也不使用跨库账号绑定摘要。详见 [ADR-0013](../../docs/adr/0013-pairing-and-environment-identity.md)。
@@ -53,20 +53,42 @@ cargo run --locked -p clowder-server -- serve \
   --web-dir apps/web/dist
 ```
 
-默认监听 `127.0.0.1`，只允许本机访问。要从局域网访问，显式传入 `--bind 0.0.0.0`（或设置 `CLOWDER_BIND=0.0.0.0`），并确保防火墙只放行可信网络；证书需要覆盖你访问时使用的主机名或 IP。`serve` 只接受显式配置的 PEM 证书链和未加密私钥，证书或私钥缺失、不可读、格式错误都会在监听前以可操作错误退出，不会以明文传递凭据。
+默认监听 `127.0.0.1`，只允许本机访问。要从局域网访问，显式传入 `--bind 0.0.0.0`（或设置 `CLOWDER_BIND=0.0.0.0`），并确保防火墙只放行可信网络；证书需要覆盖你访问时使用的主机名或 IP。HTTPS 入口只接受显式配置的 PEM 证书链和未加密私钥，证书或私钥缺失、不可读、格式错误都会在监听前以可操作错误退出，不会以明文传递凭据。
 
 `serve` 在同一个 HTTPS 地址下提供 `apps/web/dist` 静态资源和 `/api`，静态文件请求会校验路径并限制在构建目录内。启动时会在绑定端口前 canonicalize 现有 Web 根目录、SQLite 数据库和 HTTPS 私钥：如果数据库、其相邻 `-wal`/`-shm`/`-journal` 文件或私钥落在静态根目录内（包括符号链接或路径别名），`serve` 会以可操作错误拒绝启动，避免私有数据被静态路由公开。同源主屏安装清单 `/manifest.webmanifest` 使用 `application/manifest+json`，与入口页和根目录的图标一样返回 `Cache-Control: no-store`。可切换的配置项如下（命令行参数优先于环境变量）：
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
 | `--database <路径>` | `CLOWDER_DATABASE` | `clowder.db` | 已初始化的当前 schema v11 SQLite 数据库（账号/owner 能力、外部 token、会话、配对、目录、Bot、直聊/恢复与委派状态）；旧版本库会被原样拒绝；未初始化时拒绝启动并提示先运行 `init` |
-| `--bind <IP>` | `CLOWDER_BIND` | `127.0.0.1` | 监听地址；局域网访问需显式设为 `0.0.0.0` |
-| `--port <端口>` | `CLOWDER_PORT` | `8443` | 监听端口；`0` 由系统分配端口并打印实际地址 |
-| `--cert <路径>` | `CLOWDER_TLS_CERT` | 无（必填） | PEM 证书链 |
-| `--key <路径>` | `CLOWDER_TLS_KEY` | 无（必填） | PEM 私钥 |
+| `--bind <IP>` | `CLOWDER_BIND` | `127.0.0.1` | HTTP 必须指定允许的 IPv4 字面量，HTTPS 单独运行时也支持通配绑定 |
+| `--port <端口>` | `CLOWDER_PORT` | HTTPS `8443` 或 HTTP `8080` | 监听端口；`0` 由系统分配端口并打印实际地址 |
+| `--http` | 无 | 关闭 | 开启局域网明文工作台 |
+| `--https-port <端口>` | 无 | 无 | 配合 `--http` 在同一 IP 启用加密入口，须在 1 到 65535 之间并与 HTTP 端口不同 |
+| `--cert <路径>` | `CLOWDER_TLS_CERT` | 无（启用 HTTPS 时必填） | PEM 证书链 |
+| `--key <路径>` | `CLOWDER_TLS_KEY` | 无（启用 HTTPS 时必填） | PEM 私钥 |
 | `--web-dir <路径>` | `CLOWDER_WEB_DIR` | `apps/web/dist` | Web 构建目录，必须包含 `index.html` |
 | `--session-ttl-secs <秒>` | `CLOWDER_SESSION_TTL_SECS` | `43200`（12 小时） | 登录会话有效期的秒数，必须大于 0 |
 | `--pairing-ttl-secs <秒>` | `CLOWDER_PAIRING_TTL_SECS` | `300`（5 分钟） | 配对邀请从创建到认领、批准与完成的有效秒数，必须大于 0 |
+
+## 显式开启局域网 HTTP 工作台
+
+**同网人员可能读取或修改密码、会话、一次性配对邀请和工作数据，进而操作接入设备。** 仅在能承担此风险的局域网使用，限制路由与防火墙，不向公网发布或转发端口。地址检查无法阻止端口转发。优先使用 HTTPS。
+
+完成上面的构建与账号初始化后任选一条命令。将 `192.168.1.20` 换成 Server 实际的私有 IPv4，浏览器直接打开 `http://192.168.1.20:8080`。省略地址和端口时沿用环境变量，未配置时监听 `127.0.0.1:8080`。
+
+```bash
+# 仅 HTTP，无设备接入
+cargo run --locked -p clowder-server -- serve --http --bind 192.168.1.20
+
+# 同一工作台使用 HTTP 和 HTTPS 两个入口
+cargo run --locked -p clowder-server -- serve --http --bind 192.168.1.20 \
+  --https-port 8443 --cert ./server.pem --key ./server.key
+```
+
+- 仅限回环和 RFC1918 私有 IPv4 直连。Server 核对实际对端、Host、端口与 Origin，拒绝代理转发头。明文入口独有的公开 `GET /api/lan-web` 返回 `{"http":true,"https_port":null}`，双入口时端口为数字。
+- 仅 HTTP 时不要设置证书和私钥参数或对应环境变量。双入口沿用原有证书配置来源。端口冲突或证书配置错误会使整个服务启动失败。移除 `--http` 和 `--https-port`，按原 HTTPS 方式启动即可关闭明文入口。
+- 双入口共用一个工作台。浏览器可以手动配对，邀请也会通过明文返回。Daemon 仍连接 `https://192.168.1.20:8443`，须通过 `--ca-cert` 校验证书和地址。外部 Bearer、令牌管理与 CLI 设备授权均限 HTTPS。
+- HTTP 使用独立的 `clowder_lan_session` 和 `clowder_lan_csrf`，不带 Secure。会话 Cookie 仍为 HttpOnly，两个 Cookie 都使用 SameSite=Strict。两个入口独立登录、恢复和退出，不能跨入口使用会话。登录有效期与限流规则保持一致。见 [ADR-0041](../../docs/adr/0041-lan-http.md)。
 
 ## 命令与退出码
 
@@ -86,14 +108,14 @@ cargo run --locked -p clowder-server -- serve --help
 
 - `POST /api/auth/login`：公开入口，但要求同源 `Origin`（以及存在时的 `Sec-Fetch-Site: same-origin`），请求体限制为 8 KiB。未知账号与错误密码返回相同的 `401 {"error":"invalid_credentials"}`；同一来源超过 5 次失败尝试/60 秒返回 `429 {"error":"too_many_attempts"}` 和 `Retry-After`，限流表有上限并会清理过期记录。登录响应返回账号名和 `csrf_token`。
 - 登录时若查询账号或写入登录会话失败，客户端仍收到 `500 internal_error`。Server 错误日志会区分这两个阶段，SQLite 提供扩展错误码时会记录数字字段 `sqlite_extended_code`，不附带数据库路径、错误原文或认证材料。
-- 登录成功后设置会话 cookie：`clowder_session` 使用 `Secure; HttpOnly; SameSite=Strict; Path=/` 和有限的 `Max-Age`；数据库只保存令牌的 SHA-256 哈希。`clowder_csrf` 保存给同源前端使用的 CSRF 令牌（不含 `HttpOnly`，不会用于认证）。
+- HTTPS 登录成功后设置会话 cookie：`clowder_session` 使用 `Secure; HttpOnly; SameSite=Strict; Path=/` 和有限的 `Max-Age`；数据库只保存令牌的 SHA-256 哈希。`clowder_csrf` 保存给同源前端使用的 CSRF 令牌（不含 `HttpOnly`，不会用于认证）。
 - `GET /api/auth/session`：需要登录，返回当前账号和 `csrf_token`；页面刷新后靠它恢复登录状态。
 - `POST /api/auth/logout`：需要登录、同源 `Origin` 和匹配会话的 `X-CSRF-Token`。服务端删除登录会话、清除 cookie，并立即关闭该登录会话的所有已打开 WebSocket；其他登录会话不受影响。撤销结果写入 SQLite，重启服务后旧会话仍被拒绝。
-- 除 `POST /api/auth/login` 与 `/api/daemon/*` 外的所有 `/api` 路径经过统一默认拒绝守卫：Browser-only 路径要求登录会话，未登录返回 `401 {"error":"unauthenticated"}`，已登录但路径不存在返回 `404 {"error":"not_found"}`；外部 Bearer 只能进入 ADR-0021 显式登记且具备有效 scope 的路由，其余路径返回 `403 forbidden`。没有远程初始化入口。
+- 除登录、HTTP 入口信息、HTTPS 下公开的设备授权请求和 Daemon 专用接口外的所有 `/api` 路径经过统一默认拒绝守卫：Browser-only 路径要求登录会话，未登录返回 `401 {"error":"unauthenticated"}`，已登录但路径不存在返回 `404 {"error":"not_found"}`；外部 Bearer 只能进入 ADR-0021 显式登记且具备有效 scope 的路由，其余路径返回 `403 forbidden`。没有远程初始化入口。
 
 ### 外部 token 与 Bearer scope
 
-以下 REST 已就绪，供 Web TokenManagement 页面和 CLI device flow 使用。完整认证契约见 [ADR-0021](../../docs/adr/0021-external-token-authentication.md)，device flow 见 [ADR-0025](../../docs/adr/0025-device-flow-cli.md)。
+以下 REST 仅限 HTTPS，供 Web TokenManagement 页面和 CLI device flow 使用。完整认证契约见 [ADR-0021](../../docs/adr/0021-external-token-authentication.md)，device flow 见 [ADR-0025](../../docs/adr/0025-device-flow-cli.md)。
 
 - `GET /api/capabilities`：返回全部已实现 scope（`read_targets`、`write_sessions`、`control_interactions`、`control_stop`、`manage_tokens`、`files`、`bot`、`delegation`），`reserved` 当前为空。Bot 相关接口按 owner 过滤，Bearer 请求需要 `bot` scope；委派相关接口按 owner 过滤，外部 Bearer 发起委派需 `delegation` + `write_sessions`（携带非空 `references` 另需 `files`），查询委派详情、事件、会话委派树与整棵树需 `delegation` + `read_targets`（查看 `references` 另需 `files`）。
 - `POST /api/tokens`：浏览器需要 Cookie、同源 Origin 与 CSRF；带 `manage_tokens` 的 Bearer 也可创建。body 为 `{"name":"...","scopes":["read_targets"]}` 或 `{"name":"...","scopes":"all"}`，`201` 返回最小 token DTO 与一次性 `secret`。默认 TTL 300 秒，每 owner 最多 8 个 active token；完整 secret 不在 SQLite、列表、URL、日志或错误体出现，数据库只保存 SHA-256 摘要。
@@ -271,9 +293,9 @@ Daemon 端点绕过浏览器会话守卫，但不能使用浏览器 cookie 认�
 
 ### 浏览器 WebSocket
 
-- `GET /api/ws`：WSS 握手要求登录、同源 `Origin`（以及存在时的 `Sec-Fetch-Site: same-origin`）。连接建立后先发送 `{"type":"ready"}`，随后立即发送当前 `{"type":"directory","environments":[...],"invitations":[...]}` 快照（首次连接与重连都直接取得正确快照，不依赖 REST 竞态）；邀请或目录发生变化时向每个已登录浏览器连接推送新的完整快照（结构同上述 REST 响应，不含邀请代码或凭据），支持 `ping`/`pong`。退出登录、会话过期或服务端轮询发现会话无效时以 `4401`（`session_revoked`）关闭；存储故障时 REST 返回 `500 {"error":"internal_error"}`，已建立连接以 `1011` 关闭以便重连。配对/目录写入失败返回 5xx，不伪装成 401。
+- `GET /api/ws`：WSS 或局域网 WS 握手要求登录、同源 `Origin`（以及存在时的 `Sec-Fetch-Site: same-origin`）。连接建立后先发送 `{"type":"ready"}`，随后立即发送当前 `{"type":"directory","environments":[...],"invitations":[...]}` 快照（首次连接与重连都直接取得正确快照，不依赖 REST 竞态）；邀请或目录发生变化时向每个已登录浏览器连接推送新的完整快照（结构同上述 REST 响应，不含邀请代码或凭据），支持 `ping`/`pong`。退出登录、会话过期或服务端轮询发现会话无效时以 `4401`（`session_revoked`）关闭；存储故障时 REST 返回 `500 {"error":"internal_error"}`，已建立连接以 `1011` 关闭以便重连。配对/目录写入失败返回 5xx，不伪装成 401。
 
-响应带有 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 和 HSTS 等安全头。`clowder-server serve` 的 tracing 日志写到 stderr，读取 `RUST_LOG` 过滤（未设置或无效时回退 `info`），保持人读格式、级别与既有字段，关闭 target、时间与颜色；成功写出的每个事件为单行，完整事件正文中的控制字符与 Unicode 行/段分隔符做一次可见转义并恰以一个 LF 结束。既有事件按白名单只记录事件类别、数字与随机环境、邀请、请求、会话、Bot 等不透明标识及白名单结果或错误类别，不记录密码、cookie、邀请代码、Daemon 凭据或请求体。数据库只保存邀请与 Daemon 凭据的 SHA-256 哈希。
+响应带有 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 等安全头。HTTPS 另加 HSTS。`clowder-server serve` 的 tracing 日志写到 stderr，读取 `RUST_LOG` 过滤（未设置或无效时回退 `info`），保持人读格式、级别与既有字段，关闭 target、时间与颜色；成功写出的每个事件为单行，完整事件正文中的控制字符与 Unicode 行/段分隔符做一次可见转义并恰以一个 LF 结束。既有事件按白名单只记录事件类别、数字与随机环境、邀请、请求、会话、Bot 等不透明标识及白名单结果或错误类别，不记录密码、cookie、邀请代码、Daemon 凭据或请求体。数据库只保存邀请与 Daemon 凭据的 SHA-256 哈希。
 
 ## 检查与测试
 

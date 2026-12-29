@@ -77,6 +77,8 @@
 
 ## 影响
 
+[ADR-0041](0041-lan-http.md) 补充了浏览器访问规则。局域网 HTTP 入口不提供外部令牌管理或 Bearer 认证。
+
 - S2-1b 只消费上述 REST/DTO 实现 TokenManagement 页面；S2-1c 实现 device flow 时必须复用 Browser + CSRF confirm 门控，不得让 Bearer 确认。
 - 后续会话/CLI 票复用这里的 Bearer context、scope 注册点和错误语义，不新增第二套认证或查询栈。新增业务入口必须显式登记 scope；Bot、文件、委派在各自 spec 实现前仍不可调用。
 - 本票不替换浏览器登录、不实现 device code、CLI profile、Web 页面或自动恢复/重发逻辑。`One-way door` 的 schema 与权限模型变更需要维护者审批合并及独立安全验证。

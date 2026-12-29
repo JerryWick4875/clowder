@@ -1002,3 +1002,384 @@ fn check_db_requires_an_explicit_cold_snapshot() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("未检查"));
     assert_eq!(std::fs::read(file).unwrap(), before);
 }
+
+fn start_lan(fixture: &Fixture, https_port: Option<u16>, ttl: u64) -> TestServer {
+    let mut opts = StartOptions::new(
+        fixture.db.clone(),
+        fixture.cert.clone(),
+        fixture.key.clone(),
+        fixture.web.clone(),
+        fixture.ca.ca_pem.clone(),
+    );
+    opts.extra_args = vec![
+        "--http".into(),
+        "--session-ttl-secs".into(),
+        ttl.to_string(),
+    ];
+    if let Some(port) = https_port {
+        opts.extra_args.push(format!("--https-port={port}"));
+    } else {
+        opts.extra_args.push("--use-env-tls".into());
+    }
+    TestServer::start(opts)
+}
+
+fn lan_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn lan_web_explicit_bind_and_host() {
+    let f = Fixture::new();
+    let server = start_lan(&f, None, 60);
+    assert_eq!(server.addr.ip().to_string(), "127.0.0.1");
+    assert!(server.logs().contains("明文"));
+    let client = lan_client();
+    let origin = format!("http://{}", server.addr);
+    let url = format!("{origin}/api/lan-web");
+    let response = client.get(&url).send().await.unwrap();
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!({"http":true, "https_port":null})
+    );
+    let web = client.get(&origin).send().await.unwrap();
+    assert_eq!(web.status(), 200);
+    assert!(!web.headers().contains_key("strict-transport-security"));
+    assert!(
+        web.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains(&format!("ws://{}", server.addr))
+    );
+    for (header, value) in [
+        ("Host", "localhost"),
+        ("Host", "127.0.0.1"),
+        ("Origin", "https://127.0.0.1"),
+        ("Forwarded", "proto=https"),
+        ("X-Forwarded-Host", "127.0.0.1"),
+        ("X-Forwarded-For", "127.0.0.1"),
+    ] {
+        assert_eq!(
+            client
+                .get(&url)
+                .header(header, value)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403,
+            "{header}"
+        );
+    }
+    for bind in ["0.0.0.0", "::1", "192.0.2.1", "169.254.1.2", "localhost"] {
+        let output = command_output(&["serve", "--http", "--bind", bind], &[]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("IPv4"));
+    }
+}
+
+async fn browser_login(f: &Fixture, client: &reqwest::Client, origin: &str) -> (String, String) {
+    let response = client
+        .post(format!("{origin}/api/auth/login"))
+        .header("Origin", origin)
+        .json(&serde_json::json!({"username": f.username, "password": f.password}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let cookies = set_cookies(&response);
+    let secure = origin.starts_with("https:");
+    let prefix = if secure { "clowder_" } else { "clowder_lan_" };
+    assert_eq!(cookies.len(), 2);
+    for cookie in &cookies {
+        assert!(cookie.starts_with(prefix) && cookie.contains("SameSite=Strict"));
+        assert_eq!(cookie.contains("Secure"), secure);
+        assert_eq!(
+            cookie.contains("HttpOnly"),
+            cookie.starts_with(&format!("{prefix}session="))
+        );
+    }
+    let csrf = response.json::<serde_json::Value>().await.unwrap()["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        cookie_pair(&cookies, &format!("{prefix}csrf"))
+            .unwrap()
+            .ends_with(&csrf)
+    );
+    (
+        cookie_pair(&cookies, &format!("{prefix}session")).unwrap(),
+        csrf,
+    )
+}
+
+#[tokio::test]
+async fn lan_web_session_ws_and_logout() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let f = Fixture::new();
+    let server = start_lan(&f, None, 60);
+    let client = lan_client();
+    let origin = format!("http://{}", server.addr);
+    let (cookie, csrf) = browser_login(&f, &client, &origin).await;
+    let session = || {
+        client
+            .get(format!("{origin}/api/auth/session"))
+            .header("Cookie", &cookie)
+    };
+    let restored = session()
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert!(restored["csrf_token"] == csrf && restored["account"]["username"] == f.username);
+    let ws = |source: &str| {
+        let mut request = format!("ws://{}/api/ws", server.addr)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("Cookie", cookie.parse().unwrap());
+        request
+            .headers_mut()
+            .insert("Origin", source.parse().unwrap());
+        tokio_tungstenite::connect_async(request)
+    };
+    let wrong_origin = format!("https://{}", server.addr);
+    assert!(
+        matches!(ws(&wrong_origin).await, Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 403)
+    );
+    let (mut stream, _) = ws(&origin).await.unwrap();
+    assert_eq!(ws_receive_json(&mut stream).await["type"], "ready");
+    assert_eq!(ws_receive_json(&mut stream).await["type"], "directory");
+    let logout = |source: &str, token: &str| {
+        client
+            .post(format!("{origin}/api/auth/logout"))
+            .header("Cookie", &cookie)
+            .header("Origin", source)
+            .header("X-CSRF-Token", token)
+    };
+    for attempt in [
+        logout(&wrong_origin, &csrf),
+        logout(&origin, "wrong"),
+        logout(&origin, &csrf).header("X-Forwarded-Proto", "https"),
+    ] {
+        assert_eq!(attempt.send().await.unwrap().status(), 403);
+    }
+    let response = logout(&origin, &csrf).send().await.unwrap();
+    assert_eq!(response.status(), 204);
+    let expired = set_cookies(&response);
+    assert_eq!(expired.len(), 2);
+    assert!(expired.iter().all(|c| c.starts_with("clowder_lan_")
+        && c.contains("Max-Age=0")
+        && !c.contains("Secure")));
+    ws_expect_close(&mut stream, 4401).await;
+    assert_eq!(session().send().await.unwrap().status(), 401);
+}
+
+#[tokio::test]
+async fn http_and_https_sessions_stay_separate() {
+    let f = Fixture::new();
+    let port = free_port();
+    let mut server = start_lan(&f, Some(port), 60);
+    let http = format!("http://{}", server.addr);
+    let https = format!("https://127.0.0.1:{port}");
+    let client = lan_client();
+    let secure = f.client();
+    let info = client
+        .get(format!("{http}/api/lan-web"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        info.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!({"http":true,"https_port":port})
+    );
+    let (lan, csrf) = browser_login(&f, &client, &http).await;
+    let (tls, _) = browser_login(&f, &secure, &https).await;
+    let lan_as_tls = lan.replacen("clowder_lan_", "clowder_", 1);
+    let tls_as_lan = tls.replacen("clowder_", "clowder_lan_", 1);
+    let check = |origin: &str, c: &reqwest::Client, cookie: &str| {
+        c.get(format!("{origin}/api/auth/session"))
+            .header("Cookie", cookie)
+            .send()
+    };
+    assert_eq!(
+        check(&http, &client, &tls_as_lan).await.unwrap().status(),
+        401
+    );
+    assert_eq!(
+        check(&https, &secure, &lan_as_tls).await.unwrap().status(),
+        401
+    );
+    let tls_get = |path: &str| {
+        secure
+            .get(format!("{https}{path}"))
+            .header("Cookie", &tls)
+            .send()
+    };
+    assert_eq!(tls_get("/api/lan-web").await.unwrap().status(), 404);
+    let invitation = client
+        .post(format!("{http}/api/pairing/invitations"))
+        .header("Cookie", &lan)
+        .header("Origin", &http)
+        .header("X-CSRF-Token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invitation.status(), 201);
+    let listing = tls_get("/api/pairing")
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(listing["invitations"].as_array().unwrap().len(), 1);
+    server.stop();
+    let restarted = start_lan(&f, Some(port), 60);
+    let http = format!("http://{}", restarted.addr);
+    assert_eq!(check(&http, &client, &lan).await.unwrap().status(), 200);
+    assert_eq!(check(&https, &secure, &tls).await.unwrap().status(), 200);
+    assert_eq!(
+        check(&http, &client, &tls_as_lan).await.unwrap().status(),
+        401
+    );
+    assert_eq!(
+        check(&https, &secure, &lan_as_tls).await.unwrap().status(),
+        401
+    );
+    let logout = client
+        .post(format!("{http}/api/auth/logout"))
+        .header("Cookie", &lan)
+        .header("Origin", &http)
+        .header("X-CSRF-Token", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), 204);
+    assert_eq!(check(&http, &client, &lan).await.unwrap().status(), 401);
+    assert_eq!(check(&https, &secure, &tls).await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn http_rejects_machine_and_token_routes() {
+    let f = Fixture::new();
+    let client = lan_client();
+    for port in [None, Some(free_port())] {
+        let server = start_lan(&f, port, 60);
+        let origin = format!("http://{}", server.addr);
+        let (cookie, csrf) = browser_login(&f, &client, &origin).await;
+        let browser = |request: reqwest::RequestBuilder| {
+            request
+                .header("Origin", &origin)
+                .header("Cookie", &cookie)
+                .header("X-CSRF-Token", &csrf)
+        };
+        for path in [
+            "/api/tokens",
+            "/api/capabilities",
+            "/api/device/flow",
+            "/api/daemon/ws",
+        ] {
+            assert_eq!(
+                browser(client.get(format!("{origin}{path}")))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                403,
+                "GET {path}"
+            );
+        }
+        for path in [
+            "/api/tokens",
+            "/api/tokens/id/revoke",
+            "/api/device/flow",
+            "/api/device/flow/confirm",
+            "/api/device/flow/cancel",
+            "/api/device/flow/poll",
+            "/api/daemon/pairing/claim",
+            "/api/daemon/pairing/status",
+            "/api/daemon/pairing/complete",
+        ] {
+            assert_eq!(
+                browser(client.post(format!("{origin}{path}")))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                403,
+                "POST {path}"
+            );
+        }
+        if port.is_none() {
+            assert_eq!(
+                browser(client.post(format!("{origin}/api/pairing/invitations")))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                403
+            );
+        }
+        let list = || client.get(format!("{origin}/api/environments"));
+        assert_eq!(
+            list().bearer_auth("invalid").send().await.unwrap().status(),
+            403
+        );
+        assert_eq!(list().send().await.unwrap().status(), 401);
+        assert_eq!(browser(list()).send().await.unwrap().status(), 200);
+        // Expire the only login for this process without waiting for wall time.
+        rusqlite::Connection::open(&f.db)
+            .unwrap()
+            .execute("UPDATE login_sessions SET expires_at = 0", [])
+            .unwrap();
+        assert_eq!(browser(list()).send().await.unwrap().status(), 401);
+    }
+}
+
+#[test]
+fn lan_web_rejects_incomplete_or_conflicting_listeners() {
+    let f = Fixture::new();
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let cert = f.cert.to_str().unwrap();
+    let key = f.key.to_str().unwrap();
+    let tls = [("CLOWDER_TLS_CERT", cert), ("CLOWDER_TLS_KEY", key)];
+    let bad_tls = [("CLOWDER_TLS_CERT", cert), ("CLOWDER_TLS_KEY", cert)];
+    let dual = ["--http", "--https-port", &port];
+    for (flags, env, code) in [
+        (&dual[1..], &tls[..], 2),
+        (&dual[..1], &tls[..], 2),
+        (&dual[..], &[][..], 2),
+        (&["--http", "--https-port", "0"][..], &tls[..], 2),
+        (
+            &["--http", "--https-port", &port, "--port", &port][..],
+            &tls[..],
+            2,
+        ),
+        (&dual[..], &bad_tls[..], 2),
+        (&dual[..], &tls[..], 1),
+    ] {
+        let mut args = vec![
+            "serve",
+            "--database",
+            f.db.to_str().unwrap(),
+            "--web-dir",
+            f.web.to_str().unwrap(),
+            "--port",
+            "0",
+        ];
+        args.extend_from_slice(flags);
+        let out = command_output(&args, env);
+        assert_eq!(out.status.code(), Some(code), "{flags:?}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("listening on"));
+    }
+}

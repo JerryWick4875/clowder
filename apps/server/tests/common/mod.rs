@@ -257,6 +257,11 @@ impl TestServer {
             }
         });
 
+        let marker = if options.extra_args.iter().any(|arg| arg == "--http") {
+            "listening on http://"
+        } else {
+            "listening on https://"
+        };
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let mut addr = None;
         loop {
@@ -266,7 +271,7 @@ impl TestServer {
             }
             match rx.recv_timeout(remaining.min(Duration::from_millis(500))) {
                 Ok(line) => {
-                    if let Some(rest) = line.split("listening on https://").nth(1) {
+                    if let Some(rest) = line.split(marker).nth(1) {
                         let text = rest.trim();
                         addr = Some(text.parse::<SocketAddr>().unwrap_or_else(|_| {
                             panic!("cannot parse listening address from {line:?}")

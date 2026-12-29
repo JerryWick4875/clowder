@@ -370,13 +370,16 @@ pub(super) async fn list(
     uri: Uri,
 ) -> Response {
     // A same-origin GET may omit Origin. Reject contradictory fetch metadata.
-    if context.browser().is_none()
-        || headers
-            .get_all("sec-fetch-site")
-            .iter()
-            .any(|site| site != "same-origin")
+    let Some(browser) = context.browser() else {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    };
+    if headers
+        .get_all("sec-fetch-site")
+        .iter()
+        .any(|site| site != "same-origin")
         || headers.get_all(header::ORIGIN).iter().count() > 1
-        || (headers.contains_key(header::ORIGIN) && !super::same_origin(&headers, &uri))
+        || (headers.contains_key(header::ORIGIN)
+            && !super::same_origin(browser.transport, &headers, &uri))
     {
         return error_response(StatusCode::FORBIDDEN, "forbidden");
     }
