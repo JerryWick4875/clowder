@@ -2,7 +2,7 @@
 //! sending Basic auth. Port reuse cannot redirect a request to another server.
 use super::job::Job;
 use base64::Engine;
-use http_body_util::{BodyExt, Empty, Limited};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use std::net::Ipv4Addr;
@@ -84,7 +84,37 @@ pub(super) async fn info(
     job: &Job,
     port: u16,
     password: &str,
-) -> Result<serde_json::Value, &'static str> {
+) -> Result<Option<serde_json::Value>, &'static str> {
+    request(
+        job,
+        port,
+        password,
+        Request::get("/api/info"),
+        Bytes::new(),
+        async |response| {
+            let status = response.status().as_u16();
+            super::opencode::read_info(status, async move {
+                Limited::new(response.into_body(), 64 * 1024)
+                    .collect()
+                    .await
+                    .map(|body| body.to_bytes())
+                    .map_err(|_| "OpenCode 就绪响应正文无法读取。")
+            })
+            .await
+        },
+    )
+    .await
+}
+
+// One authenticated exchange. Only the startup policy can retry GET /api/info.
+pub(super) async fn request<T>(
+    job: &Job,
+    port: u16,
+    password: &str,
+    builder: hyper::http::request::Builder,
+    body: Bytes,
+    receive: impl AsyncFnOnce(hyper::Response<hyper::body::Incoming>) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
     let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .await
         .map_err(|_| "OpenCode 回环连接失败。")?;
@@ -96,37 +126,18 @@ pub(super) async fn info(
         .await
         .map_err(|_| "OpenCode HTTP 握手失败。")?;
     let token = base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"));
-    let request = Request::get("/api/info")
+    let request = builder
         .header("host", format!("127.0.0.1:{port}"))
         .header("authorization", format!("Basic {token}"))
         .header("connection", "close")
-        .body(Empty::<Bytes>::new())
+        .body(Full::new(body))
         .map_err(|_| "OpenCode 就绪请求构造失败。")?;
     let response = async {
         let response = sender
             .send_request(request)
             .await
             .map_err(|_| "OpenCode 就绪请求失败。")?;
-        if response.status() == 401 {
-            return Err("OpenCode 临时认证失败。");
-        }
-        if response.status() != 200 {
-            return Err(match response.status().as_u16() {
-                403 => "OpenCode 拒绝访问（403）。",
-                404 => "OpenCode 缺少就绪接口（404）。",
-                429 => "OpenCode 就绪接口限流（429）。",
-                500 => "OpenCode 就绪接口内部错误（500）。",
-                502 => "OpenCode 就绪接口响应异常（502）。",
-                503 => "OpenCode 尚不可用（503）。",
-                504 => "OpenCode 就绪接口超时（504）。",
-                _ => "OpenCode 就绪接口返回非 200 状态。",
-            });
-        }
-        let body = Limited::new(response.into_body(), 64 * 1024)
-            .collect()
-            .await
-            .map_err(|_| "OpenCode 就绪响应正文无法读取。")?;
-        serde_json::from_slice(&body.to_bytes()).map_err(|_| "OpenCode 未返回就绪信息。")
+        receive(response).await
     };
     let (result, _) = tokio::try_join!(response, async {
         connection.await.map_err(|_| "OpenCode 就绪连接异常断开。")

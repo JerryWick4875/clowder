@@ -145,23 +145,14 @@ fn system_root() -> Result<String, &'static str> {
 impl WindowsOpenCode {
     pub async fn wait_ready(&self) -> Result<(), &'static str> {
         use super::loopback;
-        use tokio::time::{Duration, sleep, timeout};
-        timeout(Duration::from_secs(30), async {
-            while self.job.running() {
-                if let Some(port) = loopback::listener(self.job.pid)? {
-                    let info = loopback::info(&self.job, port, &self.password).await?;
-                    opencode::verify_info(&info, self.job.pid, port, &self.home)?;
-                    if self.job.running() {
-                        return Ok(());
-                    }
-                    break;
-                }
-                sleep(Duration::from_millis(100)).await;
-            }
-            Err("OpenCode 启动后意外退出。")
-        })
+        opencode::wait_ready(
+            self.job.pid,
+            &self.home,
+            || self.job.running(),
+            || loopback::listener(self.job.pid),
+            async |port| loopback::info(&self.job, port, &self.password).await,
+        )
         .await
-        .map_err(|_| "OpenCode 启动超时，无法确认就绪。")?
     }
     pub fn running(&self) -> bool {
         self.job.running()
