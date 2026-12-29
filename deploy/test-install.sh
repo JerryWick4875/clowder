@@ -33,6 +33,7 @@ install_clean_prefix() {
       test -x "bin/$app"
     done
     test -s web/index.html
+    test -s web/reminders/worker.js
     node -e '
       const m = require("./manifest.json")
       const assert = require("node:assert/strict")
@@ -92,6 +93,8 @@ offline_install() {
   reject_offline_package "$target" link 类型
   reject_offline_package "$target" duplicate 名称
   reject_offline_package "$target" extra 额外产物
+  reject_offline_package "$target" missing-worker 缺失
+  reject_offline_package "$target" extra-worker 额外产物
   reject_offline_package "$target" checksum 安装摘要不匹配
   head -c -8 "$archive" >"$root/truncated"
   local truncated
@@ -132,13 +135,16 @@ with tarfile.open(output, "w:gz", format=tarfile.USTAR_FORMAT, compresslevel=1) 
         entry.linkname = "../instances.json"
         tar.addfile(entry)
         sys.exit()
-    if case == "extra":
-        entry = tarfile.TarInfo("web/assets/other.js")
+    if case in ("extra", "extra-worker"):
+        folder = "assets" if case == "extra" else "reminders"
+        entry = tarfile.TarInfo(f"web/{folder}/other.js")
         entry.mode, entry.size = 0o600, 1
         tar.addfile(entry, io.BytesIO(b"0"))
     for path in Path(root).rglob("*"):
         if path.is_file():
             entry = tarfile.TarInfo(str(path.relative_to(root)))
+            if case == "missing-worker" and entry.name == "web/reminders/worker.js":
+                continue
             entry.mode = 0o700 if entry.name.startswith("bin/") else 0o600
             data = path.read_bytes()
             if case == "arch" and entry.name == "bin/clowder-cli":

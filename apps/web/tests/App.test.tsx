@@ -1,4 +1,6 @@
 import { webcrypto } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { flushSync } from 'react-dom'
@@ -233,9 +235,8 @@ test('device confirmation route keeps top navigation exits working', async () =>
   expect(await screen.findByText('Token 管理')).toBeTruthy()
 })
 
-async function openReminders(username = 'alice') {
+function reminderWorkspace(username: string) {
   const pending = [{ interaction_id: 'one', kind: 'permission' }]
-  window.history.replaceState(null, '', '/')
   vi.stubGlobal('crypto', webcrypto)
   const fallback = targetFetch()
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
@@ -246,12 +247,17 @@ async function openReminders(username = 'alice') {
       instance_id: 'test', directory: '/work', canonical_directory: '/work', provider_id: '', model_id: '', variant: '',
     }] })
     if (url === '/api/session-activity') return json(200, { items: [{
-      session_id: 's', updated_at: 1, phase: 'waiting', needs_verification: false, processing_count: 0,
+      session_id: 's', updated_at: 1, phase: pending.length ? 'waiting' : 'idle', needs_verification: false, processing_count: 0,
       pending,
     }] })
     return fallback(url, init)
   })
-  const { unmount } = render(<App />)
+  return { pending, ...render(<App />) }
+}
+
+async function openReminders(username = 'alice') {
+  window.history.replaceState(null, '', '/')
+  const { unmount, pending } = reminderWorkspace(username)
   const user = userEvent.setup()
   await user.click(await screen.findByRole('button', { name: '系统提醒' }))
   const toggle = await screen.findByRole('switch', { name: '在本浏览器开启' })
@@ -264,7 +270,12 @@ async function startReminders() {
   class BrowserNotification {
     static permission = 'granted'
     static requestPermission = vi.fn()
-    constructor(...args: unknown[]) { show(...args) }
+    static latest: BrowserNotification
+    onclick?: (event: Event) => void
+    constructor(...args: unknown[]) {
+      show(...args)
+      BrowserNotification.latest = this
+    }
   }
   vi.stubGlobal('Notification', BrowserNotification)
   const { toggle, user, pending } = await openReminders()
@@ -291,6 +302,113 @@ test('系统提醒首次同步只记基线，新增审批只发送通用文案�
   expect(show).toHaveBeenCalledTimes(1)
   expect(JSON.stringify(localStorage)).not.toMatch(/alice|private-item/)
   localStorage.clear()
+})
+
+test('系统提醒通过 Service Worker 对新待办只展示一次通用文案', async () => {
+  const showNotification = vi.fn().mockResolvedValue(undefined)
+  const register = vi.fn().mockResolvedValue({ active: { state: 'activated' }, showNotification })
+  vi.stubGlobal('navigator', {
+    serviceWorker: { register },
+    locks: { request: async (_: string, _options: LockOptions, grant: () => void) => grant() },
+  })
+  const { refresh, pending, show } = await startReminders()
+  expect(register).not.toHaveBeenCalled()
+  pending.push({ interaction_id: 'private-item', kind: 'permission' })
+  await refresh()
+  await waitFor(() => expect(showNotification.mock.calls).toEqual([['Clowder 有新待办']]))
+  await refresh()
+  expect(showNotification).toHaveBeenCalledTimes(1)
+  expect(show).not.toHaveBeenCalled()
+  localStorage.clear()
+})
+
+test.each(['仍有效', '已处理', '撤权'])('Service Worker 首次激活时再次核对待办与授权（%s）', async (state) => {
+  const installing = Object.assign(new EventTarget(), { state: 'installing' })
+  const showNotification = vi.fn().mockResolvedValue(undefined)
+  const register = vi.fn().mockResolvedValue({ installing, showNotification })
+  vi.stubGlobal('navigator', {
+    serviceWorker: { register },
+    locks: { request: async (_: string, _options: LockOptions, grant: () => void) => grant() },
+  })
+  const { refresh, pending, BrowserNotification, show } = await startReminders()
+  pending.push({ interaction_id: 'new', kind: 'permission' })
+  await refresh()
+  await waitFor(() => expect(register).toHaveBeenCalled())
+  expect(showNotification).not.toHaveBeenCalled()
+  if (state === '已处理') {
+    pending.pop()
+    await refresh()
+  }
+  if (state === '撤权') BrowserNotification.permission = 'denied'
+  await act(async () => {
+    installing.state = 'activated'
+    installing.dispatchEvent(new Event('statechange'))
+  })
+  expect(showNotification).toHaveBeenCalledTimes(state === '仍有效' ? 1 : 0)
+  expect(show).not.toHaveBeenCalled()
+  localStorage.clear()
+})
+
+test('Service Worker 点击只回同源待办，不使用外部载荷', () => {
+  const openWindow = vi.fn().mockResolvedValue(null)
+  const close = vi.fn()
+  const waitUntil = vi.fn()
+  const addEventListener = vi.fn()
+  const script = readFileSync('public/reminders/worker.js', 'utf8')
+  runInNewContext(script, { self: { addEventListener, clients: { openWindow } } })
+  expect(addEventListener.mock.calls.map(([type]) => type)).toEqual(['notificationclick'])
+  const click = addEventListener.mock.calls[0]![1]
+  click({ notification: { close, data: { url: 'https://example.org/' } }, waitUntil })
+  expect(close).toHaveBeenCalledOnce()
+  expect(openWindow.mock.calls).toEqual([['/inbox']])
+  expect(waitUntil).toHaveBeenCalledWith(openWindow.mock.results[0]!.value)
+})
+
+test('Service Worker 注册受限时直接通知点击仍只回同源待办', async () => {
+  const open = vi.fn()
+  vi.stubGlobal('open', open)
+  vi.stubGlobal('navigator', {
+    serviceWorker: { register: vi.fn().mockRejectedValue(new Error('blocked')) },
+    locks: { request: async (_: string, _options: LockOptions, grant: () => void) => grant() },
+  })
+  const { refresh, pending, BrowserNotification } = await startReminders()
+  pending.push({ interaction_id: 'new', kind: 'permission' })
+  await refresh()
+  await waitFor(() => expect(BrowserNotification.latest).toBeTruthy())
+  BrowserNotification.latest.onclick?.(new Event('click'))
+  expect(open.mock.calls).toEqual([['/inbox', '_blank', 'noopener']])
+  localStorage.clear()
+})
+
+test('窄屏从通知入口启动后显示当前待办，断网隐藏旧操作，重连核对已处理结果', async () => {
+  const proto = HTMLDialogElement.prototype
+  const shim = typeof proto.showModal !== 'function'
+  if (shim) {
+    proto.showModal = function () { this.open = true }
+    proto.close = function () { this.open = false }
+  }
+  vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }))
+  window.history.replaceState(null, '', '/inbox')
+  try {
+    const { pending } = reminderWorkspace('alice')
+    const inbox = await screen.findByRole('region', { name: '集中待办' })
+    expect(window.location.pathname).toBe('/')
+    await act(async () => FakeWebSocket.instances[0]!.open())
+    expect(within(inbox).getByRole('button', { name: /审批/ })).toHaveProperty('disabled', false)
+    fireEvent(window, new Event('offline'))
+    expect(screen.queryByRole('region', { name: '集中待办' })).toBeNull()
+    pending.pop()
+    await act(async () => fireEvent(window, new Event('online')))
+    expect(await screen.findByText('待办 0')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /审批/ })).toBeNull()
+  } finally {
+    cleanup()
+    window.history.replaceState(null, '', '/')
+    if (shim) {
+      Reflect.deleteProperty(proto, 'showModal')
+      Reflect.deleteProperty(proto, 'close')
+    }
+  }
 })
 
 test('系统提醒无法协调标签页时只保留站内待办并说明原因', async () => {

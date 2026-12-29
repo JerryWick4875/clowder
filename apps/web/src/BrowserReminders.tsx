@@ -33,6 +33,31 @@ function foreground() {
   return !document.hidden && navigator.onLine !== false
 }
 
+async function notificationWorker(signal: AbortSignal) {
+  try {
+    const registration = await navigator.serviceWorker?.register('/reminders/worker.js')
+    if (!registration || typeof registration.showNotification !== 'function') return null
+    // The dedicated scope excludes the workbench, so container.ready won't resolve here.
+    const worker = registration.active ?? registration.waiting ?? registration.installing
+    if (!worker) return null
+    if (worker.state === 'activated') return registration
+    return await new Promise<ServiceWorkerRegistration | null>((resolve) => {
+      const check = () => {
+        if (!signal.aborted && worker.state !== 'activated' && worker.state !== 'redundant') return
+        signal.removeEventListener('abort', check)
+        worker.removeEventListener('statechange', check)
+        resolve(worker.state === 'activated' ? registration : null)
+      }
+      signal.addEventListener('abort', check)
+      worker.addEventListener('statechange', check)
+      check()
+    })
+  } catch {
+    // Private windows may block registration but still support direct notifications.
+  }
+  return null
+}
+
 export type Remind = (id: string, signal: AbortSignal) => Promise<void>
 
 export function usePendingReminders({ byId, stale }: ReturnType<typeof useSessionActivity>, remind?: Remind) {
@@ -193,6 +218,8 @@ export function useBrowserReminders(username?: string) {
     }
     try {
       const marker = key + '.' + await digest(prefix + id)
+      const registration = await notificationWorker(signal)
+      if (signal.aborted) return
       // Serialize the check and claim across tabs. Record the attempt before
       // handing off to the browser, which cannot confirm system delivery.
       await navigator.locks.request(marker, { signal }, () => {
@@ -204,8 +231,13 @@ export function useBrowserReminders(username?: string) {
           return
         }
         localStorage.setItem(marker, '1')
-        const notification = new Notification('Clowder 有新待办')
-        notification.onclick = () => window.focus()
+        const title = 'Clowder 有新待办'
+        if (registration) return registration.showNotification(title)
+        const notification = new Notification(title)
+        notification.onclick = (event) => {
+          event.preventDefault()
+          window.open('/inbox', '_blank', 'noopener')
+        }
         notification.onerror = failed
       })
     } catch {
