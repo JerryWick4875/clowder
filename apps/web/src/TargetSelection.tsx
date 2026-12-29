@@ -145,20 +145,24 @@ function validModelLabel(value: unknown, maxChars: number): value is string {
   return true
 }
 
-function validCanonicalDirectory(value: unknown): value is string {
+function validCanonicalDirectory(
+  value: unknown,
+  directory: string,
+  windows: unknown,
+  allowWindows: boolean,
+): value is string {
+  if (typeof value !== 'string' || directoryFormatError(value)) return false
+  if (windows === undefined) return value.startsWith('/')
   if (
-    typeof value !== 'string' ||
-    value.length === 0 ||
-    Array.from(value).length > 4096 ||
-    !value.startsWith('/')
-  ) {
-    return false
-  }
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index)
-    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return false
-  }
-  return true
+    windows !== true || !allowWindows || value !== directory ||
+    !/^[a-zA-Z]:\\/.test(value) || new TextEncoder().encode(value).length > 4096
+  ) return false
+  return value.slice(3).split('\\').every((part) => {
+    const base = part.split('.')[0]!.trimEnd()
+    return part.length > 0 &&
+      !/[/:?*"<>|]|[ .]$/u.test(part) &&
+      !/^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³])$/i.test(base)
+  })
 }
 
 function parseInstances(
@@ -208,6 +212,7 @@ function parseCheckResult(
   value: unknown,
   binding: ValidationBinding,
   expectedTool: string,
+  directChat: boolean,
 ): {
   canonicalDirectory: string
   models: ModelView[]
@@ -219,7 +224,10 @@ function parseCheckResult(
     value.target.environment_id !== binding.environmentId ||
     value.target.instance_id !== binding.instanceId ||
     value.target.directory !== binding.directory ||
-    !validCanonicalDirectory(value.target.canonical_directory) ||
+    !validCanonicalDirectory(
+      value.target.canonical_directory, binding.directory,
+      value.target.windows_direct_chat, directChat && expectedTool === 'opencode',
+    ) ||
     !validGeneration(binding.connectionGeneration) ||
     value.target.connection_generation !== binding.connectionGeneration
   ) {
@@ -389,6 +397,7 @@ export function TargetSelection({
   onHasSelectionChange,
   emptyContent,
   hasBotPrompt,
+  directChat = false,
   renderDelegationPreview,
 }: {
   environments: TargetEnvironment[] | null
@@ -396,6 +405,7 @@ export function TargetSelection({
   connection: 'connecting' | 'connected' | 'reconnecting'
   onSessionExpired: () => void
   emptyContent?: ReactNode
+  directChat?: boolean
   hasBotPrompt?: boolean
   renderDelegationPreview?: (target: ChatTarget, tool: string) => ReactNode
   onTargetChange?: (target: ChatTarget | null) => void
@@ -688,7 +698,7 @@ export function TargetSelection({
       }
       const data: unknown = await response.json()
       if (seq !== checkEpoch.current) return
-      const parsed = parseCheckResult(data, binding, selectedInstance.tool)
+      const parsed = parseCheckResult(data, binding, selectedInstance.tool, directChat)
       if (!parsed) {
         setValidation({ status: 'error', error: '查询失败：返回的目标与当前选择不一致。' })
         return

@@ -1921,7 +1921,9 @@ async fn verify_bot_memory(
                 .map_err(failure)?;
             Ok(bot_envelope(&saved, context))
         })
-        .ok_or_else(|| bot_connection_changed(state, context, &bot.environment_id).response(None))?
+        .ok_or_else(|| {
+            target_connection_changed(state, context, &bot.environment_id).response(None)
+        })?
 }
 
 #[derive(serde::Deserialize)]
@@ -2272,7 +2274,7 @@ async fn probe_bot_target(
         instance_id,
         directory,
         connection_generation,
-        model: Some(model),
+        bot_model: Some(model),
     };
     let result = probe_target_common(state, context, input)
         .await
@@ -2285,10 +2287,11 @@ struct TargetProbeInput<'a> {
     instance_id: &'a str,
     directory: &'a str,
     connection_generation: u64,
-    model: Option<&'a SendChatModel>,
+    bot_model: Option<&'a SendChatModel>,
 }
 
 struct TargetProbeResult {
+    windows_direct_chat: bool,
     record: crate::db::DirectoryRecord,
     canonical_directory: String,
     generation: u64,
@@ -2337,7 +2340,7 @@ async fn probe_target_common(
             code: "invalid_directory",
         });
     }
-    if let Some(model) = input.model
+    if let Some(model) = input.bot_model
         && (!valid_model_label(&model.provider_id, 256)
             || !valid_model_label(&model.id, 256)
             || !valid_model_label(&model.variant, 128))
@@ -2353,6 +2356,25 @@ async fn probe_target_common(
             code: response.code,
         }
     })?;
+    let windows_direct_chat = state
+        .targets
+        .daemon_capabilities(&record.id, input.connection_generation)
+        .map_err(target_error_failure)?
+        .windows_direct_chat;
+    if windows_direct_chat {
+        if input.bot_model.is_some() {
+            return Err(TargetProbeFailure {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "capability_unsupported",
+            });
+        }
+        if !clowder_protocol::is_windows_direct_chat_directory(input.directory) {
+            return Err(TargetProbeFailure {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "invalid_directory",
+            });
+        }
+    }
     let (generation, response, capabilities_rejected) = match state
         .targets
         .check_directory(
@@ -2445,7 +2467,12 @@ async fn probe_target_common(
             }
         };
     let canonical_directory = match response.canonical_directory.clone() {
-        Some(value) if valid_canonical_directory(&value) => value,
+        Some(value)
+            if windows_direct_chat && value == input.directory && !capabilities_rejected =>
+        {
+            value
+        }
+        Some(value) if !windows_direct_chat && valid_canonical_directory(&value) => value,
         Some(_) => {
             clear_or_keep_blocked(
                 &record.id,
@@ -2495,7 +2522,7 @@ async fn probe_target_common(
             code: "target_mismatch",
         });
     }
-    if let Some(model) = input.model {
+    if let Some(model) = input.bot_model {
         let available = response
             .models
             .iter()
@@ -2521,7 +2548,12 @@ async fn probe_target_common(
             });
         }
     }
-    if capabilities_rejected {
+    if windows_direct_chat {
+        state
+            .targets
+            .confirm_windows_directory(&record.id, generation, &response)
+            .map_err(target_error_failure)?;
+    } else if capabilities_rejected {
         // Capabilities were present but failed validation: the whole frame is
         // fail-closed (blocked projection, empty compat, unknown interrupt).
         state
@@ -2544,6 +2576,7 @@ async fn probe_target_common(
         );
     }
     Ok(TargetProbeResult {
+        windows_direct_chat,
         record,
         canonical_directory,
         generation,
@@ -2721,20 +2754,31 @@ async fn list_environment_instances(
             return error_response(StatusCode::BAD_GATEWAY, "target_mismatch");
         }
     };
-    if !state
-        .targets
-        .daemon_capabilities(&record.id, generation)
-        .is_ok_and(|caps| caps.bot_prompt)
+    let caps = match state.targets.daemon_capabilities(&record.id, generation) {
+        Ok(caps) => caps,
+        Err(err) => return target_error_response(err),
+    };
+    if caps.windows_direct_chat
+        && (instances.len() > 1
+            || instances
+                .first()
+                .is_some_and(|i| i.tool != clowder_protocol::TOOL_OPENCODE))
     {
-        for item in &mut instances {
-            item.supports_bot_prompt = false;
-        }
+        state
+            .targets
+            .reconcile_instance_tool_catalog(&record.id, generation, &[]);
+        return target_error_response(TargetError::Mismatch);
+    }
+    for item in &mut instances {
+        item.supports_bot_prompt &= caps.bot_prompt;
+        item.supports_delegation &= !caps.windows_direct_chat;
     }
     // Remember and reconcile each instance's tool for this generation so
     // `list_instances` tool caches stay bound to the live generation and
     // removed/re-registered instances invalidate old directory snapshots.
     let catalog_entries: Vec<(String, String)> = instances
         .iter()
+        .filter(|inst| !caps.windows_direct_chat || inst.status == "available")
         .map(|inst| (inst.id.clone(), inst.tool.clone()))
         .collect();
     state
@@ -2777,7 +2821,7 @@ async fn check_target_directory(
             instance_id: &instance_id,
             directory: &directory,
             connection_generation: expected_generation,
-            model: None,
+            bot_model: None,
         },
     )
     .await
@@ -2793,14 +2837,18 @@ async fn check_target_directory(
         state
             .targets
             .target_capabilities_view(&record.id, generation, &instance_id);
+    let mut target = json!({
+        "environment_id": record.id,
+        "instance_id": instance_id,
+        "directory": directory,
+        "canonical_directory": canonical_directory,
+        "connection_generation": generation,
+    });
+    if result.windows_direct_chat {
+        target["windows_direct_chat"] = json!(true);
+    }
     Json(json!({
-        "target": {
-            "environment_id": record.id,
-            "instance_id": instance_id,
-            "directory": directory,
-            "canonical_directory": canonical_directory,
-            "connection_generation": generation,
-        },
+        "target": target,
         "models": response.models,
         "supports_bot_prompt": response.supports_bot_prompt,
         // Compat fields plus the nested tri-state projection; the projection is
@@ -3573,6 +3621,21 @@ async fn handle_session_file_request(
         Some(_) => {}
     }
 
+    if !valid_canonical_directory(&binding.root)
+        || state
+            .targets
+            .daemon_capabilities(&session.environment_id, query.expected_generation)
+            .is_ok_and(|caps| caps.windows_direct_chat)
+    {
+        return file_envelope_error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            request_id,
+            action,
+            Some(binding),
+            query.path,
+            "unsupported_platform",
+        );
+    }
     let file_request = FileRequest {
         message_type: FILE_REQUEST_TYPE.to_owned(),
         request_id: request_id.clone(),
@@ -3969,6 +4032,22 @@ async fn handle_session_git_request(
         Some(_) => {}
     }
 
+    if !valid_canonical_directory(&binding.root)
+        || state
+            .targets
+            .daemon_capabilities(&session.environment_id, query.expected_generation)
+            .is_ok_and(|caps| caps.windows_direct_chat)
+    {
+        return git_envelope_error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            request_id,
+            action,
+            Some(binding),
+            query.path,
+            query.scope,
+            "unsupported_platform",
+        );
+    }
     let git_request = GitRequest {
         message_type: GIT_REQUEST_TYPE.to_owned(),
         request_id: request_id.clone(),
@@ -4142,6 +4221,9 @@ async fn get_chat_session(
     });
     if context.bearer().is_none() {
         body["is_delegation_child"] = json!(detail.is_delegation_child);
+        if !state.targets.permits_delegation_parent(&detail.session) {
+            body["delegation_dispatch_allowed"] = json!(false);
+        }
     }
     Json(body).into_response()
 }
@@ -5061,7 +5143,7 @@ fn bot_session_snapshot(
     Ok(Some(snapshot))
 }
 
-fn bot_connection_changed(
+fn target_connection_changed(
     state: &AppState,
     context: &AuthContext,
     environment_id: &str,
@@ -5081,7 +5163,7 @@ async fn probe_bot_chat_target(
     let generation = state
         .presence
         .current_generation(&snapshot.environment_id)
-        .ok_or_else(|| bot_connection_changed(state, context, &snapshot.environment_id))?;
+        .ok_or_else(|| target_connection_changed(state, context, &snapshot.environment_id))?;
     if explicit_generation.is_some_and(|value| value != generation) {
         return Err(target_error_failure(TargetError::GenerationMismatch));
     }
@@ -5099,7 +5181,7 @@ async fn probe_bot_chat_target(
         let caps = state
             .targets
             .daemon_capabilities(&snapshot.environment_id, generation)
-            .map_err(|_| bot_connection_changed(state, context, &snapshot.environment_id))?;
+            .map_err(|_| target_connection_changed(state, context, &snapshot.environment_id))?;
         if (!snapshot.prompt.is_empty() && !caps.bot_prompt)
             || (snapshot.memory.is_some() && !caps.bot_memory)
         {
@@ -5119,7 +5201,7 @@ async fn probe_bot_chat_target(
             instance_id: &snapshot.instance_id,
             directory: &snapshot.directory,
             connection_generation: generation,
-            model: Some(&model),
+            bot_model: Some(&model),
         },
     )
     .await;
@@ -5127,7 +5209,7 @@ async fn probe_bot_chat_target(
         .targets
         .is_generation_current(&snapshot.environment_id, generation)
     {
-        return Err(bot_connection_changed(
+        return Err(target_connection_changed(
             state,
             context,
             &snapshot.environment_id,
@@ -5706,6 +5788,22 @@ impl ChatReplay<'_> {
     }
 }
 
+fn chat_directory_failure(
+    error: TargetError,
+    state: &AppState,
+    context: &AuthContext,
+    session: &crate::db::ChatSessionRecord,
+) -> TargetProbeFailure {
+    if error == TargetError::Mismatch {
+        TargetProbeFailure {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "invalid_directory",
+        }
+    } else {
+        target_connection_changed(state, context, &session.environment_id)
+    }
+}
+
 async fn check_chat_dispatch(
     state: &AppState,
     context: &AuthContext,
@@ -6278,7 +6376,7 @@ async fn send_chat(
         };
         if !is_valid_instance_id(&instance_id)
             || !valid_chat_directory(&directory)
-            || !valid_canonical_directory(&canonical)
+            || !valid_chat_directory(&canonical)
             || !valid_model_label(&model.provider_id, 256)
             || !valid_model_label(&model.id, 256)
             || !valid_model_label(&model.variant, 128)
@@ -6292,6 +6390,20 @@ async fn send_chat(
             Ok(record) => record,
             Err((status, code)) => return chat_error_with_state(status, code, "failed"),
         };
+        let windows = payload.connection_generation.is_some_and(|generation| {
+            state
+                .targets
+                .daemon_capabilities(&record.id, generation)
+                .is_ok_and(|caps| caps.windows_direct_chat)
+        });
+        let valid = if windows {
+            clowder_protocol::is_windows_direct_chat_directory(&canonical)
+        } else {
+            valid_canonical_directory(&canonical)
+        };
+        if !valid {
+            return chat_error_with_state(StatusCode::BAD_REQUEST, "invalid_target", "failed");
+        }
         let session_id = format!("ses_{}", &auth::generate_token()[..24]);
         (
             crate::db::ChatSessionRecord {
@@ -6403,24 +6515,18 @@ async fn send_chat(
             Some(controller_expectation),
         )
     };
-    // Never hold the generation gate across the probe or reference checks.
-    // Keep this generation current until the Bot request transaction commits.
-    let result = if session.bot_id.is_some() {
-        let Some(result) =
-            state
-                .targets
-                .with_generation_current(&session.environment_id, generation, start)
-        else {
+    let result = match state
+        .targets
+        .with_chat_directory(&session, generation, start)
+    {
+        Ok(result) => result,
+        Err(error) => {
             state.chat_attempts.finish(&attempt_id);
-            let failure = bot_connection_changed(&state, &context, &session.environment_id)
-                .response(Some("failed"));
+            let failure = chat_directory_failure(error, &state, &context, &session);
             return replay
-                .probe_failed(session.bot_id.as_deref(), failure)
+                .probe_failed(session.bot_id.as_deref(), failure.response(Some("failed")))
                 .await;
-        };
-        result
-    } else {
-        start()
+        }
     };
     let start_result = match result {
         Ok(result) => result,
@@ -6550,22 +6656,14 @@ async fn resubmit_uncertain_chat(
     };
     let result = if probe_failure.is_some() {
         check_retry(None)
-    } else if snapshot.is_some() {
+    } else {
         state
             .targets
-            .with_generation_current(&session.environment_id, generation, || {
-                check_retry(Some(&attempt_id))
-            })
-            .unwrap_or_else(|| {
-                probe_failure = Some(bot_connection_changed(
-                    state,
-                    context,
-                    &session.environment_id,
-                ));
+            .with_chat_directory(&session, generation, || check_retry(Some(&attempt_id)))
+            .unwrap_or_else(|error| {
+                probe_failure = Some(chat_directory_failure(error, state, context, &session));
                 check_retry(None)
             })
-    } else {
-        check_retry(Some(&attempt_id))
     };
     let claimed = match result {
         Err(crate::db::ControlWriteError::Store(StoreError::RequestConflict)) => {
@@ -7357,14 +7455,25 @@ async fn daemon_websocket(
     };
     let environment_id = identity.environment_id;
     let system_account = identity.system_account;
-    let daemon_capabilities = crate::targets::DaemonCapabilities {
-        delegation_supplement: daemon_supports(
-            &headers,
-            clowder_protocol::DAEMON_CAPABILITY_DELEGATION_SUPPLEMENT,
-        ),
-        chat_references: daemon_supports(&headers, DAEMON_CAPABILITY_CHAT_REFERENCES),
-        bot_memory: daemon_supports(&headers, clowder_protocol::DAEMON_CAPABILITY_BOT_MEMORY),
-        bot_prompt: daemon_supports(&headers, clowder_protocol::DAEMON_CAPABILITY_BOT_PROMPT),
+    let daemon_capabilities = if daemon_supports(
+        &headers,
+        clowder_protocol::DAEMON_CAPABILITY_WINDOWS_DIRECT_CHAT,
+    ) {
+        crate::targets::DaemonCapabilities {
+            windows_direct_chat: true,
+            ..Default::default()
+        }
+    } else {
+        crate::targets::DaemonCapabilities {
+            windows_direct_chat: false,
+            delegation_supplement: daemon_supports(
+                &headers,
+                clowder_protocol::DAEMON_CAPABILITY_DELEGATION_SUPPLEMENT,
+            ),
+            chat_references: daemon_supports(&headers, DAEMON_CAPABILITY_CHAT_REFERENCES),
+            bot_memory: daemon_supports(&headers, clowder_protocol::DAEMON_CAPABILITY_BOT_MEMORY),
+            bot_prompt: daemon_supports(&headers, clowder_protocol::DAEMON_CAPABILITY_BOT_PROMPT),
+        }
     };
     upgrade
         .max_message_size(DAEMON_WS_MAX_MESSAGE_BYTES)
@@ -8646,6 +8755,10 @@ async fn run_daemon_reader<St>(
         mut delegation_sync_round,
         resolve_outbound,
     } = pending;
+    let windows_direct_chat = state
+        .targets
+        .daemon_capabilities(&environment_id, generation)
+        .is_ok_and(|caps| caps.windows_direct_chat);
     let resolve_limiter = crate::delegation::ResolveLimiterConnectionGuard::new();
     loop {
         let idle = tokio::time::sleep(WS_LIVENESS_TIMEOUT);
@@ -8820,6 +8933,7 @@ async fn run_daemon_reader<St>(
                                         );
                                     }
                                 }
+                                _ if windows_direct_chat => continue,
                                 DELEGATION_SUBMIT_ACK_TYPE => {
                                     if let Ok(ack) = serde_json::from_str::<DelegationSubmitAck>(text.as_str()) {
                                         if let Some(settled) = state.targets.route_delegation_submit_ack(&delegation_submit_pending, ack) {
@@ -9624,6 +9738,7 @@ async fn handle_daemon_socket(
         .store
         .delegation_sync_expected_cursors(&environment_id)
     {
+        Ok(_) if daemon_capabilities.windows_direct_chat => Vec::new(),
         Ok(cursors) => cursors,
         Err(_) => {
             state
@@ -12690,6 +12805,216 @@ mod daemon_connection_tests {
             .unwrap()
             .unwrap();
         assert_eq!(accepted.state, "accepted");
+    }
+
+    #[test]
+    fn windows_direct_chat_sync_cannot_enable_interactions_or_stop() {
+        let f = connection_fixture();
+        let env = &f.environment_id;
+        let connection = f
+            .targets
+            .connect_with_capabilities(
+                env,
+                crate::targets::DaemonCapabilities {
+                    windows_direct_chat: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let generation = connection.generation;
+        let frame = json!({
+            "type": "chat_sync_done", "environment_id": env,
+            "connection_generation": generation, "expected_system_account":"alice",
+            "sessions":[{"session_id":f.session_id, "state":"synced", "interactions":["permission"], "supports_interrupt":true}]
+        });
+        let synced = handle_chat_sync_done(
+            &f.state,
+            env,
+            "alice",
+            generation,
+            serde_json::from_value(frame.clone()).unwrap(),
+            serde_json::from_value(frame).unwrap(),
+        );
+        assert_eq!(synced.len(), 1);
+        let view = f.targets.session_capabilities_view(
+            env,
+            generation,
+            "opencode-work",
+            Some(&f.session_id),
+        );
+        assert!(view.interactions.is_empty());
+        assert!(view.unconfirmed.is_empty());
+        assert!(!view.supports_interrupt);
+    }
+
+    #[tokio::test]
+    async fn windows_direct_chat_uses_only_the_current_confirmed_directory() {
+        let f = connection_fixture();
+        let env = &f.environment_id;
+        let instance = "opencode-work";
+        let path = r"C:\测试 工作\repo";
+        let windows = crate::targets::DaemonCapabilities {
+            windows_direct_chat: true,
+            ..Default::default()
+        };
+        let mut connection = f.targets.connect_with_capabilities(env, windows).unwrap();
+        let generation = connection.generation;
+        f.targets.reconcile_instance_tool_catalog(
+            env,
+            generation,
+            &[(instance.into(), "opencode".into())],
+        );
+        let probe = || {
+            check_target_directory(
+                State(f.state.clone()),
+                Extension(browser_context()),
+                AxumPath(env.clone()),
+                browser_mutation_headers(None),
+                "https://test.local/api/environments/env_bp/target/check"
+                    .parse()
+                    .unwrap(),
+                Ok(Json(StrictJson(TargetCheckRequest {
+                    instance_id: instance.into(),
+                    directory: path.into(),
+                    connection_generation: generation,
+                }))),
+            )
+        };
+        let answer = |request: crate::targets::TargetOutbound, canonical: &str| {
+            let mut value: serde_json::Value = serde_json::from_str(&request.payload).unwrap();
+            assert_eq!(value["directory"], path);
+            value["type"] = json!("target_response");
+            value["ok"] = json!(true);
+            value["interactions"] = json!(["permission"]);
+            value["supports_interrupt"] = json!(true);
+            value["canonical_directory"] = json!(canonical);
+            serde_json::from_value(value).unwrap()
+        };
+        let check = probe();
+        tokio::pin!(check);
+        let req = tokio::select! {
+            result = &mut check => panic!("unexpected {}",result.status()),
+            request = connection.outbound.recv() => request.unwrap(),
+        };
+        assert!(f.targets.complete(&connection.pending, answer(req, path)));
+        let (status, body) = read_response_json(check.await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["target"]["windows_direct_chat"], true);
+        assert_eq!(body["target"]["canonical_directory"], path);
+        assert_eq!(body["target_capabilities"]["interactions"], json!([]));
+        assert_eq!(body["target_capabilities"]["supports_interrupt"], false);
+
+        let send = |body| {
+            send_chat(
+                State(f.state.clone()),
+                Extension(browser_context()),
+                browser_mutation_headers(None),
+                "https://test.local/api/sessions".parse().unwrap(),
+                Ok(Json(serde_json::from_value(body).unwrap())),
+            )
+        };
+        let first = |dir: &str| {
+            json!({
+                "request_id":"req_windows_first_0001","environment_id":env,"instance_id":instance,
+                "directory":dir,"canonical_directory":dir,"connection_generation":generation,
+                "model":{"provider_id":"p","id":"m","variant":"default"},"text":"first",
+            })
+        };
+        let mut session = serde_json::Value::Null;
+        let follow = |id: &serde_json::Value, current| {
+            json!({
+                "request_id":"req_windows_next_0002","session_id":id,"connection_generation":current,"text":"continue",
+            })
+        };
+        for create in [true, false] {
+            let pending = send(if create {
+                first(path)
+            } else {
+                follow(&session, generation)
+            });
+            tokio::pin!(pending);
+            let submit: serde_json::Value = tokio::select! {
+                response = &mut pending => panic!("unexpected {:?}",read_response_json(response).await),
+                frame = connection.chat_outbound.recv() => serde_json::from_str(&frame.unwrap().payload).unwrap(),
+            };
+            assert_eq!(submit["directory"], path);
+            assert_eq!(submit["allow_create_session"], create);
+            if create {
+                session = submit["session_id"].clone();
+            }
+            assert_eq!(submit["session_id"], session);
+            let ack = json!({"type":"chat_ack","ok":true,"request_id":submit["request_id"],"environment_id":env,"session_id":session,"interactions":["permission"],"supports_interrupt":true});
+            assert!(f.targets.complete_chat(
+                &connection.chat_pending,
+                serde_json::from_value(ack).unwrap()
+            ));
+            assert_eq!(pending.await.status(), StatusCode::ACCEPTED);
+            let view =
+                f.targets
+                    .session_capabilities_view(env, generation, instance, session.as_str());
+            assert!(view.interactions.is_empty());
+            assert!(view.unconfirmed.is_empty());
+            assert!(!view.supports_interrupt);
+            assert!(!f.targets.supports_interrupt(env, generation, instance));
+            assert!(
+                f.targets
+                    .interaction_capabilities(env, generation, instance)
+                    .is_empty()
+            );
+        }
+        let rejected = |mut body: serde_json::Value| {
+            body["request_id"] = json!("req_windows_denied_0003");
+            send(body)
+        };
+        assert_eq!(
+            rejected(first(r"C:\elsewhere")).await.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        let check = probe();
+        tokio::pin!(check);
+        let req = tokio::select! {
+            result = &mut check => panic!("unexpected {}",result.status()),
+            request = connection.outbound.recv() => request.unwrap(),
+        };
+        assert!(
+            f.targets
+                .complete(&connection.pending, answer(req, r"C:\other"))
+        );
+        assert_eq!(check.await.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            rejected(follow(&session, generation)).await.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(connection.chat_outbound.try_recv().is_err());
+        // The response is buffered, but the waiter has not resumed yet.
+        let late = probe();
+        tokio::pin!(late);
+        let req = tokio::select! {
+            result = &mut late => panic!("unexpected {}",result.status()),
+            request = connection.outbound.recv() => request.unwrap(),
+        };
+        assert!(f.targets.complete(&connection.pending, answer(req, path)));
+        let replacement = f.targets.connect_with_capabilities(env, windows).unwrap();
+        assert_eq!(late.await.status(), StatusCode::SERVICE_UNAVAILABLE);
+        for (mut next, unprobed_status) in
+            std::iter::once((replacement, StatusCode::UNPROCESSABLE_ENTITY)).chain(
+                std::iter::once_with(|| (f.targets.connect(env).unwrap(), StatusCode::BAD_REQUEST)),
+            )
+        {
+            assert_eq!(
+                rejected(follow(&session, generation)).await.status(),
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                rejected(follow(&session, next.generation)).await.status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            let mut unprobed = first(path);
+            unprobed["connection_generation"] = json!(next.generation);
+            let status = rejected(unprobed).await.status();
+            assert_eq!(status, unprobed_status);
+            assert!(next.chat_outbound.try_recv().is_err());
+        }
     }
 
     fn seed_bot_session_fixture(

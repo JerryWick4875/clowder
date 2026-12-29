@@ -728,7 +728,11 @@ impl InstanceCapabilities {
     fn session_effective(
         &self,
         session: Option<&SessionCapabilities>,
+        daemon: DaemonCapabilities,
     ) -> (Vec<String>, Option<bool>) {
+        if daemon.windows_direct_chat {
+            return (Vec::new(), Some(false));
+        }
         if self.blocked {
             return (Vec::new(), None);
         }
@@ -953,13 +957,20 @@ fn validated_projection(
 
 #[derive(Default, Clone, Copy)]
 pub struct DaemonCapabilities {
+    pub windows_direct_chat: bool,
     pub delegation_supplement: bool,
     pub chat_references: bool,
     pub bot_prompt: bool,
     pub bot_memory: bool,
 }
 
+enum WindowsProbe {
+    Pending(String),
+    Confirmed { instance: String, directory: String },
+}
+
 struct ConnectionEntry {
+    windows_probe: Option<WindowsProbe>,
     generation: u64,
     daemon_capabilities: DaemonCapabilities,
     outbound: mpsc::Sender<TargetOutbound>,
@@ -989,6 +1000,32 @@ struct ConnectionEntry {
 }
 
 impl ConnectionEntry {
+    // A Windows connection can publish only the restricted directory answer.
+    // In particular, ACK, sync and recovery frames cannot expand that grant.
+    fn accepts_capability_refresh(&self, generation: u64) -> bool {
+        self.generation == generation && !self.daemon_capabilities.windows_direct_chat
+    }
+
+    fn permits_chat_directory(&self, instance_id: &str, canonical: &str) -> bool {
+        if self.daemon_capabilities.windows_direct_chat {
+            self.windows_open_code(instance_id)
+                && matches!(
+                    &self.windows_probe,
+                    Some(WindowsProbe::Confirmed { instance, directory })
+                        if instance == instance_id && directory == canonical
+                )
+        } else {
+            crate::server::valid_canonical_directory(canonical)
+        }
+    }
+
+    fn windows_open_code(&self, instance: &str) -> bool {
+        self.daemon_capabilities.windows_direct_chat
+            && self.capabilities.get(instance).is_some_and(|record| {
+                record.catalog_tool.as_deref() == Some(clowder_protocol::TOOL_OPENCODE)
+            })
+    }
+
     // A full instance answer supersedes both completed and in-flight
     // recovery checks, even if the new answer has no capability projection.
     fn invalidate_pending_probes(&mut self, instance_id: &str) {
@@ -1231,6 +1268,7 @@ impl TargetBroker {
         guard.insert(
             environment_id.to_owned(),
             ConnectionEntry {
+                windows_probe: None,
                 generation,
                 daemon_capabilities,
                 outbound,
@@ -1340,6 +1378,118 @@ impl TargetBroker {
             }
             Ok(entry.daemon_capabilities)
         })
+    }
+
+    // HTTP allows offline Linux parents. The stored canonical root must
+    // still meet the Linux contract even after disconnect or replacement.
+    pub(crate) fn permits_delegation_parent(&self, parent: &crate::db::ChatSessionRecord) -> bool {
+        crate::server::valid_canonical_directory(&parent.canonical_directory)
+            && !self
+                .connections
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&parent.environment_id)
+                .is_some_and(|entry| entry.daemon_capabilities.windows_direct_chat)
+    }
+
+    /// Publish only the newest, fully validated answer of this generation.
+    pub(crate) fn confirm_windows_directory(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        response: &TargetResponse,
+    ) -> Result<(), TargetError> {
+        let _gate = self.lock_gate();
+        let mut connections = self.connections.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = connections
+            .get_mut(environment_id)
+            .filter(|e| {
+                e.generation == generation
+                    && self.presence.current_generation(environment_id) == Some(generation)
+            })
+            .ok_or(TargetError::GenerationMismatch)?;
+        let instance = response
+            .instance_id
+            .as_deref()
+            .ok_or(TargetError::Mismatch)?;
+        let directory = response.directory.as_deref().ok_or(TargetError::Mismatch)?;
+        if !matches!(&entry.windows_probe, Some(WindowsProbe::Pending(id)) if id == &response.request_id)
+            || !entry.windows_open_code(instance)
+            || !response.ok
+            || response.canonical_directory.as_deref() != Some(directory)
+            || !clowder_protocol::is_windows_direct_chat_directory(directory)
+        {
+            return Err(TargetError::Mismatch);
+        }
+        // A Windows directory answer grants direct chat only. Publish the
+        // restricted capability view and directory in one critical section.
+        entry.invalidate_pending_probes(instance);
+        let record = entry
+            .capabilities
+            .get_mut(instance)
+            .ok_or(TargetError::Mismatch)?;
+        record.blocked = false;
+        record.interactions.clear();
+        record.supports_interrupt = Some(false);
+        record.supports_delegation = Some(false);
+        record.projection = response.capabilities.clone().map(|mut projection| {
+            for bit in [
+                &mut projection.interactions.permission,
+                &mut projection.interactions.question,
+                &mut projection.supports_interrupt,
+                &mut projection.supports_history_replay,
+                &mut projection.supports_permission_reject_message,
+                &mut projection.supports_steer,
+                &mut projection.supports_tool_injection,
+                &mut projection.supports_config_options,
+            ] {
+                if bit.state == CapabilityState::Supported {
+                    *bit = clowder_protocol::CapabilityEntry::BLOCKED;
+                }
+            }
+            projection.config_options.clear();
+            projection
+        });
+        entry.windows_probe = Some(WindowsProbe::Confirmed {
+            instance: instance.to_owned(),
+            directory: directory.to_owned(),
+        });
+        Ok(())
+    }
+
+    /// Keep a Windows probe current through the request transaction. Legacy
+    /// direct chat keeps its original commit path outside the generation gate.
+    pub(crate) fn with_chat_directory<R>(
+        &self,
+        session: &crate::db::ChatSessionRecord,
+        generation: u64,
+        commit: impl FnOnce() -> R,
+    ) -> Result<R, TargetError> {
+        let gate = self.lock_gate();
+        let windows = {
+            let connections = self.connections.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = connections
+                .get(&session.environment_id)
+                .filter(|e| {
+                    e.generation == generation
+                        && self.presence.current_generation(&session.environment_id)
+                            == Some(generation)
+                })
+                .ok_or(TargetError::GenerationMismatch)?;
+            let windows = entry.daemon_capabilities.windows_direct_chat;
+            if !entry.permits_chat_directory(&session.instance_id, &session.canonical_directory)
+                || windows
+                    && (session.directory != session.canonical_directory
+                        || session.bot_id.is_some())
+            {
+                return Err(TargetError::Mismatch);
+            }
+            windows
+        };
+        if !windows && session.bot_id.is_none() {
+            drop(gate);
+        }
+        Ok(commit())
     }
 
     pub fn supports_chat_references(
@@ -1771,7 +1921,7 @@ impl TargetBroker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = connections.get_mut(environment_id)
-            && entry.generation == generation
+            && entry.accepts_capability_refresh(generation)
         {
             let record = entry
                 .capabilities
@@ -1875,6 +2025,9 @@ impl TargetBroker {
                             }
                         }
                     }
+                }
+                if !invalidated_instances.is_empty() {
+                    entry.windows_probe = None;
                 }
                 for (inst_id, tool) in incoming {
                     let record = entry.capabilities.entry(inst_id.to_owned()).or_default();
@@ -2067,7 +2220,9 @@ impl TargetBroker {
                     .publish_invalid(key);
                 return Err(CatalogPublishError::GenerationMismatch);
             };
-            if projection_present && validated.is_none() {
+            if entry.daemon_capabilities.windows_direct_chat {
+                true
+            } else if projection_present && validated.is_none() {
                 let record = entry
                     .capabilities
                     .entry(key.instance_id.clone())
@@ -2268,7 +2423,7 @@ impl TargetBroker {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(entry) = connections.get_mut(environment_id)
-                && entry.generation == generation
+                && entry.accepts_capability_refresh(generation)
             {
                 let record = entry
                     .capabilities
@@ -2340,6 +2495,9 @@ impl TargetBroker {
             else {
                 return Err(DirectoryCatalogVerifyError::GenerationMismatch);
             };
+            if entry.daemon_capabilities.windows_direct_chat {
+                return Err(DirectoryCatalogVerifyError::CapabilityUnsupported);
+            }
             let Some(record) = entry.capabilities.get(&key.instance_id) else {
                 return Err(DirectoryCatalogVerifyError::CapabilityUnsupported);
             };
@@ -2516,7 +2674,7 @@ impl TargetBroker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = connections.get_mut(environment_id)
-            && entry.generation == generation
+            && entry.accepts_capability_refresh(generation)
         {
             entry.invalidate_pending_probes(instance_id);
             let record = entry
@@ -2686,6 +2844,12 @@ impl TargetBroker {
             && entry.generation == generation
         {
             let key = (instance_id.to_owned(), session_id.to_owned());
+            if entry.daemon_capabilities.windows_direct_chat
+                && matches!(update, SessionCapabilityUpdate::Scoped { .. })
+            {
+                entry.session_capabilities.remove(&key);
+                return;
+            }
             match update {
                 SessionCapabilityUpdate::Clear => {
                     entry.session_capabilities.remove(&key);
@@ -2787,7 +2951,7 @@ impl TargetBroker {
         let mut connections = self.connections.lock().unwrap_or_else(|p| p.into_inner());
         let Some(entry) = connections
             .get_mut(environment_id)
-            .filter(|e| e.generation == generation)
+            .filter(|e| e.accepts_capability_refresh(generation))
         else {
             return false;
         };
@@ -2887,7 +3051,7 @@ impl TargetBroker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = connections.get_mut(environment_id)
-            && entry.generation == generation
+            && entry.accepts_capability_refresh(generation)
         {
             let record = entry
                 .capabilities
@@ -2913,7 +3077,7 @@ impl TargetBroker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = connections.get_mut(environment_id)
-            && entry.generation == generation
+            && entry.accepts_capability_refresh(generation)
         {
             let record = entry
                 .capabilities
@@ -2954,7 +3118,7 @@ impl TargetBroker {
                 .session_capabilities
                 .get(&(instance_id.to_owned(), session_id.to_owned()))
         });
-        record.session_effective(session)
+        record.session_effective(session, entry.daemon_capabilities)
     }
 
     /// Effective compat interaction kinds at the instance level (no session
@@ -3007,7 +3171,7 @@ impl TargetBroker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = connections.get_mut(environment_id)
-            && entry.generation == generation
+            && entry.accepts_capability_refresh(generation)
         {
             let record = entry
                 .capabilities
@@ -3037,6 +3201,9 @@ impl TargetBroker {
         let entry = connections
             .get(environment_id)
             .filter(|entry| entry.generation == generation)?;
+        if entry.daemon_capabilities.windows_direct_chat {
+            return Some(false);
+        }
         let record = entry.capabilities.get(instance_id)?;
         if record.blocked {
             return Some(false);
@@ -3182,6 +3349,9 @@ impl TargetBroker {
             };
             if entry.generation != expected_generation {
                 return Err(TargetError::GenerationMismatch);
+            }
+            if entry.daemon_capabilities.windows_direct_chat {
+                return Err(TargetError::Mismatch);
             }
             let mut waiters = entry
                 .delegation_submit_pending
@@ -3366,6 +3536,9 @@ impl TargetBroker {
             };
             if entry.generation != expected_generation {
                 return Err(TargetError::GenerationMismatch);
+            }
+            if entry.daemon_capabilities.windows_direct_chat {
+                return Err(TargetError::Mismatch);
             }
             let mut waiters = entry
                 .delegation_cancel_pending
@@ -3593,7 +3766,8 @@ impl TargetBroker {
                         .get(&(instance_id.to_owned(), session_id.to_owned()))
                 });
                 let source = record.interaction_source(session);
-                if !source.blocked
+                if !entry.daemon_capabilities.windows_direct_chat
+                    && !source.blocked
                     && source.projection.is_none()
                     && source.interactions.is_empty()
                     && !session.is_some_and(|scope| scope.blocked)
@@ -3603,7 +3777,8 @@ impl TargetBroker {
                         scope.narrow_interactions(&mut unconfirmed);
                     }
                 }
-                let (interactions, interrupt_capability) = record.session_effective(session);
+                let (interactions, interrupt_capability) =
+                    record.session_effective(session, entry.daemon_capabilities);
                 (
                     record.effective_projection(instance_id, generation, session),
                     interactions,
@@ -3673,7 +3848,7 @@ impl TargetBroker {
             }
             // Refresh the inbox under the same generation gate as enqueue.
             // Release the database before locking the connection table.
-            let active = if let Some(check) = pending_probe {
+            let active = if let Some(ref check) = pending_probe {
                 Some((
                     check.group,
                     (check.active_requests)().ok_or(TargetError::Unavailable)?,
@@ -3681,11 +3856,11 @@ impl TargetBroker {
             } else {
                 None
             };
-            let guard = self
+            let mut guard = self
                 .connections
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(entry) = guard.get(environment_id) else {
+            let Some(entry) = guard.get_mut(environment_id) else {
                 return Err(TargetError::Unavailable);
             };
             if presence_generation != Some(entry.generation) {
@@ -3711,6 +3886,14 @@ impl TargetBroker {
                 })
             {
                 return Err(TargetError::Unavailable);
+            }
+            if entry.daemon_capabilities.windows_direct_chat
+                && let Some((instance, directory)) = target
+                && (pending_probe.is_some()
+                    || !entry.windows_open_code(instance)
+                    || !clowder_protocol::is_windows_direct_chat_directory(directory))
+            {
+                return Err(TargetError::Mismatch);
             }
             let connection_generation = entry.generation;
             let global_permit = match Arc::clone(&self.global_in_flight).try_acquire_owned() {
@@ -3798,6 +3981,9 @@ impl TargetBroker {
                     }
                     return Err(TargetError::Unavailable);
                 }
+            }
+            if entry.daemon_capabilities.windows_direct_chat && target.is_some() {
+                entry.windows_probe = Some(WindowsProbe::Pending(request_id.clone()));
             }
             (
                 Arc::clone(&entry.pending),
@@ -4054,6 +4240,9 @@ impl TargetBroker {
             if entry.generation != expected_generation {
                 return Err(TargetError::GenerationMismatch);
             }
+            if !entry.permits_chat_directory(&submit.instance_id, &submit.directory) {
+                return Err(TargetError::Mismatch);
+            }
             let registration_id = next_registration_id();
             {
                 let mut waiters = entry
@@ -4197,20 +4386,14 @@ impl TargetBroker {
             };
             session_update = Some(update);
         }
-        let still_current = {
-            let _gate = self.lock_gate();
-            let presence_current = self.presence.current_generation(environment_id);
-            let guard = self
-                .connections
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            presence_current == Some(generation)
-                && guard
-                    .get(environment_id)
-                    .is_some_and(|entry| entry.generation == generation)
-        };
-        if !still_current {
-            return Err(TargetError::Unavailable);
+        let caps = self
+            .daemon_capabilities(environment_id, generation)
+            .map_err(|_| TargetError::Unavailable)?;
+        if caps.windows_direct_chat {
+            ack.interactions.clear();
+            ack.supports_interrupt = false;
+            ack.capabilities = None;
+            return Ok((generation, ack));
         }
         if ack.ok {
             if let Some(update) = session_update {
@@ -4342,6 +4525,9 @@ impl TargetBroker {
             };
             if entry.generation != expected_generation {
                 return Err(TargetError::GenerationMismatch);
+            }
+            if entry.daemon_capabilities.windows_direct_chat {
+                return Err(TargetError::Mismatch);
             }
             let mut waiters = entry
                 .interaction_pending
@@ -4507,6 +4693,9 @@ impl TargetBroker {
             };
             if entry.generation != expected_generation {
                 return Err(TargetError::GenerationMismatch);
+            }
+            if entry.daemon_capabilities.windows_direct_chat {
+                return Err(TargetError::Mismatch);
             }
             let registration_id = next_registration_id();
             {
@@ -4699,6 +4888,9 @@ impl TargetBroker {
             };
             if entry.generation != expected_generation {
                 return Err(TargetError::GenerationMismatch);
+            }
+            if entry.daemon_capabilities.windows_direct_chat {
+                return Err(TargetError::Mismatch);
             }
             let registration_id = next_registration_id();
             {
@@ -4925,6 +5117,9 @@ impl TargetBroker {
             };
             if entry.generation != expected_generation {
                 return Err(TargetError::GenerationMismatch);
+            }
+            if entry.daemon_capabilities.windows_direct_chat {
+                return Err(TargetError::Mismatch);
             }
             let registration_id = next_registration_id();
             {
@@ -5822,6 +6017,28 @@ mod file_broker_tests {
             path: "src/main.rs".into(),
             scope: Some(clowder_protocol::GitDiffScope::Unstaged),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn windows_direct_chat_does_not_grant_file_or_git_access_to_prior_linux_sessions() {
+        let broker = TargetBroker::new(Arc::new(Presence::new()));
+        let mut connection = broker
+            .connect_with_capabilities(
+                "env_file",
+                DaemonCapabilities {
+                    windows_direct_chat: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let generation = connection.generation;
+        let file = sample_file_request("req_windows_file_0001", "ses_1", generation);
+        let mut git = sample_git_request("req_windows_git_0002", "ses_1", generation);
+        git.environment_id = file.environment_id.clone();
+        assert_eq!(broker.request_file(file).await, Err(TargetError::Mismatch));
+        assert_eq!(broker.request_git(git).await, Err(TargetError::Mismatch));
+        assert!(connection.file_outbound.try_recv().is_err());
+        assert!(connection.git_outbound.try_recv().is_err());
     }
 
     fn ok_git_response(req: &GitRequest, generation: u64) -> GitResponse {

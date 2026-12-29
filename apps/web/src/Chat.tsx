@@ -272,6 +272,7 @@ type InterruptCapability = 'supported' | 'unsupported' | 'unknown'
 
 interface ChatDetail {
   isRootSession: boolean
+  delegationDispatchAllowed: boolean
   session: ChatSession
   requests: ChatRequest[]
   events: ChatHistoryEvent[]
@@ -893,6 +894,7 @@ function parseDetail(value: unknown, recovering: boolean): ChatDetail | null {
       typeof value.active_request_id === 'string' ? value.active_request_id : null,
     stop_pending: value.stop_pending === true,
     isRootSession: value.is_delegation_child === false,
+    delegationDispatchAllowed: value.delegation_dispatch_allowed === undefined || value.delegation_dispatch_allowed === true,
     continuation_known: continuationKnown,
     continuation_available:
       continuationKnown && continuationReason === null
@@ -1020,6 +1022,7 @@ function mergeDetailSnapshot(
     ...current,
     session: fresh.session,
     isRootSession: fresh.isRootSession,
+    delegationDispatchAllowed: fresh.delegationDispatchAllowed,
     requests: mergeRequests(current.requests, fresh.requests),
     events: mergedEvents,
     interactions: mergeInteractionLists(current.interactions, fresh.interactions),
@@ -6423,7 +6426,7 @@ export function Chat({
             </>
           )}
           <DelegationDispatch
-            parentSessionId={visibleDetail?.isRootSession && !checking && connection === 'connected' ? visibleDetail.session.id : null}
+            parentSessionId={visibleDetail?.isRootSession && visibleDetail.delegationDispatchAllowed && !checking && connection === 'connected' ? visibleDetail.session.id : null}
             csrfToken={csrfToken}
             environments={environments}
             connection={connection}

@@ -4218,6 +4218,13 @@ async fn resolve_authoritative_target(
     let Some(live_generation) = state.presence.current_generation(&record.id) else {
         return Err(DelegationProbeError::EnvironmentOffline);
     };
+    if state
+        .targets
+        .daemon_capabilities(&record.id, live_generation)
+        .is_ok_and(|caps| caps.windows_direct_chat)
+    {
+        return Err(DelegationProbeError::CapabilityUnsupported);
+    }
     let Some(_probe_permit) = state.targets.try_acquire_delegation_probe_permit() else {
         return Err(DelegationProbeError::LimitExceeded {
             retry_after_secs: 1,
@@ -4784,6 +4791,9 @@ pub(crate) async fn resolve_delegation_target_http(
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
+    if !state.targets.permits_delegation_parent(&parent_session) {
+        return DelegationProbeError::CapabilityUnsupported.http_response();
+    }
     let (caller_kind, caller_id, bearer_token_id) = controller_from_auth_context(&context);
     let now = state.delegation_handles.now();
     let initial_outer = match state.store.check_session_controller_access(
@@ -4845,6 +4855,9 @@ pub(crate) async fn resolve_delegation_target_http(
         return error_response(StatusCode::CONFLICT, "stale_controller_epoch");
     }
 
+    if !state.targets.permits_delegation_parent(&parent_session) {
+        return DelegationProbeError::CapabilityUnsupported.http_response();
+    }
     let record = build_handle_record(
         context.account_id,
         caller_kind,
@@ -5143,6 +5156,9 @@ pub(crate) async fn create_delegation_http(
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "not_found"),
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
+    if !state.targets.permits_delegation_parent(&parent_session) {
+        return DelegationProbeError::CapabilityUnsupported.http_response();
+    }
     let (caller_kind, caller_id, bearer_token_id) = controller_from_auth_context(&context);
     let now = state.delegation_handles.now();
     let outer_delegation = match state.store.check_session_controller_access(
@@ -5360,6 +5376,9 @@ pub(crate) async fn create_delegation_http(
     // re-verify current pointer/revision/canonical/digest/member/tool/capabilities/generation/env,
     // and execute synchronous SQLite `IMMEDIATE` create/idempotency CAS inside the same gate.
     let created_result = state.targets.with_generation_gate(|| {
+        if !state.targets.permits_delegation_parent(&parent_session) {
+            return Err(DelegationDbError::InvalidStateTransition);
+        }
         verify_target_env_active_in_gate(
             &state,
             context.account_id,
@@ -6034,6 +6053,14 @@ pub(crate) async fn handle_delegation_target_resolve(
         );
     };
 
+    if state
+        .targets
+        .daemon_capabilities(&conn_environment_id, conn_generation)
+        .is_ok_and(|caps| caps.windows_direct_chat)
+    {
+        reply_err("capability_unsupported", None);
+        return;
+    }
     if let Err(code) = validate_delegation_target_resolve(&req) {
         reply_err(code, (code == "limit_exceeded").then_some(1));
         return;
@@ -6081,6 +6108,10 @@ pub(crate) async fn handle_delegation_target_resolve(
     };
     if parent_session.environment_id != conn_environment_id {
         reply_err("binding_mismatch", None);
+        return;
+    }
+    if !state.targets.permits_delegation_parent(&parent_session) {
+        reply_err("capability_unsupported", None);
         return;
     }
     let initial_outer = match state.store.check_nested_wss_parent_delegation(
@@ -6268,6 +6299,14 @@ pub(crate) async fn handle_delegation_call_with_limiter(
         }
     };
 
+    if state
+        .targets
+        .daemon_capabilities(&conn_environment_id, conn_generation)
+        .is_ok_and(|caps| caps.windows_direct_chat)
+    {
+        reply_err("capability_unsupported");
+        return;
+    }
     // 2. For `resolve_delegation`, acquire connection-scoped budget (max 4
     //    concurrent, max 30/sec) BEFORE any owner/session/Store/DB access.
     //    RAII `_resolve_permit` releases concurrency slot on every exit path.
@@ -6442,6 +6481,10 @@ pub(crate) async fn handle_delegation_call_with_limiter(
     };
     if parent_session.environment_id != conn_environment_id {
         reply_err("binding_mismatch");
+        return;
+    }
+    if !state.targets.permits_delegation_parent(&parent_session) {
+        reply_err("capability_unsupported");
         return;
     }
 
@@ -6809,6 +6852,12 @@ pub(crate) async fn handle_delegation_call_with_limiter(
 
             // Steps 3 & 4 of §6.3: `generation_gate` -> verify catalog/env/epoch -> SQLite IMMEDIATE.
             let created = state.targets.with_generation_gate(|| {
+                if !state
+                    .targets
+                    .is_generation_current_locked(&conn_environment_id, conn_generation)
+                {
+                    return Err(DelegationDbError::GenerationMismatch);
+                }
                 verify_target_env_active_in_gate(
                     &state,
                     account_id,
@@ -7054,12 +7103,31 @@ async fn build_delegation_target_list(
             });
             continue;
         }
+        if state
+            .presence
+            .current_generation(&env.id)
+            .is_some_and(|generation| {
+                state
+                    .targets
+                    .daemon_capabilities(&env.id, generation)
+                    .is_ok_and(|caps| caps.windows_direct_chat)
+            })
+        {
+            continue;
+        }
         match state
             .targets
             .request_instances(&env.id, &env.system_account)
             .await
         {
             Ok((generation, response)) if response.ok => {
+                if state
+                    .targets
+                    .daemon_capabilities(&env.id, generation)
+                    .is_ok_and(|caps| caps.windows_direct_chat)
+                {
+                    continue;
+                }
                 if let Ok(instances) = validate_instance_list(&response, &env.system_account) {
                     let catalog_entries: Vec<(String, String)> = instances
                         .iter()
@@ -8976,6 +9044,84 @@ mod target_handle_unit_tests {
         fn drop(&mut self) {
             self.responder.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn windows_direct_chat_excludes_both_ends_of_delegation() {
+        let mut h = ProductionHarness::new(1_800_000_000);
+        let env = "env_win_0123456789abc";
+        let parent = "ses_windows_0123456789abc";
+        h.add_parent_session(parent);
+        h.state.store.conn.lock().unwrap().execute_batch(
+            r"INSERT INTO environments (id, name, created_at) VALUES ('env_win_0123456789abc', 'trial', 100);
+              INSERT INTO environment_identities (environment_id, device_name, system_account, status, created_at)
+                  VALUES ('env_win_0123456789abc', 'trial', 'alice', 'active', 100);
+              INSERT INTO pairing_invitations (id, token_hash, created_by_account_id, created_at, expires_at, status, environment_id)
+                  VALUES ('pair_win_01', x'01', 1, 100, 999999, 'consumed', 'env_win_0123456789abc');
+              UPDATE chat_sessions SET environment_id = 'env_win_0123456789abc', directory = 'C:\work', canonical_directory = 'C:\work'
+                  WHERE id = 'ses_windows_0123456789abc';"
+        ).unwrap();
+        let mut windows = h
+            .state
+            .targets
+            .connect_with_capabilities(
+                env,
+                crate::targets::DaemonCapabilities {
+                    windows_direct_chat: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut target = h.target_spec("/work/link");
+        target.environment_id = env.into();
+        assert!(matches!(
+            resolve_authoritative_target(&h.state, 1, &target).await,
+            Err(DelegationProbeError::CapabilityUnsupported)
+        ));
+        assert!(windows.outbound.try_recv().is_err());
+
+        let target = h.target_spec("/work/link");
+        let (status, _, resolved) = h.http_resolve(parent, "/work/link", None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(resolved["error"], "capability_unsupported");
+        let (status, _, created) = h.http_create_body("idem-win-parent", None, json!({
+            "parent_session_id":parent, "target":target, "task_text":"test", "wait_timeout_secs":0
+        })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(created["error"], "capability_unsupported");
+
+        h.env_id = env.into();
+        h.generation = windows.generation;
+        for action in [
+            DelegationCallAction::ListTargets,
+            DelegationCallAction::DelegateTask,
+        ] {
+            let create = action == DelegationCallAction::DelegateTask;
+            let result = h
+                .wss_create_call(DelegationCall {
+                    message_type: clowder_protocol::DELEGATION_CALL_TYPE.into(),
+                    call_id: "call_win_0123456789abc".into(),
+                    environment_id: env.into(),
+                    connection_generation: windows.generation,
+                    parent_session_id: parent.into(),
+                    expected_system_account: "alice".into(),
+                    action,
+                    request_key: create.then(|| "idem-win-wss".into()),
+                    fingerprint: None,
+                    delegation_id: None,
+                    target: create.then(|| target.clone()),
+                    target_handle: None,
+                    task_text: create.then(|| "test".into()),
+                    wait_timeout_secs: None,
+                    references: None,
+                })
+                .await;
+            assert_eq!(result["error"], "capability_unsupported");
+        }
+        assert_eq!(h.probe_count.load(Ordering::SeqCst), 0);
+        assert_eq!(h.submit_count.load(Ordering::SeqCst), 0);
+        assert_eq!(h.delegation_row_count(), 0);
+        assert!(windows.outbound.try_recv().is_err());
     }
 
     #[tokio::test]
