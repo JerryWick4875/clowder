@@ -1,11 +1,11 @@
 # ADR-0038: 分步验证 Windows 普通账号下的原生 Daemon
 
-- 状态：proposed
+- 状态：proposed（仅下述离线核验范围已确认）
 - 日期：2026-12-28
 
 ## 背景
 
-**暂不开放 Windows 试用。** 建议先准备隔离的原生构建和离线自检。即便补齐编译工具，当前进程回收代码、账号识别和 Linux Server 的目录校验也会阻止直聊。下文只提出取舍，待维护者确认。没有操作任何 Windows 系统。
+**暂不开放 Windows 试用。** 先准备隔离的原生构建和离线自检。即便补齐编译工具，当前进程回收代码、账号识别和 Linux Server 的目录校验也会阻止直聊。在线能力和状态保护仍待维护者确认。
 
 目标限定为 Windows 11 x64、本地普通账号、前台 Daemon、一个 OpenCode 实例。按 [ADR-0003](0003-server-and-daemons.md) 和 [ADR-0009](0009-https-websocket.md)，Server 仍在 Linux，Daemon 主动通过 HTTPS/WSS 接入。WSL、Windows 上的 ADB 连接点和 Linux 测试都不能证明原生支持。
 
@@ -66,7 +66,13 @@ RS
 | 远程文件、Git、冷备、MCP bridge | 拒绝 | [文件](../../apps/daemon/src/files.rs)和 [Git](../../apps/daemon/src/git.rs) 保留非 Linux 的 `unsupported_platform` 分支，冷备 [open](../../packages/offline/src/lib.rs) 拒绝，[bridge](../../apps/daemon/src/mcp_bridge.rs) 有非 Linux 限制。均未在 Windows 运行。 |
 | 测试环境 | BLOCKED | [CI](../../.github/workflows/ci.yml) 使用 Ubuntu。[自检测试](../../apps/daemon/tests/cli.rs) 限 Linux，[配对测试](../../apps/daemon/tests/pairing_cli.rs) 直接依赖 Unix 权限和 shell，[真实工具测试](../../apps/daemon/tests/opencode_real.rs) 默认忽略。本次没有获准的独立 Windows 环境。 |
 
-### 建议的保护措施
+### 已确认的离线核验范围
+
+[#453 v0.6](https://github.com/JerryWick4875/clowder/issues/453) 限于获准的 Windows 11 26H2 x64（构建 26300.10251）、专用普通本机账号与本地合成目录。允许准备必要的官方原生构建工具，不重启、不改动既有账号和服务，验收后清理临时账号与目录。
+
+[#499](https://github.com/JerryWick4875/clowder/issues/499) 仅核验一个 OpenCode 实例。由操作者另行指定合成目录，实例配置不能扩大范围。以进程 TokenUser 与本机账号记录的 SID 相符为准，拒绝提权、模拟和无法确认的身份。按固定本地 NTFS 卷逐段打开并保留句柄，拒绝重解析、越界与替换。用实际打开权限检查目录与程序，用不可执行的映像节检查原生程序格式。结果仅说明本次检查，不授权以后按路径启动，不证明依赖、模型或在线能力可用。
+
+### 其余阶段建议的保护措施
 
 1. **先核实执行账号。** 通过进程访问令牌的 [TokenUser](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_user) 取得用户 SID，限定本机普通账号。用系统解析的账号名供 Web 核对，本地绑定 SID，不能凭 `--account`、环境变量或实例配置确定身份。配对、重连和启动工具前复核，按 [ADR-0015](0015-target-selection.md) 校验 Server 预期账号、配对账号与实际执行账号。拒绝提权、身份不明或不一致的操作。
 2. **先保护状态，再认领邀请。** 在本机私有 NTFS 目录核对所有者、祖先目录是否可被替换以及有效 [DACL](https://learn.microsoft.com/en-us/windows/win32/secauthz/dacls-and-aces)，拒绝其他普通账号可读、可写或可替换的目录、文件和旁文件。新文件从创建起就受限，不修改既有权限。建议用[当前用户范围的 DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 保护身份内容，禁用机器范围，临时文件也只写密文，保留原子发布且不覆盖。聊天库、日志文件和工具配置也须限制访问。若 Server 已签发而本机保存失败，停止接入，提示用户撤销该身份后重新配对。此方案不能隔离同账号恶意进程，首轮只用专用测试账号。
@@ -83,9 +89,9 @@ RS
 
 ## 影响
 
-**[#455](https://github.com/JerryWick4875/clowder/issues/455) 暂不具备独立启动条件。** 建议先拆出两项平级工作，分别隔离构建时引入的 Unix 进程代码，以及提供 Windows 账号与路径的只读检查。后者不要复用冷备的 Linux 专属检查，也不能将无法判断的可执行性报为通过。两项可在不启用配对和工具启动的前提下验证。跨端目录绑定另行决策，仅阻塞后续直聊。
+[#498](https://github.com/JerryWick4875/clowder/issues/498) 已隔离构建依赖。[#455](https://github.com/JerryWick4875/clowder/issues/455) 的完整前台自检仍需只读核验通过并独立验收。跨端目录绑定另行决策。
 
-以下三步真机验证均为 **BLOCKED**。先由维护者确认 Windows 11 x64 具体版本并单独授权独立测试系统。每步开始前确认相关保护方案，不使用现有桌面。每步留存提交、系统构建号、工具版本、命令、退出码和脱敏结果，前一步未通过就不进入下一步。
+第一步使用上述授权环境，后两步保持 **BLOCKED**，须另行确认保护方案和权限。每步留存提交、系统构建号、工具版本、命令、退出码和脱敏结果，前一步未通过就不进入下一步。
 
 1. **原生构建和离线自检。** 使用预装 MSVC x64 C++ 工具和 Windows SDK 的环境，以普通账号运行 `cargo build --locked -p clowder-daemon --target x86_64-pc-windows-msvc`。单独验证前台版本、平台、有效及缺失实例、账号不符、不可用目录和拒绝项。自检不配对、不联网、不启动工具、不改服务，退出无残留。与 Linux 自检对照。
 2. **配对和重连。** 独立验证另一个普通账号、宽权限、目录替换、并发写入、解密失败都不能取得或覆盖身份。依 [ADR-0013](0013-pairing-and-environment-identity.md) 用显式 CA 和主机名验证 HTTPS/WSS，从标准输入读取一次性邀请，Web 人工核对批准，重启后核对同一运行环境标识。验证错误证书、拒绝、过期、重放和撤销均不得接单，撤销后不能重连。此步不开放工具。
