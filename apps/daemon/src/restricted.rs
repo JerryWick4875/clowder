@@ -1,17 +1,16 @@
-//! The Windows trial exposes offline inspection and presence only.
+//! The Windows trial does not advertise remote tool capabilities.
 use std::ffi::OsString;
 use std::process::ExitCode;
 
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
-const UNAVAILABLE: &str =
-    "Windows x64 仅限隔离试用配对和前台连接，暂不支持启动 Agent、文件、Git、MCP 和冷备。";
+const UNAVAILABLE: &str = "Windows x64 仅限隔离试用配对和前台连接，可显式启动 Agent（仅 OpenCode 2.5.1），暂不支持直聊、文件、Git、MCP 和冷备。";
 #[cfg(all(not(test), not(target_arch = "x86_64")))]
 const UNAVAILABLE: &str = "当前平台暂不支持配对、连接、启动 Agent、文件、Git、MCP 和冷备。";
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod foreground;
 #[cfg(all(windows, target_arch = "x86_64"))]
-const ONLINE: &str = "pair --server <HTTPS> --ca-cert <PEM> --device <设备名> --state-dir <私有目录>（邀请仅通过标准输入管道提供）\nconnect --server <HTTPS> --ca-cert <PEM> --state-dir <私有目录>（Ctrl+C 退出）";
+const ONLINE: &str = "pair --server <HTTPS> --ca-cert <PEM> --device <设备名> --state-dir <私有目录>（邀请仅通过标准输入管道提供）\nconnect --server <HTTPS> --ca-cert <PEM> --state-dir <私有目录> [--inspect-root <本地合成目录> --opencode-instance <实例 JSON 绝对路径>]（Ctrl+C 退出）";
 
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 const USAGE: &str = "check-instances --inspect-root <本地合成目录> [--explain]";
@@ -122,17 +121,21 @@ struct Options {
     ca_cert: String,
     state_dir: String,
     device: Option<String>,
+    launch: Option<(String, String)>,
 }
 
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 fn foreground_options(pair: bool, mut args: impl Iterator<Item = OsString>) -> Result<Options, ()> {
     let (mut server, mut ca_cert, mut state_dir, mut device) = (None, None, None, None);
+    let (mut scope, mut instance) = (None, None);
     while let Some(key) = args.next() {
         let field = match key.to_str() {
             Some("--server") => &mut server,
             Some("--ca-cert") => &mut ca_cert,
             Some("--state-dir") => &mut state_dir,
             Some("--device") if pair => &mut device,
+            Some("--inspect-root") if !pair => &mut scope,
+            Some("--opencode-instance") if !pair => &mut instance,
             _ => return Err(()),
         };
         let value = args.next().ok_or(())?.into_string().map_err(|_| ())?;
@@ -148,7 +151,29 @@ fn foreground_options(pair: bool, mut args: impl Iterator<Item = OsString>) -> R
         ca_cert: ca_cert.ok_or(())?,
         state_dir: state_dir.ok_or(())?,
         device,
+        launch: match (scope, instance) {
+            (Some(scope), Some(instance)) => Some((scope, instance)),
+            (None, None) => None,
+            _ => return Err(()),
+        },
     })
+}
+
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+fn launch_error(reason: &str) -> &str {
+    match reason {
+        "binary" => {
+            "请核对 binary，程序须为合成目录内可读取和执行的原生 OpenCode EXE，不能使用链接或包装器。"
+        }
+        "allowed_directories" => "请核对 allowed_directories，工作目录须在合成目录内且可访问。",
+        "system_account" => "实例的 system_account 必须与已配对的本机普通账号一致。",
+        "root" => "请核对 root，实例根目录须在合成目录内且可读写。",
+        "instances" => {
+            "请核对 instances，只允许一个 OpenCode 实例声明，不接受附加参数、环境变量或配置来源。"
+        }
+        "--inspect-root" => "请核对 --inspect-root，合成目录必须位于本地固定 NTFS 卷。",
+        _ => reason,
+    }
 }
 
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
@@ -220,6 +245,29 @@ mod tests {
         );
         let connect = parse(false, &[]).unwrap();
         assert!(connect.device.is_none());
+        let launch = [
+            "--inspect-root",
+            r"C:\trial",
+            "--opencode-instance",
+            r"C:\trial\i.json",
+        ];
+        assert!(connect.launch.is_none());
+        assert_eq!(
+            parse(false, &launch).unwrap().launch,
+            Some((r"C:\trial".into(), r"C:\trial\i.json".into()))
+        );
+        for extra in [&launch[..2], &launch[2..]] {
+            assert!(parse(false, extra).is_err());
+        }
+        assert!(
+            parse(
+                true,
+                &[
+                    "--device", "test", launch[0], launch[1], launch[2], launch[3]
+                ]
+            )
+            .is_err()
+        );
         assert_eq!(connect.server, "https://local");
         assert_eq!(connect.ca_cert, r"C:\ca.pem");
         assert_eq!(connect.state_dir, r"C:\state");
@@ -247,6 +295,20 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn launch_rejection_explains_the_invalid_field() {
+        for (field, reason) in [
+            ("binary", "程序"),
+            ("allowed_directories", "工作目录"),
+            ("system_account", "账号"),
+            ("instances", "实例声明"),
+            ("root", "根目录"),
+        ] {
+            let message = launch_error(field);
+            assert!(message.contains(reason) && message.contains(field));
         }
     }
 

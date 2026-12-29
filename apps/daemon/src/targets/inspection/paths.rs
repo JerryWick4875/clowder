@@ -34,7 +34,10 @@ pub(super) fn verify(scope: &str, def: &InstanceDef) -> Result<(), &'static str>
 
 type Identity = (u32, u32, u32);
 
-fn snapshot(scope: &str, def: &InstanceDef) -> Result<(Vec<File>, Vec<Identity>), &'static str> {
+pub(super) fn snapshot(
+    scope: &str,
+    def: &InstanceDef,
+) -> Result<(Vec<File>, Vec<Identity>), &'static str> {
     let device = local_device(scope).ok_or("--inspect-root")?;
     let volume = open(None, &format!("{device}\\"), FILE_TRAVERSE).ok_or("--inspect-root")?;
     let volume_id = identity(&volume, false)

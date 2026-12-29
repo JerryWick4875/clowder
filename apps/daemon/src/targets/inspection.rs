@@ -1,8 +1,18 @@
-//! Windows offline inspection accepts a strict subset of the shared catalog.
+//! The Windows trial uses one strict catalog for inspection and startup.
 use super::{InstanceDef, InstancesFile};
+
+mod opencode;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod account;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod instance;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod job;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use instance::WindowsOpenCode;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod loopback;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod paths;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -50,11 +60,8 @@ fn parse(
         return Err("--inspect-root");
     }
     let inside = |path: &std::path::Path| {
-        path.to_str().is_some_and(|s| {
-            local_path(s)
-                && s.strip_prefix(scope)
-                    .is_some_and(|tail| tail.is_empty() || tail.starts_with('\\'))
-        })
+        path.to_str()
+            .is_some_and(|s| local_path(s) && within(s, scope))
     };
     if !inside(&def.root) {
         return Err("root");
@@ -79,6 +86,31 @@ fn parse(
         return Err("binary");
     }
     Ok(def)
+}
+
+fn within(path: &str, scope: &str) -> bool {
+    path.strip_prefix(scope)
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with('\\'))
+}
+
+fn launch_directory<'a>(def: &'a InstanceDef, state: &str) -> Result<&'a str, &'static str> {
+    let [work] = def.allowed_directories.as_slice() else {
+        return Err("请在 allowed_directories 中指定唯一工作目录。");
+    };
+    let work = work.to_str().ok_or("allowed_directories")?;
+    let root = def.root.to_str().ok_or("root")?;
+    let binary = def.binary.to_str().ok_or("binary")?;
+    // Verified NT names are case exact, but drive letters can have either case.
+    let paths = [work, root, state, binary].map(|p| p.to_uppercase());
+    for (index, path) in paths.iter().enumerate() {
+        if paths[..index]
+            .iter()
+            .any(|other| within(path, other) || within(other, path))
+        {
+            return Err("请分开工作目录、实例根目录、身份目录与程序文件。");
+        }
+    }
+    Ok(work)
 }
 
 // Check the original spelling before any Path normalization, even on Windows.
@@ -212,4 +244,28 @@ fn private_identity_is_encrypted_and_published_once_for_the_current_account() {
     encrypted.truncate(8);
     std::fs::write(&file, encrypted).unwrap();
     assert!(restarted.load().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn launch_requires_one_work_directory_separate_from_state_and_binary() {
+    let mut config = serde_json::json!({"instances":[{
+        "id":"test","system_account":"local","binary":r"C:\trial\bin\opencode.exe",
+        "root":r"C:\trial\root","allowed_directories":[r"C:\trial\work"]
+    }]});
+    let check = |config: &serde_json::Value| {
+        let bytes = serde_json::to_vec(config).unwrap();
+        let def = parse(bytes.as_slice(), "local", r"C:\trial").unwrap();
+        launch_directory(&def, r"C:\state").map(str::to_owned)
+    };
+    assert_eq!(check(&config).unwrap(), r"C:\trial\work");
+    for work in [
+        vec![r"C:\trial\root\work"],
+        vec![r"C:\trial"],
+        vec![r"C:\trial\bin"],
+        vec![r"C:\trial\a", r"C:\trial\b"],
+    ] {
+        config["instances"][0]["allowed_directories"] = serde_json::json!(work);
+        assert!(check(&config).is_err());
+    }
 }
