@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -173,15 +174,53 @@ def daemon_paths(prefix, data, output, instance, workspace):
                 raise Problem("目录重叠，请勿包含未选择的工作区")
     paths = {"daemon/daemon-state": state, "daemon/instances.json": catalog,
              "daemon/ca.pem": data / "ca.pem", "native": native, "work": workspace}
-    return paths, raw, selected["binary"]
+    return paths, raw, selected
 
 
 def fingerprint(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns
 
 
-def daemon_state(paths, output):
+def check_hermes_runtime(path, info, installs):
+    if not installs or info.st_nlink != 1:
+        raise Problem("请核对 Hermes 安装来源和运行项类型，排除硬链接")
+    if path.name == "installs":
+        if not stat.S_ISLNK(info.st_mode) or os.readlink(path) != installs:
+            raise Problem("请核对 Hermes 安装链接的类型和目标")
+        return
+    if not stat.S_ISSOCK(info.st_mode):
+        raise Problem("Hermes 网关套接字类型错误")
+    # Pin the inode even for paths longer than sockaddr_un. On Linux a datagram
+    # probe queues no stream connection and sends no bytes. Only a stale socket
+    # returns ECONNREFUSED; a live stream returns EPROTOTYPE.
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        if fingerprint(os.fstat(fd)) != fingerprint(info):
+            raise Problem("源数据有变化，请重新确认停写")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+            if probe.connect_ex(f"/proc/self/fd/{fd}") != errno.ECONNREFUSED:
+                raise Problem("无法确认 Hermes 网关已停用，请核对停写和权限")
+    finally:
+        os.close(fd)
+
+
+def daemon_state(paths, output, *, instance=None):
+    # Only the selected source tree may contain adapter-managed entries.
+    # The published copy (also checked by upgrade.py) must never contain them.
+    hermes = instance and instance.get("tool") == "hermes"
     state = paths["daemon/daemon-state"]
+    if hermes:
+        installs = next((source["path"] for source in instance.get("config_sources", [])
+                         if isinstance(source, dict) and source.get("kind") == "hermes_installs_read_only_link"), None)
+        if installs:
+            # check-instances accepts equivalent absolute components. Hermes
+            # writes their canonical Linux spelling. Never normalize readlink().
+            dependency = Path(installs).resolve(strict=True)
+            installs = str(dependency)
+            if (contains(dependency, output.parent)
+                    or any(contains(root, dependency) or contains(dependency, root)
+                           for root in (state, paths["native"], paths["work"]))):
+                raise Problem("目录重叠，请将 Hermes 安装依赖与备份源和冷备分开")
     directory_path(state, "状态目录")
     entries = set(os.listdir(state))
     if any("chat.sqlite" + suffix in entries for suffix in ("-journal", "-wal", "-shm")):
@@ -201,11 +240,15 @@ def daemon_state(paths, output):
         if path != state / "identity.json" and (
                 path.name == "identity.json" or (path.is_relative_to(state) and "identity" in path.name)):
             raise Problem("发现其他身份文件，请核对唯一的 Daemon 身份")
-        info = metadata(path, "备份源", directory=directory)
+        runtime = hermes and re.fullmatch(
+            r"native/hermes-sessions/s-[0-9a-f]{32}/home/\.hermes/(installs|gateway\.sock)", rel.as_posix())
+        info = path.lstat() if runtime else metadata(path, "备份源", directory=directory)
         if info.st_uid != os.geteuid() or mount_id(path) != mount:
             raise Problem("请核对源文件的挂载和所属账号")
+        if runtime:
+            check_hermes_runtime(path, info, installs)
         files[rel] = path, info.st_mode, fingerprint(info)
-        if directory:
+        if stat.S_ISDIR(info.st_mode):
             identity = info.st_dev, info.st_ino
             if identity in directories:
                 raise Problem("目录重叠，请排除目录别名")
@@ -223,13 +266,15 @@ def daemon_state(paths, output):
 def daemon_backup(prefix, data, output, workspace, instance):
     destination(prefix, data, output)
     version, _, _ = inventory(prefix)
-    paths, catalog, binary = daemon_paths(prefix, data, output, instance, workspace)
-    before = daemon_state(paths, output)
+    paths, catalog, selected = daemon_paths(prefix, data, output, instance, workspace)
+    before = daemon_state(paths, output, instance=selected)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".clowder-") as tmp:
         stage = Path(tmp)
         cold = stage / "daemon"
         cold.mkdir(mode=0o700)
         for rel, (path, mode, expected) in before.items():
+            if stat.S_ISLNK(mode) or stat.S_ISSOCK(mode):
+                continue
             if stat.S_ISDIR(mode):
                 (stage / rel).mkdir(mode=0o700)
                 continue
@@ -245,10 +290,10 @@ def daemon_backup(prefix, data, output, workspace, instance):
             raise Problem("实例配置有变化，请重新确认停写")
         diagnose(prefix, cold, "daemon", ["--ca-cert", cold / "ca.pem", "--instances", cold / "instances.json",
                                           "--state-dir", cold / "daemon-state"])
-        if daemon_state(paths, output) != before:
+        if daemon_state(paths, output, instance=selected) != before:
             raise Problem("源数据有变化，请重新确认停写")
         restore = {name: str(path) for name, path in paths.items()}
-        restore.update(prefix=str(prefix), instance=instance, binary=binary, uid=os.geteuid(), version=version)
+        restore.update(prefix=str(prefix), instance=instance, binary=selected["binary"], uid=os.geteuid(), version=version)
         with (stage / "restore.json").open("x") as record:
             os.fchmod(record.fileno(), 0o600)
             json.dump(restore, record, indent=2)
