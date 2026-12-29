@@ -8,7 +8,13 @@ use windows_sys::Win32::{
     System::{Threading::*, WindowsProgramming::GetUserNameW},
 };
 
-pub(super) fn ordinary_user() -> Option<String> {
+#[derive(PartialEq)]
+pub(super) struct Account {
+    pub name: String,
+    pub sid: Vec<u32>,
+}
+
+pub(super) fn ordinary_user() -> Option<Account> {
     // SAFETY: each successful open returns one handle, consumed once. Filesystem
     // access must use the same identity as the primary token being inspected.
     let token = unsafe {
@@ -39,6 +45,7 @@ pub(super) fn ordinary_user() -> Option<String> {
     let mut user = [0usize; 32];
     let mut used = 0;
     let mut data = null_mut();
+    let sid_words;
     // SAFETY: the aligned buffer holds TOKEN_USER and the SID for the whole
     // comparison. Only a successful level-23 local lookup yields USER_INFO_23.
     unsafe {
@@ -66,8 +73,14 @@ pub(super) fn ordinary_user() -> Option<String> {
         if !matches {
             return None;
         }
+        // A SID consists of an eight-byte header and 32-bit subauthorities.
+        sid_words =
+            std::slice::from_raw_parts(sid.cast::<u32>(), GetLengthSid(sid) as usize / 4).to_vec();
     }
-    String::from_utf16(&name[..count as usize - 1]).ok()
+    Some(Account {
+        name: String::from_utf16(&name[..count as usize - 1]).ok()?,
+        sid: sid_words,
+    })
 }
 
 fn token_word(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Option<u32> {

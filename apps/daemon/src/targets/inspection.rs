@@ -5,6 +5,10 @@ use super::{InstanceDef, InstancesFile};
 mod account;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod paths;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod storage;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub use storage::WindowsState;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub fn inspect_windows_instance(
@@ -13,7 +17,7 @@ pub fn inspect_windows_instance(
 ) -> Result<(), &'static str> {
     let account = account::ordinary_user().ok_or("system_account")?;
     let scope = scope.to_str().ok_or("--inspect-root")?;
-    let def = parse(input, &account, scope)?;
+    let def = parse(input, &account.name, scope)?;
     paths::verify(scope, &def)
 }
 
@@ -182,4 +186,30 @@ mod tests {
             assert_eq!(check(json!([def])), Err("instances"));
         }
     }
+}
+
+#[cfg(all(test, windows, target_arch = "x86_64"))]
+#[test]
+fn private_identity_is_encrypted_and_published_once_for_the_current_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_str().unwrap();
+    let store = WindowsState::open(path).unwrap();
+    let file = dir.path().join("identity.dpapi");
+    let pending = store.reserve().unwrap();
+    std::fs::write(&file, b"other").unwrap();
+    assert!(pending.publish(b"new").is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"other");
+    std::fs::remove_file(&file).unwrap();
+    let reservation = store.reserve().unwrap();
+    assert!(store.reserve().is_err());
+    let sample = b"synthetic identity data for this process";
+    reservation.publish(sample).unwrap();
+    let mut encrypted = std::fs::read(&file).unwrap();
+    assert!(!encrypted.windows(sample.len()).any(|chunk| chunk == sample));
+    let restarted = WindowsState::open(path).unwrap();
+    assert_eq!(restarted.load().unwrap(), sample);
+    assert!(restarted.reserve().is_err());
+    encrypted.truncate(8);
+    std::fs::write(&file, encrypted).unwrap();
+    assert!(restarted.load().is_err());
 }

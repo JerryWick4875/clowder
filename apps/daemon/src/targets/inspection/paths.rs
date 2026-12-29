@@ -77,7 +77,7 @@ fn snapshot(scope: &str, def: &InstanceDef) -> Result<(Vec<File>, Vec<Identity>)
 
 // Query the drive link locally before opening anything. Reject network,
 // redirected and SUBST names instead of following a mutable DOS device alias.
-fn local_device(scope: &str) -> Option<String> {
+pub(super) fn local_device(scope: &str) -> Option<String> {
     let drive = [scope.as_bytes()[0] as u16, b':' as u16, 0];
     let mut target = [0u16; 512];
     // SAFETY: terminated drive name and writable UTF-16 buffer.
@@ -90,7 +90,7 @@ fn local_device(scope: &str) -> Option<String> {
     (!number.is_empty() && number.bytes().all(|c| c.is_ascii_digit())).then_some(device)
 }
 
-fn fixed_ntfs(file: &File) -> bool {
+pub(super) fn fixed_ntfs(file: &File) -> bool {
     let mut info = FILE_FS_DEVICE_INFORMATION::default();
     let mut name = [0u16; 32];
     let mut flags = 0;
@@ -124,9 +124,19 @@ fn fixed_ntfs(file: &File) -> bool {
     }
 }
 
-fn open(parent: Option<&File>, name: &str, access: u32) -> Option<File> {
+pub(super) fn open(parent: Option<&File>, name: &str, access: u32) -> Option<File> {
+    open_native(parent, name, access, None).ok()
+}
+
+pub(super) fn open_native(
+    parent: Option<&File>,
+    name: &str,
+    access: u32,
+    create: Option<&windows_sys::Win32::Security::SECURITY_DESCRIPTOR>,
+) -> Result<File, i32> {
     let mut wide: Vec<_> = name.encode_utf16().collect();
-    let bytes = u16::try_from(size_of_val(wide.as_slice())).ok()?;
+    let bytes = u16::try_from(size_of_val(wide.as_slice()))
+        .map_err(|_| windows_sys::Win32::Foundation::STATUS_INVALID_PARAMETER)?;
     let text = UNICODE_STRING {
         Length: bytes,
         MaximumLength: bytes,
@@ -137,12 +147,15 @@ fn open(parent: Option<&File>, name: &str, access: u32) -> Option<File> {
         RootDirectory: parent.map_or(null_mut(), AsRawHandle::as_raw_handle),
         ObjectName: &text,
         Attributes: OBJ_DONT_REPARSE,
+        SecurityDescriptor: create.map_or(null(), std::ptr::from_ref),
         ..Default::default()
     };
     let mut raw = null_mut();
-    // Deny concurrent writers to the image. Directory opens request access
-    // rights only; NtOpenFile never creates or truncates a probe.
-    let share = if access & FILE_GENERIC_READ == FILE_GENERIC_READ {
+    // Only a supplied security descriptor enables exclusive creation.
+    // Existing paths are opened without truncation or delete sharing.
+    let share = if create.is_some() {
+        0
+    } else if access & FILE_GENERIC_READ == FILE_GENERIC_READ {
         FILE_SHARE_READ
     } else {
         FILE_SHARE_READ | FILE_SHARE_WRITE
@@ -150,22 +163,31 @@ fn open(parent: Option<&File>, name: &str, access: u32) -> Option<File> {
     // SAFETY: all counted strings and the parent remain live through the
     // synchronous call. Only a successful open transfers handle ownership.
     unsafe {
-        if NtOpenFile(
+        let status = NtCreateFile(
             &mut raw,
             access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             &attrs,
             &mut IO_STATUS_BLOCK::default(),
+            null(),
+            FILE_ATTRIBUTE_NORMAL,
             share,
+            if create.is_some() {
+                FILE_CREATE
+            } else {
+                FILE_OPEN
+            },
             FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT | FILE_OPEN_NO_RECALL,
-        ) != 0
-        {
-            return None;
+            null(),
+            0,
+        );
+        if status != 0 {
+            return Err(status);
         }
-        Some(File::from_raw_handle(raw))
+        Ok(File::from_raw_handle(raw))
     }
 }
 
-fn identity(file: &File, binary: bool) -> Option<Identity> {
+pub(super) fn identity(file: &File, binary: bool) -> Option<Identity> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: borrowed live handle and correctly sized output structure.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
@@ -191,7 +213,7 @@ fn identity(file: &File, binary: bool) -> Option<Identity> {
     ))
 }
 
-fn same_path(file: &File, device: &str, path: &str) -> bool {
+pub(super) fn same_path(file: &File, device: &str, path: &str) -> bool {
     // Reject alternate spellings such as a short name for a shell executable.
     let expected: Vec<_> = device
         .encode_utf16()

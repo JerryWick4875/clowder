@@ -10,7 +10,7 @@ use serde::Deserialize;
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 mod inspection;
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub use inspection::inspect_windows_instance;
+pub use inspection::{WindowsState, inspect_windows_instance};
 pub(crate) mod launch;
 use launch::{
     MCP_SHELL_METACHARACTERS, normalized_absolute_path, rejected_command_flag, rejected_entry_path,

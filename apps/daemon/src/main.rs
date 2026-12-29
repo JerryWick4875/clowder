@@ -21,18 +21,20 @@ fn main() -> ExitCode {
 mod cli;
 #[cfg(unix)]
 mod connection;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 mod error;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 mod pairing;
 #[cfg(unix)]
 mod state;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 mod tls;
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
+mod wire;
 
 #[cfg(unix)]
 use cli::Command;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 use error::DaemonError;
 
 #[cfg(unix)]
@@ -123,7 +125,7 @@ fn main() -> ExitCode {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 fn report(result: Result<(), DaemonError>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -141,7 +143,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restricted_entry_only_accepts_help_and_version() {
+    fn restricted_entry_rejects_missing_options_and_unsupported_commands() {
         let run = |args: &[&str]| restricted::run(args.iter().map(std::ffi::OsString::from));
         for args in [&[][..], &["--help"], &["--version"]] {
             assert_eq!(run(args), ExitCode::SUCCESS);
