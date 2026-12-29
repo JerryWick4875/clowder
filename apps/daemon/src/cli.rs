@@ -2,10 +2,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clowder_daemon::mcp_bridge::{FIXED_BRIDGE_BOOTSTRAP_FD, FIXED_BRIDGE_IPC_FD};
-use clowder_protocol::PROTOCOL_VERSION;
 
-pub const NAME: &str = env!("CARGO_PKG_NAME");
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+use crate::NAME;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -54,10 +52,6 @@ pub struct McpBridgeArgs {
 }
 
 impl Command {
-    pub fn version_line() -> String {
-        format!("{NAME} {VERSION} (protocol {PROTOCOL_VERSION})")
-    }
-
     pub fn help_text(topic: HelpTopic) -> String {
         match topic {
             HelpTopic::Main => main_help(),
