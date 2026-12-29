@@ -4,6 +4,19 @@
 
 Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](../../docs/self-hosting.md#systemd-用户服务)。模板只运行 `connect`，启用前先完成配对并准备实例配置。
 
+## Windows 交叉构建的范围
+
+Windows 目标仅供开发者检查构建，尚未开放试用。在装有相应 Rust 目标的 Linux 开发环境中，从仓库根目录分别检查库和可执行文件。
+
+```bash
+cargo check --locked -p clowder-daemon --target x86_64-pc-windows-gnu
+cargo check --locked -p clowder-daemon --target x86_64-pc-windows-msvc
+```
+
+GNU 目标还可用对应的 MinGW-w64 链接器运行 `cargo build --locked -p clowder-daemon --target x86_64-pc-windows-gnu`。交叉检查和链接都无法证明 Windows 上的原生构建、权限或进程行为。真机验证条件见 [ADR-0038](../../docs/adr/0038-windows-daemon-trial.md)。
+
+`src/targets/mod.rs` 与 `src/targets/launch.rs` 保留共享实例规则，`src/targets/runtime.rs` 及在线适配器仅在 Unix 构建。Windows 入口只允许查看帮助和版本。账号与路径尚未核验，`check-instances` 及下文的配对、连接、冷备和 MCP 命令均提示不可用并退出 1，不读取标准输入。文件、Git 和启动 Agent 也不可用。
+
 ## 连接前核对实例
 
 在目标 Linux 设备上用将要运行 Daemon 的普通账号执行，配置示例见[自托管指南](../../docs/self-hosting.md#配置-daemon-与真实-opencode-实例)。

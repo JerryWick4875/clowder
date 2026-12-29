@@ -1,16 +1,41 @@
 use std::env;
 use std::process::ExitCode;
 
+#[cfg(any(windows, test))]
+mod restricted;
+
+const NAME: &str = env!("CARGO_PKG_NAME");
+
+fn version_line() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let protocol = clowder_protocol::PROTOCOL_VERSION;
+    format!("{NAME} {version} (protocol {protocol})")
+}
+
+#[cfg(windows)]
+fn main() -> ExitCode {
+    restricted::run(env::args_os().skip(1))
+}
+
+#[cfg(unix)]
 mod cli;
+#[cfg(unix)]
 mod connection;
+#[cfg(unix)]
 mod error;
+#[cfg(unix)]
 mod pairing;
+#[cfg(unix)]
 mod state;
+#[cfg(unix)]
 mod tls;
 
-use cli::{Command, NAME};
+#[cfg(unix)]
+use cli::Command;
+#[cfg(unix)]
 use error::DaemonError;
 
+#[cfg(unix)]
 fn main() -> ExitCode {
     let command = match cli::parse(env::args_os().skip(1)) {
         Ok(command) => command,
@@ -49,7 +74,7 @@ fn main() -> ExitCode {
         }
         Command::CheckDb(path) => clowder_daemon::chat::check_snapshot(&path),
         Command::Version => {
-            println!("{}", Command::version_line());
+            println!("{}", version_line());
             ExitCode::SUCCESS
         }
         Command::Pair(args) => {
@@ -98,6 +123,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(unix)]
 fn report(result: Result<(), DaemonError>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -106,6 +132,37 @@ fn report(result: Result<(), DaemonError>) -> ExitCode {
                 eprintln!("{}", error.message);
             }
             ExitCode::from(error.code)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restricted_entry_only_accepts_help_and_version() {
+        let run = |args: &[&str]| restricted::run(args.iter().map(std::ffi::OsString::from));
+        for args in [&[][..], &["--help"], &["--version"]] {
+            assert_eq!(run(args), ExitCode::SUCCESS);
+        }
+        for command in [
+            "check-instances",
+            "pair",
+            "connect",
+            "check-db",
+            "migrate-db",
+            "mcp-bridge",
+        ] {
+            assert_eq!(run(&[command]), ExitCode::FAILURE);
+            assert_eq!(run(&[command, "--explain"]), ExitCode::FAILURE);
+        }
+        for args in [
+            &["unexpected"][..],
+            &["--version", "extra"],
+            &["--help", "extra"],
+        ] {
+            assert_eq!(run(args), ExitCode::from(2));
         }
     }
 }

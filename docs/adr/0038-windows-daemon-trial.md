@@ -51,13 +51,15 @@ RS
 
 ### 平台能力表
 
+下表记录 [1664297](https://github.com/JerryWick4875/clowder/tree/1664297bcb64a67567e65876713a2d27614e3212) 的初次评估。后续已分离 Unix 运行时，两个 Windows 目标通过交叉检查，当前限制见 [Daemon 的 Windows 交叉构建说明](../../apps/daemon/README.md#windows-交叉构建的范围)。原生运行仍待验证。
+
 表中“拒绝”是建议保留的边界，其余未验证项也默认拒绝。`FAIL` 指已复现的问题，`BLOCKED` 指缺少验证条件。下表注明源码所处的限制，运行结果只以上述检查为准。
 
-| 能力 | 当前结论 | 证据和缺口 |
+| 能力 | 初次评估 | 证据和缺口 |
 |---|---|---|
 | 目标依赖与构建 | 协议包 PASS，Daemon 交叉检查 FAIL，原生构建 BLOCKED | [依赖](../../apps/daemon/Cargo.toml)含 rustls 的 ring 和 rusqlite 的 bundled SQLite。上面的两个构建脚本都需要目标 C 工具链。 |
 | 进程归属与清理 | 核心函数编译 FAIL，运行 BLOCKED | [adapter.rs](../../apps/daemon/src/adapter.rs) 无条件编译 `child_exited`，`configure_isolated_process_group` 在非 Unix 返回 false。[connection.rs](../../apps/daemon/src/connection.rs) 的非 Unix 退出信号只等待 Ctrl+C。 |
-| 账号与自检 | BLOCKED | [targets.rs](../../apps/daemon/src/targets.rs) 的 `current_system_account` 在非 Unix 返回错误，`checked_instances` 会先拒绝。[readable](../../packages/offline/src/lib.rs) 在非 Linux 恒为 false。另有一项不足，`executable_present` 的非 Unix 分支仅确认普通文件，无法证明能启动。 |
+| 账号与自检 | BLOCKED | [targets.rs](https://github.com/JerryWick4875/clowder/blob/1664297bcb64a67567e65876713a2d27614e3212/apps/daemon/src/targets.rs) 的 `current_system_account` 在非 Unix 返回错误，`checked_instances` 会先拒绝。[readable](../../packages/offline/src/lib.rs) 在非 Linux 恒为 false。另有一项不足，`executable_present` 的非 Unix 分支仅确认普通文件，无法证明能启动。 |
 | 配对与本地状态 | BLOCKED | [pairing.rs](../../apps/daemon/src/pairing.rs) 认领时采用传入的账号名。[state.rs](../../apps/daemon/src/state.rs) 默认查 XDG/HOME，先写临时 JSON 再用硬链接防覆盖发布，属主和权限位检查限 Unix。[chat.rs](../../apps/daemon/src/chat.rs) 的 `chat.sqlite` 权限位同样仅在 Unix 检查，连接前就会打开。 |
 | 工作目录与跨端绑定 | Linux 校验 Windows 样例 FAIL，真机 BLOCKED | `normalized_absolute_path` 不接收 [Windows 路径前缀](https://doc.rust-lang.org/std/path/enum.Prefix.html)。`validate_allowed_directory` 规范化后按根目录匹配，[Windows 规范化结果](https://doc.rust-lang.org/std/fs/fn.canonicalize.html)可能带扩展前缀。[Server](../../apps/server/src/server.rs) 用宿主的 `Path::is_absolute` 检查返回值，目标探测可能报 `target_mismatch`。 |
 | 一个 OpenCode 实例 | BLOCKED | [opencode.rs](../../apps/daemon/src/opencode.rs) 的 `launch` 使用 HOME/XDG 隔离，`random_token` 直接读 `/dev/urandom`，非 Unix 快照权限设置为空操作。需核实 Windows 安装包、随机源、配置隔离和实际模型。 |
