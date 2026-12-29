@@ -54,6 +54,9 @@ package_matches_install() {
     mkdir unpacked
     tar -xzf clowder-linux-x86_64.tar.gz -C unpacked
     diff -qr --no-dereference "$prefix" unpacked
+    for resource in manifest.webmanifest clowder-192.png clowder-512.png; do
+      test -s "unpacked/web/$resource"
+    done
     for app in unpacked/bin/*; do test -x "$app"; done
     node -e '
       const assert = require("node:assert/strict")
@@ -95,6 +98,7 @@ offline_install() {
   reject_offline_package "$target" extra 额外产物
   reject_offline_package "$target" missing-worker 缺失
   reject_offline_package "$target" extra-worker 额外产物
+  reject_offline_package "$target" missing-icon 缺失
   reject_offline_package "$target" checksum 安装摘要不匹配
   head -c -8 "$archive" >"$root/truncated"
   local truncated
@@ -145,6 +149,8 @@ with tarfile.open(output, "w:gz", format=tarfile.USTAR_FORMAT, compresslevel=1) 
             entry = tarfile.TarInfo(str(path.relative_to(root)))
             if case == "missing-worker" and entry.name == "web/reminders/worker.js":
                 continue
+            if case == "missing-icon" and entry.name == "web/clowder-512.png":
+                continue
             entry.mode = 0o700 if entry.name.startswith("bin/") else 0o600
             data = path.read_bytes()
             if case == "arch" and entry.name == "bin/clowder-cli":
@@ -192,6 +198,10 @@ package_rejects_unlisted_web_state() {
   touch "$prefix/web/assets/.env"
   deploy/test-artifacts.sh "$prefix/bin" "$prefix/web" "$root/rehashed"
   reject_package "$root/rehashed/good" "$root/package" "Web 资源"
+  rm "$prefix/web/assets/.env"
+  cp "$prefix/web/clowder-192.png" "$prefix/web/extra.png"
+  deploy/test-artifacts.sh "$prefix/bin" "$prefix/web" "$root/extra"
+  reject_package "$root/extra/good" "$root/package" "Web 资源"
   echo 'PASS package_rejects_unlisted_web_state'
 }
 

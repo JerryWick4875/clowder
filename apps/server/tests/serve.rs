@@ -310,6 +310,7 @@ async fn serve_static_assets_and_security_headers_on_same_https_origin() {
     write_file(&key, &server_cert.key_pem);
     let web = dir.path().join("web");
     write_web_fixture(&web);
+    write_file(&web.join("manifest.webmanifest"), "{}");
     write_file(&dir.path().join("secret.txt"), "OUTSIDE-WEB-SECRET");
     let db = dir.path().join("clowder.db");
     init_account(&db, "admin", "a valid password");
@@ -357,6 +358,18 @@ async fn serve_static_assets_and_security_headers_on_same_https_origin() {
     let html = index.text().await.unwrap();
     assert!(html.contains("Clowder fixture"));
     assert_eq!(index_length.parse::<usize>().unwrap(), html.len());
+
+    let manifest = client
+        .get(server.url("/manifest.webmanifest"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(manifest.status(), 200);
+    assert_eq!(
+        manifest.headers()["content-type"],
+        "application/manifest+json"
+    );
+    assert_eq!(manifest.headers()["cache-control"], "no-store");
 
     let head_index = client.head(server.url("/")).send().await.unwrap();
     assert_eq!(head_index.status(), 200);

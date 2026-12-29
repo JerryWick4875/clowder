@@ -63,11 +63,13 @@ def versions(manifest, programs):
 
 
 def web_assets(html):
-    # Both packer and installer require the entry bundles and the dedicated notification worker.
+    # Both packer and installer require the entry bundles, notification worker and home screen assets.
     names = set(re.findall(r'(?:src|href)="/assets/(index-[a-zA-Z0-9_-]+\.(?:css|js))"', html))
     if sorted(Path(name).suffix for name in names) != [".css", ".js"]:
         raise Problem("Web 资源与构建入口不一致，请重新安装")
-    return {f"web/assets/{name}" for name in names} | {"web/reminders/worker.js"}
+    return {f"web/assets/{name}" for name in names} | {
+        "web/reminders/worker.js", "web/manifest.webmanifest", "web/clowder-192.png", "web/clowder-512.png",
+    }
 
 
 def check_web(web):
