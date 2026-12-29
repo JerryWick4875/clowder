@@ -7,6 +7,7 @@ import secrets
 import select
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -506,6 +507,117 @@ class Doctor(unittest.TestCase):
         self.assertEqual((self.output / "work/run").stat().st_mode & 0o777, 0o700)
         for path in [self.output, *self.output.rglob("*")]:
             self.assertEqual(path.stat().st_mode & 0o077, 0)
+
+    def hermes_backup(self):
+        args = self.initialized_daemon()
+        self.installs = self.root.parent / "installs"
+        self.installs.mkdir()
+        (self.installs / "dependency").symlink_to(self.installs)
+        self.definition.update(tool="hermes", config_sources=[
+            dict(kind="hermes_installs_read_only_link", path=str(self.installs))])
+        self.instances.write_text(json.dumps(dict(instances=[self.definition])))
+        self.home = self.native / "hermes-sessions" / ("s-" + "a" * 32) / "home/.hermes"
+        self.home.mkdir(parents=True)
+        return args
+
+    def bind_gateway(self, gateway):
+        # Bind through an alias so even a long temporary path fits sockaddr_un.
+        fd = os.open(self.home, os.O_PATH)
+        try:
+            gateway.bind(f"/proc/self/fd/{fd}/gateway.sock")
+        finally:
+            os.close(fd)
+
+    def test_daemon_backup_keeps_hermes_data_without_runtime_dependencies(self):
+        args = self.hermes_backup()
+        # The adapter canonicalizes the validated declaration, not the link.
+        self.definition["config_sources"][0]["path"] = f"{self.installs}/."
+        self.instances.write_text(json.dumps(dict(instances=[self.definition])))
+        (self.home / "installs").symlink_to(self.installs)
+        with socket.socket(socket.AF_UNIX) as gateway:
+            self.bind_gateway(gateway)
+        (self.home / "sessions").mkdir()
+        (self.home / "sessions/chat.json").write_text("history")
+        (self.home / "MEMORY.md").write_text("memory")
+        preflight = self.upgrade("daemon", args)
+        self.check(0, "本机预检通过", preflight)
+        copy = self.output / "native" / self.home.relative_to(self.native)
+        self.assertEqual(set(p.name for p in copy.iterdir()), {"sessions", "MEMORY.md"})
+        self.assertEqual((copy / "sessions/chat.json").read_text(), "history")
+        self.assertEqual((copy / "MEMORY.md").read_text(), "memory")
+        self.assertEqual((self.output / "work/run").read_text(), "project")
+        (copy / "installs").symlink_to(self.installs)
+        self.check(1, "链接", preflight)
+
+    def test_daemon_backup_refuses_live_hermes_gateways_without_sending_or_queuing(self):
+        args = self.hermes_backup()
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            with self.subTest(kind=kind), socket.socket(socket.AF_UNIX, kind) as gateway:
+                self.bind_gateway(gateway)
+                if kind == socket.SOCK_STREAM:
+                    gateway.listen()
+                self.check(1, "网关", args, cold=False)
+                self.assertEqual(select.select([gateway], [], [], 0)[0], [])
+                self.assertFalse(self.output.exists())
+            (self.home / "gateway.sock").unlink()
+
+    def test_daemon_backup_rejects_misplaced_or_unmanaged_hermes_entries(self):
+        args = self.hermes_backup()
+        link = self.home / "installs"
+        for path, target in (
+            (link, self.other),
+            (link, str(self.installs) + "/"),
+            (self.home / "other", self.installs),
+            (self.home.parent / "installs", self.installs),
+            (self.native / "hermes-sessions/s-bad/home/.hermes/installs", self.installs),
+            (self.workspace / link.relative_to(self.native), self.installs),
+        ):
+            with self.subTest(path=path, target=target):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to(target)
+                self.check(1, "链接", args, cold=False)
+                path.unlink()
+        for path in (link, self.home / "gateway.sock"):
+            path.touch()
+            self.check(1, "类型", args, cold=False)
+            path.unlink()
+        link.mkdir()
+        self.check(1, "类型", args, cold=False)
+        link.rmdir()
+        link.symlink_to(self.installs)
+        for tool in ("hermes", "opencode"):
+            self.definition.update(tool=tool, config_sources=[])
+            self.instances.write_text(json.dumps(dict(instances=[self.definition])))
+            self.check(1, "链接", args, cold=False)
+        self.assertFalse(self.output.exists())
+
+    def test_daemon_backup_refuses_hermes_installation_inside_source(self):
+        args = self.hermes_backup()
+        installs = self.installs.rename(self.native / "installs")
+        (installs / "dependency").unlink()
+        self.definition["config_sources"][0]["path"] = str(installs)
+        self.instances.write_text(json.dumps(dict(instances=[self.definition])))
+        (self.home / "installs").symlink_to(installs)
+        self.check(1, "重叠", args, cold=False)
+        self.assertFalse(self.output.exists())
+
+    def test_daemon_backup_rechecks_excluded_hermes_socket_before_publishing(self):
+        args = self.hermes_backup()
+        with socket.socket(socket.AF_UNIX) as gateway:
+            self.bind_gateway(gateway)
+        node = self.home / "gateway.sock"
+        node.chmod(0o400)
+        self.check(1, "网关", args, cold=False)
+        node.chmod(0o600)
+        # Change only the socket ctime as the read-only diagnosis begins.
+        wrapper = self.root.parent / "bwrap"
+        wrapper.write_text('#!/bin/sh\nset -e\nchmod 600 "$NODE"\nexec "$BWRAP" "$@"\n')
+        wrapper.chmod(0o700)
+        env = ["env", f"PATH={wrapper.parent}:{os.environ['PATH']}", f"NODE={node}",
+               f"BWRAP={shutil.which('bwrap')}"]
+        self.check(1, "有变化", [*env, *args], cold=False)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(list(self.output.parent.glob(".clowder-*")))
 
     def test_daemon_backup_rejects_ambiguous_roots_or_identity_before_publication(self):
         args = self.daemon_backup()
