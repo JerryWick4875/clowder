@@ -1,4 +1,7 @@
 mod session_activity;
+mod transport;
+
+pub(crate) use transport::Transport;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -164,6 +167,7 @@ pub struct ChatBroadcast {
 
 #[derive(Clone, Debug)]
 pub struct BrowserAuth {
+    pub(crate) transport: Transport,
     pub session_id: i64,
     pub csrf_token: String,
 }
@@ -227,6 +231,10 @@ impl FromRef<AppState> for WebState {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    router_for(state, Transport::Https)
+}
+
+fn router_for(state: AppState, transport: Transport) -> Router {
     Router::new()
         .route("/api/auth/login", post(login))
         .route("/api/auth/session", get(current_session))
@@ -373,16 +381,38 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), api_guard))
         .layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT))
         .layer(middleware::from_fn(security_headers))
+        .layer(Extension(transport))
         .with_state(state)
 }
 
-/// Default-deny guard for every `/api` path except the public login endpoint.
+/// Check the listener policy before the default-deny API authentication guard.
 async fn api_guard(
     State(state): State<AppState>,
+    Extension(transport): Extension<Transport>,
     mut request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
     let path = request.uri().path();
+    if let Transport::Lan { https_port, .. } = transport {
+        if !transport.permits(&request) {
+            return error_response(StatusCode::FORBIDDEN, "forbidden");
+        }
+        if path == "/api/lan-web" && request.method() == axum::http::Method::GET {
+            return Json(json!({"http":true, "https_port":https_port})).into_response();
+        }
+        // Only browser routes are available over cleartext. Keep this check
+        // ahead of daemon, device and bearer authentication.
+        if let Some(api) = path.strip_prefix("/api/") {
+            match api.split('/').next() {
+                Some(
+                    "auth" | "ws" | "environments" | "bots" | "sessions" | "requests"
+                    | "session-activity" | "delegations",
+                ) => {}
+                Some("pairing") if transport.supports_pairing() => {}
+                _ => return error_response(StatusCode::FORBIDDEN, "forbidden"),
+            }
+        }
+    }
     let is_api = path == "/api" || path.starts_with("/api/");
     let is_daemon_api = path == "/api/daemon" || path.starts_with("/api/daemon/");
     if is_daemon_api {
@@ -449,7 +479,7 @@ async fn api_guard(
         });
         return next.run(request).await;
     }
-    match session_from_headers(&state, request.headers()) {
+    match session_from_headers(&state, request.headers(), transport) {
         Ok(Some(context)) => {
             request.extensions_mut().insert(context);
             next.run(request).await
@@ -515,24 +545,26 @@ fn bearer_from_headers(
 fn session_from_headers(
     state: &AppState,
     headers: &HeaderMap,
+    transport: Transport,
 ) -> Result<Option<AuthContext>, StoreError> {
-    let Some(token) = cookie_value(headers, "clowder_session") else {
+    let Some(token) = cookie_value(headers, transport.session_name()) else {
         return Ok(None);
     };
     if token.len() < 32 || token.len() > 256 {
         return Ok(None);
     }
-    let token_hash = auth::hash_token(token);
+    let token_hash = transport.session_hash(token);
     let now = auth::now_unix_secs();
     let session = state.store.find_login_session(&token_hash, now)?;
-    Ok(session.map(auth_context_from))
+    Ok(session.map(|session| auth_context_from(session, transport)))
 }
 
-fn auth_context_from(session: LoginSession) -> AuthContext {
+fn auth_context_from(session: LoginSession, transport: Transport) -> AuthContext {
     AuthContext {
         account_id: session.account_id,
         username: session.username,
         method: AuthMethod::Browser(BrowserAuth {
+            transport,
             session_id: session.id,
             csrf_token: session.csrf_token,
         }),
@@ -566,13 +598,14 @@ fn sqlite_extended_code(error: &StoreError) -> Option<i32> {
 }
 
 async fn login(
+    Extension(transport): Extension<Transport>,
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     uri: Uri,
     Json(StrictJson(payload)): Json<StrictJson<LoginRequest>>,
 ) -> Response {
-    if !same_origin(&headers, &uri) {
+    if !same_origin(transport, &headers, &uri) {
         return error_response(StatusCode::FORBIDDEN, "cross_origin");
     }
 
@@ -627,7 +660,7 @@ async fn login(
     let now = auth::now_unix_secs();
     let _ = state.store.purge_expired_login_sessions(now);
     let session_token = auth::generate_token();
-    let token_hash = auth::hash_token(&session_token);
+    let token_hash = transport.session_hash(&session_token);
     let csrf_token = auth::generate_token();
     let ttl = i64::try_from(state.session_ttl_secs).unwrap_or(i64::MAX);
     let expires_at = now.saturating_add(ttl);
@@ -644,21 +677,13 @@ async fn login(
     }
     tracing::info!(account_id = account.id, "login succeeded");
 
-    let session_cookie = format!(
-        "clowder_session={session_token}; Path=/; Max-Age={}; HttpOnly; Secure; SameSite=Strict",
-        state.session_ttl_secs
-    );
-    let csrf_cookie = format!(
-        "clowder_csrf={csrf_token}; Path=/; Max-Age={}; Secure; SameSite=Strict",
-        state.session_ttl_secs
-    );
     let mut response = Json(json!({
         "account": { "username": account.username },
         "csrf_token": csrf_token,
     }))
     .into_response();
     let headers = response.headers_mut();
-    for cookie in [session_cookie, csrf_cookie] {
+    for cookie in transport.cookies(&session_token, &csrf_token, state.session_ttl_secs) {
         if let Ok(value) = HeaderValue::from_str(&cookie) {
             headers.append(header::SET_COOKIE, value);
         }
@@ -1099,7 +1124,7 @@ async fn logout(
     let Some(browser) = context.browser() else {
         return error_response(StatusCode::FORBIDDEN, "forbidden");
     };
-    if !same_origin(&headers, &uri) {
+    if !same_origin(browser.transport, &headers, &uri) {
         return error_response(StatusCode::FORBIDDEN, "cross_origin");
     }
     let provided = headers
@@ -1121,11 +1146,8 @@ async fn logout(
     tracing::info!(session_id = browser.session_id, "logout succeeded");
 
     let mut response = StatusCode::NO_CONTENT.into_response();
-    for cookie in [
-        "clowder_session=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=Strict",
-        "clowder_csrf=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure; SameSite=Strict",
-    ] {
-        if let Ok(value) = HeaderValue::from_str(cookie) {
+    for cookie in browser.transport.cookies("", "", 0) {
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
             response.headers_mut().append(header::SET_COOKIE, value);
         }
     }
@@ -1140,7 +1162,7 @@ pub(crate) fn require_browser_mutation(
     let Some(browser) = context.browser() else {
         return Ok(());
     };
-    if !same_origin(headers, uri) {
+    if !same_origin(browser.transport, headers, uri) {
         return Err(error_response(StatusCode::FORBIDDEN, "cross_origin"));
     }
     let provided = headers
@@ -1398,11 +1420,15 @@ fn invitation_entries(
         .collect())
 }
 
-fn directory_snapshot(state: &AppState, account_id: i64) -> Result<serde_json::Value, StoreError> {
+fn directory_snapshot(
+    state: &AppState,
+    account_id: i64,
+    pairing: bool,
+) -> Result<serde_json::Value, StoreError> {
     Ok(json!({
         "type": "directory",
         "environments": environment_entries(state, account_id)?,
-        "invitations": invitation_entries(state, account_id)?,
+        "invitations": if pairing { invitation_entries(state, account_id)? } else { Vec::new() },
     }))
 }
 
@@ -9739,7 +9765,7 @@ async fn websocket(
         return error_response(StatusCode::FORBIDDEN, "forbidden");
     };
     let session_id = browser.session_id;
-    if !same_origin(&headers, &uri) {
+    if !same_origin(browser.transport, &headers, &uri) {
         return error_response(StatusCode::FORBIDDEN, "cross_origin");
     }
     let now = auth::now_unix_secs();
@@ -9752,13 +9778,20 @@ async fn websocket(
         }
     }
     let account_id = context.account_id;
+    let pairing = browser.transport.supports_pairing();
     upgrade
         .max_message_size(WS_MAX_MESSAGE_BYTES)
         .max_frame_size(WS_MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, account_id, session_id))
+        .on_upgrade(move |socket| handle_socket(socket, state, account_id, session_id, pairing))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState, account_id: i64, session_id: i64) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    state: AppState,
+    account_id: i64,
+    session_id: i64,
+    pairing: bool,
+) {
     let mut revocations = state.revocations.subscribe();
     let mut environment_events = state.presence.subscribe();
     let mut chat_events = state.chat_events.subscribe();
@@ -9773,7 +9806,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, account_id: i64, 
     {
         return;
     }
-    match directory_snapshot(&state, account_id) {
+    match directory_snapshot(&state, account_id, pairing) {
         Ok(snapshot) => {
             if send_json(&mut socket, snapshot).await.is_err() {
                 return;
@@ -9821,7 +9854,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, account_id: i64, 
                 match event {
                     Ok(EnvironmentEvent::Changed)
                     | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        match directory_snapshot(&state, account_id) {
+                        match directory_snapshot(&state, account_id, pairing) {
                             Ok(snapshot) => {
                                 if send_json(&mut socket, snapshot).await.is_err() {
                                     return;
@@ -9969,9 +10002,8 @@ async fn close_internal(socket: &mut WebSocket) {
 
 /// Reject cross-site state changes and WebSocket handshakes.
 ///
-/// The Origin header must identify this HTTPS host, and a present Sec-Fetch-Site
-/// header must be same-origin. Browsers always send Origin for POST and WSS.
-fn same_origin(headers: &HeaderMap, uri: &Uri) -> bool {
+/// Match Origin to the listener protocol, including the default port convention.
+fn same_origin(transport: Transport, headers: &HeaderMap, uri: &Uri) -> bool {
     if let Some(site) = headers
         .get("sec-fetch-site")
         .and_then(|value| value.to_str().ok())
@@ -9991,11 +10023,15 @@ fn same_origin(headers: &HeaderMap, uri: &Uri) -> bool {
     };
     let host = host.to_ascii_lowercase();
     let origin = origin.to_ascii_lowercase();
-    if origin == format!("https://{host}") {
+    let (scheme, default_port) = match transport {
+        Transport::Https => ("https", ":443"),
+        Transport::Lan { .. } => ("http", ":80"),
+    };
+    if origin == format!("{scheme}://{host}") {
         return true;
     }
-    if let Some(host_without_default_port) = host.strip_suffix(":443")
-        && origin == format!("https://{host_without_default_port}")
+    if let Some(host_without_default_port) = host.strip_suffix(default_port)
+        && origin == format!("{scheme}://{host_without_default_port}")
     {
         return true;
     }
@@ -10054,11 +10090,20 @@ async fn static_or_api_fallback(
     web::serve_static(State(web_state), request).await
 }
 
-async fn security_headers(request: Request<axum::body::Body>, next: Next) -> Response {
+async fn security_headers(
+    Extension(transport): Extension<Transport>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
     let is_api = request.uri().path().starts_with("/api");
     let host = request_host(request.headers(), request.uri()).map(ToOwned::to_owned);
+    let ws = if matches!(transport, Transport::Https) {
+        "wss"
+    } else {
+        "ws"
+    };
     let connect_src = match host {
-        Some(host) => format!("connect-src 'self' wss://{host}"),
+        Some(host) => format!("connect-src 'self' {ws}://{host}"),
         None => "connect-src 'self'".to_owned(),
     };
     let csp = format!(
@@ -10081,10 +10126,12 @@ async fn security_headers(request: Request<axum::body::Body>, next: Next) -> Res
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(
-        HeaderName::from_static("strict-transport-security"),
-        HeaderValue::from_static("max-age=31536000"),
-    );
+    if matches!(transport, Transport::Https) {
+        headers.insert(
+            HeaderName::from_static("strict-transport-security"),
+            HeaderValue::from_static("max-age=31536000"),
+        );
+    }
     headers.insert(
         HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
@@ -10109,15 +10156,18 @@ fn ensure_private_paths_outside_web_root(config: &ServeConfig) -> Result<(), Cli
 
     if private_path_within(&web_root, &config.database) {
         return Err(CliError::usage(format!(
-            "拒绝启动：SQLite 数据库 {} 位于 Web 静态根目录 {} 内（含符号链接别名或相邻 -wal/-shm/-journal 文件）。静态目录中的文件会通过 HTTPS 公开提供；请将数据库及其附带文件移出该目录，或改用不重叠的 --database 与 --web-dir 路径后重试。",
+            "拒绝启动：SQLite 数据库 {} 位于 Web 静态根目录 {} 内（含符号链接别名或相邻 -wal/-shm/-journal 文件）。静态目录中的文件会通过 Web 公开提供；请将数据库及其附带文件移出该目录，或改用不重叠的 --database 与 --web-dir 路径后重试。",
             config.database.display(),
             config.web_dir.display()
         )));
     }
-    if config.key.exists() && private_path_within(&web_root, &config.key) {
+    if let Some(https) = &config.https
+        && https.key.exists()
+        && private_path_within(&web_root, &https.key)
+    {
         return Err(CliError::usage(format!(
-            "拒绝启动：HTTPS 私钥 {} 位于 Web 静态根目录 {} 内（或通过符号链接别名位于其中）。静态目录中的文件会通过 HTTPS 公开提供；请将私钥移出该目录，或改用不重叠的 --key 与 --web-dir 路径后重试。",
-            config.key.display(),
+            "拒绝启动：HTTPS 私钥 {} 位于 Web 静态根目录 {} 内（或通过符号链接别名位于其中）。静态目录中的文件会通过 Web 公开提供；请将私钥移出该目录，或改用不重叠的 --key 与 --web-dir 路径后重试。",
+            https.key.display(),
             config.web_dir.display()
         )));
     }
@@ -10170,6 +10220,21 @@ fn path_alias_within(web_root: &Path, path: &Path) -> bool {
     }
 }
 
+fn bind_listener(
+    addr: SocketAddr,
+    scheme: &str,
+) -> Result<(std::net::TcpListener, SocketAddr), CliError> {
+    let listener = std::net::TcpListener::bind(addr).map_err(|err| {
+        CliError::runtime(format!(
+            "无法监听 {scheme}://{addr}：{err}。请检查 --bind/--port/--https-port 或 CLOWDER_BIND/CLOWDER_PORT，并确认端口未被占用。"
+        ))
+    })?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|err| CliError::runtime(format!("无法读取监听地址：{err}")))?;
+    Ok((listener, local_addr))
+}
+
 pub async fn run(config: ServeConfig) -> Result<(), CliError> {
     if !config.web_dir.join("index.html").is_file() {
         return Err(CliError::usage(format!(
@@ -10180,10 +10245,26 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
 
     ensure_private_paths_outside_web_root(&config)?;
 
-    // Validate TLS configuration before opening any database.
-    let tls_config = tls::load_tls_config(&config.cert, &config.key)
-        .await
-        .map_err(|ConfigError(message)| CliError::usage(message))?;
+    // Reserve every listener before startup recovery can mutate the database.
+    let https = if let Some(https) = &config.https {
+        let tls = tls::load_tls_config(&https.cert, &https.key)
+            .await
+            .map_err(|ConfigError(message)| CliError::usage(message))?;
+        let (listener, addr) = bind_listener(SocketAddr::new(config.bind, https.port), "https")?;
+        let server = axum_server::from_tcp_rustls(listener, tls)
+            .map_err(|err| CliError::runtime(format!("无法启动 HTTPS 服务：{err}")))?;
+        Some((server, addr))
+    } else {
+        None
+    };
+    let http = if let Some(port) = config.http_port {
+        let (listener, addr) = bind_listener(SocketAddr::new(config.bind, port), "http")?;
+        let server = axum_server::from_tcp(listener)
+            .map_err(|err| CliError::runtime(format!("无法启动 HTTP 服务：{err}")))?;
+        Some((server, addr))
+    } else {
+        None
+    };
 
     let store = Store::open_initialized(&config.database).map_err(|err| match err {
         StoreError::Uninitialized => CliError::usage(format!(
@@ -10262,16 +10343,6 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
             .map_err(|err| CliError::runtime(format!("启动初始化连接代次失败：{err}")))?,
     );
 
-    let addr = SocketAddr::new(config.bind, config.port);
-    let listener = std::net::TcpListener::bind(addr).map_err(|err| {
-        CliError::runtime(format!(
-            "无法监听 https://{addr}：{err}。请检查 --bind/--port 或 CLOWDER_BIND/CLOWDER_PORT，并确认端口未被占用。"
-        ))
-    })?;
-    let local_addr = listener
-        .local_addr()
-        .map_err(|err| CliError::runtime(format!("无法读取监听地址：{err}")))?;
-
     let (revocations, _) = broadcast::channel(64);
     let (chat_events, _) = broadcast::channel(256);
     let (delegation_updates, _) = broadcast::channel(256);
@@ -10342,22 +10413,43 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
         }
     });
     crate::delegation::schedule_recovered_delivery_materializations(&state, recovered_followup_ids);
-    let app = build_router(state);
-    let handle = Handle::new();
-    let shutdown_handle = handle.clone();
+    let control = axum_server::Control::new();
+    let shutdown = control.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            shutdown_handle.graceful_shutdown(Some(Duration::from_secs(5)));
+            shutdown.graceful_shutdown(Some(Duration::from_secs(5)));
         }
     });
 
-    tracing::info!("listening on https://{local_addr}");
-    axum_server::from_tcp_rustls(listener, tls_config)
-        .map_err(|err| CliError::runtime(format!("无法启动 HTTPS 服务：{err}")))?
-        .handle(handle)
-        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
-        .await
-        .map_err(|err| CliError::runtime(format!("HTTPS 服务异常退出：{err}")))?;
+    let https_port = https.as_ref().map(|(_, addr)| addr.port());
+    let serve_http = async {
+        if let Some((server, addr)) = http {
+            let app = router_for(state.clone(), Transport::Lan { addr, https_port });
+            tracing::warn!(
+                "HTTP 明文入口已启用，密码、会话、配对邀请与数据可能被同网人员读取或修改。请限制防火墙和路由，勿向公网开放。"
+            );
+            tracing::info!("listening on http://{addr}");
+            server
+                .handle(Handle::with_control(control.clone()))
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .map_err(|err| CliError::runtime(format!("HTTP 服务异常退出：{err}")))?;
+        }
+        Ok::<_, CliError>(())
+    };
+    let serve_https = async {
+        if let Some((server, addr)) = https {
+            let app = build_router(state.clone());
+            tracing::info!("listening on https://{addr}");
+            server
+                .handle(Handle::with_control(control.clone()))
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .map_err(|err| CliError::runtime(format!("HTTPS 服务异常退出：{err}")))?;
+        }
+        Ok::<_, CliError>(())
+    };
+    tokio::try_join!(serve_http, serve_https)?;
     Ok(())
 }
 
@@ -12338,6 +12430,7 @@ mod daemon_connection_tests {
             account_id: 1,
             username: "alice".into(),
             method: AuthMethod::Browser(BrowserAuth {
+                transport: Transport::Https,
                 session_id: 1,
                 csrf_token: "csrf".into(),
             }),
@@ -13244,6 +13337,7 @@ mod daemon_connection_tests {
             account_id: 1,
             username: "alice".into(),
             method: AuthMethod::Browser(BrowserAuth {
+                transport: Transport::Https,
                 session_id: 1,
                 csrf_token: "csrf".into(),
             }),
@@ -13445,6 +13539,7 @@ mod daemon_connection_tests {
             account_id: 1,
             username: "alice".into(),
             method: AuthMethod::Browser(BrowserAuth {
+                transport: Transport::Https,
                 session_id: 1,
                 csrf_token: "csrf".into(),
             }),

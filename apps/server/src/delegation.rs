@@ -6735,6 +6735,7 @@ pub(crate) async fn handle_delegation_call_with_limiter(
                     account_id,
                     username: username.clone(),
                     method: AuthMethod::Browser(crate::server::BrowserAuth {
+                        transport: crate::server::Transport::Https,
                         session_id: 0,
                         csrf_token: String::new(),
                     }),
@@ -8232,6 +8233,7 @@ mod target_handle_unit_tests {
             account_id,
             username: "alice".into(),
             method: AuthMethod::Browser(crate::server::BrowserAuth {
+                transport: crate::server::Transport::Https,
                 session_id: 1,
                 csrf_token: "csrf_lock_tok".into(),
             }),
@@ -8814,6 +8816,7 @@ mod target_handle_unit_tests {
                 account_id: 1,
                 username: "alice".into(),
                 method: AuthMethod::Browser(crate::server::BrowserAuth {
+                    transport: crate::server::Transport::Https,
                     session_id: 1,
                     csrf_token: "csrf_prod_tok".into(),
                 }),

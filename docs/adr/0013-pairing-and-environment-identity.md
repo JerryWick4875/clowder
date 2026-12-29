@@ -49,6 +49,8 @@
 
 ## 影响
 
+[ADR-0041](0041-lan-http.md) 补充了浏览器访问规则。双入口允许 HTTP 浏览器创建和确认一次性邀请，Daemon 仍全程校验证书并使用加密连接。
+
 - 与既有文档/ADR 的关系：与 [ADR-0003](0003-server-and-daemons.md)、[ADR-0004](0004-sqlite.md)、[ADR-0009](0009-https-websocket.md)、[ADR-0010](0010-login-and-pairing.md) 无冲突。ADR-0004 规定 Daemon 用本地 SQLite 保存执行记录和待回传结果；本 ticket 尚无执行记录，因此 Daemon 目前只在受限文件中保存身份凭据（符合“独立且受限的本地存储”）；#13 引入本地执行记录时应使用独立 Daemon SQLite 数据库。Server 的账号、会话与配对状态按本决策放在同一个 SQLite 文件中（#11 时为 schema v2，后续版本扩展见 ADR-0016、ADR-0017、ADR-0020 与 `apps/server/README.md`）。ADR-0010 提到离线节点无法立即获知撤销：本 ticket 没有离线工作执行，Daemon 断线时持续重连，重连后凭据被拒或收到 `4403` 即停止；#13 若允许离线继续已有工作，必须另行限制授权范围和有效期。
 - [ADR-0012](0012-rust-workspace.md) 约定协议版本只用于本地诊断、握手差异留待首次接入协议确定；本决策把 `PROTOCOL_VERSION` 保持为 1，并在 `daemon_ready` 握手核对该值，不一致时 Daemon 停止连接，属于按原约定补全，不冲突。
 - ADR-0009 的重连序号补发与写操作核对针对调度消息；本 ticket 只实现连接身份和目录状态核对，工作消息序号与补发作为 #13 的对接契约。

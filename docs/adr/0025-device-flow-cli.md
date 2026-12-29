@@ -29,6 +29,8 @@ CLI 退出码固定为 `0` 成功、`2` 参数或本地安全校验失败、`3` 
 
 ## 影响
 
+[ADR-0041](0041-lan-http.md) 补充了浏览器访问规则。局域网 HTTP 入口不接受 CLI 设备授权，包括浏览器确认。
+
 Server v6 校验增加 device_codes status CHECK 校验，启动会清理未领取的 approved 记录。Web 需要独立 `/device/confirm` 路由并复用现有登录/CSRF。CLI profile 旧权限或 HTTP origin 会被拒绝，用户需修正文件权限或使用可信 CA。本决策收录为 ADR-0025。
 
 ## 验证
