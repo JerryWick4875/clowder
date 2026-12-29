@@ -10,18 +10,19 @@ clowder-protocol.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-[target.'cfg(unix)'.dependencies]
-clowder-offline.workspace = true
-base64 = "0.22"
 futures-util = "0.3"
-libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls"] }
-rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-sha2 = "0.10"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 url = "2"
+
+[target.'cfg(unix)'.dependencies]
+clowder-offline.workspace = true
+base64 = "0.22"
+libc = "0.2"
+rusqlite = { version = "0.44", features = ["bundled"] }
+sha2 = "0.10"
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
@@ -33,6 +34,6 @@ tokio = { version = "1", features = ["test-util"] }
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_SystemServices",
-    "Win32_NetworkManagement_NetManagement", "Win32_Security", "Win32_Storage_FileSystem",
+    "Win32_NetworkManagement_NetManagement", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem",
     "Win32_System_IO", "Win32_System_Memory", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming",
 ] }

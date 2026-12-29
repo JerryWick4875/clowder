@@ -6,7 +6,7 @@ Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](..
 
 ## Windows 交叉构建的范围
 
-Windows 目标仅供开发者检查构建和离线核验，尚未开放试用。在装有相应 Rust 目标的 Linux 开发环境中，从仓库根目录分别检查库和可执行文件。
+Windows 11 x64 目前仅限获准的隔离试用，支持前台离线核验、配对与上线。Server 仍在 Linux 上运行。HTTPS/WSS 依赖 rustls 的 ring，需有目标平台的 C 构建工具。GNU 目标可用 MinGW-w64，在 Linux 开发环境从仓库根目录检查。MSVC 目标请在 Windows 上使用 MSVC x64 工具和 Windows SDK。
 
 ```bash
 cargo check --locked -p clowder-daemon --target x86_64-pc-windows-gnu
@@ -15,7 +15,7 @@ cargo check --locked -p clowder-daemon --target x86_64-pc-windows-msvc
 
 GNU 目标还可用对应的 MinGW-w64 链接器运行 `cargo build --locked -p clowder-daemon --target x86_64-pc-windows-gnu`。交叉检查和链接都无法证明 Windows 上的原生构建、权限或进程行为。真机验证条件见 [ADR-0038](../../docs/adr/0038-windows-daemon-trial.md)。
 
-`src/targets/mod.rs` 与 `src/targets/launch.rs` 保留共享实例规则，`src/targets/runtime.rs` 及在线适配器仅在 Unix 构建。Windows 可查看帮助和版本。缺少 `--inspect-root` 的 `check-instances` 提示用法，配对、连接、冷备和 MCP 命令提示不可用，均退出 1 且不读取标准输入。文件、Git 和启动 Agent 也不可用。
+`src/targets/mod.rs` 与 `src/targets/launch.rs` 保留共享实例规则，`src/targets/runtime.rs` 及在线适配器仅在 Unix 构建。Windows 可查看帮助和版本。缺少 `--inspect-root` 的 `check-instances` 提示用法，冷备和 MCP 命令提示不可用，均退出 1 且不读取标准输入。文件、Git 和启动 Agent 也不可用。
 
 ### Windows x64 离线核验
 
@@ -43,6 +43,35 @@ target\x86_64-pc-windows-msvc\debug\clowder-daemon.exe check-instances --inspect
 - 用 `--inspect-root` 单独指定普通固定 NTFS 卷上的合成目录。所有路径须在其内，用盘符绝对路径和原有大小写，不加尾部分隔符。拒绝网络、设备、重解析点、程序硬链接和检查期间的路径替换。
 - 实例根目录需可列出、进入、新建文件与子目录。至少一个工作目录，每个都需可列出、进入。程序须可读、有执行权限且为 x64 Windows EXE 映像。可在合成目录内复制本次构建的程序作为测试样本。
 - 通过退出 0，拒绝退出 1 并提示字段。核验不创建文件、不联网、不运行程序或检查模型。结果只反映当时的本地权限与映像格式，未验证程序身份、签名、依赖和实际启动能力。
+
+### Windows x64 前台配对与重连
+
+只在专用普通本机账号下操作。预先在该账号的合成目录内准备 PEM 格式的 CA 证书和独立的空状态目录，确保其他普通账号不能替换路径或修改证书。状态目录须由当前账号所有，只允许本人、SYSTEM 和本机管理员访问。使用固定 NTFS 卷上与原文件名大小写一致的盘符绝对路径，不加尾部分隔符。拒绝目录联接、重解析点、共享目录和硬链接文件。进程不会调整权限、安装服务或改动系统信任。
+
+用 PowerShell 执行。将示例 HTTPS 地址、证书路径、设备名和状态目录替换为本次测试值。在 Web 创建邀请后，按提示输入一次性邀请，避免在命令历史或终端回显中留下邀请。
+
+```powershell
+$daemon = ".\target\x86_64-pc-windows-msvc\debug\clowder-daemon.exe"
+$connection = @("--server", "https://test.example:8443", "--ca-cert", "C:\Users\localtest\trial\ca.pem", "--state-dir", "C:\Users\localtest\trial\state")
+$invite = Read-Host "一次性邀请" -AsSecureString
+try {
+    [System.Net.NetworkCredential]::new("", $invite).Password | & $daemon pair @connection --device windows-test
+} finally {
+    $invite.Dispose()
+}
+```
+
+在 Web 核对候选设备和账号再批准。账号来自进程令牌和本机账号记录，不能用 `--account` 指定。邀请只经标准输入传入，交互终端直接输入会被拒绝。配对完成退出 0，再运行下列命令。
+
+```powershell
+& $daemon connect @connection
+```
+
+- 只报告在线状态，实例为空，不接受 `--instances`，不执行任何任务。断网后自动重连，每次重连都复核身份和目录。按 Ctrl+C 退出 0，重新运行同一命令即可用原身份上线。撤销后断开并停止重连。
+- `--ca-cert` 和 `--state-dir` 均须显式指定。请仅使用受信任的测试 CA，服务器地址必须与证书和配对记录一致。拒绝、过期、证书错误或身份检查失败会返回非零退出码。
+- 身份文件 `identity.dpapi` 由当前用户的 DPAPI 保护并绑定账号 SID，独占的同目录临时文件只写密文，已有身份不会被覆盖。同账号其他进程仍在信任范围内。若意外中断留下 `identity.dpapi.tmp`，或签发后未能保存、解密，先在 Web 核对并撤销对应身份，再使用新的私有目录重新配对。试用结束后撤销身份并清理本次专用目录。
+
+以下实例配置、Unix 本地状态、环境变量和工具使用说明仅适用于对应的 Unix 平台。
 
 ## 连接前核对实例
 

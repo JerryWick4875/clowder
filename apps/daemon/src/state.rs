@@ -1,19 +1,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
-/// Local daemon identity for one paired environment. Contains a long-term
-/// credential, so the file and its directory are restricted to the owner.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Identity {
-    /// Normalized HTTPS origin of the Server this identity is bound to.
-    pub server: String,
-    pub environment_id: String,
-    pub device_name: String,
-    pub system_account: String,
-    pub credential: String,
-}
+pub use crate::pairing::Identity;
 
 /// Resolve the independent local state directory, preferring an explicit flag
 /// and then XDG state storage. Never falls back to the working directory.

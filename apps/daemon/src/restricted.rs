@@ -1,8 +1,17 @@
-//! Only explicit offline inspection can read stdin and inspect local paths.
+//! The Windows trial exposes offline inspection and presence only.
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-const UNAVAILABLE: &str = "Windows 暂不支持配对、连接、启动 Agent、文件、Git、MCP 和冷备。";
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+const UNAVAILABLE: &str =
+    "Windows x64 仅限隔离试用配对和前台连接，暂不支持启动 Agent、文件、Git、MCP 和冷备。";
+#[cfg(all(not(test), not(target_arch = "x86_64")))]
+const UNAVAILABLE: &str = "当前平台暂不支持配对、连接、启动 Agent、文件、Git、MCP 和冷备。";
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod foreground;
+#[cfg(all(windows, target_arch = "x86_64"))]
+const ONLINE: &str = "pair --server <HTTPS> --ca-cert <PEM> --device <设备名> --state-dir <私有目录>（邀请仅通过标准输入管道提供）\nconnect --server <HTTPS> --ca-cert <PEM> --state-dir <私有目录>（Ctrl+C 退出）";
 
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 const USAGE: &str = "check-instances --inspect-root <本地合成目录> [--explain]";
@@ -12,13 +21,13 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> ExitCode {
     match first.to_str() {
         Some("--help") if args.next().is_none() => {
             println!(
-                "{} Windows 离线自检\n用法：{} [--help | --version]\n{UNAVAILABLE}",
+                "{} Windows 前台试用\n用法：{} [--help | --version]\n{UNAVAILABLE}",
                 super::NAME,
                 super::NAME
             );
             #[cfg(all(windows, target_arch = "x86_64"))]
             println!(
-                "{USAGE}\n从标准输入读取单个 OpenCode 实例的 JSON。加 --explain 查看版本、平台、自检结果与支持范围。"
+                "{ONLINE}\n{USAGE}\n从标准输入读取单个 OpenCode 实例的 JSON。加 --explain 查看版本、平台、自检结果与支持范围。"
             );
             ExitCode::SUCCESS
         }
@@ -46,7 +55,27 @@ pub fn run(mut args: impl Iterator<Item = OsString>) -> ExitCode {
             eprintln!("当前平台不支持实例检查。{UNAVAILABLE}");
             ExitCode::FAILURE
         }
-        Some("pair" | "connect" | "check-db" | "migrate-db" | "mcp-bridge") => {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        Some(command @ ("pair" | "connect")) => {
+            let Ok(options) = foreground_options(command == "pair", args) else {
+                eprintln!("{ONLINE}");
+                return ExitCode::FAILURE;
+            };
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                eprintln!("无法启动异步运行时。");
+                return ExitCode::FAILURE;
+            };
+            crate::report(runtime.block_on(foreground::run(options)))
+        }
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        Some("pair" | "connect") => {
+            eprintln!("{UNAVAILABLE}");
+            ExitCode::FAILURE
+        }
+        Some("check-db" | "migrate-db" | "mcp-bridge") => {
             eprintln!("{UNAVAILABLE}");
             ExitCode::FAILURE
         }
@@ -87,9 +116,139 @@ fn inspection(
     }
 }
 
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+struct Options {
+    server: String,
+    ca_cert: String,
+    state_dir: String,
+    device: Option<String>,
+}
+
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+fn foreground_options(pair: bool, mut args: impl Iterator<Item = OsString>) -> Result<Options, ()> {
+    let (mut server, mut ca_cert, mut state_dir, mut device) = (None, None, None, None);
+    while let Some(key) = args.next() {
+        let field = match key.to_str() {
+            Some("--server") => &mut server,
+            Some("--ca-cert") => &mut ca_cert,
+            Some("--state-dir") => &mut state_dir,
+            Some("--device") if pair => &mut device,
+            _ => return Err(()),
+        };
+        let value = args.next().ok_or(())?.into_string().map_err(|_| ())?;
+        if value.trim().is_empty() || value.starts_with('-') || field.replace(value).is_some() {
+            return Err(());
+        }
+    }
+    if pair && device.is_none() {
+        return Err(());
+    }
+    Ok(Options {
+        server: server.ok_or(())?,
+        ca_cert: ca_cert.ok_or(())?,
+        state_dir: state_dir.ok_or(())?,
+        device,
+    })
+}
+
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+fn presence_reply(text: &str, environment_id: &str, account: &str) -> Option<String> {
+    use clowder_protocol::{
+        StrictJson, TARGET_ACTION_LIST_INSTANCES, TARGET_REQUEST_TYPE, TARGET_RESPONSE_TYPE,
+        TargetRequest,
+    };
+    let StrictJson(request): StrictJson<TargetRequest> = serde_json::from_str(text).ok()?;
+    if request.message_type != TARGET_REQUEST_TYPE || request.environment_id != environment_id {
+        return None;
+    }
+    let error = if request.expected_system_account.as_deref() != Some(account) {
+        Some("execution_account_mismatch")
+    } else if request.action != TARGET_ACTION_LIST_INSTANCES {
+        Some("instance_not_found")
+    } else {
+        None
+    };
+    Some(
+        serde_json::json!({
+            "type": TARGET_RESPONSE_TYPE, "request_id":request.request_id,
+            "environment_id":environment_id, "action":request.action,
+            "instance_id":request.instance_id, "directory":request.directory,
+            "ok":error.is_none(), "instances":[], "error":error
+        })
+        .to_string(),
+    )
+}
+
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+fn bound(
+    identity: &crate::pairing::Identity,
+    server: &str,
+    account: &str,
+    device: Option<&str>,
+) -> bool {
+    identity.server == server
+        && identity.system_account == account
+        && !identity.environment_id.is_empty()
+        && !identity.device_name.is_empty()
+        && device.is_none_or(|name| name == identity.device_name)
+        && identity.credential.len() >= 32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_commands_require_explicit_trust_and_state_without_account_or_tool_overrides() {
+        let common = [
+            "--server",
+            "https://local",
+            "--ca-cert",
+            r"C:\ca.pem",
+            "--state-dir",
+            r"C:\state",
+        ];
+        let parse = |pair, extra: &[&str]| {
+            foreground_options(pair, common.iter().chain(extra).map(OsString::from))
+        };
+        assert_eq!(
+            parse(true, &["--device", "test"])
+                .unwrap()
+                .device
+                .as_deref(),
+            Some("test")
+        );
+        let connect = parse(false, &[]).unwrap();
+        assert!(connect.device.is_none());
+        assert_eq!(connect.server, "https://local");
+        assert_eq!(connect.ca_cert, r"C:\ca.pem");
+        assert_eq!(connect.state_dir, r"C:\state");
+        assert!(parse(true, &[]).is_err());
+        for extra in [
+            ["--account", "other"],
+            ["--instances", "file"],
+            ["--invite", "private"],
+            ["--server", "https://other"],
+            ["--device", "test"],
+        ] {
+            assert!(parse(false, &extra).is_err());
+            assert!(parse(true, &["--device", "test", extra[0], extra[1]]).is_err());
+        }
+        for missing in 0..3 {
+            assert!(
+                foreground_options(
+                    false,
+                    common
+                        .chunks(2)
+                        .enumerate()
+                        .filter(|(i, _)| *i != missing)
+                        .flat_map(|(_, e)| e)
+                        .map(OsString::from)
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn explain_limits_availability_to_checked_local_resources() {
@@ -149,5 +308,46 @@ mod tests {
             });
             assert!(!result.unwrap_err().contains("private"));
         }
+    }
+
+    #[test]
+    fn presence_has_no_tool_capabilities_and_refuses_target_actions() {
+        let request = crate::wire::upgrade("wss://127.0.0.1/", "synthetic").unwrap();
+        assert!(
+            !request
+                .headers()
+                .contains_key(clowder_protocol::DAEMON_CAPABILITIES_HEADER)
+        );
+        let target = |action| {
+            serde_json::json!({
+                "type":"target_request","environment_id":"env","action":action,
+                "request_id":"test","expected_system_account":"ordinary"
+            })
+            .to_string()
+        };
+        let reply = |text: &str| presence_reply(text, "env", "ordinary");
+        let list: clowder_protocol::TargetResponse =
+            serde_json::from_str(&reply(&target("list_instances")).unwrap()).unwrap();
+        assert!(list.ok && list.instances.is_empty());
+        let check: clowder_protocol::TargetResponse =
+            serde_json::from_str(&reply(&target("check_directory")).unwrap()).unwrap();
+        assert!(!check.ok && check.effective_capabilities().is_none());
+        assert!(reply(r#"{"type":"chat_submit"}"#).is_none());
+        assert!(reply(r#"{"type":"file_request"}"#).is_none());
+    }
+
+    #[test]
+    fn refuses_identity_for_a_different_origin_account_or_device() {
+        let identity = crate::pairing::Identity {
+            server: "https://host".into(),
+            device_name: "test".into(),
+            environment_id: "env".into(),
+            system_account: "local".into(),
+            credential: "x".repeat(32),
+        };
+        assert!(bound(&identity, "https://host", "local", Some("test")));
+        assert!(!bound(&identity, "https://another", "local", None));
+        assert!(!bound(&identity, "https://host", "other", None));
+        assert!(!bound(&identity, "https://host", "local", Some("other")));
     }
 }

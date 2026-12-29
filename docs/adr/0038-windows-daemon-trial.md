@@ -1,11 +1,11 @@
 # ADR-0038: 分步验证 Windows 普通账号下的原生 Daemon
 
-- 状态：proposed（仅下述离线核验范围已确认）
+- 状态：proposed（仅下述隔离试用范围已确认）
 - 日期：2026-12-28
 
 ## 背景
 
-**暂不开放 Windows 试用。** 先准备隔离的原生构建和离线自检。即便补齐编译工具，当前进程回收代码、账号识别和 Linux Server 的目录校验也会阻止直聊。在线能力和状态保护仍待维护者确认。
+**仅限获准的隔离试用。** 先准备隔离的原生构建和离线自检。即便补齐编译工具，当前进程回收代码、账号识别和 Linux Server 的目录校验也会阻止直聊。配对和状态保护按下文 v0.7 的授权实施。
 
 目标限定为 Windows 11 x64、本地普通账号、前台 Daemon、一个 OpenCode 实例。按 [ADR-0003](0003-server-and-daemons.md) 和 [ADR-0009](0009-https-websocket.md)，Server 仍在 Linux，Daemon 主动通过 HTTPS/WSS 接入。WSL、Windows 上的 ADB 连接点和 Linux 测试都不能证明原生支持。
 
@@ -51,7 +51,7 @@ RS
 
 ### 平台能力表
 
-下表记录 [1664297](https://github.com/JerryWick4875/clowder/tree/1664297bcb64a67567e65876713a2d27614e3212) 的初次评估。后续已分离 Unix 运行时，两个 Windows 目标通过交叉检查，当前限制见 [Daemon 的 Windows 交叉构建说明](../../apps/daemon/README.md#windows-交叉构建的范围)。原生运行仍待验证。
+下表记录 [1664297](https://github.com/JerryWick4875/clowder/tree/1664297bcb64a67567e65876713a2d27614e3212) 的初次评估。后续已分离 Unix 运行时，两个 Windows 目标通过交叉检查，当前限制见 [Daemon 的 Windows 交叉构建说明](../../apps/daemon/README.md#windows-交叉构建的范围)。原生运行结果见各阶段验收。
 
 表中“拒绝”是建议保留的边界，其余未验证项也默认拒绝。`FAIL` 指已复现的问题，`BLOCKED` 指缺少验证条件。下表注明源码所处的限制，运行结果只以上述检查为准。
 
@@ -72,7 +72,15 @@ RS
 
 [#499](https://github.com/JerryWick4875/clowder/issues/499) 仅核验一个 OpenCode 实例。由操作者另行指定合成目录，实例配置不能扩大范围。以进程 TokenUser 与本机账号记录的 SID 相符为准，拒绝提权、模拟和无法确认的身份。按固定本地 NTFS 卷逐段打开并保留句柄，拒绝重解析、越界与替换。用实际打开权限检查目录与程序，用不可执行的映像节检查原生程序格式。结果仅说明本次检查，不授权以后按路径启动，不证明依赖、模型或在线能力可用。
 
-### 其余阶段建议的保护措施
+### 已确认的配对与重连范围
+
+[#453 v0.7](https://github.com/JerryWick4875/clowder/issues/453) 限定在原测试机的专用本机普通账号与合成目录内，连接隔离 Linux Server。沿用 [ADR-0013](0013-pairing-and-environment-identity.md) 的 HTTPS 邀请、Web 核对与 WSS 身份验证。只用显式 CA，不改系统信任。以下第 1、2 项适用于本阶段。单个 OpenCode 直聊另在配对验收后按 #457 实施。
+
+- Windows x64 的 `pair` 和 `connect` 须显式给出本地状态目录，不接受账号覆盖。复用离线核验的本机账号和固定 NTFS 路径检查，持有逐段打开的目录句柄，拒绝可能被其他普通账号替换的路径。目录由测试者预建，只接受本人所有、仅本人和系统或管理员有权访问的状态目录和身份文件。不修改原有权限。
+- 认领前确认当前用户 DPAPI 可用，检查目标不存在，独占创建同目录临时文件。用本机账号 SID 绑定 DPAPI，临时文件只写密文，以不替换目标的重命名发布 `identity.dpapi`。签发后未能确认保存时提示在 Web 撤销再重新配对。重连时重新核验账号、路径、文件和服务器绑定。
+- 前台连接仅报告在线状态，不宣告工具能力、不启动工具、不打开聊天库。Ctrl+C 结束进程，身份保留。退出试用时在 Web 撤销身份并清理合成目录，旧版 Windows Daemon 不读写此文件。此阶段不修改 Unix 存储、Server 或协议。
+
+### 保护措施
 
 1. **先核实执行账号。** 通过进程访问令牌的 [TokenUser](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_user) 取得用户 SID，限定本机普通账号。用系统解析的账号名供 Web 核对，本地绑定 SID，不能凭 `--account`、环境变量或实例配置确定身份。配对、重连和启动工具前复核，按 [ADR-0015](0015-target-selection.md) 校验 Server 预期账号、配对账号与实际执行账号。拒绝提权、身份不明或不一致的操作。
 2. **先保护状态，再认领邀请。** 在本机私有 NTFS 目录核对所有者、祖先目录是否可被替换以及有效 [DACL](https://learn.microsoft.com/en-us/windows/win32/secauthz/dacls-and-aces)，拒绝其他普通账号可读、可写或可替换的目录、文件和旁文件。新文件从创建起就受限，不修改既有权限。建议用[当前用户范围的 DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 保护身份内容，禁用机器范围，临时文件也只写密文，保留原子发布且不覆盖。聊天库、日志文件和工具配置也须限制访问。若 Server 已签发而本机保存失败，停止接入，提示用户撤销该身份后重新配对。此方案不能隔离同账号恶意进程，首轮只用专用测试账号。
@@ -89,9 +97,9 @@ RS
 
 ## 影响
 
-[#498](https://github.com/JerryWick4875/clowder/issues/498) 已隔离构建依赖。[#455](https://github.com/JerryWick4875/clowder/issues/455) 的完整前台自检仍需只读核验通过并独立验收。跨端目录绑定另行决策。
+[#498](https://github.com/JerryWick4875/clowder/issues/498) 已隔离构建依赖。[#455](https://github.com/JerryWick4875/clowder/issues/455) 已完成原生前台自检。跨端目录绑定另行决策。
 
-第一步使用上述授权环境，后两步保持 **BLOCKED**，须另行确认保护方案和权限。每步留存提交、系统构建号、工具版本、命令、退出码和脱敏结果，前一步未通过就不进入下一步。
+三步仅限上述授权环境。每步留存提交、系统构建号、工具版本、命令、退出码和脱敏结果，前一步未通过就不进入下一步。
 
 1. **原生构建和离线自检。** 使用预装 MSVC x64 C++ 工具和 Windows SDK 的环境，以普通账号运行 `cargo build --locked -p clowder-daemon --target x86_64-pc-windows-msvc`。单独验证前台版本、平台、有效及缺失实例、账号不符、不可用目录和拒绝项。自检不配对、不联网、不启动工具、不改服务，退出无残留。与 Linux 自检对照。
 2. **配对和重连。** 独立验证另一个普通账号、宽权限、目录替换、并发写入、解密失败都不能取得或覆盖身份。依 [ADR-0013](0013-pairing-and-environment-identity.md) 用显式 CA 和主机名验证 HTTPS/WSS，从标准输入读取一次性邀请，Web 人工核对批准，重启后核对同一运行环境标识。验证错误证书、拒绝、过期、重放和撤销均不得接单，撤销后不能重连。此步不开放工具。

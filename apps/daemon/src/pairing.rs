@@ -1,4 +1,4 @@
-use std::io::BufRead;
+use std::io::{BufRead, Read};
 use std::time::Duration;
 
 use clowder_protocol::{
@@ -8,20 +8,38 @@ use clowder_protocol::{
     PAIRING_STATUS_PENDING, PAIRING_STATUS_REJECTED, StrictJson, StrictValue,
 };
 
+#[cfg(unix)]
 use crate::cli::PairArgs;
 use crate::error::DaemonError;
-use crate::state::{self, Identity};
+#[cfg(unix)]
+use crate::state;
+#[cfg(unix)]
 use crate::tls;
+
+use serde::{Deserialize, Serialize};
+
+/// Local daemon identity for one paired environment. Contains a long-term
+/// credential, so the file and its directory are restricted to the owner.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Identity {
+    /// Normalized HTTPS origin of the Server this identity is bound to.
+    pub server: String,
+    pub environment_id: String,
+    pub device_name: String,
+    pub system_account: String,
+    pub credential: String,
+}
 
 const MAX_INVITATION_BYTES: usize = 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_TRANSIENT_FAILURES: u32 = 20;
 
-fn read_invitation() -> Result<String, DaemonError> {
+pub(crate) fn read_invitation() -> Result<String, DaemonError> {
     let stdin = std::io::stdin();
     let mut line = String::new();
     stdin
         .lock()
+        .take(MAX_INVITATION_BYTES as u64 + 3)
         .read_line(&mut line)
         .map_err(|_| DaemonError::runtime("无法从标准输入读取配对邀请。"))?;
     while matches!(line.chars().last(), Some('\n' | '\r')) {
@@ -54,6 +72,7 @@ fn request_error(context: &str) -> DaemonError {
     ))
 }
 
+#[cfg(unix)]
 pub async fn run_pair(args: PairArgs, state_dir: std::path::PathBuf) -> Result<(), DaemonError> {
     let invite = read_invitation()?;
     if state::identity_path(&state_dir).exists() {
@@ -64,13 +83,33 @@ pub async fn run_pair(args: PairArgs, state_dir: std::path::PathBuf) -> Result<(
     let origin = tls::normalize_server(&args.server).map_err(DaemonError::usage)?;
     let client = tls::http_client(&args.ca_cert).map_err(DaemonError::runtime)?;
 
+    let identity = claim_identity(
+        origin,
+        client,
+        invite,
+        args.device_name,
+        args.system_account,
+    )
+    .await?;
+    state::save_identity(&state_dir, &identity).map_err(DaemonError::runtime)?;
+    println!("已配对运行环境 {}。", identity.environment_id);
+    Ok(())
+}
+
+pub(crate) async fn claim_identity(
+    origin: String,
+    client: reqwest::Client,
+    invite: String,
+    device_name: String,
+    system_account: String,
+) -> Result<Identity, DaemonError> {
     let claim_url = format!("{origin}{DAEMON_CLAIM_PATH}");
     let response = client
         .post(&claim_url)
         .json(&DaemonClaimRequest {
-            invite: invite.clone(),
-            device_name: args.device_name.clone(),
-            system_account: args.system_account.clone(),
+            invite,
+            device_name,
+            system_account,
         })
         .send()
         .await
@@ -155,34 +194,36 @@ pub async fn run_pair(args: PairArgs, state_dir: std::path::PathBuf) -> Result<(
         tokio::time::sleep(POLL_INTERVAL).await;
     }
 
+    // A lost completion response can still mean the Server issued an identity.
+    let uncertain = || {
+        DaemonError::runtime(
+            "未能确认配对结果。请在 Web 检查是否已签发身份，如已签发请撤销后重新配对。",
+        )
+    };
     let response = client
         .post(&complete_url)
         .json(&DaemonClaimAuthRequest { claim_credential })
         .send()
         .await
-        .map_err(|_| request_error("完成配对"))?;
+        .map_err(|_| uncertain())?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(status_error(response.status().as_u16()));
     }
-    let StrictJson(completed): StrictJson<DaemonCompleteResponse> = response
-        .json()
-        .await
-        .map_err(|_| DaemonError::runtime("中心服务返回了无法识别的配对结果。"))?;
+    let StrictJson(completed): StrictJson<DaemonCompleteResponse> =
+        response.json().await.map_err(|_| uncertain())?;
     if completed.environment_id.is_empty()
         || completed.device_name.is_empty()
         || completed.system_account.is_empty()
         || completed.credential.len() < 32
     {
-        return Err(DaemonError::runtime("中心服务返回的配对结果不完整。"));
+        return Err(uncertain());
     }
     let identity = Identity {
         server: origin,
-        environment_id: completed.environment_id.clone(),
+        environment_id: completed.environment_id,
         device_name: completed.device_name,
         system_account: completed.system_account,
         credential: completed.credential,
     };
-    state::save_identity(&state_dir, &identity).map_err(DaemonError::runtime)?;
-    println!("已配对运行环境 {}。", completed.environment_id);
-    Ok(())
+    Ok(identity)
 }
