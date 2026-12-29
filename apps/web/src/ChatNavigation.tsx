@@ -56,7 +56,16 @@ export function useChatNavigation(viewport: RefObject<HTMLDivElement | null>) {
     setPanel(null)
   }
 
-  useLayoutEffect(close, [narrow])
+  const previousNarrow = useRef(narrow)
+  useLayoutEffect(() => {
+    if (previousNarrow.current !== narrow) close()
+    previousNarrow.current = narrow
+    // Consume the entry once. A resize or reload should not reopen a dismissed list.
+    if (window.location.pathname === '/inbox') {
+      window.history.replaceState(window.history.state, '', '/')
+      if (narrow) setPanel('sessions')
+    }
+  }, [narrow])
 
   function navigation(list: ReactNode, hasBots: boolean, jump: ReactNode) {
     if (!narrow) return list

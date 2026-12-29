@@ -63,16 +63,16 @@ def versions(manifest, programs):
 
 
 def web_assets(html):
-    # Both packer and installer accept only the bundles referenced by this entry.
+    # Both packer and installer require the entry bundles and the dedicated notification worker.
     names = set(re.findall(r'(?:src|href)="/assets/(index-[a-zA-Z0-9_-]+\.(?:css|js))"', html))
     if sorted(Path(name).suffix for name in names) != [".css", ".js"]:
         raise Problem("Web 资源与构建入口不一致，请重新安装")
-    return {f"web/assets/{name}" for name in names}
+    return {f"web/assets/{name}" for name in names} | {"web/reminders/worker.js"}
 
 
 def check_web(web):
     expected = {web.parent / name for name in web_assets((web / "index.html").read_text("utf-8"))}
-    if (set(web.rglob("*")) != {web / "index.html", web / "assets", *expected}
+    if (set(web.rglob("*")) != {web / "index.html", web / "assets", web / "reminders", *expected}
             or any(not p.is_file() or not p.stat().st_size for p in expected)):
         raise Problem("Web 资源与构建入口不一致，请重新安装")
 

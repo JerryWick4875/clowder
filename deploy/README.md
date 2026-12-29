@@ -37,7 +37,7 @@ cat "$out/versions.json"
 (cd "$out" && sha256sum --strict --check clowder-linux-x86_64.tar.gz.sha256)
 ```
 
-- `clowder-linux-x86_64.tar.gz` 直接包含 `bin/` 下的三个程序、`web/index.html` 与它引用的 JS、CSS、`manifest.json` 和 `SHA256SUMS`。安装清单及文件内容与源码安装一致。
+- `clowder-linux-x86_64.tar.gz` 直接包含 `bin/` 下的三个程序、`web/index.html` 与它引用的 JS、CSS、系统提醒脚本 `web/reminders/worker.js`、`manifest.json` 和 `SHA256SUMS`。安装清单及文件内容与源码安装一致。
 - `versions.json` 记录目标平台、动态库名、按必需符号计算的最低 glibc 版本、提交号、协议和数据库版本。三个程序的版本取自该提交的 `Cargo.lock`，Server 和 Daemon 另用 `--version` 交叉核对。Web 以提交号标识。目标系统需要兼容构建环境，提供这些库及相应版本的符号。
 - `clowder-linux-x86_64.tar.gz.sha256` 记录整个包的 SHA-256。交付时通过独立的可信渠道传递预期摘要，单凭包旁的摘要文件无法确认来源。
 
