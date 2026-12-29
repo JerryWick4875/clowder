@@ -6,7 +6,7 @@ Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](..
 
 ## Windows 交叉构建的范围
 
-Windows 11 x64 目前仅限获准的隔离试用，支持前台离线核验、配对与上线。Server 仍在 Linux 上运行。HTTPS/WSS 依赖 rustls 的 ring，需有目标平台的 C 构建工具。GNU 目标可用 MinGW-w64，在 Linux 开发环境从仓库根目录检查。MSVC 目标请在 Windows 上使用 MSVC x64 工具和 Windows SDK。
+Windows 11 x64 目前仅限获准的隔离试用，支持前台离线核验、配对、上线和单个 OpenCode 本机启动试用。Server 仍在 Linux 上运行。HTTPS/WSS 依赖 rustls 的 ring，需有目标平台的 C 构建工具。GNU 目标可用 MinGW-w64，在 Linux 开发环境从仓库根目录检查。MSVC 目标请在 Windows 上使用 MSVC x64 工具和 Windows SDK。
 
 ```bash
 cargo check --locked -p clowder-daemon --target x86_64-pc-windows-gnu
@@ -15,7 +15,7 @@ cargo check --locked -p clowder-daemon --target x86_64-pc-windows-msvc
 
 GNU 目标还可用对应的 MinGW-w64 链接器运行 `cargo build --locked -p clowder-daemon --target x86_64-pc-windows-gnu`。交叉检查和链接都无法证明 Windows 上的原生构建、权限或进程行为。真机验证条件见 [ADR-0038](../../docs/adr/0038-windows-daemon-trial.md)。
 
-`src/targets/mod.rs` 与 `src/targets/launch.rs` 保留共享实例规则，`src/targets/runtime.rs` 及在线适配器仅在 Unix 构建。Windows 可查看帮助和版本。缺少 `--inspect-root` 的 `check-instances` 提示用法，冷备和 MCP 命令提示不可用，均退出 1 且不读取标准输入。文件、Git 和启动 Agent 也不可用。
+`src/targets/mod.rs` 与 `src/targets/launch.rs` 保留共享实例规则，`src/targets/runtime.rs` 及在线适配器仅在 Unix 构建。Windows 可查看帮助和版本。缺少 `--inspect-root` 的 `check-instances` 提示用法，冷备和 MCP 命令提示不可用，均退出 1 且不读取标准输入。文件、Git 和直聊也不可用。
 
 ### Windows x64 离线核验
 
@@ -67,9 +67,23 @@ try {
 & $daemon connect @connection
 ```
 
-- 只报告在线状态，实例为空，不接受 `--instances`，不执行任何任务。断网后自动重连，每次重连都复核身份和目录。按 Ctrl+C 退出 0，重新运行同一命令即可用原身份上线。撤销后断开并停止重连。
+- 默认只报告在线状态，实例为空，不接受 `--instances`，不执行任何任务。断网后自动重连，每次重连都复核身份和目录。按 Ctrl+C 退出 0，重新运行同一命令即可用原身份上线。撤销后断开并停止重连。
 - `--ca-cert` 和 `--state-dir` 均须显式指定。请仅使用受信任的测试 CA，服务器地址必须与证书和配对记录一致。拒绝、过期、证书错误或身份检查失败会返回非零退出码。
 - 身份文件 `identity.dpapi` 由当前用户的 DPAPI 保护并绑定账号 SID，独占的同目录临时文件只写密文，已有身份不会被覆盖。同账号其他进程仍在信任范围内。若意外中断留下 `identity.dpapi.tmp`，或签发后未能保存、解密，先在 Web 核对并撤销对应身份，再使用新的私有目录重新配对。试用结束后撤销身份并清理本次专用目录。
+
+### Windows x64 启动一个隔离的 OpenCode
+
+仅限上述已配对的专用普通账号。预先准备私有合成目录，内含程序、工作目录、实例根目录和 UTF-8 的实例 JSON。用离线核验示例的格式，指定唯一的工作目录。工作目录、实例根目录和身份目录互不包含，程序另放在独立目录。使用当前账号所有的私有目录与程序，路径大小写与磁盘一致。仅支持官方 npm 包 `@opencode/cli-windows-x64` 2.5.1 中的 x64 EXE（276450696 字节，SHA-256 为 `d0861603553b7c5d247c7ade3b012cfada9214fd3d12b48dc43c64299e33b049`）。
+
+沿用上面的 PowerShell 变量。两个附加参数必须同时给出。省略时不读取实例文件，也不启动任何工具。
+
+```powershell
+& $daemon connect @connection --inspect-root "C:\测试 目录" --opencode-instance "C:\测试 目录\instances.json"
+```
+
+- 中心首次验证身份后，Daemon 核对本机账号、目录、程序和文件摘要，用指定工作目录启动本次进程。仅监听 IPv4 回环地址，临时密码由系统随机源生成。确认接口版本、进程、地址和临时目录后显示“OpenCode 2.5.1 已就绪”。这一步不检查模型，不向 Web 发布实例或能力。
+- 每次都在 `root` 内新建私有的 `run-` 子目录，隔离用户目录、数据、配置、缓存和临时文件。禁用项目配置、默认插件、自动更新与模型清单拉取。不继承宿主工具设置。无需模型时移除 `LITELLM_BASE_URL` 和 `LITELLM_API_KEY`。若已获准使用模型，只能通过 Daemon 的受控进程环境同时提供 `http://127.0.0.1:<非零端口>` 和一次性测试密钥，不在命令行、实例 JSON 或日志里填写。
+- 临时断线复用同一进程。按 Ctrl+C 或撤销后清理本次进程树。启动失败、进程意外退出或未能确认清空时返回非零退出码。前台进程异常终止时由 Windows 关闭专有 Job 并终止其中的进程。不会接管或停止已有服务。退出不自动删除运行目录，试用后随本次合成目录清理。目录约束无法隔离同账号的恶意程序。
 
 以下实例配置、Unix 本地状态、环境变量和工具使用说明仅适用于对应的 Unix 平台。
 

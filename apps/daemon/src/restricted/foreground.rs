@@ -2,9 +2,10 @@
 use std::io::IsTerminal;
 use std::sync::Arc;
 
-use clowder_daemon::targets::WindowsState;
+use clowder_daemon::targets::{WindowsOpenCode, WindowsState};
 use clowder_protocol::DAEMON_WS_PATH;
 use futures_util::{SinkExt, StreamExt};
+use tokio::sync::oneshot;
 use tokio::time::{Instant, interval, sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -53,22 +54,64 @@ pub(super) async fn run(options: Options) -> Result<(), DaemonError> {
     }
 
     let tls = tls::wss_from_pem(&pem).map_err(DaemonError::runtime)?;
-    tokio::select! {
-        result = connect(store, origin, tls) => result,
+    let store = Arc::new(store);
+    let (connected, ready) = oneshot::channel();
+    let mut instance = None;
+    let result = tokio::select! {
+        result = connect(&store, origin, tls, options.launch.as_ref().map(|_| connected)) => result,
+        result = supervise(&mut instance, store.clone(), options.launch.as_ref(), ready) => result,
         signal = tokio::signal::ctrl_c() => signal.map_err(|_| DaemonError::runtime("无法监听退出信号。")),
+    };
+    if let Some(child) = instance {
+        child.shutdown().map_err(DaemonError::runtime)?;
     }
+    result
+}
+
+// Execution belongs to the foreground process, not an individual socket.
+// Keep the job outside the cancellable future so even startup is reaped.
+async fn supervise(
+    instance: &mut Option<WindowsOpenCode>,
+    store: Arc<WindowsState>,
+    launch: Option<&(String, String)>,
+    ready: oneshot::Receiver<()>,
+) -> Result<(), DaemonError> {
+    let Some((scope, config)) = launch else {
+        return std::future::pending().await;
+    };
+    ready
+        .await
+        .map_err(|_| DaemonError::runtime("尚未确认中心连接。"))?;
+    let child = instance.insert(
+        store
+            .launch_opencode(scope, config)
+            .await
+            .map_err(|reason| {
+                DaemonError::runtime(format!("OpenCode 未启动。{}", super::launch_error(reason)))
+            })?,
+    );
+    child.wait_ready().await.map_err(DaemonError::runtime)?;
+    println!("OpenCode 2.5.1 已就绪，仅限本机，未启用直聊。");
+    while child.running() {
+        sleep(wire::RECONNECT_DELAY).await;
+    }
+    Err(DaemonError::runtime(
+        "OpenCode 意外退出，请核对实例后重新连接。",
+    ))
 }
 
 async fn connect(
-    store: WindowsState,
+    store: &WindowsState,
     origin: String,
     tls: Arc<rustls::ClientConfig>,
+    mut connected: Option<oneshot::Sender<()>>,
 ) -> Result<(), DaemonError> {
     let url = format!(
         "{}{DAEMON_WS_PATH}",
         origin.replacen("https://", "wss://", 1)
     );
     let mut environment = None;
+    let selected = connected.is_some();
     loop {
         let bytes = store.load().map_err(DaemonError::runtime)?;
         let identity: Identity = serde_json::from_slice(&bytes)
@@ -81,7 +124,7 @@ async fn connect(
                 "身份与本机账号、服务器或原运行环境不符，拒绝连接。",
             ));
         }
-        match online(&url, tls.clone(), &identity).await {
+        match online(&url, tls.clone(), &identity, selected, &mut connected).await {
             Ok(()) => eprintln!("连接已断开，正在重连…"),
             Err(error) => wire::retry(error)?,
         }
@@ -93,6 +136,8 @@ async fn online(
     url: &str,
     tls: Arc<rustls::ClientConfig>,
     identity: &Identity,
+    selected: bool,
+    connected: &mut Option<oneshot::Sender<()>>,
 ) -> Result<(), ConnectFailure> {
     let request = wire::upgrade(url, &identity.credential)?;
     let (mut socket, ready) = timeout(wire::HANDSHAKE_TIMEOUT, wire::handshake(request, tls))
@@ -101,7 +146,14 @@ async fn online(
     if ready.environment_id != identity.environment_id || ready.sync_required {
         return Err(ConnectFailure::Protocol);
     }
-    println!("运行环境已连接中心服务，仅上线，未启用工具。");
+    if selected {
+        println!("运行环境已连接中心服务，未启用直聊。");
+        if let Some(sender) = connected.take() {
+            sender.send(()).map_err(|_| ConnectFailure::Protocol)?;
+        }
+    } else {
+        println!("运行环境已连接中心服务，仅上线，未启用工具。");
+    }
     let mut heartbeat = interval(wire::HEARTBEAT_INTERVAL);
     let mut last = Instant::now();
     loop {

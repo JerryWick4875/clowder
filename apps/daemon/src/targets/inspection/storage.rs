@@ -38,8 +38,8 @@ const UNREADABLE: &str =
 const UNSAVED: &str = "无法安全保存身份。请先在 Web 撤销新签发的身份，再使用新的私有目录配对。";
 
 pub struct WindowsState {
-    account: Account,
-    path: String,
+    pub(super) account: Account,
+    pub(super) path: String,
     directories: Vec<File>,
 }
 
@@ -64,7 +64,7 @@ impl WindowsState {
         read_limited(files.last().ok_or(error)?).ok_or(error)
     }
 
-    fn directory(&self) -> Result<&File, &'static str> {
+    pub(super) fn directory(&self) -> Result<&File, &'static str> {
         let other = Self::open(&self.path)?;
         let dir = self.directories.last().ok_or(UNSAFE)?;
         if other.account != self.account
@@ -169,7 +169,7 @@ fn read_limited(file: &File) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= LIMIT).then_some(bytes)
 }
 
-fn pinned(account: &Account, path: &str, certificate: bool) -> Option<Vec<File>> {
+pub(super) fn pinned(account: &Account, path: &str, regular_file: bool) -> Option<Vec<File>> {
     if !local_path(path) {
         return None;
     }
@@ -183,7 +183,7 @@ fn pinned(account: &Account, path: &str, certificate: bool) -> Option<Vec<File>>
     let mut parts = path[3..].split('\\').peekable();
     while let Some(name) = parts.next() {
         let leaf = parts.peek().is_none();
-        let regular = leaf && certificate;
+        let regular = leaf && regular_file;
         let rights = if regular {
             FILE_GENERIC_READ
         } else {
@@ -191,7 +191,7 @@ fn pinned(account: &Account, path: &str, certificate: bool) -> Option<Vec<File>>
         };
         let file = paths::open(chain.last(), name, rights)?;
         if paths::identity(&file, regular)?.0 != serial
-            || !account.permits(&file, leaf && !certificate, regular)
+            || !account.permits(&file, leaf && !regular_file, regular)
             || (leaf && !paths::same_path(&file, &device, path))
         {
             return None;
@@ -203,17 +203,47 @@ fn pinned(account: &Account, path: &str, certificate: bool) -> Option<Vec<File>>
 
 impl Account {
     fn create(&self, dir: &File) -> Option<File> {
+        self.with_acl(0, |descriptor| {
+            paths::open_native(
+                Some(dir),
+                TEMP,
+                FILE_GENERIC_WRITE | DELETE | READ_CONTROL,
+                Some(descriptor),
+            )
+            .ok()
+        })
+    }
+
+    pub(super) fn create_home(&self, path: &str) -> Option<()> {
+        let name: Vec<_> = path.encode_utf16().chain([0]).collect();
+        self.with_acl(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, |descriptor| {
+            let attrs = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: std::ptr::from_mut(descriptor).cast(),
+                bInheritHandle: 0,
+            };
+            // SAFETY: terminated name and live descriptor for this synchronous call.
+            (unsafe { CreateDirectoryW(name.as_ptr(), &attrs) } != 0).then_some(())
+        })
+    }
+
+    fn with_acl<T>(
+        &self,
+        flags: u32,
+        create: impl FnOnce(&mut SECURITY_DESCRIPTOR) -> Option<T>,
+    ) -> Option<T> {
         let mut storage = [0u32; 64];
         let acl = storage.as_mut_ptr().cast();
         let mut descriptor = SECURITY_DESCRIPTOR::default();
         let sd = (&raw mut descriptor).cast();
         // SAFETY: aligned ACL fits one maximum size SID. Both buffers remain
-        // live through NtCreateFile, which copies the security descriptor.
+        // live through the create operation, which copies the security descriptor.
         unsafe {
             if InitializeAcl(acl, size_of_val(&storage) as u32, ACL_REVISION) == 0
-                || AddAccessAllowedAce(
+                || AddAccessAllowedAceEx(
                     acl,
                     ACL_REVISION,
+                    flags,
                     FILE_ALL_ACCESS,
                     self.sid.as_ptr().cast_mut().cast(),
                 ) == 0
@@ -224,16 +254,10 @@ impl Account {
                 return None;
             }
         }
-        paths::open_native(
-            Some(dir),
-            TEMP,
-            FILE_GENERIC_WRITE | DELETE | READ_CONTROL,
-            Some(&descriptor),
-        )
-        .ok()
+        create(&mut descriptor)
     }
 
-    fn permits(&self, file: &File, private: bool, regular: bool) -> bool {
+    pub(super) fn permits(&self, file: &File, private: bool, regular: bool) -> bool {
         let (mut owner, mut acl, mut sd) = (null_mut(), null_mut(), null_mut());
         // SAFETY: returned owner and ACL borrow sd until LocalFree. Only
         // inspect standard access-allowed entries in a validated DACL.
