@@ -11,6 +11,7 @@ import { BotSessionPicker } from './BotSessionPicker'
 import { DeviceConfirmation } from './DeviceConfirmation'
 import { useBrowserReminders } from './BrowserReminders'
 import { parseRoute, ROUTE_PATHS, type AppRoute } from './routes'
+import { checkLanWeb, lanAddress } from './lanWeb'
 import styles from './App.module.css'
 
 interface Account {
@@ -114,8 +115,7 @@ const CONNECTION_ERROR = '无法连接服务器，请确认服务已启动且网
 const SESSION_EXPIRED = '登录已失效，请重新登录'
 
 function websocketUrl(location: AppLocation) {
-  // The formal entry only ever connects over TLS.
-  return 'wss://' + location.host + '/api/ws'
+  return (location.protocol === 'http:' ? 'ws://' : 'wss://') + location.host + '/api/ws'
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -254,7 +254,7 @@ function HttpsRequired() {
         <div className={styles.eyebrow}>Web 工作台</div>
         <h1>请通过可信 HTTPS 打开 Clowder</h1>
         <p>
-          当前地址不使用 HTTPS。请改用由可信证书保护的 https:// 地址访问；Clowder 不会在明文连接上显示登录表单，也不会发送账号、密码或实时连接请求。
+          此页未启用登录和实时连接。请使用受可信证书保护的 https:// 地址访问。
         </p>
       </main>
     </div>
@@ -262,17 +262,62 @@ function HttpsRequired() {
 }
 
 export function App({ location = window.location }: { location?: AppLocation } = {}) {
+  const key = location.protocol + '//' + location.host
+  if (location.protocol === 'https:') return <Workspace key={key} location={location} pairingServer={key} />
+  if (location.protocol !== 'http:' || !lanAddress(location.host)) return <HttpsRequired />
+  return <LanEntry key={key} location={location} />
+}
+
+function LanEntry({ location }: { location: AppLocation }) {
+  const [phase, setPhase] = useState<'confirm' | 'checking' | 'failed' | 'cancelled'>('confirm')
+  const [server, setServer] = useState<string | null>()
+  useEffect(() => {
+    if (phase !== 'checking') return
+    const controller = new AbortController()
+    const { signal } = controller
+    void checkLanWeb(location.host, signal).then(
+      result => { if (!signal.aborted) setServer(result) },
+      () => { if (!signal.aborted) setPhase('failed') },
+    )
+    return () => controller.abort()
+  }, [phase, location.host])
+
+  if (phase === 'cancelled') return <HttpsRequired />
+  if (server !== undefined) return <Workspace location={location} pairingServer={server} />
+  return (
+    <div className={styles.page}>
+      <header className={styles.bar}><Brand /></header>
+      <main className={styles.content}>
+        <div className={styles.eyebrow}>局域网 · {location.host}</div>
+        <h1>当前连接未加密</h1>
+        <p>同网的人可能看到或篡改你的密码、登录会话和工作数据。只在你信任的局域网内继续。</p>
+        {phase === 'failed' && <p role="alert">无法确认服务已开启局域网访问，请核对地址或改用 HTTPS。</p>}
+        <div className={styles.rowActions}>
+          <Button variant="primary" busy={phase === 'checking'} onClick={() => setPhase('checking')}>
+            {phase === 'checking' ? '正在核对服务…' : '了解风险，继续'}
+          </Button>
+          <Button onClick={() => setPhase('cancelled')}>取消</Button>
+        </div>
+      </main>
+    </div>
+  )
+}
+
+interface Entry {
+  location: AppLocation
+  pairingServer: string | null
+}
+
+function Workspace({ location, pairingServer }: Entry) {
   const [login, setLogin] = useState({ epoch: 0, notice: '' })
   const [dark, setDark] = useState(false)
   // Remount all private state together. Late callbacks belong to the old login.
   const endLogin = useCallback((notice: string) => {
     setLogin((current) => current === login ? { epoch: login.epoch + 1, notice } : current)
   }, [login])
-  if (location.protocol !== 'https:') {
-    return <HttpsRequired />
-  }
   return (
-    <SecureApp
+    <Workbench
+      pairingServer={pairingServer}
       key={login.epoch}
       location={location}
       initialNotice={login.notice}
@@ -312,16 +357,17 @@ function AccountActions({ chat, notice, triggerRef, children }: {
   )
 }
 
-function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
-  location: AppLocation
+function Workbench({ location, pairingServer, initialNotice, endLogin, dark, setDark }: Entry & {
   initialNotice: string
   endLogin: (notice: string) => void
   dark: boolean
   setDark: (dark: boolean) => void
 }) {
-  const [route, setRoute] = useState<AppRoute>(() =>
+  const http = location.protocol === 'http:'
+  const [requestedRoute, setRoute] = useState<AppRoute>(() =>
     initialNotice ? 'chat' : parseRoute(location.pathname ?? window.location.pathname),
   )
+  const route = http && (requestedRoute === 'tokens' || requestedRoute === 'device') ? 'chat' : requestedRoute
   const [managing, setManaging] = useState(false)
   const pairingPanel = useRef<HTMLElement>(null)
   const pairingSource = useRef<HTMLButtonElement>(null)
@@ -425,7 +471,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
     return () => window.removeEventListener('popstate', handlePopState)
   }, [])
 
-  const { reminderSettings, rememberReminderOwner, clearReminders, remind } = useBrowserReminders(account?.username)
+  const { reminderSettings, rememberReminderOwner, clearReminders, remind } = useBrowserReminders(http ? undefined : account?.username)
   const expireSession = useCallback(() => {
     clearReminders()
     endLogin(SESSION_EXPIRED)
@@ -453,7 +499,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
     async function checkSession() {
       rememberReminderOwner()
       try {
-        const response = await fetch('/api/auth/session', { credentials: 'same-origin' })
+        const response = await fetch('/api/auth/session', { credentials: 'same-origin', redirect: 'error' })
         if (cancelled) return
         if (response.ok) {
           const data = (await response.json()) as {
@@ -529,7 +575,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
   }, [phase, account, reloadEnvironments, expireSession])
 
   const revalidate = useCallback(async (signal: AbortSignal) => {
-    const options = { credentials: 'same-origin', signal } as const
+    const options = { credentials: 'same-origin', redirect: 'error', signal } as const
     const response = await fetch('/api/auth/session', options)
     signal.throwIfAborted()
     if (response.status === 401) {
@@ -567,7 +613,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
   }, [account, csrfToken, expireSession])
 
   useEffect(() => {
-    if (phase !== 'ready' || !account) return
+    if (phase !== 'ready' || !account || !pairingServer) return
     let cancelled = false
     const requestEpoch = directoryEpoch.current
     setInvitations(null)
@@ -596,7 +642,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
     return () => {
       cancelled = true
     }
-  }, [phase, account, reloadInvitations, expireSession])
+  }, [phase, account, reloadInvitations, expireSession, pairingServer])
 
   useEffect(() => {
     if (phase !== 'ready' || !account) return
@@ -635,7 +681,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
             setEnvironments(parseEnvironmentList({ environments: message.environments }))
             setEnvironmentError('')
           }
-          if (Array.isArray(message.invitations)) {
+          if (pairingServer && Array.isArray(message.invitations)) {
             setInvitations(parseInvitationList({ invitations: message.invitations }))
             setInvitationError('')
           }
@@ -674,7 +720,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
         socket.close()
       }
     }
-  }, [phase, account, expireSession, location])
+  }, [phase, account, expireSession, location, pairingServer])
 
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -683,6 +729,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
     setNotice('')
     try {
       const response = await fetch('/api/auth/login', {
+        redirect: 'error',
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
@@ -730,6 +777,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
     setLogoutError('')
     try {
       const response = await fetch('/api/auth/logout', {
+        redirect: 'error',
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'X-CSRF-Token': csrfToken },
@@ -889,7 +937,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
         <main className={styles.content}>
           <div className={styles.eyebrow}>Web 工作台</div>
           <h1>登录 Clowder</h1>
-          <p>使用本机初始化的账号登录。密码只在本次请求中发送给已配置 HTTPS 的中心服务。</p>
+          <p>{http ? 'HTTP 连接未加密，密码将以明文发送。' : '使用本机初始化的账号登录。密码只在本次请求中发送给已配置 HTTPS 的中心服务。'}</p>
           <div className={styles.panel}>
             {notice && (
               <p role="status" className={styles.notice}>
@@ -931,7 +979,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
     )
   }
 
-  const nextStep = pairingHint(invitations)
+  const nextStep = pairingServer ? pairingHint(invitations) : '要接入设备，请先开启 HTTPS 服务。'
   const managementNotice =
     environmentError || invitationError
       ? '加载失败'
@@ -973,9 +1021,9 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
             ) : (
               <Server aria-hidden />
             )}
-            {route === 'chat' && managing ? '返回对话' : '环境与配对'}
+            {route === 'chat' && managing ? '返回对话' : pairingServer ? '环境与配对' : '运行环境'}
           </Button>
-          <Button
+          {!http && <Button
             variant="quiet"
             aria-current={route === 'tokens' ? 'page' : undefined}
             onClick={(event) => {
@@ -989,7 +1037,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
           >
             {route === 'tokens' ? <MessagesSquare aria-hidden /> : <KeyRound aria-hidden />}
             {route === 'tokens' ? '返回对话' : 'Token 管理'}
-          </Button>
+          </Button>}
           <Button
             variant="quiet"
             aria-current={route === 'bots' ? 'page' : undefined}
@@ -1005,7 +1053,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
             {route === 'bots' ? <MessagesSquare aria-hidden /> : <Bot aria-hidden />}
             {route === 'bots' ? '返回对话' : 'Bot 管理'}
           </Button>
-          {reminderSettings}
+          {!http && reminderSettings}
           <span className={styles.username}>{account.username}</span>
           <Switch label="深色模式" checked={dark} onCheckedChange={setDark} />
           <Button onClick={handleLogout} busy={loggingOut}>
@@ -1013,6 +1061,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
           </Button>
         </AccountActions>
       </header>
+      {http && <div className={styles.lanNotice}>HTTP 未加密 · 无系统提醒，请在「会话」查看待办</div>}
       {logoutError && (
         <p role="alert" className={styles.error}>
           {logoutError}
@@ -1039,7 +1088,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
               emptyContent={
                 <>
                   <span>{nextStep}</span>
-                  <Button
+                  {pairingServer && <Button
                     variant="primary"
                     onClick={(event) => {
                       pairingSource.current = event.currentTarget
@@ -1047,7 +1096,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
                     }}
                   >
                     配对设备
-                  </Button>
+                  </Button>}
                 </>
               }
             />
@@ -1101,7 +1150,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
                     <span>系统账号：{environment.system_account || '未知'}</span>
                     <code>{environment.id}</code>
                     {environment.status === 'offline' && (
-                      <span>已配对。请在此设备的对应账号下启动 Daemon，沿用原状态目录。</span>
+                      <span>{pairingServer ? '已配对。请在此设备的对应账号下启动 Daemon，沿用原状态目录。' : nextStep}</span>
                     )}
                     {environment.status === 'online' && (
                       <span>已上线。点「返回对话」选择目标，校验工作目录。</span>
@@ -1132,7 +1181,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
           )}
         </section>
 
-        <section
+        {pairingServer && <section
           ref={pairingPanel}
           tabIndex={-1}
           className={`${styles.panel} ${styles.pairingPanel}`}
@@ -1145,8 +1194,9 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
             </Button>
           </div>
           <p className={styles.note}>创建邀请后，请在有效期内完成配对。批准前请核对设备名与系统账号。</p>
+          {http && <span className={styles.warning}>一次性邀请代码会以明文传输，同网的人可能看到。</span>}
           <PairingGuide
-            server={`https://${location.host}`}
+            server={pairingServer}
             expanded={Boolean(createdInvitation) || (
               environments?.every((item) => item.status === 'revoked') === true &&
               !invitations?.some((item) => item.status === 'claimed' || item.status === 'approved')
@@ -1219,7 +1269,7 @@ function SecureApp({ location, initialNotice, endLogin, dark, setDark }: {
               ))}
             </ul>
           )}
-        </section>
+        </section>}
         <p className={styles.note}>
           当前登录账号：{account.username}。连接状态会随服务端会话变化更新。
         </p>

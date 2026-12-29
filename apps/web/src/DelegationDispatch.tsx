@@ -1,3 +1,4 @@
+import { newRequestId } from './requestId'
 import { Button } from '@clowder/ui'
 import { useRef, useState, type ComponentProps } from 'react'
 import { DelegationPreview, type DelegationPreviewSnapshot } from './DelegationPreview'
@@ -52,7 +53,7 @@ function rejection(response: Response, error: unknown) {
 }
 
 export function DelegationDispatch({ parentSessionId, onLocate, ...props }: Props) {
-  // Keep receipts across parent changes within this login. SecureApp remounts on logout.
+  // Keep receipts across parent changes within this login. Workbench remounts on logout.
   const inFlight = useRef(new Set<string>())
   const [entries, setEntries] = useState(new Map<string, Dispatch>())
 
@@ -100,7 +101,7 @@ export function DelegationDispatch({ parentSessionId, onLocate, ...props }: Prop
   const entry = entries.get(parent)
   function confirm({ targetHandle }: DelegationPreviewSnapshot, task: string) {
     if (inFlight.current.has(parent)) return
-    void submit(parent, crypto.randomUUID(), { target_handle: targetHandle, task_text: task })
+    void submit(parent, newRequestId(), { target_handle: targetHandle, task_text: task })
   }
 
   return (

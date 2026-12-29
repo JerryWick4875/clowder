@@ -1,14 +1,24 @@
 # Web 工作台
 
-CLI device confirmation 使用独立的 `/device/confirm` 路由和 `DeviceConfirmation.tsx` 组件。owner 输入 CLI 显示的独立 `user_code` 后，页面先展示 client name、requested scopes 和有效期，再复用登录会话与 CSRF 确认或拒绝，保持与 `/tokens` TokenManagement 页面分离。页面不读取或提交 URL 中的 device code，确认请求不会把 Bearer secret 写入 URL 或浏览器存储，终态操作会被禁用。
+HTTPS 入口的 CLI 设备确认使用独立的 `/device/confirm` 路由和 `DeviceConfirmation.tsx` 组件。owner 输入 CLI 显示的独立 `user_code` 后，页面先展示 client name、requested scopes 和有效期，再复用登录会话与 CSRF 确认或拒绝，保持与 `/tokens` TokenManagement 页面分离。页面不读取或提交 URL 中的 device code，确认请求不会把 Bearer secret 写入 URL 或浏览器存储，终态操作会被禁用。
 
-[入口](src/main.tsx)加载 React 和共享主题。[正式入口](src/App.tsx)通过同源 API 完成登录、退出、创建配对邀请、核对候选设备与系统账号后批准/拒绝、展示实时运行环境目录和连接状态；未登录时显示登录表单，错误凭据使用统一提示，会话过期或服务端撤销后自动回到登录页。登录状态保存在 `Secure; HttpOnly; SameSite=Strict` 的 cookie 中，页面刷新后通过 `/api/auth/session` 恢复。
+[入口](src/main.tsx)加载 React 和共享主题。[正式入口](src/App.tsx)通过同源 API 完成登录、退出、创建配对邀请、核对候选设备与系统账号后批准/拒绝、展示实时运行环境目录和连接状态；未登录时显示登录表单，错误凭据使用统一提示，会话过期或服务端撤销后自动回到登录页。HTTPS 登录状态保存在 `Secure; HttpOnly; SameSite=Strict` 的 cookie 中，页面刷新后通过 `/api/auth/session` 恢复。
 
-生产环境由 [Server](../server/README.md) 在同一个 HTTPS 地址下提供 `apps/web/dist/` 静态资源和 `/api`、`/api/ws`。先在仓库根目录运行 `npm run build`，再用 `clowder-server serve` 配置可信证书启动服务。正式入口在渲染登录表单或发请求前核对 `location.protocol === 'https:'`：通过明文 HTTP 打开时只显示「请通过可信 HTTPS 打开 Clowder」的提示，不会渲染密码表单、不会发送认证请求，正式 WebSocket 固定使用 `wss://`。
+生产环境由 [Server](../server/README.md) 在同一个 HTTPS 地址下提供 `apps/web/dist/` 静态资源和 `/api`、`/api/ws`。先在仓库根目录运行 `npm run build`，再用 `clowder-server serve` 配置可信证书启动服务。默认使用 HTTPS 和 WSS，证书错误或连接失败不会切换到明文。
 
 浏览器不信任服务器证书时会在页面加载前显示证书拦截页，登录页本身无法渲染；只有页面已通过可信 HTTPS 打开后，如果 API 或实时连接仍不可达（例如服务未启动或网络中断），页面才显示连接问题提示。系统暂时故障（5xx、连接中断、WebSocket 关闭码 1011）会提示稍后重试并继续重连，不会误报「登录已失效」；只有 401 或关闭码 4401 才表示会话过期或被撤销。
 
 [Storybook 预览](src/preview/Workbench.stories.tsx)与生产入口分离，继续使用虚构示例数据，不连接中心服务，也不会被打进生产入口。
+
+## 通过局域网 HTTP 打开
+
+仅在自己信任的局域网中使用。服务端需显式开启 HTTP，再用浏览器直接打开服务的回环或内网 IPv4 地址，例如 `http://192.168.1.10:8080/`。允许的地址范围是 `127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12` 和 `192.168.0.0/16`。手机上的回环地址指向手机自己。
+
+**HTTP 不加密。** 同网的人可能读取或篡改密码、登录会话和工作数据。每次打开或刷新页面都要重新确认风险。确认后浏览器先匿名访问同源 `GET /api/lan-web`，核对成功才恢复登录或显示表单。登录后使用同源 WS。HTTP 和 HTTPS 登录状态相互独立。
+
+- 点「会话」在列表查看待办。HTTP 不提供系统提醒、主屏安装、Token 管理或 CLI 设备确认，回环地址也一样。
+- 只开 HTTP 无法接入设备。同时开启 HTTPS 时，可在「环境与配对」查看节点的 HTTPS 地址并发起配对。一次性邀请代码会通过 HTTP 明文传给浏览器。Daemon 仍需校验证书并通过 HTTPS 和 WSS 连接。
+- 聊天和委派在浏览器缺少 `crypto.randomUUID()` 时使用 `crypto.getRandomValues()` 生成 128 位随机请求标识。
 
 ## 从手机主屏启动
 
@@ -36,14 +46,14 @@ CLI device confirmation 使用独立的 `/device/confirm` 路由和 `DeviceConfi
 |---|---|
 | `just setup` | 从根锁文件安装工作区依赖与仓库 hooks |
 | `npm run build` | 检查 Web 类型并生成 `apps/web/dist/`，供 `clowder-server serve --web-dir` 使用 |
-| `npm run dev` | 启动 Vite 开发入口，默认 `http://localhost:5173/`；明文入口只显示需要 HTTPS 的提示，完整登录/实时流程请通过同源 HTTPS Server 验证，组件预览用 Storybook |
+| `npm run dev` | 启动 Vite 开发入口，默认 `http://localhost:5173/`；localhost 域名只显示需要 HTTPS 的提示，完整登录/实时流程请通过同源 HTTPS Server 验证，组件预览用 Storybook |
 | `npm run storybook` | 启动[独立预览](../../packages/ui/README.md)，访问 `http://127.0.0.1:6006/` |
 | `just check` | 对各单元运行 Oxlint、TypeScript 和 Vitest。只检查 Web 可用 `just check apps/web` |
 | `npm run build:storybook` | 生成独立的 `dist/storybook/` |
 
 ## 正式入口
 
-登录后默认进入对话。通过顶栏「环境与配对」管理设备和接入邀请，通过「Token 管理」进入 `/tokens` 管理外部 token，通过「Bot 管理」进入 `/bots` 管理 Bot 的默认目标与生命周期，点「返回对话」可继续编辑草稿；在新会话里点「用 Bot 开始」可不经目标选择直接从已有 Bot 新建或继续会话。桌面左侧切换会话，右侧核对当前目标、阅读消息和发送。窄屏在对话上方点「会话」打开列表，顶栏的「管理」可展开环境与配对、Token 管理、Bot 管理、系统提醒、账号、深色模式和退出登录。用键盘从管理页面点「返回对话」，焦点回到「管理」。已有会话的目录与模型可在「会话详情」查看，输入框和发送按钮同排，向上阅读时「回到底部」与「会话」「Bot」同排。向上阅读时可点「回到底部」继续跟随输出。正式入口可切换深浅色，方案和密度对比仍在 Storybook 中进行。
+登录后默认进入对话。以下按默认 HTTPS 入口说明。通过顶栏「环境与配对」管理设备和接入邀请，通过「Token 管理」进入 `/tokens` 管理外部 token，通过「Bot 管理」进入 `/bots` 管理 Bot 的默认目标与生命周期，点「返回对话」可继续编辑草稿；在新会话里点「用 Bot 开始」可不经目标选择直接从已有 Bot 新建或继续会话。桌面左侧切换会话，右侧核对当前目标、阅读消息和发送。窄屏在对话上方点「会话」打开列表，顶栏的「管理」可展开环境与配对、Token 管理、Bot 管理、系统提醒、账号、深色模式和退出登录。用键盘从管理页面点「返回对话」，焦点回到「管理」。已有会话的目录与模型可在「会话详情」查看，输入框和发送按钮同排，向上阅读时「回到底部」与「会话」「Bot」同排。向上阅读时可点「回到底部」继续跟随输出。正式入口可切换深浅色，方案和密度对比仍在 Storybook 中进行。
 
 - **登录与退出**：账号由本机 `clowder-server init` 初始化。登录成功后调用 `/api/environments` 与 `/api/pairing` 加载真实目录和邀请；退出登录携带 `X-CSRF-Token` 调用 `/api/auth/logout`，撤销失败时保持登录并提示系统暂时故障；会话失效（401 或 WebSocket 4401）时提示「登录已失效，请重新登录」。
 - **首次配对**　桌面和窄屏的新会话没有可选运行环境时，点「配对设备」直接打开配对邀请。先核对服务地址，在目标设备上用运行工具的系统账号按 [Linux 快速开始](../../docs/self-hosting.md#首次配对) 操作。命令示例只从标准输入读取邀请代码。打开面板不会创建邀请或批准接入，点「返回对话」保留本页草稿。已配对但离线时，用原状态目录启动 Daemon。目录显示在线后再选择目标。
@@ -151,7 +161,7 @@ Web 入口提供浏览器能力和页面数据。控件放在共享包，样式�
 
 调用树详情中的「下一轮补充」（[`DelegationSupplement.tsx`](src/DelegationSupplement.tsx)）严格限制在 9 文件 allowlist 内（新增 `src/DelegationSupplement.tsx`、`src/DelegationSupplement.module.css`、`tests/DelegationSupplement.test.tsx`，最小接线 `src/DelegationTree.tsx`、`src/DelegationTree.module.css`、`src/Chat.tsx`、`tests/DelegationTree.test.tsx`、`tests/Chat.test.tsx` 与本 README），不改动 Server、Daemon、protocol、数据库、CI、`package.json` 或 `App.tsx`，也不改变取消、接管、回复、普通发送或增加 in-turn steer。
 
-唯一写入口为同源 `POST /api/delegations/{id}/supplements`（query 必须为空），携带同源 Cookie、`Content-Type: application/json`、`X-CSRF-Token` 与每次显式提交新生成的 `Idempotency-Key`（优先 `crypto.randomUUID()`，缺失或抛错时降级为 1–200 字符、无控制字符的时间/随机 fallback，网络未知或错误绝不重放旧 key）；JSON body 严格只包含 `{ text, expected_controller_epoch }`，仅在具备完整一致且未 tombstone 的 `childSnapshot` 时附加防御性 `X-Controller-Epoch`。
+唯一写入口为同源 `POST /api/delegations/{id}/supplements`（query 必须为空），携带同源 Cookie、`Content-Type: application/json`、`X-CSRF-Token` 与每次显式提交新生成的 `Idempotency-Key`（优先 `crypto.randomUUID()`，缺失或抛错时用 `crypto.getRandomValues()` 生成 128 位随机数，网络未知或错误绝不重放旧 key）；JSON body 严格只包含 `{ text, expected_controller_epoch }`，仅在具备完整一致且未 tombstone 的 `childSnapshot` 时附加防御性 `X-Controller-Epoch`。
 
 可操作入口仅对 owner-scoped 投影中同时满足以下条件的节点渲染：`controller_kind === 'http_browser'` 且 `controller_id` 严格匹配 `account:<正整数>`（`parent_session`/`http_token`/`browser:*`/空值/非正整数仅显示「请先接管控制权」且 POST=0）、生命周期为 `running` 或 `waiting`、`needs_verification === false`、有效正整数 `controller_epoch`、四元组完整一致且未被 tombstone 标记的 `childSnapshot`（缺失/不匹配/tombstone 禁用并提示「子会话控制权快照缺失或已变化，请刷新调用树」，POST=0）、无未决 `child`/`tree` 取消（`pending`/`cancelling` 直接阻断，投影不可读的 `unconfirmed + cancel_unconfirmed` 守卫由 409 `invalid_state_transition` 刷新一次兜底且不循环）、活跃队列（`queued`/`dispatching`/`uncertain`）少于 16 条（历史终态项不占额度）、`connection === 'connected'`（`connecting`/`reconnecting` 禁用并提示「连接尚未就绪，请连接后重试」）、以及按 `target_snapshot.environment_id` 在 `environmentStatuses` 查到的目标运行环境严格为 `online`（`offline`/`revoked`/缺失/`null`/空值均禁用并提示「目标运行环境未在线或未在当前环境目录中确认」，Tree 绝不伪造 `unsupported` 投影；`unsupported` prop 仅用于组件防御性单测）。
 
