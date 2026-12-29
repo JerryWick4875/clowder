@@ -289,7 +289,14 @@ test('double_click_one_child', async () => {
   expect(screen.getByDisplayValue('父草稿')).toBeTruthy()
 })
 
-test('lost_response_lookup_only', async () => {
+test.each(['lost_response_lookup_only', 'delegation_without_random_uuid'])('%s', async scenario => {
+  if (scenario === 'delegation_without_random_uuid') {
+    vi.spyOn(crypto, 'getRandomValues').mockImplementation(value => {
+      if (value instanceof Uint8Array) value.fill(0xab)
+      return value
+    })
+    vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues })
+  }
   const { user, edit, confirm, requests } = await prepare(async url => {
     if (url === create) throw new TypeError('response lost')
     return Response.json(lookupReceipt)
@@ -300,6 +307,9 @@ test('lost_response_lookup_only', async () => {
   await screen.findByRole('button', { name: '定位本次委派' })
   expect(requests().map(([url]) => url)).toEqual([create, create + '/lookup'])
   const lookup = requests()[1]![1]
+  if (scenario === 'delegation_without_random_uuid') {
+    expect(new Headers(lookup?.headers).get('Idempotency-Key')).toBe('ab'.repeat(16))
+  }
   expect(lookup).toMatchObject({
     method: 'POST', cache: 'no-store', credentials: 'same-origin',
     body: JSON.stringify({ parent_session_id: 'root' }),

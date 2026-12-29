@@ -3466,3 +3466,130 @@ test('登录失效后重新登录，首条实时聊天事件正常显示', async
   })
   expect(await screen.findByText('重新登录首条事件')).toBeTruthy()
 })
+
+const lan = { protocol: 'http:', host: '192.168.4.2:8080' }
+const confirmLan = () => fireEvent.click(screen.getByRole('button', { name: '了解风险，继续' }))
+
+test('lan_http_confirmation_and_capability：确认风险后先匿名核对同源服务，核对成功才恢复登录', async () => {
+  const request = vi.fn(async (url: string) => url === '/api/lan-web'
+    ? json(200, { http: true, https_port: null })
+    : json(401, {}))
+  vi.stubGlobal('fetch', request)
+  render(<App location={lan} />)
+  expect(screen.getByText(/密码.*登录会话.*数据/)).toBeTruthy()
+  expect(screen.queryByLabelText('密码')).toBeNull()
+  expect(request).not.toHaveBeenCalled()
+  confirmLan()
+  expect(await screen.findByLabelText('密码')).toBeTruthy()
+  expect(screen.getByText(/密码.*明文/)).toBeTruthy()
+  expect(request).toHaveBeenNthCalledWith(1, '/api/lan-web', expect.objectContaining({
+    credentials: 'omit', redirect: 'error', cache: 'no-store', mode: 'same-origin',
+  }))
+  expect(request).toHaveBeenNthCalledWith(2, '/api/auth/session', expect.objectContaining({
+    credentials: 'same-origin', redirect: 'error',
+  }))
+  expect(FakeWebSocket.instances).toHaveLength(0)
+})
+
+test('公网、域名、非 IPv4 或畸形地址不允许确认或探测', () => {
+  const request = vi.fn()
+  vi.stubGlobal('fetch', request)
+  for (const host of ['172.15.1.1', '172.32.1.1', '192.169.0.1', '[::1]', '10.0.0.1.test',
+    '10.999.0.1', '127.1', '0127.0.0.1', '10.0.0.1:0', '10.0.0.1:65536', '10.0.0.1@other']) {
+    const view = render(<App location={{ ...lan, host }} />)
+    expect(screen.getByText(/请通过可信 HTTPS/)).toBeTruthy()
+    expect(screen.queryByRole('button')).toBeNull()
+    view.unmount()
+  }
+  expect(request).not.toHaveBeenCalled()
+  expect(FakeWebSocket.instances).toHaveLength(0)
+})
+
+test.each([
+  () => Promise.reject(new Error('offline')),
+  () => json(404, { http: true, https_port: null }),
+  () => new Response('<html>'),
+  () => new Response('{', { headers: { 'Content-Type': 'application/json' } }),
+  () => json(200, { http: false, https_port: null }),
+  () => json(200, { http: true }),
+  () => json(200, { http: true, https_port: null, extra: true }),
+  ...[0, 1.1, 65536, '443', 8080].map(https_port => () => json(200, { http: true, https_port })),
+])('探测失败或响应不符合约定时不尝试登录或实时连接 #%#', async (probe) => {
+  const request = vi.fn(probe)
+  vi.stubGlobal('fetch', request)
+  render(<App location={lan} />)
+  confirmLan()
+  await screen.findByRole('alert')
+  expect(screen.queryByLabelText('密码')).toBeNull()
+  expect(request).toHaveBeenCalledTimes(1)
+  expect(FakeWebSocket.instances).toHaveLength(0)
+})
+
+test.each(['拒绝', '取消', '换地址'])('%s 后不接受迟到的确认', async action => {
+  let resolve!: (response: Response) => void
+  const probe = new Promise<Response>(finish => { resolve = finish })
+  const request = vi.fn(() => probe)
+  vi.stubGlobal('fetch', request)
+  const view = render(<App location={lan} />)
+  if (action !== '拒绝') confirmLan()
+  if (action === '换地址') view.rerender(<App location={{ ...lan, host: '10.0.0.2' }} />)
+  else fireEvent.click(screen.getByRole('button', { name: '取消' }))
+  await act(async () => resolve(json(200, { http: true, https_port: null })))
+  expect(request).toHaveBeenCalledTimes(action === '拒绝' ? 0 : 1)
+  expect(screen.queryByLabelText('密码')).toBeNull()
+  expect(FakeWebSocket.instances).toHaveLength(0)
+})
+
+test('lan_http_realtime_fallback：回环也只提供站内待办，单入口不发配对、设备授权和令牌请求', async () => {
+  const request = vi.fn(async (url: string) => {
+    if (url === '/api/lan-web') return json(200, { http: true, https_port: null })
+    if (url === '/api/auth/session') return json(200, session)
+    if (url === '/api/environments') return json(200, emptyEnvironments)
+    if (url === '/api/auth/logout') return new Response(null, { status: 204 })
+    return json(200, { sessions: [] })
+  })
+  vi.stubGlobal('fetch', request)
+  const permission = vi.fn(() => 'granted')
+  vi.stubGlobal('Notification', { requestPermission: vi.fn(), get permission() { return permission() } })
+  render(<App location={{ protocol: 'http:', host: '127.0.0.1', pathname: '/tokens' }} />)
+  confirmLan()
+  await screen.findByText('alice')
+  const socket = FakeWebSocket.instances[0]!
+  expect(socket.url).toBe('ws://127.0.0.1/api/ws')
+  act(() => socket.open())
+  expect(screen.getByText('实时连接正常')).toBeTruthy()
+  expect(screen.getByText(/未加密.*会话.*待办/)).toBeTruthy()
+  expect(screen.queryByText('Token 管理')).toBeNull()
+  expect(screen.queryByText('系统提醒')).toBeNull()
+  expect(permission).not.toHaveBeenCalled()
+  expect(screen.queryByText('配对设备')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: '运行环境' }))
+  expect(screen.queryByText('创建接入邀请')).toBeNull()
+  expect(within(screen.getByRole('region', { name: '运行环境' })).getByText(/请先开启 HTTPS/)).toBeTruthy()
+  act(() => {
+    window.history.pushState({}, '', '/device/confirm')
+    window.dispatchEvent(new PopStateEvent('popstate'))
+  })
+  expect(screen.queryByRole('main', { name: 'CLI 设备确认' })).toBeNull()
+  expect(request.mock.calls.some(([url]) => /^\/api\/(device|tokens|capabilities|pairing)/.test(url))).toBe(false)
+  fireEvent.click(screen.getByRole('button', { name: '退出登录' }))
+  await screen.findByLabelText('密码')
+  expect(socket.close).toHaveBeenCalled()
+})
+
+test('双入口登录后说明邀请风险，配对指向同 IP 的 HTTPS 端口', async () => {
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url === '/api/lan-web') return json(200, { http: true, https_port: 9443 })
+    if (url === '/api/auth/session') return json(401, {})
+    if (url === '/api/auth/login') return json(200, session)
+    if (url === '/api/environments') return json(200, emptyEnvironments)
+    if (url === '/api/pairing') return json(200, emptyPairing)
+    return json(200, { sessions: [] })
+  })
+  render(<App location={{ ...lan, host: '172.31.1.4:8080' }} />)
+  confirmLan()
+  fireEvent.click(await screen.findByRole('button', { name: '登录' }))
+  fireEvent.click(await screen.findByRole('button', { name: '环境与配对' }))
+  expect(screen.getByText(/一次性邀请.*明文/)).toBeTruthy()
+  expect(screen.getByLabelText('配对命令示例').textContent).toContain("--server 'https://172.31.1.4:9443'")
+})

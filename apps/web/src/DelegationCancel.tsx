@@ -1,3 +1,4 @@
+import { newRequestId } from './requestId'
 import { Button } from '@clowder/ui'
 import { AlertTriangle, Ban } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
@@ -154,14 +155,13 @@ export function DelegationCancel({ node, isRoot, targetStatus, checking, connect
     busy.current = true
     setInFlight(true)
     const controller = new AbortController(); requestRef.current = controller
-    const key = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`
     const requestGeneration = ++generation.current
     const submittedScope = selectedScope
     const submittedIdentityKey = identityKey
     const attachHeader = node.state !== 'submitting' && !snapshotBlockedReason && hasCompleteValidSnapshot(node, childSnapshot)
     setPhase('submitting'); setMessage('')
     try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken, 'Idempotency-Key': key }
+      const headers: Record<string, string> = { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken, 'Idempotency-Key': newRequestId() }
       if (attachHeader && childSnapshot) headers['X-Controller-Epoch'] = String(childSnapshot.controllerEpoch)
       const response = await fetch(`/api/delegations/${encodeURIComponent(node.delegation_id)}/cancel`, { method: 'POST', credentials: 'same-origin', signal: controller.signal, headers, body: JSON.stringify({ scope: submittedScope, expected_controller_epoch: node.controller_epoch }) })
       const body = safeBody(await response.json().catch(() => null))

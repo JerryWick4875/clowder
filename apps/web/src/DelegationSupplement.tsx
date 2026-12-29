@@ -1,3 +1,4 @@
+import { newRequestId } from './requestId'
 import { Button } from '@clowder/ui'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ChildSnapshot } from './DelegationCancel'
@@ -134,7 +135,6 @@ const POST_SUCCESS_KEYS = [
 
 const BROWSER_ACCOUNT_ID_RE = /^account:[1-9][0-9]*$/
 const textEncoder = new TextEncoder()
-let fallbackKeyCounter = 0
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
@@ -173,14 +173,6 @@ function isAbortError(error: unknown): boolean {
   )
 }
 
-function hasControlChars(value: string): boolean {
-  for (const ch of value) {
-    const cp = ch.codePointAt(0) ?? 0
-    if (cp <= 31 || cp === 127) return true
-  }
-  return false
-}
-
 export function isBrowserAccountController(node: SupplementNode): boolean {
   return node.controller_kind === 'http_browser' && BROWSER_ACCOUNT_ID_RE.test(node.controller_id)
 }
@@ -213,31 +205,6 @@ function hasExactKeys(record: Record<string, unknown>, expected: readonly string
 function safeErrorCode(body: unknown): string {
   if (!isRecord(body) || typeof body.error !== 'string') return ''
   return body.error
-}
-
-function generateIdempotencyKey(): string {
-  try {
-    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-      const uuid = crypto.randomUUID().trim()
-      if (uuid.length >= 1 && uuid.length <= 200 && !hasControlChars(uuid)) {
-        return uuid
-      }
-    }
-  } catch {
-    // Fall back to a safe local unique key when randomUUID is missing or throws.
-  }
-  fallbackKeyCounter += 1
-  const randomPart = Math.random().toString(36).slice(2, 12)
-  const raw = `sup-${Date.now().toString(36)}-${fallbackKeyCounter.toString(36)}-${randomPart}`
-  const safe = Array.from(raw)
-    .filter((ch) => {
-      const cp = ch.codePointAt(0) ?? 0
-      return cp > 31 && cp !== 127
-    })
-    .join('')
-    .trim()
-    .slice(0, 200)
-  return safe.length > 0 ? safe : `sup-fallback-${fallbackKeyCounter}`
 }
 
 function parseSupplementSuccess(
@@ -653,7 +620,7 @@ export function DelegationSupplement({
     const submittedControllerId = node.controller_id
     const submittedControllerEpoch = node.controller_epoch
     const submittedSnapshot = hasValidCompleteSnapshot(node, childSnapshot) && !tombstoned ? childSnapshot : null
-    const idempotencyKey = generateIdempotencyKey()
+    const idempotencyKey = newRequestId()
 
     setPendingAccepted(null)
     setRefreshFailedAfterAccept(false)

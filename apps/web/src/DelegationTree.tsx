@@ -1,3 +1,4 @@
+import { newRequestId } from './requestId'
 import { Badge, Button, Empty } from '@clowder/ui'
 import {
   AlertTriangle,
@@ -886,11 +887,7 @@ export function DelegationTree({
   const knownChildIdsRef = useRef<string[]>([])
   const rootsRef = useRef(roots)
   rootsRef.current = roots
-  const broadcastSourceRef = useRef(
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID()
-      : `tree-${Math.random().toString(36).slice(2)}`,
-  )
+  const [broadcastSource] = useState(newRequestId)
   const previousConnectionRef = useRef(connection)
   useEffect(() => {
     setTakeoverUnavailable(false)
@@ -989,7 +986,7 @@ export function DelegationTree({
       channel.addEventListener('message', (event: MessageEvent<unknown>) => {
         const value = event.data
         if (!isRecord(value) || typeof value.delegation_id !== 'string') return
-        if (value.source === broadcastSourceRef.current) return
+        if (value.source === broadcastSource) return
         const index = buildNodeIndex(rootsRef.current)
         if (!index.has(value.delegation_id)) return
         const node = index.get(value.delegation_id)
@@ -1594,7 +1591,7 @@ export function DelegationTree({
                   pageDisabledBy404={takeoverUnavailable}
                   onUnavailable={() => setTakeoverUnavailable(true)}
                   onSessionExpired={onSessionExpired}
-                  broadcastSource={broadcastSourceRef.current}
+                  broadcastSource={broadcastSource}
                   onRefresh={() => { refreshTree(); onTakeoverRefresh?.() }}
                   onConflict={(reason) => {
                     if (selectedNode.child_session_id) {
@@ -1637,7 +1634,7 @@ export function DelegationTree({
                       : (event.child_session_id ? [event.child_session_id] : selectedChildSessionIds)
                     onSnapshotUpdate?.({ sourceSessionId: sessionId, snapshots: [], knownChildSessionIds: invalidate, invalidateChildSessionIds: invalidate, reason: event.reason })
                   }}
-                  broadcastSource={broadcastSourceRef.current}
+                  broadcastSource={broadcastSource}
                 />
               )}
               <div className={styles.supplementGroup}>
@@ -1676,7 +1673,7 @@ export function DelegationTree({
                       reason: event.reason,
                     })
                   }}
-                  broadcastSource={broadcastSourceRef.current}
+                  broadcastSource={broadcastSource}
                 />
               </div>
               <section className={styles.detailGroup} aria-label="cancel_operations" hidden={!technical}>
