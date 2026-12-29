@@ -28,6 +28,12 @@
 
 在仓库根目录运行 `just check packages/protocol` 检查包本身。变更协议后运行 `cargo test --workspace --locked`，由两端的进程测试核对各自报告的版本和实际互通。
 
+## Windows 直聊目录
+
+按 [ADR-0038](../../docs/adr/0038-windows-daemon-trial.md)，版本 1 的已配对 WSS 连接可用 `x-clowder-daemon-capabilities: windows_direct_chat` 显式声明本代 Windows 直聊。仅适用于单个 OpenCode 实例，不叠加其他连接能力。先列出可用实例，再检查目录。检查成功时 `directory`、`canonical_directory` 和后续 `chat_submit.directory` 完全一致。Web 目标检查响应仅在此时附带 `target.windows_direct_chat: true`。连接断开或替换时失效。缺少声明时沿用 Linux 校验。
+
+`is_windows_direct_chat_directory` 只核对文本。路径最多 4096 个 UTF-8 字节，例如 `C:\试用 工作\repo`。ASCII 盘符后须有冒号、反斜杠和至少一段普通名称。拒绝 UNC、设备路径、正斜杠、空段、尾点、尾空格、控制字符、保留名、通配符和备用数据流。不得用该检查替代 Windows 本机的目录核验。
+
 ## Bot 的 Hermes 内置记忆
 
 协议仍为 1。Daemon 在 Upgrade 头声明 `bot_memory`，成功的 `check_directory` 对当前目标返回可选 `bot_memory_proof`。Server 仅在两者齐备且与会话绑定相符时下发 `ChatSubmit.bot_memory`。内容为 `mode`（`native` 或 `off`）、`scope` 和 `proof`，后两项各为 64 位小写十六进制字符串。标识限定账号、Bot、环境和实例，不能用调用方指定的路径代替。未选择的会话省略此字段，旧端不得执行带选择的会话。该能力独立于委派能力表。见 [ADR-0039](../../docs/adr/0039-hermes-bot-memory.md)。

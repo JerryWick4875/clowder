@@ -2985,9 +2985,10 @@ test('超时、目标不可用、目标不一致与执行账号错误分别显�
 })
 
 
-test('空、相对和含控制字符的规范目录响应被拒绝展示（S23）', async () => {
+test('规范目录拒绝空、相对或控制字符，盘符路径须有 Windows 直聊声明且与选择一致（S23）', async () => {
   const user = userEvent.setup()
-  let badCanonical = ''
+  let canonical = ''
+  let windows: true | undefined
   const fetchMock = targetFetch({
     onCheck: (body) => {
       return json(200, {
@@ -2995,7 +2996,8 @@ test('空、相对和含控制字符的规范目录响应被拒绝展示（S23�
           environment_id: 'env_laptop_alice',
           instance_id: body.instance_id,
           directory: body.directory,
-          canonical_directory: badCanonical,
+          canonical_directory: canonical,
+          windows_direct_chat: windows,
           connection_generation: 1,
         },
         models: [
@@ -3014,12 +3016,27 @@ test('空、相对和含控制字符的规范目录响应被拒绝展示（S23�
   await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
   await user.type(target.getByLabelText('工作目录'), '/work/s23')
   for (const invalid of ['', 'relative/path', '/bad\u0007path', '/bad\u0085path']) {
-    badCanonical = invalid
+    canonical = invalid
     await user.click(target.getByRole('button', { name: '校验目录' }))
     expect(await target.findByText('查询失败：返回的目标与当前选择不一致。')).toBeTruthy()
     expect(target.queryByText(/实际目录：/)).toBeNull()
     expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
   }
+  const workspace = 'C:\\测试 工作\\repo'
+  const input = target.getByLabelText('工作目录')
+  await user.clear(input)
+  await user.type(input, workspace)
+  canonical = workspace
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText('查询失败：返回的目标与当前选择不一致。')).toBeTruthy()
+  windows = true
+  canonical = 'C:\\other'
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText('查询失败：返回的目标与当前选择不一致。')).toBeTruthy()
+  canonical = workspace
+  await user.click(target.getByRole('button', { name: '校验目录' }))
+  expect(await target.findByText('实际目录：「C:\\测试 工作\\repo」')).toBeTruthy()
+  expect(target.getByRole('combobox', { name: '模型' })).toBeTruthy()
 })
 
 

@@ -28,6 +28,33 @@ pub const DAEMON_CAPABILITY_BOT_MEMORY: &str = "bot_memory";
 pub const DAEMON_CAPABILITY_BOT_PROMPT: &str = "bot_prompt";
 pub const DAEMON_CAPABILITY_DELEGATION_SUPPLEMENT: &str = "delegation_supplement";
 pub const DAEMON_CAPABILITY_CHAT_REFERENCES: &str = "chat_references";
+pub const DAEMON_CAPABILITY_WINDOWS_DIRECT_CHAT: &str = "windows_direct_chat";
+
+/// Wire spelling only. The Daemon must still verify the local volume and directory handles.
+pub fn is_windows_direct_chat_directory(text: &str) -> bool {
+    matches!(text.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic())
+        && text.len() <= 4096
+        && text[3..].split('\\').all(|part| {
+            let base = part
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_ascii_uppercase();
+            !part.is_empty()
+                && !part.ends_with([' ', '.'])
+                && !part.contains(['/', ':', '?', '*', '"', '<', '>', '|'])
+                && !part.chars().any(char::is_control)
+                && !matches!(
+                    base.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                )
+                && !base
+                    .strip_prefix("COM")
+                    .or_else(|| base.strip_prefix("LPT"))
+                    .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
+        })
+}
 
 /// Effective pairing invitation status values returned over HTTPS.
 pub const PAIRING_STATUS_PENDING: &str = "pending";
@@ -4075,6 +4102,45 @@ mod interaction_tests {
 #[cfg(test)]
 mod capability_tests {
     use super::*;
+
+    #[test]
+    fn windows_direct_chat_directory_requires_an_unambiguous_drive_path() {
+        for path in [r"C:\试用 工作\repo", r"d:\work\.cache"] {
+            assert!(is_windows_direct_chat_directory(path));
+            assert!(!valid_file_root(path));
+        }
+        for path in [
+            "",
+            "/",
+            "C:",
+            r"C:\",
+            r"C:work",
+            r"\work",
+            r"\\server\share",
+            r"\\?\C:\work",
+            r"\\.\C:\work",
+            "C:/work",
+            r"C:\a/b",
+            r"C:\a\\b",
+            r"C:\a\",
+            r"C:\.",
+            r"C:\work\..\a",
+            r"C:\a:stream",
+            r"C:\a.",
+            r"C:\a ",
+            r"C:\a?",
+            r"C:\COM¹.txt",
+            r"C:\lpt3",
+            r"C:\NuL .txt",
+            "C:\\a\n",
+            r"无:\a",
+        ] {
+            assert!(!is_windows_direct_chat_directory(path), "{path:?}");
+        }
+        let limit = format!("C:\\x{}", "中".repeat(1364));
+        assert!(is_windows_direct_chat_directory(&limit));
+        assert!(!is_windows_direct_chat_directory(&(limit + "x")));
+    }
 
     fn confirmed_projection() -> TargetCapabilityProjection {
         TargetCapabilityProjection {

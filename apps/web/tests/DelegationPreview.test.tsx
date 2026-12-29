@@ -188,7 +188,7 @@ test('expired_preview', async () => {
 })
 
 test('only an explicitly identified root session offers delegation', async () => {
-  const sessions = ['child', 'legacy', 'root', 'bot'].map((id) => ({
+  const sessions = ['child', 'legacy', 'root', 'bot', 'trial'].map((id) => ({
     id, first_message: id, environment_id: 'remote', device_name: 'Lab', system_account: 'alice',
     instance_id: 'work', directory: '/work', canonical_directory: '/real/work',
     ...model, created_at: 1, updated_at: 1, bot_id: id === 'bot' ? 'bot-1' : null,
@@ -198,6 +198,7 @@ test('only an explicitly identified root session offers delegation', async () =>
     const session = sessions.find((s) => url === '/api/sessions/' + s.id)
     return Response.json({
       session, requests: [], events: [], interactions: [], latest_seq: 0, last_seq: 0,
+      delegation_dispatch_allowed: session?.id === 'trial' ? false : undefined,
       is_delegation_child: session?.id === 'legacy' ? undefined : session?.id === 'child',
     })
   })

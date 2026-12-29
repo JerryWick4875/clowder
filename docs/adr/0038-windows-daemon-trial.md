@@ -5,7 +5,7 @@
 
 ## 背景
 
-**仅限获准的隔离试用。** 先准备隔离的原生构建和离线自检。即便补齐编译工具，当前进程回收代码、账号识别和 Linux Server 的目录校验也会阻止直聊。配对和状态保护按下文 v0.7 的授权实施。
+**仅限获准的隔离试用。** 原生构建、离线自检、配对与重连已分步核验。配对和状态保护按下文 v0.7 的授权实施。v0.8 先用受控协议端核验 Linux Server 的目录绑定，再独立验证工具进程与真实直聊。
 
 目标限定为 Windows 11 x64、本地普通账号、前台 Daemon、一个 OpenCode 实例。按 [ADR-0003](0003-server-and-daemons.md) 和 [ADR-0009](0009-https-websocket.md)，Server 仍在 Linux，Daemon 主动通过 HTTPS/WSS 接入。WSL、Windows 上的 ADB 连接点和 Linux 测试都不能证明原生支持。
 
@@ -72,6 +72,14 @@ RS
 
 [#499](https://github.com/JerryWick4875/clowder/issues/499) 仅核验一个 OpenCode 实例。由操作者另行指定合成目录，实例配置不能扩大范围。以进程 TokenUser 与本机账号记录的 SID 相符为准，拒绝提权、模拟和无法确认的身份。按固定本地 NTFS 卷逐段打开并保留句柄，拒绝重解析、越界与替换。用实际打开权限检查目录与程序，用不可执行的映像节检查原生程序格式。结果仅说明本次检查，不授权以后按路径启动，不证明依赖、模型或在线能力可用。
 
+### 已确认的直聊目录契约
+
+[#453 v0.8](https://github.com/JerryWick4875/clowder/issues/453) 允许在隔离试用中先验证 Linux Server。沿用 [ADR-0015](0015-target-selection.md) 的连接代次和 [ADR-0016](0016-web-direct-chat.md) 的会话绑定，协议版本仍为 1。
+
+- 配对凭据认证通过后，Server 只在当前环境的当前 WSS 连接上识别 `windows_direct_chat` 能力。未声明时沿用 Linux 校验。只有一个 OpenCode 实例可用于本次 Windows 直聊，其他能力声明不扩权。
+- 目录遵循离线核验的本地盘符写法。请求、回显和规范目录逐字节相等，Server 不做大小写折叠、路径转换或本机解析。Daemon 须独立核对卷、目录句柄和实际执行账号。Server 只对成功的 Windows 目标检查返回 `target.windows_direct_chat: true`。旧 Web 仍拒绝盘符目录。
+- 每条连接只保留最近一次目标探测的确认结果，按请求标识防止迟到响应恢复旧结果。首发、续聊与不确定重试都核对当前代次、实例及确认目录。换代后须重新声明、列出实例并校验目录。该绑定不落库，断开即清除。Bot、委派、文件、Git 不获得 Windows 目录能力。回退时停用该声明，保留历史只读。
+
 ### 已确认的配对与重连范围
 
 [#453 v0.7](https://github.com/JerryWick4875/clowder/issues/453) 限定在原测试机的专用本机普通账号与合成目录内，连接隔离 Linux Server。沿用 [ADR-0013](0013-pairing-and-environment-identity.md) 的 HTTPS 邀请、Web 核对与 WSS 身份验证。只用显式 CA，不改系统信任。以下第 1、2 项适用于本阶段。单个 OpenCode 直聊另在配对验收后按 #457 实施。
@@ -91,7 +99,7 @@ RS
 
 1. **先核实执行账号。** 通过进程访问令牌的 [TokenUser](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_user) 取得用户 SID，限定本机普通账号。用系统解析的账号名供 Web 核对，本地绑定 SID，不能凭 `--account`、环境变量或实例配置确定身份。配对、重连和启动工具前复核，按 [ADR-0015](0015-target-selection.md) 校验 Server 预期账号、配对账号与实际执行账号。拒绝提权、身份不明或不一致的操作。
 2. **先保护状态，再认领邀请。** 在本机私有 NTFS 目录核对所有者、祖先目录是否可被替换以及有效 [DACL](https://learn.microsoft.com/en-us/windows/win32/secauthz/dacls-and-aces)，拒绝其他普通账号可读、可写或可替换的目录、文件和旁文件。新文件从创建起就受限，不修改既有权限。建议用[当前用户范围的 DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 保护身份内容，禁用机器范围，临时文件也只写密文，保留原子发布且不覆盖。聊天库、日志文件和工具配置也须限制访问。若 Server 已签发而本机保存失败，停止接入，提示用户撤销该身份后重新配对。此方案不能隔离同账号恶意进程，首轮只用专用测试账号。
-3. **只允许预先指定的本地合成目录。** 核对盘符、卷与文件标识，逐段拒绝[重解析点](https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-points)（含目录联接）、网络共享、设备路径、相对路径和越界访问。固定目录句柄，工具启动前核对仍指向同一目录，无法排除检查后替换就拒绝。目录选择不能限制工具随后能访问的全部资源。建议单独评审如何让 Linux Server 按已确认的目标平台校验规范目录，并在探测、提交、续聊保持同一绑定。禁止伪造 Unix 路径或放宽所有平台的校验。未确定前停止在配对阶段。
+3. **只允许预先指定的本地合成目录。** 核对盘符、卷与文件标识，逐段拒绝[重解析点](https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-points)（含目录联接）、网络共享、设备路径、相对路径和越界访问。固定目录句柄，工具启动前核对仍指向同一目录，无法排除检查后替换就拒绝。目录选择不能限制工具随后能访问的全部资源。Linux Server 按上述 v0.8 契约核对目录。禁止伪造 Unix 路径或放宽所有平台的校验。
 4. **只管理自己启动的进程。** 建议创建子进程时以 [PROC_THREAD_ATTRIBUTE_JOB_LIST](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute) 加入专有的 [Job Object](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)，禁止脱离与继承 Job 句柄，设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，异常退出时由最后一个句柄关闭触发清理。无法加入 Job 或不能确保子孙进程受控时拒绝启动。按 [ADR-0024](0024-daemon-adapter-seam-and-process-lifecycle.md) 分开探测进程和执行进程，短暂断线仅清探测进程并清空旧代次能力。退出、撤销或致命错误时先有界停止，再终止所属 Job 并核实无残留。超时或仍有残留报失败，禁止按进程名或裸 PID 清扫。
 5. **逐项确认工具能力。** 以 [ADR-0014](0014-opencode-native-adapter.md) 的 OpenCode 2.5.1 为首个待核实版本。仅启动已核对的原生可执行文件，使用绝对路径、明确参数和最少环境，禁止 shell 包装和接管已有服务。用系统安全随机源生成临时认证信息，仅监听本机回环地址。核实配置和缓存都落在独立目录，并实测原生接口、模型与会话归属。仅发布本代次已验证能力，失败时报告安全的错误类别，不回显原始输出、邀请或凭据。
 
@@ -104,7 +112,7 @@ RS
 
 ## 影响
 
-[#498](https://github.com/JerryWick4875/clowder/issues/498) 已隔离构建依赖。[#455](https://github.com/JerryWick4875/clowder/issues/455) 已完成原生前台自检。跨端目录绑定另行决策。
+[#498](https://github.com/JerryWick4875/clowder/issues/498) 已隔离构建依赖。[#455](https://github.com/JerryWick4875/clowder/issues/455) 已完成原生前台自检。[#456](https://github.com/JerryWick4875/clowder/issues/456) 已验证配对和重连。跨端目录绑定按 #519 验证。
 
 三步仅限上述授权环境。每步留存提交、系统构建号、工具版本、命令、退出码和脱敏结果，前一步未通过就不进入下一步。
 

@@ -1080,6 +1080,7 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
           target={chatTarget}
           targetPanel={
             <TargetSelection
+              directChat
               environments={environments}
               csrfToken={csrfToken}
               connection={connection}

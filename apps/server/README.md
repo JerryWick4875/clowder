@@ -297,6 +297,10 @@ Daemon 端点绕过浏览器会话守卫，但不能使用浏览器 cookie 认�
 
 响应带有 CSP、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 等安全头。HTTPS 另加 HSTS。`clowder-server serve` 的 tracing 日志写到 stderr，读取 `RUST_LOG` 过滤（未设置或无效时回退 `info`），保持人读格式、级别与既有字段，关闭 target、时间与颜色；成功写出的每个事件为单行，完整事件正文中的控制字符与 Unicode 行/段分隔符做一次可见转义并恰以一个 LF 结束。既有事件按白名单只记录事件类别、数字与随机环境、邀请、请求、会话、Bot 等不透明标识及白名单结果或错误类别，不记录密码、cookie、邀请代码、Daemon 凭据或请求体。数据库只保存邀请与 Daemon 凭据的 SHA-256 哈希。
 
+## Windows 直聊目录试用
+
+仅在获准的隔离试用中使用。Linux Server 按[协议](../../packages/protocol/README.md#Windows-直聊目录)核对当前连接和单个可用 OpenCode 实例。成功探测后，首发、续聊和不确定重试须使用同一目录。连接换代后先在新会话面板重新选择实例并校验目录，再回到原会话续聊。目录不匹配返回 `422 invalid_directory`，探测回显不符返回 `502 target_mismatch`。文件和 Git 请求返回 `501 unsupported_platform`，不转发给 Windows。Windows 连接的聊天确认与重连同步不能启用审批或中断。Windows 会话不能发起或接收委派。浏览器查询此类会话详情时返回 `delegation_dispatch_allowed: false`，委派探测和创建均返回 `422 capability_unsupported`。仍须由 Daemon 在本机核实账号、目录和程序，本次不提供 Windows 工具运行能力。
+
 ## 检查与测试
 
 ```bash
