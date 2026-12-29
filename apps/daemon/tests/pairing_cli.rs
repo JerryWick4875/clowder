@@ -3008,7 +3008,7 @@ async fn connect_reports_independent_safe_local_state_error_without_connecting()
         let conn = rusqlite::Connection::open(state_dir.join("chat.sqlite")).unwrap();
         conn.execute_batch(
             "CREATE TABLE keep_me (id INTEGER PRIMARY KEY);
-             PRAGMA user_version = 5;",
+             PRAGMA user_version = 6;",
         )
         .unwrap();
     }

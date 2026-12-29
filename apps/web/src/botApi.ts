@@ -14,7 +14,11 @@ export interface ReminderInput {
   enabled: boolean
 }
 
+export type MemoryMode = 'native' | 'off'
+export const MEMORY_LABEL: Record<MemoryMode, string> = { native: '原生记忆', off: '关闭' }
+
 export interface Bot {
+  memory_mode?: MemoryMode | null
   reminder?: (ReminderInput & { next_at: number | null }) | null
   id: string
   name: string
@@ -45,7 +49,13 @@ export interface BotConfigPayload {
 }
 
 export type LifecycleAction = 'disable' | 'enable' | 'delete'
-export type RowAction = LifecycleAction | 'reminder'
+export type MemoryCheckResult = { supported: true } | { supported: false; message: string }
+export type RowChange =
+  | { action: LifecycleAction }
+  | { action: 'reminder'; input: ReminderInput }
+  | { action: 'memory/check'; input: { connection_generation: number }; onResult: (result: MemoryCheckResult) => void }
+  | { action: 'memory'; input: { connection_generation: number; mode: MemoryMode } }
+export type RowAction = RowChange['action']
 export type WriteAction = 'create' | 'update' | RowAction
 
 export type EnvironmentState = 'loading' | 'online' | 'offline' | 'revoked' | 'unknown'
@@ -71,6 +81,8 @@ export const ENVIRONMENT_TONE: Record<UnavailableEnvironment, 'warning' | 'dange
 }
 
 export const ACTION_LABEL: Record<WriteAction, string> = {
+  'memory/check': '核验记忆能力',
+  memory: '保存记忆选择',
   reminder: '设置提醒',
   create: '创建',
   update: '保存',
@@ -182,11 +194,14 @@ export function parseBot(value: unknown): Bot | null {
     return null
   }
   if (value.deleted_at !== null && typeof value.deleted_at !== 'number') return null
+  const mode = value.memory_mode
+  if (mode !== undefined && mode !== null && mode !== 'native' && mode !== 'off') return null
   const reminder = parseReminder(value.reminder)
   if (value.reminder !== undefined && reminder === undefined) return null
   if (reminder && (reminder.next_at !== null) !== (status === 'enabled' && reminder.enabled)) return null
   return {
     id: value.id,
+    ...(mode === undefined ? {} : { memory_mode: mode }),
     ...(reminder === undefined ? {} : { reminder }),
     name: value.name,
     environment_id: value.environment_id,
@@ -303,6 +318,17 @@ export function classifyWriteError(
     return {
       message: action === 'update' ? NOT_FOUND_FORM : NOT_FOUND_LIST,
       reload: true,
+    }
+  }
+  if (action === 'memory' || action === 'memory/check') {
+    if (code === 'capability_unsupported') {
+      return { message: '记忆能力核验失败，当前实例不支持或证明已过期。请核对目标后重新核验。' }
+    }
+    if (code === 'target_generation_mismatch') {
+      return { message: '运行环境连接代次已变化，请重新核验记忆能力。' }
+    }
+    if (code === 'bot_version_conflict') {
+      return { message: '版本冲突，记忆选择未保存。请核对刷新后的设置并重新核验。', reload: true }
     }
   }
   // Bot-specific lifecycle and field codes win over the shared target-check

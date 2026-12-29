@@ -49,6 +49,10 @@ pub struct HermesStubFactory;
 pub type HermesAdapterFactory = HermesStubFactory;
 
 impl AdapterFactory for HermesStubFactory {
+    fn supports_bot_memory(&self, def: &InstanceDef) -> bool {
+        cfg!(target_os = "linux") && def.tool == self.tool_id()
+    }
+
     fn supports_bot_prompt(&self, def: &InstanceDef) -> bool {
         def.tool == self.tool_id()
     }

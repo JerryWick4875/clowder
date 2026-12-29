@@ -148,7 +148,7 @@ async fn daemon_ws_connect(
     );
     request.headers_mut().insert(
         "X-Clowder-Daemon-Capabilities",
-        "bot_prompt".parse().unwrap(),
+        "bot_prompt,bot_memory".parse().unwrap(),
     );
     let connector = tokio_tungstenite::Connector::Rustls(rustls_client_config(ca_der));
     let (stream, _) =
@@ -198,6 +198,16 @@ fn default_models() -> Value {
 }
 
 async fn answer_target_ok(ws: &mut WsStream, target: &Value, environment_id: &str, models: Value) {
+    answer_target_with_memory(ws, target, environment_id, models, Some("a".repeat(64))).await;
+}
+
+async fn answer_target_with_memory(
+    ws: &mut WsStream,
+    target: &Value,
+    environment_id: &str,
+    models: Value,
+    proof: Option<String>,
+) {
     let instance_id = target["instance_id"].as_str().unwrap_or("opencode-work");
     let directory = target["directory"].as_str().unwrap_or("/work");
     let canonical = format!("/real{directory}");
@@ -215,6 +225,7 @@ async fn answer_target_ok(ws: &mut WsStream, target: &Value, environment_id: &st
             "models":models,
             "interactions":[],
             "supports_bot_prompt":true,
+            "bot_memory_proof":proof,
             "supports_interrupt":false
         }),
     )
@@ -2141,6 +2152,16 @@ async fn bot_lifecycle_tokens_require_bot_scope_and_reject_revoked_or_expired() 
     )
     .await;
     assert_eq!(denied.status(), 403);
+    let forbidden = json_response(
+        &server,
+        &client,
+        Caller::bearer(&bot_secret),
+        Method::POST,
+        &format!("/api/bots/{bot_id}/memory"),
+        json!({"mode":"native","expected_version":1,"connection_generation":generation}),
+    )
+    .await;
+    assert_eq!(forbidden.status(), 403);
     let baseline = stored_bot(&fixture.db, &bot_id);
     assert_eq!(baseline.version, 1);
 
@@ -4156,4 +4177,117 @@ fn store_lifecycle_owner_scope_version_cas_and_soft_delete_name_reservation() {
             .version,
         6
     );
+}
+
+#[tokio::test]
+async fn bot_memory_changes_require_fresh_proof_and_preserve_session_choice() {
+    let mut s = BotScenario::start("memory").await;
+    let path = format!("/api/bots/{}/memory", s.bot_id);
+    let request = |path: &str, body| {
+        spawn_json(
+            &s.server,
+            &s.client,
+            Caller::browser(&s.server, &s.cookie, &s.csrf),
+            Method::POST,
+            path.to_owned(),
+            body,
+        )
+    };
+    let choice = |version, mode: &str| json!({"expected_version":version,"connection_generation":s.generation,"mode":mode});
+    let check = request(
+        &format!("{path}/check"),
+        json!({"expected_version":1,"connection_generation":s.generation}),
+    );
+    let target = next_target(&mut s.daemon).await;
+    answer_target_with_memory(
+        &mut s.daemon,
+        &target,
+        &s.environment_id,
+        default_models(),
+        None,
+    )
+    .await;
+    assert_eq!(check.await.unwrap().status(), 422);
+    let racing = request(&path, choice(1, "off"));
+    let delayed = next_target(&mut s.daemon).await;
+    let pending = request(&path, choice(1, "native"));
+    let target = next_target(&mut s.daemon).await;
+    answer_target_ok(&mut s.daemon, &target, &s.environment_id, default_models()).await;
+    let saved = pending.await.unwrap();
+    assert_eq!(saved.status(), 200);
+    let value: Value = saved.json().await.unwrap();
+    assert_eq!(value["bot"]["memory_mode"], "native");
+    assert_eq!(value["bot"]["version"], 2);
+    answer_target_ok(&mut s.daemon, &delayed, &s.environment_id, default_models()).await;
+    assert_eq!(racing.await.unwrap().status(), 409);
+
+    let stale = request(
+        "/api/sessions",
+        json!({"request_id":"req_memory_expired_01","bot_id":s.bot_id,"choice":"new_session","text":"hello"}),
+    );
+    let target = next_target(&mut s.daemon).await;
+    answer_target_with_memory(
+        &mut s.daemon,
+        &target,
+        &s.environment_id,
+        default_models(),
+        Some("b".repeat(64)),
+    )
+    .await;
+    let denied = stale.await.unwrap();
+    assert_eq!(denied.status(), 422);
+    assert_eq!(
+        denied.json::<Value>().await.unwrap()["error"],
+        "capability_unsupported"
+    );
+
+    let (first, submit) = submit_bot_new(
+        &s.server,
+        &s.client,
+        &s.cookie,
+        &s.csrf,
+        &mut s.daemon,
+        &s.environment_id,
+        &s.bot_id,
+        "req_memory_first_001",
+        "remember",
+    )
+    .await;
+    assert_eq!(submit["bot_memory"]["mode"], "native");
+    assert_eq!(submit["bot_memory"]["proof"], "a".repeat(64));
+    let snapshot = &first["session"]["bot_snapshot"];
+    assert_eq!(snapshot["memory_mode"], "native");
+    assert!(snapshot.get("memory").is_none());
+
+    let pending = request(&path, choice(2, "off"));
+    let target = next_target(&mut s.daemon).await;
+    answer_target_ok(&mut s.daemon, &target, &s.environment_id, default_models()).await;
+    assert_eq!(pending.await.unwrap().status(), 200);
+    let old = submit_session_only(
+        &s.server,
+        &s.client,
+        &s.cookie,
+        &s.csrf,
+        &mut s.daemon,
+        &s.environment_id,
+        submit["session_id"].as_str().unwrap(),
+        "req_memory_old_0001",
+        "still here",
+    )
+    .await;
+    assert_eq!(old["session"]["bot_snapshot"], *snapshot);
+    let (_, off) = submit_bot_new(
+        &s.server,
+        &s.client,
+        &s.cookie,
+        &s.csrf,
+        &mut s.daemon,
+        &s.environment_id,
+        &s.bot_id,
+        "req_memory_after_001",
+        "hello",
+    )
+    .await;
+    assert_eq!(off["bot_memory"]["mode"], "off");
+    assert_eq!(off["bot_memory"]["scope"], submit["bot_memory"]["scope"]);
 }

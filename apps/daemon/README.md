@@ -22,6 +22,8 @@ clowder-daemon check-instances --explain < instances.json
 
 `clowder-daemon check-db --snapshot /mnt/cold/state/chat.sqlite` 只校验停写后隔离、只读挂载的聊天库，不建库或清理待处理请求。诊断脚本内部调用 `clowder-daemon check-instances`，从标准输入读取公开实例 JSON，检查格式、当前账号和路径元数据，不读取引用配置正文或启动实例。两个命令通过时退出 0，不通过或未检查退出 1，用法错误退出 2。完整用法和首次连接前的例外见[离线诊断](../../deploy/README.md)。
 
+Linux 上可用 `clowder-daemon migrate-db --snapshot /mnt/cold/state/chat.sqlite --output /srv/clowder/daemon-v5` 把 v4 聊天库升级到 v5。先停写、保留完整冷备，再只读挂载独立副本。输出目录必须不存在，其父目录应归当前账号所有且组和其他人均不可写。命令校验 v4 结构和完整性，在新目录生成独立的 `chat.sqlite`，旧会话和旧请求都保留原行为。用只读挂载的输出副本运行 `check-db`，核对通过后再配合原配对身份和实例目录一起恢复。成功退出 0，失败退出 1，参数错误退出 2。普通启动不会升级，回退需要同时还原原版程序和同一停写时刻的冷备。
+
 ## 配对与接入
 
 在仓库根目录构建后运行；测试请始终使用独立的临时账号、数据库、状态目录和证书，不要把真实凭据写进脚本或日志。
@@ -82,7 +84,7 @@ cargo run --locked -p clowder-daemon -- connect \
 单条增量或最终文本最多 512 KiB（UTF-8）。Daemon 还会核对序列化后的消息大小，超过上限时仅将该轮标为 `incomplete(stream_error)`，不向共享连接写入超限帧。
 
 `connect` 除目标选择外处理 Server 的 `chat_submit`、`chat_interaction_reply`、`chat_stop`、`chat_sync_request` 与 `chat_event_ack` 帧（见 [ADR-0016](../../docs/adr/0016-web-direct-chat.md) 与 [ADR-0020](../../docs/adr/0020-server-recovery-reconnect-sync.md)）：
-在实例/目录/账号复核后，首次消息通过适配器 `create_session` 创建原生会话；续聊（`allow_create_session=false`）在发送 `chat_ack` 接受前即核对本地会话映射并通过 `adopt_session` 复核上游原生会话存在性与目录/模型绑定（启动轮次前再做二次防 TOCTOU 复核），本地映射缺失或上游 404 同步拒绝 `session_mapping_missing`，目录/模型漂移拒绝 `session_binding_changed`，绝不静默新建上下文。原生会话标识与上游 `inbox_id` 只保存在 Daemon 本地 `chat.sqlite`，不通过协议、Server 或 Web 传输/展示。Daemon 在受限状态目录保存独立 `chat.sqlite`（Unix 用 `create_new` 创建并设为 `0600`，权限设置失败即终止；`PRAGMA user_version = 4`），包含 `chat_sessions`、`chat_requests`（含本地私有 `inbox_id` 与 `references_json`）、`chat_outbound_events`、`chat_event_sequence` 与 `chat_session_buffers` 五张表及预期索引；已有库必须恰好为 `0600`，权限过宽直接拒绝且不自动 chmod；打开已有库前先只读不可变校验版本（拒绝 v3/v2/v1/v0 与未知版本）、对象清单、字段、主键、表定义与状态 CHECK 精确约束及索引唯一性/来源/部分索引属性/键列，拒绝 WAL 与非安全路径并保持原样，错误以独立安全类别报告（`chat_state_*`）。首次请求在产生上游创建副作用前用 `IMMEDIATE` 事务插入 pending 占位取得执行权，同一会话首次映射串行化；同一 `request_id` 重传先查本地记录并核对完整绑定/文本，命中已接受或失败结果时直接回 ack、不重新依赖当前目录/实例可用性，不重复创建会话或发送 prompt；绑定不一致返回 `request_conflict`。等待既有 pending 超时返回 `request_in_progress`，查询既有 pending 失败返回 `request_unverified`；确认后异步执行该轮，页面/浏览器关闭不发取消或中断；适配器只消费真实增量、文本结束、工具、权限与终态，流断开/错误/静默超时无终态时报告 `incomplete`（外层逐事件超时默认 180 秒，测试可注入更短超时），`permission.asked` 只保留等待状态、不自动回复。实例根目录标签使用稳定 FNV-1a 摘要；普通会话创建失败不驱逐共享适配器；适配器按 `adapter_key` 串行启动、不同键并行复用；同一原生会话的活跃轮互斥在 ChatService 层跨适配器维护。依赖 `rusqlite`（MIT、bundled SQLite，与 Server 版本一致）。
+在实例/目录/账号复核后，首次消息通过适配器 `create_session` 创建原生会话；续聊（`allow_create_session=false`）在发送 `chat_ack` 接受前即核对本地会话映射并通过 `adopt_session` 复核上游原生会话存在性与目录/模型绑定（启动轮次前再做二次防 TOCTOU 复核），本地映射缺失或上游 404 同步拒绝 `session_mapping_missing`，目录/模型漂移拒绝 `session_binding_changed`，绝不静默新建上下文。原生会话标识与上游 `inbox_id` 只保存在 Daemon 本地 `chat.sqlite`，不通过协议、Server 或 Web 传输/展示。Daemon 在受限状态目录保存独立 `chat.sqlite`（Unix 用 `create_new` 创建并设为 `0600`，权限设置失败即终止；`PRAGMA user_version = 5`），包含 `chat_sessions`、`chat_requests`（含本地私有 `inbox_id` 与 `references_json`）、`chat_outbound_events`、`chat_event_sequence` 与 `chat_session_buffers` 五张表及预期索引；已有库必须恰好为 `0600`，权限过宽直接拒绝且不自动 chmod；打开已有库前先只读不可变校验版本（拒绝 v4/v3/v2/v1/v0 与未知版本）、对象清单、字段、主键、表定义与状态 CHECK 精确约束及索引唯一性/来源/部分索引属性/键列，拒绝 WAL 与非安全路径并保持原样，错误以独立安全类别报告（`chat_state_*`）。首次请求在产生上游创建副作用前用 `IMMEDIATE` 事务插入 pending 占位取得执行权，同一会话首次映射串行化；同一 `request_id` 重传先查本地记录并核对完整绑定/文本，命中已接受或失败结果时直接回 ack、不重新依赖当前目录/实例可用性，不重复创建会话或发送 prompt；绑定不一致返回 `request_conflict`。等待既有 pending 超时返回 `request_in_progress`，查询既有 pending 失败返回 `request_unverified`；确认后异步执行该轮，页面/浏览器关闭不发取消或中断；适配器只消费真实增量、文本结束、工具、权限与终态，流断开/错误/静默超时无终态时报告 `incomplete`（外层逐事件超时默认 180 秒，测试可注入更短超时），`permission.asked` 只保留等待状态、不自动回复。实例根目录标签使用稳定 FNV-1a 摘要；普通会话创建失败不驱逐共享适配器；适配器按 `adapter_key` 串行启动、不同键并行复用；同一原生会话的活跃轮互斥在 ChatService 层跨适配器维护。依赖 `rusqlite`（MIT、bundled SQLite，与 Server 版本一致）。
 
 Codex 每轮默认最多连续等待 180 秒。每次适配器交付本轮的开始、文本、工具或审批事件后重新计时，整轮可超过 180 秒。工具静默运行、等待审批或长时间思考期间，若一直没有这类事件，仍会超时并标记为 `incomplete`。停止请求有独立期限。超时会关闭本次使用的 Codex 进程，保留持久会话目录供后续核验，不自动重发消息。
 
@@ -94,11 +96,25 @@ Codex 每轮默认最多连续等待 180 秒。每次适配器交付本轮的开
 
 Clowder 聊天记录保留用户原文，不把职责拼进公开事件、诊断或日志。上游工具会在自己的会话中保留输入，OpenCode 和 Hermes 还可能为生成标题将首轮内容另发给模型。模型回答也可能复述输入。不要在职责中填写秘密。详见 [ADR-0027](../../docs/adr/0027-bot-schema-and-owner-scope.md)。
 
+### Hermes 原生记忆试用（#445）
+
+即使关闭记忆，Hermes 仍可能查询模型目录并使用已配置的推理服务。对网络有要求时请单独核对工具出站策略。
+
+仅支持 Linux 上核验过的 Hermes ACP 1.0.0。实例使用可信、可读且不超过 64 MiB 的 Hermes 可执行文件，`args` 为 `["acp"]` 或空数组（独立 ACP 入口），沿用现有的安装目录和回环模型代理配置。系统需要 `/usr/bin/bwrap`、`/usr/bin/test` 和创建私有挂载及 PID 命名空间的权限。缺少这些条件时不提供记忆证明，普通直聊、未选择模式的 Bot 和其他工具沿用原行为。
+
+连接头中的 `bot_memory` 说明 Daemon 能识别记忆绑定。成功的 `check_directory` 还须确认 ACP 的 `agentInfo` 名称和版本、可用模型、启动程序与有效配置摘要，并用空目录实际核验挂载。探测不使用 Bot 的记忆目录。Daemon 启动带绑定的聊天时会再次核对摘要和 ACP 版本，无法确认即拒绝。摘要不证明安装树的完整性，升级工具或改动实例后请重新连接并核验。
+
+Server 按所有者、Bot、配对环境和实例分配不透明标识。Daemon 把模式、标识和证明存入 `chat_sessions.bot_memory` 和 `chat_requests.bot_memory`，重传、续聊、复用适配器及重启恢复都核对原绑定。每个会话独占 `HERMES_HOME`。`src/acp/hermes/memory.rs` 在原生模式下仅将实例根下的 `hermes-memories/<标识>` 映射到该会话的 `memories/`。关闭时不挂载这一目录。两种模式都显式设置 `memory_enabled` 和 `user_profile_enabled` 并固定空的外部 `provider`。切换只影响新会话，不删除旧记录，原有会话可能继续写入。
+
+启动原生模式前先检查已有的 `MEMORY.md` 与 `USER.md`。单份笔记须为本人可读的 UTF-8 文件，最多 2 MiB，已有的同名 `.lock` 文件须可读写。不接受链接或共享硬链接。无法核实时拒绝本次启动，保留原文件。由管理员在停写后核对权限和备份。
+
+这一隔离只约束 Hermes 内置记忆的自动加载和写入。同一系统账号的文件和命令权限仍然有效。工具可访问的工作区、会话历史和模型请求应按原有信任范围管理。停机后记忆目录只保留一份真实数据，冷备时应连同实例根和聊天库一起保留。
+
 ### 聊天引用二次核对（#94）
 
 委派补充通过 `chat_submit.delegation_generation` 标明本次连接代次。Daemon 重启后按本地绑定复用原生会话，OpenCode 在受理和执行前重新核对原生绑定与模型目录。原变体消失时返回 `tool_unavailable`，不会发送提示词。旧 Server 不发送标记，此时仍按已有进程内映射或空变体识别委派，显式变体跨重启核对需要双端升级。直聊不根据请求 ID 推断来源，见 [ADR-0034](../../docs/adr/0034-delegation-supplement-source.md)。
 
-`connect` 的 Upgrade 请求头声明 `X-Clowder-Daemon-Capabilities: chat_references, bot_prompt, delegation_supplement`，旧 Server 忽略未知头，旧 Daemon 缺头时 Server 视为不支持。Daemon 在 `chat_submit` 收到非空 `references` 时，只对已有本地会话且非首建会话执行二次核对：先按 `find_request`/`respond_existing` 命中持久化请求并返回原结果（不去重算摘要），再核对 `account` 非空不透明格式与其余六维绑定（`session_id`/`environment_id`/`instance_id`、`system_account == paired_system_account == actual_account`、`connection_generation == outbound.server_generation`（缺失 fail-closed）、`root == submit.directory == local_session.directory`），并按规范化顺序串行读取完整文本/Git diff 与提交的完整 SHA-256 摘要比对（总预算有界，首错中止）。核对引擎复用 FileService/GitService 的固定根 FD、安全读取与受限 Git 原语（`git_binary` 可测试注入），不持有 `Arc<ChatService>`、不形成循环；只门禁/审计/去重绑定，不改写 `TurnRequest.text`、不把路径或内容拼入 prompt。失败只映射到既有 `ChatAck.error` 白名单（`invalid_request`/`request_conflict`/`query_failed`/`tool_unavailable`），绝不映射为 `session_binding_changed` 或 `session_mapping_missing`。Daemon 本地 schema v4 的 `chat_requests` 在 `text` 后固定增加 `references_json TEXT NOT NULL CHECK (length(references_json) <= 32768)`，无 DEFAULT、无迁移，旧 v3 与未知版本原样拒绝。SQLite `length()` 按 Unicode 字符计数的冻结 DDL 不改，应用层 `canonical_chat_references`/`parse_chat_references_json` 仍按 UTF-8 字节 ≤ 32 KiB fail-closed 拦截。`ReferenceVerificationEngine` 接入全局/单会话有界并发 permit（上限不超过 File/Git 全局/单会话配额，permit 移入 `spawn_blocking` 闭包直到线程退出，超限返回 `query_failed`），使用 `CancelOnDrop` 在 future 取消时终止阻塞读取/Git 子进程，并把内部 Git deadline 截断为 `remaining_budget.min(git_timeout)`。详见 [ADR-0028](../../docs/adr/0028-chat-references-wire-and-schema.md)。
+`connect` 的 Upgrade 请求头声明 `X-Clowder-Daemon-Capabilities: chat_references, bot_prompt, delegation_supplement, bot_memory`，旧 Server 忽略未知头，旧 Daemon 缺头时 Server 视为不支持。Daemon 在 `chat_submit` 收到非空 `references` 时，只对已有本地会话且非首建会话执行二次核对：先按 `find_request`/`respond_existing` 命中持久化请求并返回原结果（不去重算摘要），再核对 `account` 非空不透明格式与其余六维绑定（`session_id`/`environment_id`/`instance_id`、`system_account == paired_system_account == actual_account`、`connection_generation == outbound.server_generation`（缺失 fail-closed）、`root == submit.directory == local_session.directory`），并按规范化顺序串行读取完整文本/Git diff 与提交的完整 SHA-256 摘要比对（总预算有界，首错中止）。核对引擎复用 FileService/GitService 的固定根 FD、安全读取与受限 Git 原语（`git_binary` 可测试注入），不持有 `Arc<ChatService>`、不形成循环；只门禁/审计/去重绑定，不改写 `TurnRequest.text`、不把路径或内容拼入 prompt。失败只映射到既有 `ChatAck.error` 白名单（`invalid_request`/`request_conflict`/`query_failed`/`tool_unavailable`），绝不映射为 `session_binding_changed` 或 `session_mapping_missing`。Daemon 本地 schema 自 v4 起在 `chat_requests` 在 `text` 后固定增加 `references_json TEXT NOT NULL CHECK (length(references_json) <= 32768)`，无 DEFAULT，旧 v3 与未知版本原样拒绝。SQLite `length()` 按 Unicode 字符计数的冻结 DDL 不改，应用层 `canonical_chat_references`/`parse_chat_references_json` 仍按 UTF-8 字节 ≤ 32 KiB fail-closed 拦截。`ReferenceVerificationEngine` 接入全局/单会话有界并发 permit（上限不超过 File/Git 全局/单会话配额，permit 移入 `spawn_blocking` 闭包直到线程退出，超限返回 `query_failed`），使用 `CancelOnDrop` 在 future 取消时终止阻塞读取/Git 子进程，并把内部 Git deadline 截断为 `remaining_budget.min(git_timeout)`。详见 [ADR-0028](../../docs/adr/0028-chat-references-wire-and-schema.md)。
 
 ### 断线保活与有界事件缓冲
 
@@ -155,6 +171,7 @@ Daemon 处理 Server 的 `chat_stop`（见 [ADR-0018](../../docs/adr/0018-stop-s
 ```bash
 cargo run --locked -p clowder-daemon -- --help
 cargo run --locked -p clowder-daemon -- --version
+cargo run --locked -p clowder-daemon -- migrate-db --help
 cargo run --locked -p clowder-daemon -- pair --help
 cargo run --locked -p clowder-daemon -- connect --help
 ```

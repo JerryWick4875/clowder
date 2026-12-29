@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use clowder_protocol::CapabilitySource;
+use clowder_protocol::{BotMemory, CapabilitySource};
 
 use crate::adapter::{
     AdapterCapabilities, AdapterLaunchOptions, AdapterLaunchRequest, AdapterPurpose,
@@ -291,6 +291,7 @@ fn question_chat_event(form: &FormInfo) -> ChatEventData {
 
 #[derive(Debug, Clone)]
 struct SessionRow {
+    bot_memory: Option<BotMemory>,
     clowder_session_id: String,
     environment_id: String,
     instance_id: String,
@@ -305,6 +306,7 @@ struct SessionRow {
 
 #[derive(Debug, Clone)]
 struct RequestRow {
+    bot_memory: Option<BotMemory>,
     request_id: String,
     clowder_session_id: String,
     environment_id: String,
@@ -343,6 +345,7 @@ impl RequestRow {
             && self.variant == submit.variant
             && self.text == submit.text
             && self.references_json == references_json
+            && self.bot_memory == submit.bot_memory
     }
 }
 
@@ -368,7 +371,8 @@ const CHAT_SESSIONS_TABLE_SQL: &str = "CREATE TABLE chat_sessions (
         model_id TEXT NOT NULL,
         variant TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        bot_memory TEXT CHECK (length(bot_memory) <= 256)
     )";
 const CHAT_REQUESTS_TABLE_SQL: &str = "CREATE TABLE chat_requests (
         request_id TEXT PRIMARY KEY,
@@ -386,7 +390,8 @@ const CHAT_REQUESTS_TABLE_SQL: &str = "CREATE TABLE chat_requests (
         status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'failed')),
         error TEXT,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        bot_memory TEXT CHECK (length(bot_memory) <= 256)
     )";
 const CHAT_EVENT_SEQUENCE_TABLE_SQL: &str = "CREATE TABLE chat_event_sequence (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -407,7 +412,13 @@ const CHAT_SESSION_BUFFERS_TABLE_SQL: &str = "CREATE TABLE chat_session_buffers 
         needs_review INTEGER NOT NULL DEFAULT 0 CHECK (needs_review IN (0, 1)),
         updated_at INTEGER NOT NULL
     )";
-const SCHEMA_SQL: &str = "
+const BOT_MEMORY_SCHEMA: &str = "
+    ALTER TABLE chat_sessions ADD COLUMN bot_memory TEXT CHECK (length(bot_memory) <= 256);
+    ALTER TABLE chat_requests ADD COLUMN bot_memory TEXT CHECK (length(bot_memory) <= 256);
+    PRAGMA user_version = 5;
+";
+
+const V4_SCHEMA_SQL: &str = "
     CREATE TABLE chat_sessions (
         clowder_session_id TEXT PRIMARY KEY,
         environment_id TEXT NOT NULL,
@@ -743,6 +754,69 @@ fn validate_outbound_indexes(conn: &Connection) -> Result<(), ChatStoreError> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn migrate_snapshot(_: &Path, _: &Path) -> std::process::ExitCode {
+    eprintln!("升级仅支持 Linux 上只读挂载的独立冷备。");
+    std::process::ExitCode::FAILURE
+}
+
+#[cfg(target_os = "linux")]
+pub fn migrate_snapshot(snapshot: &Path, output: &Path) -> std::process::ExitCode {
+    let result = clowder_offline::snapshot_file(snapshot, "chat.sqlite").and_then(|source| {
+        clowder_offline::publish_snapshot(source, output, "chat.sqlite", upgrade_copy)
+    });
+    match result {
+        Ok(()) => {
+            println!("已生成独立的 v5 副本，请先只读核对再恢复。");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(reason) => {
+            eprintln!("升级失败：{reason}。保留原冷备，隔离本次输出，另选新目录重试。");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn upgrade_copy(path: &Path) -> Result<(), &'static str> {
+    use clowder_offline::{STRUCTURE, VERSION};
+
+    fn catalog(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+        conn.prepare(
+            "SELECT sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect()
+    }
+
+    let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|_| STRUCTURE)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| STRUCTURE)?;
+    let version: i64 = tx
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|_| STRUCTURE)?;
+    if version != 4 {
+        return Err(VERSION);
+    }
+    let reference = Connection::open_in_memory().map_err(|_| STRUCTURE)?;
+    reference
+        .execute_batch(V4_SCHEMA_SQL)
+        .map_err(|_| STRUCTURE)?;
+    if catalog(&tx).map_err(|_| STRUCTURE)? != catalog(&reference).map_err(|_| STRUCTURE)?
+        || tx
+            .query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+            .map_err(|_| STRUCTURE)?
+            != "ok"
+    {
+        return Err(STRUCTURE);
+    }
+    tx.execute_batch(BOT_MEMORY_SCHEMA).map_err(|_| STRUCTURE)?;
+    validate_schema(&tx).map_err(|_| STRUCTURE)?;
+    tx.commit().map_err(|_| STRUCTURE)
+}
+
 pub fn check_snapshot(path: &Path) -> std::process::ExitCode {
     clowder_offline::check(path, "chat.sqlite", |conn| {
         validate_schema(conn).map_err(|e| match e {
@@ -756,7 +830,7 @@ fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|_| ChatStoreError::InvalidSchema)?;
-    if version != 4 {
+    if version != 5 {
         return Err(ChatStoreError::UnsupportedSchema);
     }
     let mut stmt = conn
@@ -836,6 +910,7 @@ fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
             ("variant", "TEXT", true, 0),
             ("created_at", "INTEGER", true, 0),
             ("updated_at", "INTEGER", true, 0),
+            ("bot_memory", "TEXT", false, 0),
         ],
     )?;
     check_table(
@@ -858,6 +933,7 @@ fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
             ("error", "TEXT", false, 0),
             ("created_at", "INTEGER", true, 0),
             ("updated_at", "INTEGER", true, 0),
+            ("bot_memory", "TEXT", false, 0),
         ],
     )?;
     let sessions_sql = actual_table_sql(conn, "chat_sessions")?;
@@ -902,8 +978,27 @@ fn validate_schema(conn: &Connection) -> Result<(), ChatStoreError> {
     Ok(())
 }
 
+fn memory_json(binding: Option<&BotMemory>) -> Result<Option<String>, ChatStoreError> {
+    binding
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| ChatStoreError::QueryFailed)
+}
+
+fn read_memory(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<BotMemory>> {
+    let Some(raw) = row.get::<_, Option<String>>(index)? else {
+        return Ok(None);
+    };
+    serde_json::from_str::<BotMemory>(&raw)
+        .ok()
+        .filter(BotMemory::is_valid)
+        .map(Some)
+        .ok_or(rusqlite::Error::InvalidQuery)
+}
+
 fn read_request_row(row: &rusqlite::Row<'_>) -> Result<RequestRow, rusqlite::Error> {
     Ok(RequestRow {
+        bot_memory: read_memory(row, 16)?,
         request_id: row.get(0)?,
         clowder_session_id: row.get(1)?,
         environment_id: row.get(2)?,
@@ -925,7 +1020,7 @@ fn read_request_row(row: &rusqlite::Row<'_>) -> Result<RequestRow, rusqlite::Err
 
 const REQUEST_SELECT: &str = "SELECT request_id, clowder_session_id, environment_id, instance_id,
             native_session_id, inbox_id, directory, provider_id, model_id, variant,
-            text, references_json, status, error, created_at, updated_at
+            text, references_json, status, error, created_at, updated_at, bot_memory
      FROM chat_requests";
 
 fn mark_session_buffer_truncated(
@@ -946,6 +1041,7 @@ fn mark_session_buffer_truncated(
 
 fn read_session_row(row: &rusqlite::Row<'_>) -> Result<SessionRow, rusqlite::Error> {
     Ok(SessionRow {
+        bot_memory: read_memory(row, 10)?,
         clowder_session_id: row.get(0)?,
         environment_id: row.get(1)?,
         instance_id: row.get(2)?,
@@ -1069,9 +1165,9 @@ impl ChatStore {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|_| ChatStoreError::InitFailed)?;
-                tx.execute_batch(SCHEMA_SQL)
+                tx.execute_batch(V4_SCHEMA_SQL)
                     .map_err(|_| ChatStoreError::InitFailed)?;
-                tx.execute_batch("PRAGMA user_version = 4;")
+                tx.execute_batch(BOT_MEMORY_SCHEMA)
                     .map_err(|_| ChatStoreError::InitFailed)?;
                 validate_schema(&tx)?;
                 tx.commit().map_err(|_| ChatStoreError::InitFailed)?;
@@ -1111,7 +1207,7 @@ impl ChatStore {
         let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
         conn.query_row(
             "SELECT clowder_session_id, environment_id, instance_id, native_session_id,
-                    directory, provider_id, model_id, variant, created_at, updated_at
+                    directory, provider_id, model_id, variant, created_at, updated_at, bot_memory
              FROM chat_sessions WHERE clowder_session_id = ?1",
             params![session_id],
             read_session_row,
@@ -1141,8 +1237,8 @@ impl ChatStore {
             "INSERT INTO chat_requests
                 (request_id, clowder_session_id, environment_id, instance_id,
                  native_session_id, inbox_id, directory, provider_id, model_id, variant,
-                 text, references_json, status, error, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', NULL, ?11, ?12)",
+                 text, references_json, status, error, created_at, updated_at, bot_memory)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', NULL, ?11, ?12, ?13)",
             params![
                 request.request_id,
                 request.clowder_session_id,
@@ -1155,7 +1251,8 @@ impl ChatStore {
                 request.text,
                 request.references_json,
                 request.created_at,
-                request.updated_at
+                request.updated_at,
+                memory_json(request.bot_memory.as_ref())?
             ],
         )
         .map_err(|_| ChatStoreError::QueryFailed)?;
@@ -1221,8 +1318,8 @@ impl ChatStore {
             "INSERT OR IGNORE INTO chat_requests
                 (request_id, clowder_session_id, environment_id, instance_id,
                  native_session_id, inbox_id, directory, provider_id, model_id, variant,
-                 text, references_json, status, error, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, ?10, 'failed', ?11, ?12, ?13)",
+                 text, references_json, status, error, created_at, updated_at, bot_memory)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, ?7, ?8, ?9, ?10, 'failed', ?11, ?12, ?13, ?14)",
             params![
                 request.request_id,
                 request.clowder_session_id,
@@ -1236,7 +1333,8 @@ impl ChatStore {
                 request.references_json,
                 error,
                 request.created_at,
-                request.updated_at
+                request.updated_at,
+                memory_json(request.bot_memory.as_ref())?
             ],
         )
         .map_err(|_| ChatStoreError::QueryFailed)?;
@@ -1268,8 +1366,8 @@ impl ChatStore {
             tx.execute(
                 "INSERT INTO chat_sessions
                     (clowder_session_id, environment_id, instance_id, native_session_id,
-                     directory, provider_id, model_id, variant, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                     directory, provider_id, model_id, variant, created_at, updated_at, bot_memory)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     session.clowder_session_id,
                     session.environment_id,
@@ -1280,7 +1378,8 @@ impl ChatStore {
                     session.model_id,
                     session.variant,
                     session.created_at,
-                    session.updated_at
+                    session.updated_at,
+                    memory_json(session.bot_memory.as_ref())?
                 ],
             )
             .map_err(|_| ChatStoreError::QueryFailed)?;
@@ -1625,8 +1724,7 @@ impl ChatStore {
 
 /// Optional per-turn execution parameters projected through `ChatService` into
 /// `AgentAdapter::create_session` / `adopt_session` / `open_turn` without
-/// altering the existing `ChatSubmit` protocol frame or local `chat.sqlite`
-/// schema v4.
+/// altering the existing `ChatSubmit` protocol frame or local `chat.sqlite` schema.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChatTurnOptions {
     pub effort: Option<String>,
@@ -2507,7 +2605,8 @@ impl ChatService {
             .map_err(|_| ChatError::QueryFailed)?;
         match stored_session {
             Some(session) => {
-                let binding_matches = session.environment_id == submit.environment_id
+                let binding_matches = session.bot_memory.is_none()
+                    && session.environment_id == submit.environment_id
                     && session.instance_id == submit.instance_id
                     && session.directory == submit.directory
                     && session.provider_id == submit.provider_id
@@ -2586,6 +2685,7 @@ impl ChatService {
         let target = self.delegation_preflight(&submit).await?;
         let now = ChatStore::now();
         let request = RequestRow {
+            bot_memory: None,
             request_id: submit.child_request_id.clone(),
             clowder_session_id: submit.child_session_id.clone(),
             environment_id: submit.environment_id.clone(),
@@ -2616,7 +2716,8 @@ impl ChatService {
             .find_session(&submit.child_session_id)
             .map_err(|_| ChatError::QueryFailed)?;
         if let Some(session) = &stored_session {
-            let binding_matches = session.environment_id == submit.environment_id
+            let binding_matches = session.bot_memory.is_none()
+                && session.environment_id == submit.environment_id
                 && session.instance_id == submit.instance_id
                 && session.directory == submit.directory
                 && session.provider_id == submit.provider_id
@@ -2760,6 +2861,7 @@ impl ChatService {
 
     fn delegation_session_row(session: &DelegationChildSession) -> SessionRow {
         SessionRow {
+            bot_memory: None,
             clowder_session_id: session.clowder_session_id.clone(),
             environment_id: session.environment_id.clone(),
             instance_id: session.instance_id.clone(),
@@ -3966,7 +4068,10 @@ impl ChatService {
         if canonical.to_str() != Some(session.directory.as_str()) {
             return Err("session_binding_changed");
         }
-        let launch_options = AdapterLaunchOptions::default();
+        let launch_options = AdapterLaunchOptions {
+            bot_memory: session.bot_memory.clone(),
+            ..Default::default()
+        };
         let (adapter, ephemeral) = self
             .adapter_for(
                 &def,
@@ -4329,6 +4434,10 @@ impl ChatService {
                 .find_request(req_id)
                 .ok()
                 .flatten()
+                .filter(|row| {
+                    row.bot_memory == local_session.bot_memory
+                        && row.clowder_session_id == local_session.clowder_session_id
+                })
                 .and_then(|row| row.inbox_id)
                 .map(NativeTurnHandle::new);
             if let Some(turn_handle) = turn_handle {
@@ -4932,6 +5041,7 @@ impl ChatService {
         references_json: &str,
     ) -> RequestRow {
         RequestRow {
+            bot_memory: submit.bot_memory.clone(),
             request_id: submit.request_id.clone(),
             clowder_session_id: submit.session_id.clone(),
             environment_id: submit.environment_id.clone(),
@@ -5052,7 +5162,12 @@ impl ChatService {
     }
 
     fn validate_identity(&self, submit: &ChatSubmit) -> Result<(), &'static str> {
-        if submit.message_type != CHAT_SUBMIT_TYPE {
+        if submit.message_type != CHAT_SUBMIT_TYPE
+            || submit
+                .bot_memory
+                .as_ref()
+                .is_some_and(|memory| !memory.is_valid() || submit.delegation_generation.is_some())
+        {
             return Err("invalid_request");
         }
         if submit.environment_id != self.environment_id {
@@ -5164,6 +5279,9 @@ impl ChatService {
         let Some(factory) = self.adapter_registry.get(&def.tool) else {
             return Err("tool_unavailable");
         };
+        if submit.bot_memory.is_some() && !factory.supports_bot_memory(&def) {
+            return Err("capability_unsupported");
+        }
         if submit.bot_prompt.as_deref().is_some_and(|s| !s.is_empty())
             && !factory.supports_bot_prompt(&def)
         {
@@ -5206,6 +5324,11 @@ impl ChatService {
         let (adapter, ephemeral, _) = self
             .acquire_adapter(def, model, session_id, launch_options)
             .await?;
+        if adapter.bot_memory() != launch_options.bot_memory.as_ref() {
+            return Err(AdapterError::SessionBindingChanged(
+                "Bot memory binding changed".into(),
+            ));
+        }
         Ok((adapter, ephemeral))
     }
 
@@ -5221,6 +5344,9 @@ impl ChatService {
             .adapter_registry
             .get(&def.tool)
             .ok_or_else(|| AdapterError::Unsupported(format!("unknown tool {}", def.tool)))?;
+        if launch_options.bot_memory.is_some() && !factory.supports_bot_memory(def) {
+            return Err(AdapterError::Unsupported("Bot memory unavailable".into()));
+        }
         if factory.process_policy() == ProcessLifecyclePolicy::PerTurn {
             let launched = factory
                 .launch(AdapterLaunchRequest {
@@ -6184,6 +6310,7 @@ impl ChatService {
         };
 
         let launch_options = AdapterLaunchOptions {
+            bot_memory: submit.bot_memory.clone(),
             mcp_injection: options.mcp_injection.clone(),
             config_options: options.config_options.clone(),
         };
@@ -6205,7 +6332,8 @@ impl ChatService {
         };
         let (native_session_id, session_row, new_session, ephemeral_adapter) =
             if let Some(session) = stored_session {
-                let binding_matches = session.environment_id == submit.environment_id
+                let binding_matches = session.bot_memory == submit.bot_memory
+                    && session.environment_id == submit.environment_id
                     && session.instance_id == submit.instance_id
                     && session.directory == submit.directory
                     && session.provider_id == submit.provider_id
@@ -6433,6 +6561,7 @@ impl ChatService {
                 }
                 let now = ChatStore::now();
                 let session = SessionRow {
+                    bot_memory: submit.bot_memory.clone(),
                     clowder_session_id: submit.session_id.clone(),
                     environment_id: submit.environment_id.clone(),
                     instance_id: submit.instance_id.clone(),
@@ -6607,6 +6736,7 @@ impl ChatService {
         }
         let adapter_tx = active_guard.ready_tx.clone();
         let launch_options = AdapterLaunchOptions {
+            bot_memory: submit.bot_memory.clone(),
             mcp_injection: options.mcp_injection.clone(),
             config_options: options.config_options.clone(),
         };
@@ -6777,7 +6907,7 @@ impl ChatService {
             }
         };
         // Persist the opaque native turn handle locally in the existing
-        // `inbox_id` column (schema v4) so later interrupts or
+        // `inbox_id` column so later interrupts or
         // conservative history recovery can correlate this round without ever
         // exposing the handle on public wire frames.
         let turn_handle = turn.turn_handle().clone();
@@ -7348,6 +7478,7 @@ mod wire_fallback_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         service.attach_outbound(tx);
         let submit = ChatSubmit {
+            bot_memory: None,
             delegation_generation: None,
             bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),

@@ -10,3 +10,4 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
+tempfile = "3"

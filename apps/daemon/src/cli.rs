@@ -12,6 +12,7 @@ pub enum Command {
     Help(HelpTopic),
     Version,
     CheckDb(PathBuf),
+    MigrateDb { snapshot: PathBuf, output: PathBuf },
     CheckInstances { explain: bool },
     Pair(PairArgs),
     Connect(ConnectArgs),
@@ -22,6 +23,7 @@ pub enum Command {
 pub enum HelpTopic {
     Main,
     CheckDb,
+    MigrateDb,
     CheckInstances,
     Pair,
     Connect,
@@ -59,6 +61,9 @@ impl Command {
     pub fn help_text(topic: HelpTopic) -> String {
         match topic {
             HelpTopic::Main => main_help(),
+            HelpTopic::MigrateDb => format!(
+                "用法：{NAME} migrate-db --snapshot <绝对路径> --output <新目录绝对路径>\n仅在 Linux 升级停写后隔离且只读挂载的 v4 chat.sqlite，在新目录生成 v5 副本。成功退出 0，失败退出 1，参数错误退出 2。"
+            ),
             HelpTopic::CheckDb => format!(
                 "用法：{NAME} check-db --snapshot <绝对路径>\n仅核对停写后独立复制并只读挂载的 chat.sqlite。通过退出 0，未检查或不兼容退出 1，参数错误退出 2。"
             ),
@@ -79,6 +84,7 @@ fn main_help() -> String {
 \n\
 子命令：\n\
   check-instances [--explain]  离线检查实例配置及路径权限，加 --explain 查看连接前的逐项说明\n\
+  migrate-db  从只读挂载的 v4 冷备创建独立 v5 副本（Linux）\n\
   check-db --snapshot <绝对路径>  仅检查停写后独立复制并只读挂载的数据库\n\
   pair     从标准输入读取一次性配对邀请，等待已登录用户核对确认后保存运行环境身份\n\
   connect  使用已保存的运行环境身份主动通过 WSS 连接中心服务\n\
@@ -164,6 +170,21 @@ where
             }
             Some(arg) if arg == "--help" && args.next().is_none() => {
                 Ok(Command::Help(HelpTopic::CheckInstances))
+            }
+            _ => Err(ParseError),
+        },
+        "migrate-db" => match args.collect::<Vec<_>>().as_slice() {
+            [help] if help == "--help" => Ok(Command::Help(HelpTopic::MigrateDb)),
+            [input, snapshot, dest, output]
+                if input == "--snapshot"
+                    && dest == "--output"
+                    && std::path::Path::new(snapshot).is_absolute()
+                    && std::path::Path::new(output).is_absolute() =>
+            {
+                Ok(Command::MigrateDb {
+                    snapshot: snapshot.into(),
+                    output: output.into(),
+                })
             }
             _ => Err(ParseError),
         },

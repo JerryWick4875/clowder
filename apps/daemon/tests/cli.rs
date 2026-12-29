@@ -212,6 +212,14 @@ fn check_db_refuses_writable_state_without_creating_chat_store() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("chat.sqlite");
     for args in [
+        &["migrate-db", "--snapshot", "/chat.sqlite"][..],
+        &[
+            "migrate-db",
+            "--snapshot",
+            "/chat.sqlite",
+            "--output",
+            "relative",
+        ],
         &["check-db"][..],
         &["check-db", "--snapshot", "chat.sqlite"],
         &[
@@ -233,6 +241,14 @@ fn check_db_refuses_writable_state_without_creating_chat_store() {
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.contains("未检查"));
     assert!(!message.contains(db.to_str().unwrap()));
+    let output = Command::new(BIN)
+        .args(["migrate-db", "--snapshot"])
+        .arg(&db)
+        .arg("--output")
+        .arg(dir.path().join("new"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
 

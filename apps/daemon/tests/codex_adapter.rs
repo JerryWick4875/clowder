@@ -1589,6 +1589,7 @@ async fn codex_native_ids_and_stderr_never_cross_public_event() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
     let submit = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
@@ -1784,6 +1785,7 @@ fn build_prebuilt_chat(
 
 fn codex_submit(request_id: &str, session_id: &str, project: &Path, text: &str) -> ChatSubmit {
     ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),

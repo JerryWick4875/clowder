@@ -60,7 +60,9 @@ cargo run --locked -p clowder-daemon -- connect --server https://127.0.0.1:8443 
   --ca-cert ./ca.pem
 ```
 
-`init` 在本机从标准输入或无回显终端读取密码，不接收密码参数；`serve` 必须显式配置可信 HTTPS 证书和私钥，默认只监听 `127.0.0.1`。数据库使用单一 SQLite 当前 schema v10，由 `init` 直接创建，同时保存账号、登录会话、配对、运行环境目录、直聊会话、消息、引用、会话整理信息和 Bot 每日提醒。`serve` 严格校验当前结构和账号，不迁移、不改写旧库，旧版本、无关或结构不匹配的数据库会被原样拒绝。Linux 用户可用 `migrate-db` [单独升级只读 v8 或 v9 冷备](docs/self-hosting.md#从-server-v8-或-v9-冷备生成-v10-副本)，生成新目录并保留原件。当前只支持默认回滚日志模式。检测到主文件 WAL header 或相邻 `-wal`/`-shm` 时会原样拒绝且不 checkpoint，请保持文件原样并使用尚不存在的新路径运行 `init` 创建新数据库。换回原版本需要原程序和匹配的[停机备份](docs/self-hosting.md#停写并分开保存)。完整的可选参数与环境变量见 [apps/server/README.md](apps/server/README.md)，占位配置见 [.env.example](.env.example)。
+`init` 在本机从标准输入或无回显终端读取密码，不接收密码参数；`serve` 必须显式配置可信 HTTPS 证书和私钥，默认只监听 `127.0.0.1`。数据库使用单一 SQLite 当前 schema v11，由 `init` 直接创建，同时保存账号、登录会话、配对、运行环境目录、直聊会话、消息、引用、会话整理信息和 Bot 每日提醒。`serve` 严格校验当前结构和账号，不迁移、不改写旧库，旧版本、无关或结构不匹配的数据库会被原样拒绝。Linux 用户可用 `migrate-db` [单独升级只读 v8、v9 或 v10 冷备](docs/self-hosting.md#从冷备升级两侧数据库)，生成新目录并保留原件。当前只支持默认回滚日志模式。检测到主文件 WAL header 或相邻 `-wal`/`-shm` 时会原样拒绝且不 checkpoint，请保持文件原样并使用尚不存在的新路径运行 `init` 创建新数据库。换回原版本需要原程序和匹配的[停机备份](docs/self-hosting.md#停写并分开保存)。完整的可选参数与环境变量见 [apps/server/README.md](apps/server/README.md)，占位配置见 [.env.example](.env.example)。
+
+Bot 管理支持在通过能力核验的 Linux Hermes 1.0.0 上试用内置记忆。选择只改变后续新会话，关闭保留原记录。该功能按 Bot 分开自动加载，不限制文件工具的系统权限。旧安装需先在副本上[升级 Server v11 和 Daemon v5](docs/self-hosting.md#从冷备升级两侧数据库)。详见 [Daemon 启动条件](apps/daemon/README.md) 和 [记忆决策](docs/adr/0039-hermes-bot-memory.md)。
 
 根目录的 `Cargo.lock` 由整个工作区共用。用 `cargo fmt --all` 格式化 Rust 代码，`cargo clippy --workspace --all-targets -- -D warnings` 检查所有目标。工具链和依赖的分工见 [ADR-0012](docs/adr/0012-rust-workspace.md)。
 

@@ -2285,3 +2285,27 @@ async fn bot_continuation_duplicate_keeps_accepted_after_generation_changes() {
     assert_eq!(response.status(), 202);
     assert_eq!(response.json::<Value>().await.unwrap(), accepted);
 }
+
+#[tokio::test]
+async fn retry_without_prompt_cannot_drop_memory_on_legacy_daemon() {
+    let mut setup = BotFixture::paired().await;
+    setup.new_session().await;
+    let db = Connection::open(&setup.fixture.db).unwrap();
+    // Simulate a restored memory session on a connection without bot_memory.
+    let memory = json!({"scope":"a".repeat(64),"proof":"b".repeat(64),"mode":"off"});
+    db.execute(
+        "UPDATE chat_sessions SET bot_snapshot=json_set(bot_snapshot,'$.prompt','','$.memory',json(?1))",
+        [memory.to_string()],
+    ).unwrap();
+    db.execute("UPDATE chat_requests SET state='uncertain'", [])
+        .unwrap();
+    let pending = setup.start_new();
+    tokio::select! {
+        result=pending => {
+            let response=result.unwrap();
+            assert_eq!(response.status(),422);
+            assert_eq!(response.json::<Value>().await.unwrap(),json!({"error":"capability_unsupported","state":"uncertain"}));
+        },
+        _=next_submit(&mut setup.daemon)=>panic!("retry sent to incompatible Daemon"),
+    }
+}

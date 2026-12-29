@@ -27,3 +27,7 @@
 - 委派 uncertain 受认证查询（S5 #210）：保持 `PROTOCOL_VERSION = 1`。`DelegationCallAction` 新增 `resolve_delegation`，`DelegationCall` 复用既有 `request_key: Option<String>` 并仅新增可选字段 `fingerprint: Option<String>`（64 位小写 SHA-256，复用 `is_valid_sha256_hex`）。严格解析层（`deny_unknown_fields`：畸形 JSON、未知字段、重复字段、错误 JSON 类型、未知 action）直接反序列化失败；handler validation 层将 JSON `null` 视同缺失：`resolve_delegation` 必填合法 `request_key` 与 `fingerprint` 并拒绝非 null `target_handle`/`target`/`delegation_id`/`task_text`/`wait_timeout_secs`/`references`，旧 `list_targets`/`get_delegation` 保留 `wait_timeout_secs <= 60` 兼容并拒绝非 null `fingerprint`/`target_handle`，`delegate_task` 保持 `target`/`target_handle` 互斥并拒绝非 null `fingerprint`。响应复用 `delegation_result`（命中时 `ok=true` 且 `error=null`）。协议不新增 Server 级 parent-session 凭据；同账号同环境兄弟 parent 的隔离（parent binding、recovery tuple 隔离、工具可见性与拒绝测试）按缩小威胁模型归 #107 bridge 承接并跟踪于 #215。详见 [ADR-0031](../../docs/adr/0031-delegation-uncertain-lookup.md)。
 
 在仓库根目录运行 `just check packages/protocol` 检查包本身。变更协议后运行 `cargo test --workspace --locked`，由两端的进程测试核对各自报告的版本和实际互通。
+
+## Bot 的 Hermes 内置记忆
+
+协议仍为 1。Daemon 在 Upgrade 头声明 `bot_memory`，成功的 `check_directory` 对当前目标返回可选 `bot_memory_proof`。Server 仅在两者齐备且与会话绑定相符时下发 `ChatSubmit.bot_memory`。内容为 `mode`（`native` 或 `off`）、`scope` 和 `proof`，后两项各为 64 位小写十六进制字符串。标识限定账号、Bot、环境和实例，不能用调用方指定的路径代替。未选择的会话省略此字段，旧端不得执行带选择的会话。该能力独立于委派能力表。见 [ADR-0039](../../docs/adr/0039-hermes-bot-memory.md)。

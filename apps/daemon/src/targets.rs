@@ -137,6 +137,7 @@ pub fn current_system_account() -> Result<String, String> {
 /// Build a redacted failure response for a probe that exceeded its total deadline.
 pub fn query_failed_response(request: &TargetRequest) -> TargetResponse {
     TargetResponse {
+        bot_memory_proof: None,
         supports_bot_prompt: false,
         message_type: TARGET_RESPONSE_TYPE.to_owned(),
         request_id: request.request_id.clone(),
@@ -975,6 +976,7 @@ impl TargetRegistry {
         directory: Option<String>,
     ) -> TargetResponse {
         TargetResponse {
+            bot_memory_proof: None,
             supports_bot_prompt: false,
             message_type: TARGET_RESPONSE_TYPE.to_owned(),
             request_id: request.request_id.clone(),
@@ -1181,6 +1183,7 @@ impl TargetRegistry {
             })
             .collect();
         TargetResponse {
+            bot_memory_proof: None,
             supports_bot_prompt: false,
             message_type: TARGET_RESPONSE_TYPE.to_owned(),
             request_id: request.request_id.clone(),
@@ -1393,7 +1396,7 @@ impl TargetRegistry {
         // An entry missing provider/model or carrying an empty variant fails
         // closed and is dropped from the catalog.
         let tool = def.tool.clone();
-        let models = probe
+        let models: Vec<_> = probe
             .models
             .iter()
             .filter(|model| model.enabled && model.status != "deprecated")
@@ -1411,6 +1414,7 @@ impl TargetRegistry {
             })
             .collect();
 
+        let confirmed = probe.capabilities.is_some();
         let (interactions, supports_interrupt, supports_delegation, capabilities) =
             match probe.capabilities {
                 Some(caps) => {
@@ -1441,7 +1445,12 @@ impl TargetRegistry {
                 }
             };
 
+        let bot_memory_proof = match slot.adapter.as_ref() {
+            Some(adapter) if !models.is_empty() && confirmed => adapter.bot_memory_proof(def).await,
+            _ => None,
+        };
         TargetResponse {
+            bot_memory_proof,
             supports_bot_prompt: factory.supports_bot_prompt(def),
             message_type: TARGET_RESPONSE_TYPE.to_owned(),
             request_id: request.request_id.clone(),
@@ -1477,6 +1486,7 @@ enum PrecheckedRequest {
 /// Redacted `concurrency_limit_exceeded` response bound to the rejected request.
 pub fn concurrency_limit_response(request: &TargetRequest) -> TargetResponse {
     TargetResponse {
+        bot_memory_proof: None,
         supports_bot_prompt: false,
         message_type: TARGET_RESPONSE_TYPE.to_owned(),
         request_id: request.request_id.clone(),

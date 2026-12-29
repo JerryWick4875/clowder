@@ -101,6 +101,7 @@ async fn start_service(fake: &FakeHandle, work: &TempDir) -> (Arc<ChatService>, 
 
 fn submit(canonical: &Path) -> ChatSubmit {
     ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
@@ -398,6 +399,7 @@ async fn daemon_stop_during_cold_continuation_waits_for_adapter_and_forwards() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let continuation_id = "req_daemon_stop_00002";
     let continuation = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),

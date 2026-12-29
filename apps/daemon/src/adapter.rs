@@ -1261,6 +1261,7 @@ pub enum AdapterPurpose {
 /// Opaque launch options passed into `AdapterFactory::launch`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdapterLaunchOptions {
+    pub bot_memory: Option<clowder_protocol::BotMemory>,
     pub mcp_injection: Option<McpInjection>,
     pub config_options: Vec<ConfigOptionOverride>,
 }
@@ -1351,6 +1352,15 @@ pub struct DelegationSessionRequest<T>(pub(crate) T);
 /// All upstream protocol details (HTTP/SSE, JSON-RPC stdio, ACP), native IDs,
 /// stderr handling, and child process cleanup stay behind this trait.
 pub trait AgentAdapter: Send + Sync {
+    fn bot_memory(&self) -> Option<&clowder_protocol::BotMemory> {
+        None
+    }
+
+    /// Only a successful, current directory probe may publish this proof.
+    fn bot_memory_proof<'a>(&'a self, _def: &'a InstanceDef) -> AdapterFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+
     /// True when the adapter's backing child process is known to have exited.
     fn process_exited(&self) -> bool;
 
@@ -1466,6 +1476,11 @@ pub trait AdapterFactory: Send + Sync {
 
     /// Opt in only if every chat launch for this instance consumes Bot context.
     fn supports_bot_prompt(&self, _def: &InstanceDef) -> bool {
+        false
+    }
+
+    /// Opt in only if the factory verifies the proof on every fresh launch.
+    fn supports_bot_memory(&self, _def: &InstanceDef) -> bool {
         false
     }
 

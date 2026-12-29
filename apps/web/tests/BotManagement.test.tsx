@@ -614,7 +614,7 @@ test('bot_management_submits_expected_version', async () => {
 
 test('bot_management_edit_revalidates_target_only_on_demand', async () => {
   const user = userEvent.setup()
-  let bots: Bot[] = [botRecord({ environment_id: 'env_server', instance_id: 'archive' })]
+  let bots: Bot[] = [botRecord({ environment_id: 'env_server', instance_id: 'archive', memory_mode: 'off' })]
   const patches: Record<string, unknown>[] = []
   const calls = installFetch((url, init) => {
     if (url === '/api/bots' && (init?.method ?? 'GET') === 'GET') return json(200, { bots })
@@ -655,6 +655,7 @@ test('bot_management_edit_revalidates_target_only_on_demand', async () => {
   await user.click(within(editor).getByRole('button', { name: '重新校验目标' }))
   const selection = within(editor).getByRole('region', { name: '发送前目标选择' })
   expect(selection).toBeTruthy()
+  expect(editor.textContent).toMatch(/更换运行环境或实例.*重新核验并保存.*不能新建会话/)
   expectDisabled(save)
   expect(within(editor).getByText('尚未完成新的目标校验，完成前不能保存修改。')).toBeTruthy()
 
@@ -667,6 +668,7 @@ test('bot_management_edit_revalidates_target_only_on_demand', async () => {
   await selectTarget(user, '/work/ops2')
   await clickWhenEnabled(user, save)
   expect(await screen.findByText('已保存 Bot「运维助手」的修改。')).toBeTruthy()
+  expect(await screen.findByText(/目标已更换.*重新核验并保存记忆选择/)).toBeTruthy()
   expect(memory()).toContain('env_laptop_alice · opencode-work · 连接代次 1')
   expect(memory()).not.toMatch(/env_server|archive|已生效/)
   expect(memory()).toContain('实际状态未知')
@@ -1164,6 +1166,7 @@ test('Bot 记忆详情将实测依据与实例状态分开，提示词不能证�
   expect(details.textContent).toMatch(/切换目标.*旧记忆可能不可用.*不会自动迁移记忆或删除历史/)
   expect(details.textContent).toMatch(/实验依据.*OpenCode v2\.5\.1.*已证明.*共用实例.*读取.*不代表当前实例/)
   expect(within(details).queryByRole('switch')).toBeNull()
+  expect(within(details).queryByRole('button')).toBeNull()
   page.rerender({ environments: [{ ...environments[0]!, connection_generation: 2 }] })
   expect(details.textContent).toMatch(/实际状态未知.*连接代次 2.*连接已变化/)
   expect(details.textContent).not.toMatch(/连接代次 1|已生效/)
@@ -1227,4 +1230,80 @@ test('提醒冲突后再次保存提醒不会把较新的版本套到过期的 B
   }
   await user.click(screen.getByRole('button', { name: '保存修改' }))
   expect(JSON.parse(String(writes(calls).at(-1)?.init?.body)).expected_version).toBe(3)
+})
+
+test('核验当前连接后才能保存 Bot 的记忆选择，不能据此确认会话实际状态', async () => {
+  const user = userEvent.setup()
+  const bot = botRecord({ instance_id: 'hermes', memory_mode: null })
+  const calls = installFetch((url) => {
+    if (url === '/api/bots') return json(200, { bots: [bot] })
+    if (url === '/api/bots/bot_ops/memory/check') return json(200, { supported: true })
+    if (url === '/api/bots/bot_ops/memory') {
+      return json(200, { bot: { ...bot, version: 4, memory_mode: 'native' } })
+    }
+    throw Error('unexpected request')
+  })
+  renderPage({ environments: [{ ...environments[0]!, connection_generation: 2 }] })
+  await user.click(await screen.findByText('跨会话记忆 · 实际状态未知'))
+  const details = screen.getByRole('group', { name: '跨会话记忆' })
+  expect(screen.queryByRole('button', { name: '保存为原生记忆' })).toBeNull()
+  await user.click(screen.getByRole('button', { name: '核验记忆能力' }))
+  expect(await within(details).findByText(/当前实例通过核验.*仅影响此 Bot 的新会话/)).toBeTruthy()
+  await user.click(await screen.findByRole('button', { name: '保存为原生记忆' }))
+  expect(await within(details).findByText(/已选择「原生记忆」/)).toBeTruthy()
+  expect(details.textContent).toMatch(/实际状态未知.*新会话.*旧会话.*文件工具/)
+  expect(details.textContent).not.toMatch(/已生效|已启用/)
+  expect(screen.queryByRole('button', { name: '保存为关闭' })).toBeNull()
+  expect(writes(calls).map(({ method, init }) => [
+    method, new Headers(init?.headers).get('X-CSRF-Token'), JSON.parse(String(init?.body)),
+  ])).toEqual([
+    ['POST', CSRF, { expected_version: 3, connection_generation: 2 }],
+    ['POST', CSRF, { expected_version: 3, connection_generation: 2, mode: 'native' }],
+  ])
+})
+
+test('断线丢弃在途记忆核验，证明过期或版本冲突时不显示保存成功', async () => {
+  const user = userEvent.setup()
+  const pending = deferred<Response>()
+  let stored = botRecord({ instance_id: 'hermes', memory_mode: 'off' })
+  let checks = 0
+  let saves = 0
+  const calls = installFetch((url) => {
+    if (url === '/api/bots') return json(200, { bots: [stored] })
+    if (url.endsWith('/memory/check')) {
+      if (++checks === 1) return pending.promise
+      if (checks === 2) return json(422, { error: 'capability_unsupported' })
+      return json(200, { supported: true })
+    }
+    if (saves++ === 0) return json(422, { error: 'capability_unsupported' })
+    stored = { ...stored, version: 4, memory_mode: 'native' }
+    return json(409, { error: 'bot_version_conflict' })
+  })
+  const page = renderPage()
+  await user.click(await screen.findByText('跨会话记忆 · 实际状态未知'))
+  const check = () => screen.getByRole('button', { name: '核验记忆能力' })
+  const save = () => screen.queryByRole('button', { name: '保存为关闭' })
+  await user.click(check())
+  expectDisabled(screen.getByRole('button', { name: '编辑' }))
+  page.rerender({ connection: 'reconnecting' })
+  expect(screen.queryByRole('button', { name: '核验记忆能力' })).toBeNull()
+  page.rerender({ connection: 'connected' })
+  await act(async () => pending.resolve(json(200, { supported: true })))
+  expect(save()).toBeNull()
+  await user.click(check())
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', expect.stringContaining('记忆能力核验失败'))
+  expect(save()).toBeNull()
+  page.rerender({ environments: [{ ...environments[0]!, connection_generation: 3 }] })
+  expect(screen.queryByRole('alert')).toBeNull()
+  for (const reason of [/记忆能力.*不支持或证明已过期/, /版本冲突.*记忆选择未保存/]) {
+    await user.click(check())
+    await user.click(save()!)
+    expect(await screen.findByRole('alert')).toHaveProperty('textContent', expect.stringMatching(reason))
+    expect(save()).toBeNull()
+    expect(screen.queryByText(/已保存.*记忆选择/)).toBeNull()
+  }
+  expect(JSON.parse(String(writes(calls).at(-1)?.init?.body))).toEqual({
+    expected_version: 3, connection_generation: 3, mode: 'off',
+  })
+  expect(await screen.findByText(/已选择「原生记忆」/)).toBeTruthy()
 })

@@ -152,8 +152,8 @@ def inventory(prefix, private=None):
         expected.extend(f"{digest}  {rel}\n".encode())
     if checksums.read_bytes() != expected:
         raise Problem("安装摘要不匹配，请重新安装同一版本的全部产物")
-    versions = {"protocol_version": (1, "协议"), "server_schema": (10, "Server 库"),
-                "daemon_chat_schema": (4, "Daemon 库")}
+    versions = {"protocol_version": (1, "协议"), "server_schema": (11, "Server 库"),
+                "daemon_chat_schema": (5, "Daemon 库")}
     try:
         data = json.loads(manifest.read_text("utf-8"), object_pairs_hook=unique)
         if (not isinstance(data, dict) or data.keys() != versions.keys() | {"commit"}

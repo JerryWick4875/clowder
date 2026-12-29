@@ -345,6 +345,7 @@ fn spawn_fake_target_observing_ack(
                     let req: TargetRequest = serde_json::from_value(val).unwrap();
                     let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                         TargetResponse {
+                            bot_memory_proof: None,
                             supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
@@ -375,6 +376,7 @@ fn spawn_fake_target_observing_ack(
                             == Some(cfg.system_account.as_str());
                         let env_ok = req.environment_id == cfg.env_id;
                         TargetResponse {
+                            bot_memory_proof: None,
                             supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
@@ -2938,6 +2940,7 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
                     let req: TargetRequest = serde_json::from_value(val).unwrap();
                     let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                         TargetResponse {
+                            bot_memory_proof: None,
                             supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
@@ -2965,6 +2968,7 @@ async fn delegation_result_projection_is_idempotent_after_duplicate_terminal() {
                         }
                     } else {
                         TargetResponse {
+                            bot_memory_proof: None,
                             supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
@@ -4601,19 +4605,19 @@ fn delegation_stale_generation_and_late_events_do_not_regress_terminal() {
 }
 
 // =========================================================================
-// 30. G5: Schema v10 validates 5 delegation tables, unchanged chat_sessions,
+// 30. G5: Schema v11 validates 5 delegation tables, unchanged chat_sessions,
 // and rejects v7/v6 untouched with identical SHA-256 & mode
 // =========================================================================
 #[test]
-fn server_schema_v10_validates_5_delegation_tables_unchanged_chat_sessions_and_rejects_v7_and_v6_sha256()
+fn server_schema_v11_validates_5_delegation_tables_unchanged_chat_sessions_and_rejects_v7_and_v6_sha256()
  {
-    assert_eq!(SCHEMA_VERSION, 10);
+    assert_eq!(SCHEMA_VERSION, 11);
     let fixture = Fixture::new();
     let conn = Connection::open(&fixture.db).unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
 
     // Verify chat_sessions still has exact 7 target columns and NO system_account column.
     let cols: Vec<String> = conn
@@ -4673,8 +4677,8 @@ fn server_schema_v10_validates_5_delegation_tables_unchanged_chat_sessions_and_r
     assert_eq!(set_null_count, 0);
     drop(conn);
 
-    // Reject v9, v8, v7, v6, and future v11 untouched with exact SHA-256 and Unix mode preserved!
-    for ver in [6i64, 7i64, 8i64, 9i64, 11i64] {
+    // Reject v10, v9, v8, v7, v6, and future v12 untouched with exact SHA-256 and Unix mode preserved!
+    for ver in [6i64, 7i64, 8i64, 9i64, 10i64, 12i64] {
         let copy = fixture.dir.path().join(format!("schema-v{ver}.db"));
         std::fs::copy(&fixture.db, &copy).unwrap();
         {
@@ -5309,6 +5313,7 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
                 {
                     env65_queries_clone.fetch_add(1, Ordering::SeqCst);
                     let resp = TargetResponse {
+                        bot_memory_proof: None,
                         supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
@@ -5387,6 +5392,7 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
                     && req.action == TARGET_ACTION_LIST_INSTANCES
                 {
                     let resp = TargetResponse {
+                        bot_memory_proof: None,
                         supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
@@ -5468,6 +5474,7 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
                     && req.action == TARGET_ACTION_LIST_INSTANCES
                 {
                     let resp = TargetResponse {
+                        bot_memory_proof: None,
                         supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
@@ -5588,6 +5595,7 @@ async fn delegation_list_targets_enforces_64_hard_cap_without_querying_beyond_64
                         })
                         .collect();
                     let resp = TargetResponse {
+                        bot_memory_proof: None,
                         supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
@@ -5774,6 +5782,7 @@ async fn delegation_list_targets_same_generation_true_to_false_clears_capability
                     && req.action == TARGET_ACTION_LIST_INSTANCES
                 {
                     let resp = TargetResponse {
+                        bot_memory_proof: None,
                         supports_bot_prompt: false,
                         message_type: TARGET_RESPONSE_TYPE.into(),
                         request_id: req.request_id,
@@ -10677,6 +10686,7 @@ fn spawn_interactive_daemon(
                     let req: TargetRequest = serde_json::from_value(val).unwrap();
                     let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                         TargetResponse {
+                            bot_memory_proof: None,
                             supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
@@ -10704,6 +10714,7 @@ fn spawn_interactive_daemon(
                         }
                     } else {
                         TargetResponse {
+                            bot_memory_proof: None,
                             supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,
@@ -14074,6 +14085,7 @@ impl CancelFakeDaemon {
                                 };
                                 let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                                     TargetResponse {
+                                        bot_memory_proof: None,
                                         supports_bot_prompt: false,
                                         message_type: TARGET_RESPONSE_TYPE.into(),
                                         request_id: req.request_id,
@@ -14101,6 +14113,7 @@ impl CancelFakeDaemon {
                                     }
                                 } else {
                                     TargetResponse {
+                                        bot_memory_proof: None,
                                         supports_bot_prompt: false,
                                         message_type: TARGET_RESPONSE_TYPE.into(),
                                         request_id: req.request_id,
@@ -19885,6 +19898,7 @@ impl QueueFakeDaemon {
                                 };
                                 let resp = if req.action == TARGET_ACTION_LIST_INSTANCES {
                                     TargetResponse {
+                                        bot_memory_proof: None,
                                         supports_bot_prompt: false,
                                         message_type: TARGET_RESPONSE_TYPE.into(),
                                         request_id: req.request_id,
@@ -19912,6 +19926,7 @@ impl QueueFakeDaemon {
                                     }
                                 } else {
                                     TargetResponse {
+                                        bot_memory_proof: None,
                                         supports_bot_prompt: false,
                                         message_type: TARGET_RESPONSE_TYPE.into(),
                                         request_id: req.request_id,
@@ -25211,6 +25226,7 @@ async fn recv_next_delegation_result(ws: &mut DaemonWs) -> (String, DelegationRe
                         && let Ok(req) = serde_json::from_value::<TargetRequest>(v.clone())
                     {
                         let resp = TargetResponse {
+                            bot_memory_proof: None,
                             supports_bot_prompt: false,
                             message_type: TARGET_RESPONSE_TYPE.into(),
                             request_id: req.request_id,

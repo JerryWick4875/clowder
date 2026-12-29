@@ -112,6 +112,7 @@ fn submit_with_references(
     references: Vec<ChatReference>,
 ) -> ChatSubmit {
     ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),
@@ -1164,7 +1165,7 @@ async fn chat_reference_daemon_invalid_frame_does_not_store_synthetic_empty_row(
 }
 
 #[tokio::test]
-async fn chat_reference_daemon_schema_v4_assertions_and_old_future_rejection() {
+async fn chat_reference_daemon_schema_v5_assertions_and_old_future_rejection() {
     let work = TempDir::new().unwrap();
     let fresh = work.path().join("fresh");
     std::fs::create_dir_all(&fresh).unwrap();
@@ -1175,7 +1176,14 @@ async fn chat_reference_daemon_schema_v4_assertions_and_old_future_rejection() {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
+    for table in ["chat_requests", "chat_sessions"] {
+        let nullable: i64 = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info(?1) WHERE name='bot_memory' AND type='TEXT' AND [notnull]=0",
+            [table], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(nullable, 1);
+    }
     let columns = conn
         .prepare("PRAGMA table_info(\"chat_requests\")")
         .unwrap()
@@ -1239,7 +1247,7 @@ async fn chat_reference_daemon_schema_v4_assertions_and_old_future_rejection() {
     drop(conn);
 
     // Old v3 and future versions reject unchanged.
-    for (name, version) in [("old-v3", 3), ("future-v5", 5)] {
+    for (name, version) in [("old-v3", 3), ("old-v4", 4), ("future-v6", 6)] {
         let dir = work.path().join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1247,10 +1255,7 @@ async fn chat_reference_daemon_schema_v4_assertions_and_old_future_rejection() {
         std::fs::copy(&db_path, &path).unwrap();
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.execute_batch("PRAGMA user_version = 3;").unwrap();
-            if version == 5 {
-                conn.execute_batch("PRAGMA user_version = 5;").unwrap();
-            }
+            conn.pragma_update(None, "user_version", version).unwrap();
         }
         let before = std::fs::read(&path).unwrap();
         assert_eq!(

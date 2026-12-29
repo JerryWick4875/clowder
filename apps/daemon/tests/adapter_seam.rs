@@ -751,6 +751,7 @@ async fn bot_turn_receives_prompt_once() {
 
     // 3. ChatService executes a turn through the fake adapter without OpenCode.
     let submit = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: Some("职责\n test".into()),
         message_type: CHAT_SUBMIT_TYPE.into(),
@@ -844,6 +845,7 @@ async fn unsupported_bot_prompt_rejected_before_native_session() {
     );
     let (tx, mut rx) = mpsc::unbounded_channel();
     let request = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: Some("x".repeat(4096)),
         message_type: CHAT_SUBMIT_TYPE.into(),
@@ -904,6 +906,7 @@ async fn opaque_handle_reaches_interrupt() {
     chat.attach_outbound_with_server_generation(tx.clone(), Some(3));
 
     let submit = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
@@ -1070,6 +1073,7 @@ async fn per_turn_model_effort_config_options_survive_chat_service() {
         mcp_injection: Some(mcp_slot.clone()),
     };
     let submit1 = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
@@ -1119,6 +1123,7 @@ async fn per_turn_model_effort_config_options_survive_chat_service() {
         mcp_injection: None,
     };
     let submit2 = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
@@ -1251,6 +1256,7 @@ async fn approval_question_round_trip_through_chat_service() {
     );
 
     let submit = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
@@ -2384,6 +2390,7 @@ async fn non_opencode_process_lifecycle_policies_shutdown_and_reconnect_isolatio
         let (tx, mut rx) = mpsc::unbounded_channel();
         chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
         let submit = ChatSubmit {
+            bot_memory: None,
             delegation_generation: None,
             bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
@@ -2474,6 +2481,7 @@ async fn non_opencode_process_lifecycle_policies_shutdown_and_reconnect_isolatio
 
         // Start two distinct sessions on ChatService (each gets its own process).
         let make_submit = |req_id: &str, ses_id: &str| ChatSubmit {
+            bot_memory: None,
             delegation_generation: None,
             bot_prompt: None,
             message_type: CHAT_SUBMIT_TYPE.into(),
@@ -2781,6 +2789,7 @@ async fn recovery_id_mismatch_and_unsupported_history_replay_enter_needs_verific
         chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
         chat.spawn_submit(
             ChatSubmit {
+                bot_memory: None,
                 delegation_generation: None,
                 bot_prompt: None,
                 message_type: CHAT_SUBMIT_TYPE.into(),
@@ -3296,6 +3305,7 @@ async fn unknown_capability_clears_generation_cache_and_projects_blocked() {
 
     // 2. ChatAck projects only the bound instance/session.
     let submit = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
@@ -3389,6 +3399,7 @@ async fn unknown_capability_clears_generation_cache_and_projects_blocked() {
 
     // 4. After the switch an acknowledgement omits capabilities and fails closed.
     let submit2 = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),

@@ -1,4 +1,4 @@
-//! Cold-copy inspection only. The operator must stop writers before copying.
+//! Cold-copy inspection and migration. The operator must stop writers before copying.
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -157,4 +157,86 @@ pub fn readable(path: &Path, directory: bool) -> bool {
 #[cfg(not(target_os = "linux"))]
 pub fn readable(_: &Path, _: bool) -> bool {
     false
+}
+
+/// Upgrade a pinned cold copy in private staging, then publish without replacement.
+#[cfg(target_os = "linux")]
+pub fn publish_snapshot(
+    mut source: std::fs::File,
+    output: &Path,
+    name: &str,
+    upgrade: impl FnOnce(&Path) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if !matches!(name, "clowder.db" | "chat.sqlite") {
+        return Err(UNSAFE);
+    }
+    let db_name = name;
+    let failure = |_| "请核对输出目录、权限、空间和冷备完整性";
+    use rustix::fs::{self, Mode, OFlags, RenameFlags, ResolveFlags};
+    use std::fs::{File, OpenOptions};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let invalid = || "无效的输出路径";
+    if !output.is_absolute()
+        || output
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(invalid());
+    }
+    let name = output.file_name().ok_or_else(invalid)?;
+    let parent = File::from(
+        fs::openat2(
+            fs::CWD,
+            output.parent().ok_or_else(invalid)?,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )
+        .map_err(|_| "请核对输出目录和权限")?,
+    );
+    let meta = parent.metadata().map_err(failure)?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
+        return Err(invalid());
+    }
+    let pinned = format!("/proc/self/fd/{}", parent.as_raw_fd());
+    let staging = tempfile::Builder::new()
+        .prefix(".clowder-migrate-")
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in(pinned)
+        .map_err(failure)?;
+    let db = staging.path().join(db_name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&db)
+        .map_err(failure)?;
+    let before = source.metadata().map_err(failure)?;
+    let copied = std::io::copy(&mut source, &mut file).map_err(failure)?;
+    let after = source.metadata().map_err(failure)?;
+    if copied != before.len()
+        || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
+    {
+        return Err(STRUCTURE);
+    }
+    file.sync_all().map_err(failure)?;
+    drop(file);
+    upgrade(&db)?;
+    File::open(staging.path())
+        .map_err(failure)?
+        .sync_all()
+        .map_err(failure)?;
+    fs::renameat_with(
+        fs::CWD,
+        staging.path(),
+        &parent,
+        name,
+        RenameFlags::NOREPLACE,
+    )
+    .map_err(|_| "请核对输出目录和权限")?;
+    let _ = staging.keep();
+    parent.sync_all().map_err(failure)?;
+    Ok(())
 }

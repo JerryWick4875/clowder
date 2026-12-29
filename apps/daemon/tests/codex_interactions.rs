@@ -2078,6 +2078,7 @@ async fn setup_chat(work: &TempDir, adapter: Arc<CodexAdapter>, project: &Path) 
     let (tx, rx) = mpsc::unbounded_channel();
     chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
     let submit = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),

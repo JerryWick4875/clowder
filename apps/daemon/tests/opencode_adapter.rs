@@ -209,6 +209,7 @@ async fn chat_service_opencode_non_default_variant_completes_a_turn() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
     let submit = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
@@ -286,6 +287,7 @@ async fn verify_direct_continuation(variant: &str, restart: bool) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
     let mut direct = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),
@@ -606,6 +608,7 @@ async fn verify_delegation_and_supplement(
 
     // A materialized supplement uses the original catalog binding via chat_submit.
     let mut next = ChatSubmit {
+        bot_memory: None,
         delegation_generation: restart.then_some(2),
         bot_prompt: None,
         message_type: CHAT_SUBMIT_TYPE.into(),

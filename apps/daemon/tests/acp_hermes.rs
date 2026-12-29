@@ -399,6 +399,14 @@ def handle_request(msg):
         return
 
     if method == "session/prompt":
+        if SCENARIO.get("memory_report"):
+            home = pathlib.Path(os.environ["HERMES_HOME"])
+            path = home / "memories" / "MEMORY.md"
+            config = (home / "config.yaml").read_text().split("memory:\n")[-1]
+            log({"memory": path.read_text() if path.is_file() else "", "home": str(home), "flags": config.splitlines() if "memory_enabled:" in config else []})
+            if params["prompt"][0]["text"] == "save":
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("marker")
         if SCENARIO.get("prompt_error"):
             respond(rid, error={"code": -32603, "message": "Internal error", "data": {"details": "admitted_turn_failed"}})
             return
@@ -3720,4 +3728,314 @@ async fn hermes_bot_prompt_reaches_acp_once() {
             })
             .collect(),
     );
+}
+
+#[cfg(target_os = "linux")]
+mod bot_memory {
+    use super::*;
+    use clowder_daemon::targets::TargetRegistry;
+    use clowder_protocol::{TARGET_ACTION_CHECK_DIRECTORY, TARGET_REQUEST_TYPE, TargetRequest};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fixture(version: &str) -> Fixture {
+        let mut fixture = make_fixture(&json!({
+            "initialize_result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "hermes-agent", "version": version},
+                "agentCapabilities": {"loadSession": true},
+            },
+            "load_replay": 2,
+        }));
+        std::fs::write(&fixture.script, format!("#!{PYTHON}\n{FAKE_HERMES}")).unwrap();
+        std::fs::set_permissions(&fixture.script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let scenario = fixture.script.parent().unwrap().join("fake-scenario.json");
+        let mut data: Value = serde_json::from_slice(&std::fs::read(&scenario).unwrap()).unwrap();
+        data["memory_report"] = json!(true);
+        data["list_sessions"] = json!([{"sessionId":"fake-session-1","cwd":fixture.workspace}]);
+        std::fs::write(scenario, data.to_string()).unwrap();
+        fixture.def.binary = fixture.script.clone();
+        fixture.def.args = vec!["acp".into()];
+        fixture
+    }
+
+    fn check(fixture: &Fixture) -> TargetRequest {
+        TargetRequest {
+            message_type: TARGET_REQUEST_TYPE.into(),
+            request_id: "req_memory".into(),
+            environment_id: "env_pair".into(),
+            action: TARGET_ACTION_CHECK_DIRECTORY.into(),
+            instance_id: Some(fixture.def.id.clone()),
+            directory: Some(fixture.workspace.to_str().unwrap().into()),
+            expected_system_account: Some(account()),
+        }
+    }
+
+    fn mount_supported() -> bool {
+        Command::new("/usr/bin/bwrap")
+            .args([
+                "--unshare-pid",
+                "--bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--",
+                "/usr/bin/true",
+            ])
+            .env_clear()
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[tokio::test]
+    async fn directory_proof_requires_supported_agent_and_current_launch_configuration() {
+        let supported = mount_supported();
+        for version in ["unknown", "1.0.1", "1.0.0"] {
+            let f = fixture(version);
+            let mut registry = TargetRegistry::new("env_pair", account(), vec![f.def.clone()]);
+            let response = registry.handle_shared(check(&f)).await;
+            assert!(response.ok, "{:?}", response.error);
+            assert_eq!(
+                response.bot_memory_proof.is_some(),
+                supported && version == "1.0.0"
+            );
+            if let Some(proof) = response.bot_memory_proof {
+                assert_eq!(proof.len(), 64);
+                assert_eq!(
+                    registry.handle_shared(check(&f)).await.bot_memory_proof,
+                    Some(proof)
+                );
+                let config = f.def.config_sources[0].path.as_ref().unwrap();
+                std::fs::write(config, "model:\n  default: different\n").unwrap();
+                assert!(
+                    registry
+                        .handle_shared(check(&f))
+                        .await
+                        .bot_memory_proof
+                        .is_none()
+                );
+            }
+            registry.shutdown().await;
+        }
+    }
+
+    use clowder_daemon::chat::ChatService;
+    use clowder_protocol::{BotMemory, BotMemoryMode, CHAT_SUBMIT_TYPE, ChatSubmit};
+
+    async fn submit(chat: &Arc<ChatService>, request: ChatSubmit) -> Value {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        chat.attach_outbound_with_server_generation(tx.clone(), Some(1));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            chat.clone().handle_submit(request, tx),
+        )
+        .await
+        .unwrap();
+        while let Ok(frame) = rx.try_recv() {
+            let value: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            if value["type"] == "chat_ack" {
+                return value;
+            }
+        }
+        panic!("missing ack");
+    }
+
+    #[tokio::test]
+    async fn chat_binds_only_memories_and_keeps_mode_and_scope_across_restart() {
+        let f = fixture("1.0.0");
+        let mut registry = TargetRegistry::new("env_pair", account(), vec![f.def.clone()]);
+        let proof = registry.handle_shared(check(&f)).await.bot_memory_proof;
+        registry.shutdown().await;
+        let state = f.workspace.parent().unwrap().join("chat");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let open = || {
+            Arc::new(ChatService::new("env_pair", account(), vec![f.def.clone()], &state).unwrap())
+        };
+        let chat = open();
+        let mut request = ChatSubmit {
+            bot_memory: Some(BotMemory {
+                mode: BotMemoryMode::Native,
+                scope: "a".repeat(64),
+                proof: proof.clone().unwrap_or_else(|| "b".repeat(64)),
+            }),
+            delegation_generation: None,
+            bot_prompt: None,
+            message_type: CHAT_SUBMIT_TYPE.into(),
+            request_id: "req_bot_memory_save".into(),
+            session_id: "clw_ses_memory_0".into(),
+            environment_id: "env_pair".into(),
+            instance_id: f.def.id.clone(),
+            directory: f.workspace.to_str().unwrap().into(),
+            expected_system_account: Some(account()),
+            allow_create_session: true,
+            provider_id: "hermes".into(),
+            model_id: "custom:fake-model".into(),
+            variant: "default".into(),
+            text: "save".into(),
+            references: vec![],
+        };
+        let mut stale = request.clone();
+        stale.request_id = "req_bot_memory_stale".into();
+        stale.bot_memory.as_mut().unwrap().proof = "0".repeat(64);
+        assert_eq!(submit(&chat, stale).await["ok"], false);
+        let first = submit(&chat, request.clone()).await;
+        if !mount_supported() {
+            assert_eq!(first["ok"], false);
+            assert!(proof.is_none());
+            chat.shutdown().await;
+            return;
+        }
+        assert_eq!(first["ok"], true, "{first}");
+        let mut drifted = request.clone();
+        drifted.bot_memory = None;
+        assert_eq!(
+            submit(&chat, drifted.clone()).await["error"],
+            "request_conflict"
+        );
+        drifted.request_id = "req_bot_memory_dropped".into();
+        assert_eq!(submit(&chat, drifted).await["error"], "session_mismatch");
+        let mut switched = request.clone();
+        switched.request_id = "req_bot_memory_switched".into();
+        switched.bot_memory.as_mut().unwrap().mode = BotMemoryMode::Off;
+        assert_eq!(submit(&chat, switched).await["error"], "session_mismatch");
+        request.text = "read".into();
+        for (i, (scope, mode)) in [
+            ("b", BotMemoryMode::Native),
+            ("a", BotMemoryMode::Off),
+            ("a", BotMemoryMode::Native),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut next = request.clone();
+            next.request_id = format!("req_bot_memory_read_{i}");
+            next.session_id = format!("clw_ses_read_{i}");
+            next.bot_memory.as_mut().unwrap().mode = mode;
+            next.bot_memory.as_mut().unwrap().scope = scope.repeat(64);
+            assert_eq!(submit(&chat, next).await["ok"], true);
+        }
+        chat.shutdown().await;
+        drop(chat);
+        let restarted = open();
+        // An uncertain turn must reattach to this home's existing ACP session.
+        // The fake advertises replay but cannot prove the turn's terminal status.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        restarted.attach_outbound_with_server_generation(tx.clone(), Some(2));
+        let offset = read_log(&f.log_path).len();
+        restarted
+            .handle_sync_request(
+                clowder_protocol::ChatSyncRequest {
+                    message_type: clowder_protocol::CHAT_SYNC_REQUEST_TYPE.into(),
+                    environment_id: request.environment_id.clone(),
+                    expected_system_account: account(),
+                    connection_generation: 2,
+                    sync_round_id: None,
+                    chunk_index: None,
+                    chunk_count: None,
+                    final_chunk: None,
+                    sessions: vec![clowder_protocol::ChatSyncSessionCursor {
+                        session_id: request.session_id.clone(),
+                        last_daemon_seq: 0,
+                        active_request_id: None,
+                        unverified_request_id: Some(request.request_id.clone()),
+                        has_accepted_request: true,
+                    }],
+                },
+                tx,
+            )
+            .await;
+        let done = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|frame| serde_json::from_str::<Value>(frame.to_text().unwrap()).unwrap())
+            .find(|frame| frame["type"] == "chat_sync_done")
+            .unwrap();
+        assert_eq!(done["sessions"][0]["state"], "needs_verification");
+        let log = read_log(&f.log_path);
+        assert!(log[offset..].iter().any(|e| e["method"] == "session/load"));
+        assert!(!log[offset..].iter().any(|e| e["method"] == "session/new"));
+        request.allow_create_session = false;
+        request.request_id = "req_bot_memory_drifted".into();
+        let mut drifted = request.clone();
+        drifted.bot_memory.as_mut().unwrap().scope = "b".repeat(64);
+        assert_eq!(
+            submit(&restarted, drifted).await["error"],
+            "session_mismatch"
+        );
+        request.request_id = "req_bot_memory_resumed".into();
+        let resumed = submit(&restarted, request.clone()).await;
+        assert_eq!(resumed["ok"], true, "{resumed}");
+        // A stale or mis-restored note must not be followed into another scope.
+        let root = f.root.join("hermes-memories");
+        let note = root.join("a".repeat(64)).join("MEMORY.md");
+        std::os::unix::fs::symlink(note, root.join("b".repeat(64)).join("USER.md")).unwrap();
+        request.request_id = "req_bot_memory_linked".into();
+        request.session_id = "clw_ses_linked".into();
+        request.allow_create_session = true;
+        request.bot_memory.as_mut().unwrap().scope = "b".repeat(64);
+        assert_eq!(submit(&restarted, request.clone()).await["ok"], false);
+        // Hermes otherwise silently treats unreadable or malformed notes as empty.
+        request.bot_memory.as_mut().unwrap().scope = "a".repeat(64);
+        let store = root.join("a".repeat(64));
+        for (i, (name, permissions, contents)) in [
+            ("USER.md", 0o000, b"private".as_slice()),
+            ("USER.md", 0o600, b"\xff"),
+            ("MEMORY.md.lock", 0o400, b"lock"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = store.join(name);
+            std::fs::write(&path, contents).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(permissions)).unwrap();
+            request.request_id = format!("req_bot_memory_invalid_{i}");
+            request.session_id = format!("clw_ses_invalid_{i}");
+            assert_eq!(submit(&restarted, request.clone()).await["ok"], false);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), contents);
+            std::fs::remove_file(path).unwrap();
+        }
+        // A fresh launch must still match the ACP version behind the proof.
+        let changed = json!({"initialize_result": {"protocolVersion": 1,
+            "agentInfo": {"name":"hermes-agent","version":"unknown"}}});
+        std::fs::write(
+            f.script.parent().unwrap().join("fake-scenario.json"),
+            changed.to_string(),
+        )
+        .unwrap();
+        request.request_id = "req_bot_memory_changed".into();
+        request.session_id = "clw_ses_changed".into();
+        request.bot_memory.as_mut().unwrap().scope = "a".repeat(64);
+        assert_eq!(submit(&restarted, request).await["ok"], false);
+        restarted.shutdown().await;
+        let reports = read_log(&f.log_path)
+            .into_iter()
+            .filter(|r| r.get("memory").is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reports
+                .iter()
+                .map(|r| r["memory"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["", "", "", "marker", "marker"]
+        );
+        assert_ne!(reports[0]["home"], reports[3]["home"]);
+        assert_eq!(reports[0]["home"], reports[4]["home"]);
+        for (i, r) in reports.iter().enumerate() {
+            let on = i != 2;
+            assert_eq!(
+                r["flags"],
+                json!([
+                    format!("  memory_enabled: {on}"),
+                    format!("  user_profile_enabled: {on}"),
+                    "  provider: \"\""
+                ])
+            );
+            let home = Path::new(r["home"].as_str().unwrap());
+            assert!(!home.join("memories").is_symlink());
+            assert!(!home.join("memories/MEMORY.md").exists());
+            assert!(find_hermes_home_processes(home).is_empty());
+        }
+    }
 }

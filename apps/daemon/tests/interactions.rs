@@ -71,6 +71,7 @@ async fn start_turn(fake: &FakeHandle, work: &TempDir) -> Running {
     );
     let canonical = std::fs::canonicalize(project).unwrap();
     let submit = ChatSubmit {
+        bot_memory: None,
         delegation_generation: None,
         bot_prompt: None,
         message_type: "chat_submit".into(),

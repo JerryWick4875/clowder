@@ -42,6 +42,7 @@ import { useChatRecovery } from './useChatRecovery'
 import { DelegationTree, readPendingChild } from './DelegationTree'
 import { DelegationDispatch } from './DelegationDispatch'
 import { SessionDiff } from './SessionDiff'
+import { MEMORY_LABEL } from './botApi'
 import { AgentReply } from './AgentReply'
 import { ExcerptConfirmation, type ExcerptSelection, type RenderExcerpt } from './Excerpt'
 import { useFileDraftGuard, type DraftGuard } from './FileDraft'
@@ -2840,8 +2841,25 @@ function useHistoryScroll(sessionId: string | null) {
   return { viewport, thread, reading, jumpToEnd }
 }
 
+function botMemoryStatus(session: ChatSession, detail: ChatDetail | null, needsVerification: boolean) {
+  const snapshot = session.bot_snapshot
+  if (!snapshot?.memory_mode || snapshot.bot_id !== session.bot_id ||
+    snapshot.environment_id !== session.environment_id || snapshot.instance_id !== session.instance_id) {
+    return '实际状态未知'
+  }
+  const mode = MEMORY_LABEL[snapshot.memory_mode]
+  const latest = detail?.requests.at(-1)
+  if (detail && !needsVerification && latest?.session_id === session.id &&
+    latest.state === 'accepted' && !latest.error) {
+    const events = detail.events.filter((item) => item.request_id === latest.request_id)
+    if (assistantView(events).terminal?.status === 'succeeded') return `最近一轮已核实「${mode}」`
+  }
+  return `已选择「${mode}」，实际状态待核实`
+}
+
 function TargetHeader({
   narrow,
+  memoryStatus,
   session,
   target,
   botMode = false,
@@ -2849,6 +2867,7 @@ function TargetHeader({
   pending,
 }: {
   narrow: boolean
+  memoryStatus: string | null
   session: ChatSession | null
   target: ChatTarget | null
   /** Labels the new-session composer while the Bot entry replaces the target selection. */
@@ -2906,6 +2925,7 @@ function TargetHeader({
                   : 'Bot 快照：服务端未提供'}
               </span>
             )}
+            {memoryStatus && <span>跨会话记忆 · {memoryStatus}</span>}
           </details>
         )}
       </div>
@@ -6325,6 +6345,7 @@ export function Chat({
           narrow={nav.narrow}
           pending={Boolean(activeSessionId)}
           session={activeSession}
+          memoryStatus={activeSession?.bot_id ? botMemoryStatus(activeSession, visibleDetail, needsVerification) : null}
           target={activeSessionId ? null : target}
           botMode={botMode}
         >
