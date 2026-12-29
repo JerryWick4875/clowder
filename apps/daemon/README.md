@@ -15,14 +15,16 @@ cargo check --locked -p clowder-daemon --target x86_64-pc-windows-msvc
 
 GNU 目标还可用对应的 MinGW-w64 链接器运行 `cargo build --locked -p clowder-daemon --target x86_64-pc-windows-gnu`。交叉检查和链接都无法证明 Windows 上的原生构建、权限或进程行为。真机验证条件见 [ADR-0038](../../docs/adr/0038-windows-daemon-trial.md)。
 
-`src/targets/mod.rs` 与 `src/targets/launch.rs` 保留共享实例规则，`src/targets/runtime.rs` 及在线适配器仅在 Unix 构建。Windows 可查看帮助和版本。常规 `check-instances`、配对、连接、冷备和 MCP 命令均提示不可用并退出 1，不读取标准输入。文件、Git 和启动 Agent 也不可用。
+`src/targets/mod.rs` 与 `src/targets/launch.rs` 保留共享实例规则，`src/targets/runtime.rs` 及在线适配器仅在 Unix 构建。Windows 可查看帮助和版本。缺少 `--inspect-root` 的 `check-instances` 提示用法，配对、连接、冷备和 MCP 命令提示不可用，均退出 1 且不读取标准输入。文件、Git 和启动 Agent 也不可用。
 
 ### Windows x64 离线核验
+
+前台自检在 `check-instances --inspect-root <本地合成目录>` 末尾加 `--explain`。成功时在标准输出列出 Daemon 和协议版本、平台、实例的本地检查结果及不支持的能力。失败时同样在标准错误列出这些信息，标明实例不可用，只提示需要核对的字段，不回显账号或路径。省略 `--explain` 保留简短结果。
 
 仅限 ADR-0038 已获准的专用普通本机账号和本地合成目录。使用 MSVC x64 工具和 Windows SDK，在仓库根目录运行 `cargo build --locked -p clowder-daemon --target x86_64-pc-windows-msvc`。在该账号下用 cmd 运行下例，替换示例目录与账号。实例 JSON 用 UTF-8 无 BOM，最多 64 KiB。
 
 ```cmd
-target\x86_64-pc-windows-msvc\debug\clowder-daemon.exe check-instances --inspect-root "C:\测试 目录" < instances.json
+target\x86_64-pc-windows-msvc\debug\clowder-daemon.exe check-instances --inspect-root "C:\测试 目录" --explain < instances.json
 ```
 
 ```json
