@@ -120,7 +120,7 @@ impl Job {
         };
         (ok != 0).then_some(info.ActiveProcesses)
     }
-    pub fn shutdown(self) -> Result<(), &'static str> {
+    pub fn shutdown(&self) -> Result<(), &'static str> {
         // There is no verified graceful shutdown API for serve. Give an
         // exiting root a bounded grace period, then stop the whole job.
         // SAFETY: both handles are owned by self; close is also the fallback

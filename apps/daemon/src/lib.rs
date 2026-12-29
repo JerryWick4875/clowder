@@ -2,9 +2,9 @@
 
 #[cfg(unix)]
 pub mod acp;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 pub mod adapter;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 pub mod chat;
 #[cfg(unix)]
 pub mod codex;
@@ -16,6 +16,6 @@ pub mod files;
 pub mod git;
 #[cfg(unix)]
 pub mod mcp_bridge;
-#[cfg(unix)]
+#[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 pub mod opencode;
 pub mod targets;

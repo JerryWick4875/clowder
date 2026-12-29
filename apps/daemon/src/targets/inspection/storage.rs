@@ -257,7 +257,15 @@ impl Account {
         create(&mut descriptor)
     }
 
+    fn private_children(&self, file: &File) -> bool {
+        self.check_acl(file, true, false, true)
+    }
+
     pub(super) fn permits(&self, file: &File, private: bool, regular: bool) -> bool {
+        self.check_acl(file, private, regular, false)
+    }
+
+    fn check_acl(&self, file: &File, private: bool, regular: bool, children: bool) -> bool {
         let (mut owner, mut acl, mut sd) = (null_mut(), null_mut(), null_mut());
         // SAFETY: returned owner and ACL borrow sd until LocalFree. Only
         // inspect standard access-allowed entries in a validated DACL.
@@ -297,6 +305,7 @@ impl Account {
                 ];
                 !private && EqualSid(sid, INSTALLER.as_ptr().cast_mut().cast()) != 0
             };
+            let mut inherits = false;
             let allowed = trusted(owner, true)
                 && !acl.is_null()
                 && IsValidAcl(acl) != 0
@@ -306,7 +315,7 @@ impl Account {
                         return false;
                     }
                     let header = &*raw.cast::<ACE_HEADER>();
-                    if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
+                    if !children && u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
                         || u32::from(header.AceType) == ACCESS_DENIED_ACE_TYPE
                     {
                         return true;
@@ -315,6 +324,7 @@ impl Account {
                         return false;
                     }
                     let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
+                    inherits |= u32::from(header.AceFlags) & OBJECT_INHERIT_ACE != 0;
                     let changes = DELETE
                         | WRITE_DAC
                         | WRITE_OWNER
@@ -332,7 +342,7 @@ impl Account {
                         || trusted((&raw const ace.SidStart).cast_mut().cast(), false)
                 });
             LocalFree(sd);
-            allowed
+            allowed && (!children || inherits)
         }
     }
 }
@@ -407,5 +417,81 @@ impl Drop for PendingIdentity<'_> {
                 eprintln!("未能删除身份临时文件，请核对私有目录后再配对。");
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn chat_storage_is_private_exclusive_and_refuses_linked_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("state");
+    std::fs::create_dir(&dir).unwrap();
+    let store = WindowsState::open(dir.to_str().unwrap()).unwrap();
+    let first = store.chat_directory().unwrap();
+    assert!(store.chat_directory().is_none());
+    drop(first);
+    let database = dir.join("chat").join("chat.sqlite");
+    let journal = database.with_file_name("CHAT.sqlite-journal");
+    std::fs::write(&journal, b"test").unwrap();
+    assert!(store.chat_directory().is_none());
+    std::fs::remove_file(journal).unwrap();
+    std::fs::write(&database, b"test").unwrap();
+    std::fs::hard_link(&database, dir.join("alias")).unwrap();
+    assert!(store.chat_directory().is_none());
+}
+
+pub(crate) struct ChatDirectory {
+    pub(crate) path: std::path::PathBuf,
+    _lock: File,
+    _pins: Vec<File>,
+}
+
+impl WindowsState {
+    pub(crate) fn chat_directory(&self) -> Option<ChatDirectory> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let parent = self.directory().ok()?;
+        let path = format!(r"{}\chat", self.path);
+        if matches!(
+            paths::open_native(Some(parent), "chat", READ_CONTROL, None),
+            Err(STATUS_OBJECT_NAME_NOT_FOUND)
+        ) {
+            self.account.create_home(&path)?;
+        }
+        let mut pins = pinned(&self.account, &path, false)?;
+        let dir = pins.last()?;
+        if !self.account.private_children(dir) {
+            return None;
+        }
+        let path = std::path::PathBuf::from(path);
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(path.join("foreground.lock"))
+            .ok()?;
+        // Never let SQLite recover an unverified sidecar or follow a link.
+        for entry in std::fs::read_dir(&path).ok()? {
+            let name = entry.ok()?.file_name();
+            if name != "chat.sqlite" && name != "foreground.lock" {
+                return None;
+            }
+        }
+        // READ_CONTROL pins the name without denying SQLite write sharing.
+        match paths::open_native(Some(dir), "chat.sqlite", READ_CONTROL, None) {
+            Ok(file)
+                if paths::identity(&file, true).is_some()
+                    && self.account.permits(&file, true, true) =>
+            {
+                pins.push(file)
+            }
+            Err(STATUS_OBJECT_NAME_NOT_FOUND) => (),
+            _ => return None,
+        }
+        Some(ChatDirectory {
+            path,
+            _lock: lock,
+            _pins: pins,
+        })
     }
 }

@@ -20,13 +20,13 @@ use clowder_protocol::{
     ChatSubmit, ChatSyncBatch, ChatSyncDone, ChatSyncEvent, ChatSyncRequest, ChatSyncSessionCursor,
     ChatSyncSessionState, ChatSyncSessionStatus, DAEMON_WS_MAX_MESSAGE_BYTES,
     InteractionAnswerValue, InteractionDecision, InteractionKind, InteractionOutcome,
-    MAX_CHAT_EVENT_TEXT_BYTES, MAX_CHAT_SYNC_BATCH_EVENTS, MAX_DELEGATION_REFERENCES_JSON_BYTES,
-    MAX_DELEGATION_TASK_TEXT_BYTES, PermissionResource, QuestionField, QuestionOption, StopOutcome,
-    TOOL_CODEX, TargetCapabilityProjection, canonical_chat_references, parse_chat_references_json,
-    validate_chat_event_ack, validate_chat_reference, validate_chat_stop,
-    validate_chat_sync_request, validate_interaction_event, validate_interaction_reply,
+    MAX_CHAT_EVENT_TEXT_BYTES, MAX_CHAT_SYNC_BATCH_EVENTS, PermissionResource, QuestionField,
+    QuestionOption, StopOutcome, TargetCapabilityProjection, canonical_chat_references,
+    validate_chat_event_ack, validate_chat_stop, validate_chat_sync_request,
+    validate_interaction_event, validate_interaction_reply,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
@@ -39,10 +39,11 @@ use crate::adapter::{
     DelegationSessionRequest, McpInjection, NativeTurnHandle, ProcessLifecyclePolicy,
     SessionAdoptRequest, SessionCreateRequest, TurnRequest, project_capabilities,
 };
+#[cfg(unix)]
 use crate::git::{ReferenceVerificationEngine, ReferenceVerifyError};
 use crate::opencode::{
     AdapterError, AdapterEvent, FormInfo, FormState, ModelSelection, PermissionDecision,
-    PermissionRequest, ToolState, TurnResult, TurnStatus, resolve_resource_in_directory,
+    PermissionRequest, ToolState, TurnStatus, resolve_resource_in_directory,
 };
 use crate::targets::{InstanceCapabilitiesCache, InstanceDef, current_system_account};
 
@@ -149,6 +150,7 @@ fn model_effort(variant: &str) -> Option<String> {
     }
 }
 
+#[cfg(unix)]
 async fn wait_for_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
@@ -156,6 +158,7 @@ async fn wait_for_cancel(rx: &mut tokio::sync::watch::Receiver<bool>) {
     let _ = rx.changed().await;
 }
 
+#[cfg(unix)]
 fn codex_child_directory(root: &Path, instance_id: &str, child_session_id: &str) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.update(b"clowder-codex-chat-session-v1\0");
@@ -171,6 +174,7 @@ fn codex_child_directory(root: &Path, instance_id: &str, child_session_id: &str)
         .join(format!("session-{}", &hex[..32]))
 }
 
+#[cfg(unix)]
 fn remove_codex_child_directory(path: &Path) -> std::io::Result<()> {
     let result = (|| {
         let parent = path.parent().expect("Codex child directory has a parent");
@@ -817,6 +821,7 @@ fn upgrade_copy(path: &Path) -> Result<(), &'static str> {
     tx.commit().map_err(|_| STRUCTURE)
 }
 
+#[cfg(unix)]
 pub fn check_snapshot(path: &Path) -> std::process::ExitCode {
     clowder_offline::check(path, "chat.sqlite", |conn| {
         validate_schema(conn).map_err(|e| match e {
@@ -1278,6 +1283,7 @@ impl ChatStore {
     /// success ACK or first Status frame could not be delivered. Rolls back a
     /// session mapping newly created by the same accepted write so no stale
     /// native mapping survives a PerSession cleanup.
+    #[cfg(unix)]
     fn finish_failed_after_accept(
         &self,
         request_id: &str,
@@ -1736,6 +1742,7 @@ pub struct ChatTurnOptions {
 /// does not carry a reply channel and never enters ordinary `chat_ack` /
 /// `chat_event` paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(unix)]
 pub struct ChildChatSubmit {
     pub child_request_id: String,
     pub child_session_id: String,
@@ -1752,12 +1759,14 @@ pub struct ChildChatSubmit {
 
 /// Ownership recorded during admission under the ChatService session lock.
 #[derive(Default)]
+#[cfg(unix)]
 pub(crate) struct DelegationChildPreparation {
     pub pending: bool,
     session_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     owned_adapter: Option<DelegationChildAdapter>,
 }
 
+#[cfg(unix)]
 struct DelegationChildAdapter {
     adapter: std::sync::Arc<dyn AgentAdapter>,
     cache_key: Option<String>,
@@ -1768,6 +1777,7 @@ struct DelegationChildAdapter {
 /// a brand-new native mapping was created. `finish_delegation_child_accepted`
 /// inserts this row atomically with the accepted request update.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(unix)]
 pub struct DelegationChildSession {
     pub clowder_session_id: String,
     pub environment_id: String,
@@ -1784,6 +1794,7 @@ pub struct DelegationChildSession {
 /// Result of the pre-ACK child write phase. `native_session_id` stays only in
 /// the local store/adapter seam and never crosses public delegation frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(unix)]
 pub struct DelegationChildWrite {
     pub native_session_id: String,
     pub session_row: Option<DelegationChildSession>,
@@ -1791,6 +1802,7 @@ pub struct DelegationChildWrite {
 
 /// Validated local target projection returned by the child preflight check.
 #[derive(Debug, Clone)]
+#[cfg(unix)]
 pub struct DelegationChildTarget {
     pub def: InstanceDef,
     pub canonical_directory: PathBuf,
@@ -1801,6 +1813,7 @@ pub struct DelegationChildTarget {
 /// disconnect stop the turn and release adapter resources without emitting a
 /// terminal event on the dead connection.
 #[derive(Debug, Clone)]
+#[cfg(unix)]
 pub struct DelegationChildTurn {
     pub child_request_id: String,
     pub child_session_id: String,
@@ -1819,6 +1832,7 @@ pub struct DelegationChildTurn {
 /// these onto the frozen delegation error whitelist; raw adapter details never
 /// cross this boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(unix)]
 pub(crate) enum DelegationSyncMapping {
     Proven {
         child_confirmed: bool,
@@ -1830,6 +1844,7 @@ pub(crate) enum DelegationSyncMapping {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(unix)]
 pub enum ChatError {
     InvalidRequest,
     EnvironmentMismatch,
@@ -1846,6 +1861,7 @@ pub enum ChatError {
 /// Boxed callback result used by the child turn event sink so the delegation
 /// service can bound and enqueue events asynchronously without touching the
 /// ordinary chat outbound channel.
+#[cfg(unix)]
 pub type DelegationEventCallback =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ChatError>> + Send>>;
 
@@ -1871,12 +1887,14 @@ struct AdapterStartup {
     ready: tokio::sync::watch::Sender<AdapterResolution>,
 }
 
+#[cfg(unix)]
 const DELEGATION_INTERRUPT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InterruptAttemptOutcome {
     /// Claimer exited before invoking `adapter.interrupt` (e.g. pre-call cancel
     /// or capability check). No upstream call occurred and the gate reverted.
+    #[cfg(any(unix, test))]
     RevertedBeforeCall,
     /// `adapter.interrupt` completed with `Ok(true)`.
     Forwarded,
@@ -1943,12 +1961,15 @@ struct ExternalStopTicket {
 #[derive(Clone, Copy)]
 enum InterruptClaimKind<'a> {
     ExternalStop(&'a ExternalStopTicket),
+    #[cfg(any(unix, test))]
     DelegationCancel,
+    #[cfg(unix)]
     DelegationCleanup,
 }
 
 struct InFlightInterruptGuard<'a> {
     gate: &'a TurnInterruptGate,
+    #[cfg(any(unix, test))]
     previous: IdleInterruptState,
     outcome_tx: tokio::sync::watch::Sender<Option<InterruptAttemptOutcome>>,
     finished: bool,
@@ -2001,7 +2022,12 @@ impl TurnInterruptGate {
 
     fn try_claim(&self, kind: InterruptClaimKind<'_>) -> InterruptClaim<'_> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let InterruptClaimKind::ExternalStop(ticket) = kind
+        let ticket = match kind {
+            InterruptClaimKind::ExternalStop(ticket) => Some(ticket),
+            #[cfg(any(unix, test))]
+            _ => None,
+        };
+        if let Some(ticket) = ticket
             && ticket.epoch < inner.attempt_epoch
         {
             let outcome = ticket
@@ -2018,10 +2044,9 @@ impl TurnInterruptGate {
         };
         let can_acquire = match previous {
             IdleInterruptState::NotStarted => match kind {
+                #[cfg(unix)]
                 InterruptClaimKind::DelegationCleanup => true,
-                InterruptClaimKind::ExternalStop(_) | InterruptClaimKind::DelegationCancel => {
-                    !inner.external_closed
-                }
+                _ => !inner.external_closed,
             },
             IdleInterruptState::CompletedNotActive | IdleInterruptState::CompletedFailed(_) => {
                 matches!(kind, InterruptClaimKind::ExternalStop(_))
@@ -2039,6 +2064,7 @@ impl TurnInterruptGate {
         };
         InterruptClaim::Acquired(InFlightInterruptGuard {
             gate: self,
+            #[cfg(any(unix, test))]
             previous,
             outcome_tx,
             finished: false,
@@ -2060,6 +2086,7 @@ impl TurnInterruptGate {
         inner.epoch_outcome_tx = next_epoch_tx;
     }
 
+    #[cfg(any(unix, test))]
     fn revert_attempt(
         &self,
         outcome_tx: &tokio::sync::watch::Sender<Option<InterruptAttemptOutcome>>,
@@ -2099,6 +2126,7 @@ impl InFlightInterruptGuard<'_> {
         );
     }
 
+    #[cfg(unix)]
     fn finish_unknown(mut self) {
         self.finished = true;
         self.gate.complete_attempt(
@@ -2110,6 +2138,7 @@ impl InFlightInterruptGuard<'_> {
 
     /// Restore the pre-claim state only when exiting before invoking
     /// `adapter.interrupt` (no upstream side effect could have occurred).
+    #[cfg(any(unix, test))]
     fn revert_before_call(mut self) {
         self.finished = true;
         self.gate.revert_attempt(&self.outcome_tx, self.previous);
@@ -2139,6 +2168,7 @@ struct ActiveRequest {
     /// stop/cancel frames stay idempotent and disconnect cleanup never fires a
     /// duplicate `adapter.interrupt` after one has already started.
     interrupt_gate: std::sync::Arc<TurnInterruptGate>,
+    #[cfg(unix)]
     cancel_requested: std::sync::Arc<AtomicBool>,
 }
 
@@ -2268,6 +2298,8 @@ pub struct ChatService {
     adapter_registry: std::sync::Arc<AdapterRegistry>,
     instance_capabilities: InstanceCapabilitiesCache,
     store: ChatStore,
+    #[cfg(windows)]
+    _directory: crate::targets::ChatDirectory,
     // Verified child mappings remain available across adapter relaunches.
     delegation_sessions: Mutex<HashMap<String, String>>,
     outbound: Mutex<OutboundChannel>,
@@ -2287,6 +2319,7 @@ pub struct ChatService {
     interaction_locks: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     turn_timeout: Duration,
     pending_wait: Duration,
+    #[cfg(unix)]
     reference_engine: ReferenceVerificationEngine,
     reference_verify_budget: Duration,
 }
@@ -2298,6 +2331,15 @@ impl ChatService {
         definitions: Vec<InstanceDef>,
         state_dir: &Path,
     ) -> Result<Self, ChatStoreError> {
+        #[cfg(windows)]
+        let directory = crate::targets::WindowsState::open(
+            state_dir.to_str().ok_or(ChatStoreError::UnsafePath)?,
+        )
+        .ok()
+        .and_then(|state| state.chat_directory())
+        .ok_or(ChatStoreError::Permission)?;
+        #[cfg(windows)]
+        let state_dir = directory.path.as_path();
         let paired = paired_system_account.into();
         let (actual_account, account_error) = match current_system_account() {
             Ok(actual) if actual == paired => (Some(actual), None),
@@ -2309,12 +2351,15 @@ impl ChatService {
             paired_system_account: paired,
             actual_account,
             account_error,
+            #[cfg(unix)]
             reference_engine: ReferenceVerificationEngine::new(definitions.clone()),
             definitions,
             adapter_registry: std::sync::Arc::new(AdapterRegistry::with_builtin_tools()),
             instance_capabilities: CapabilitiesCache::new(),
             delegation_sessions: Mutex::new(HashMap::new()),
             store: ChatStore::open(state_dir)?,
+            #[cfg(windows)]
+            _directory: directory,
             outbound: Mutex::new(OutboundChannel {
                 generation: 0,
                 server_generation: None,
@@ -2458,7 +2503,10 @@ impl ChatService {
         self.instance_capabilities
             .clear_instance_current(instance_id);
     }
+}
 
+#[cfg(unix)]
+impl ChatService {
     pub(crate) fn delegation_environment_id(&self) -> &str {
         &self.environment_id
     }
@@ -2555,7 +2603,7 @@ impl ChatService {
             || !valid_model_label(&submit.model_id, 256)
             || (!submit.variant.is_empty() && !valid_model_label(&submit.variant, 128))
             || submit.task_text.trim().is_empty()
-            || submit.task_text.len() > MAX_DELEGATION_TASK_TEXT_BYTES
+            || submit.task_text.len() > clowder_protocol::MAX_DELEGATION_TASK_TEXT_BYTES
             || submit.task_text.contains('\0')
         {
             return Err(ChatError::InvalidRequest);
@@ -2673,9 +2721,9 @@ impl ChatService {
         canonical_references_json: &str,
         preparation: &mut DelegationChildPreparation,
     ) -> Result<DelegationChildWrite, ChatError> {
-        if canonical_references_json.len() > MAX_DELEGATION_REFERENCES_JSON_BYTES
+        if canonical_references_json.len() > clowder_protocol::MAX_DELEGATION_REFERENCES_JSON_BYTES
             || canonical_references_json.contains('\0')
-            || parse_chat_references_json(canonical_references_json).is_err()
+            || clowder_protocol::parse_chat_references_json(canonical_references_json).is_err()
         {
             return Err(ChatError::InvalidRequest);
         }
@@ -2732,7 +2780,7 @@ impl ChatService {
 
         // The Codex factory may create the instance root during its first launch.
         let codex_directory_was_absent = stored_session.is_none()
-            && target.def.tool == TOOL_CODEX
+            && target.def.tool == clowder_protocol::TOOL_CODEX
             && std::fs::symlink_metadata(codex_child_directory(
                 &target.def.root,
                 &target.def.id,
@@ -2980,7 +3028,7 @@ impl ChatService {
                     adapter.shutdown().await;
                 }
                 if cleanup_codex_dir
-                    && def.tool == TOOL_CODEX
+                    && def.tool == clowder_protocol::TOOL_CODEX
                     && let Ok(root) = std::fs::canonicalize(&def.root)
                 {
                     let path = codex_child_directory(&root, &def.id, child_session_id);
@@ -3066,7 +3114,7 @@ impl ChatService {
         &self,
         child: DelegationChildTurn,
         event_sink: F,
-    ) -> Result<TurnResult, ChatError>
+    ) -> Result<crate::opencode::TurnResult, ChatError>
     where
         F: FnMut(AdapterEvent) -> DelegationEventCallback,
     {
@@ -3086,7 +3134,7 @@ impl ChatService {
         child: DelegationChildTurn,
         mut active_guard: ActiveRequestCleanupGuard,
         mut event_sink: F,
-    ) -> Result<TurnResult, ChatError>
+    ) -> Result<crate::opencode::TurnResult, ChatError>
     where
         F: FnMut(AdapterEvent) -> DelegationEventCallback,
     {
@@ -3560,7 +3608,9 @@ impl ChatService {
             }
         }
     }
+}
 
+impl ChatService {
     /// Publish the current WSS outbound queue. The returned generation is a
     /// local capability for teardown, distinct from the Server's
     /// `connection_generation`.
@@ -3692,6 +3742,7 @@ impl ChatService {
 
     /// Test-only injection of the fixed read-only Git binary used by the
     /// reference verification engine; production keeps the restricted default.
+    #[cfg(unix)]
     pub fn with_git_binary(mut self, binary: PathBuf) -> Self {
         self.reference_engine = self.reference_engine.with_git_binary(binary);
         self
@@ -3740,6 +3791,21 @@ impl ChatService {
         submit: ChatSubmit,
         replies: mpsc::UnboundedSender<Message>,
     ) {
+        // Check the current probe synchronously at WSS admission. Once
+        // admitted the operation belongs to the service across reconnects.
+        #[cfg(windows)]
+        if self.instance_capabilities.server_generation().is_none()
+            || self
+                .instance_capabilities
+                .get_instance_current(&submit.instance_id)
+                .is_none()
+        {
+            self.send_ack(
+                &replies,
+                self.ack_frame(&submit, false, Some("tool_unavailable")),
+            );
+            return;
+        }
         let service = std::sync::Arc::clone(self);
         self.spawn_request_task(async move { service.handle_submit(submit, replies).await });
     }
@@ -5061,6 +5127,7 @@ impl ChatService {
         }
     }
 
+    #[cfg(unix)]
     async fn verify_references_for_submit(
         &self,
         submit: &ChatSubmit,
@@ -5086,7 +5153,7 @@ impl ChatService {
             return Err(ReferenceVerifyError::RequestConflict);
         }
         for reference in references {
-            if validate_chat_reference(reference).is_err() {
+            if clowder_protocol::validate_chat_reference(reference).is_err() {
                 return Err(ReferenceVerifyError::InvalidRequest);
             }
             // validate_chat_reference above already enforces the protocol's
@@ -5162,6 +5229,15 @@ impl ChatService {
     }
 
     fn validate_identity(&self, submit: &ChatSubmit) -> Result<(), &'static str> {
+        #[cfg(windows)]
+        if !submit.references.is_empty()
+            || submit.bot_prompt.is_some()
+            || submit.bot_memory.is_some()
+            || submit.delegation_generation.is_some()
+            || submit.variant.is_empty()
+        {
+            return Err("capability_unsupported");
+        }
         if submit.message_type != CHAT_SUBMIT_TYPE
             || submit
                 .bot_memory
@@ -5506,6 +5582,7 @@ impl ChatService {
                     adapter: adapter_rx,
                     adapter_tx: adapter_tx.clone(),
                     interrupt_gate: std::sync::Arc::new(TurnInterruptGate::new(is_delegation)),
+                    #[cfg(unix)]
                     cancel_requested: std::sync::Arc::new(AtomicBool::new(false)),
                 },
             );
@@ -5556,6 +5633,7 @@ impl ChatService {
     /// Reserve a child request before its submit ACK is visible and return an
     /// RAII cleanup guard covering ACK, initial Status, lock wait and turn
     /// execution. The turn runner adopts this exact guard and readiness channel.
+    #[cfg(unix)]
     pub(crate) fn register_delegation_child_active(
         &self,
         environment_id: String,
@@ -5950,6 +6028,7 @@ impl ChatService {
 
     fn stop_outcome_from_attempt(outcome: InterruptAttemptOutcome) -> Option<StopOutcome> {
         match outcome {
+            #[cfg(any(unix, test))]
             InterruptAttemptOutcome::RevertedBeforeCall => None,
             InterruptAttemptOutcome::Forwarded => Some(StopOutcome::Accepted),
             InterruptAttemptOutcome::NotActive => Some(StopOutcome::NotActive),
@@ -6350,6 +6429,7 @@ impl ChatService {
                     );
                     return;
                 }
+                #[cfg(unix)]
                 if let Err(error) = self
                     .verify_references_for_submit(&submit, &session, &canonical_references)
                     .await
@@ -7188,6 +7268,12 @@ mod wire_fallback_tests {
     use super::*;
     use clowder_protocol::{CHAT_EVENT_ACK_TYPE, CHAT_SYNC_REQUEST_TYPE};
 
+    fn database_path(root: &Path) -> PathBuf {
+        #[cfg(windows)]
+        let root = root.join("chat");
+        root.join("chat.sqlite")
+    }
+
     #[test]
     fn exact_ack_on_monotonic_1_2_3_9_buffer_never_prunes_unconfirmed_rows() {
         let work = tempfile::tempdir().unwrap();
@@ -7195,7 +7281,7 @@ mod wire_fallback_tests {
         let service = ChatService::new("env_pair", account, Vec::new(), work.path()).unwrap();
         let (tx, _rx) = mpsc::unbounded_channel();
         service.attach_outbound_with_server_generation(tx, Some(5));
-        let db = Connection::open(work.path().join("chat.sqlite")).unwrap();
+        let db = Connection::open(database_path(work.path())).unwrap();
         for sequence in [1, 2, 3, 9] {
             let event_id = format!("req_ack:{sequence}");
             db.execute(
@@ -7256,7 +7342,7 @@ mod wire_fallback_tests {
         let work = tempfile::tempdir().unwrap();
         let account = current_system_account().unwrap();
         let service = ChatService::new("env_pair", account, Vec::new(), work.path()).unwrap();
-        let db = Connection::open(work.path().join("chat.sqlite")).unwrap();
+        let db = Connection::open(database_path(work.path())).unwrap();
         for sequence in [1, 2, 3, 9] {
             db.execute(
                 "INSERT INTO chat_outbound_events
@@ -7429,7 +7515,7 @@ mod wire_fallback_tests {
         let work = tempfile::tempdir().unwrap();
         let account = current_system_account().unwrap();
         let service = ChatService::new("env_pair", account, Vec::new(), work.path()).unwrap();
-        let db = Connection::open(work.path().join("chat.sqlite")).unwrap();
+        let db = Connection::open(database_path(work.path())).unwrap();
         for sequence in [100_i64, 101_i64] {
             db.execute(
                 "INSERT INTO chat_outbound_events
@@ -7516,7 +7602,7 @@ mod wire_fallback_tests {
             ChatEventData::Terminal { status, error }
                 if status == "incomplete" && error.as_deref() == Some("stream_error")
         ));
-        let db = Connection::open(work.path().join("chat.sqlite")).unwrap();
+        let db = Connection::open(database_path(work.path())).unwrap();
         let stored: String = db
             .query_row(
                 "SELECT event_json FROM chat_outbound_events ORDER BY daemon_seq DESC LIMIT 1",

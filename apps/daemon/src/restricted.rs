@@ -1,9 +1,9 @@
-//! The Windows trial does not advertise remote tool capabilities.
+//! Foreground Windows trial with an explicit, single OpenCode instance.
 use std::ffi::OsString;
 use std::process::ExitCode;
 
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
-const UNAVAILABLE: &str = "Windows x64 仅限隔离试用配对和前台连接，可显式启动 Agent（仅 OpenCode 2.5.1），暂不支持直聊、文件、Git、MCP 和冷备。";
+const UNAVAILABLE: &str = "Windows x64 仅限隔离试用配对和前台连接，可显式启动 Agent（仅 OpenCode 2.5.1），受控模型可用于前台直聊，暂不支持文件、Git、审批、提问、停止、委派、Bot、MCP 和冷备。";
 #[cfg(all(not(test), not(target_arch = "x86_64")))]
 const UNAVAILABLE: &str = "当前平台暂不支持配对、连接、启动 Agent、文件、Git、MCP 和冷备。";
 
@@ -103,7 +103,7 @@ fn inspection(
         Some(option) if option == "--explain" && args.next().is_none() => {
             let report = |status: &str| {
                 format!(
-                    "{} · Windows x64\nOpenCode 实例离线自检{status}\n程序启动和模型未经验证，当前不可用。\n{UNAVAILABLE}",
+                    "{} · Windows x64\nOpenCode 实例离线自检{status}\n离线自检不验证启动和模型，也不启用直聊。\n{UNAVAILABLE}",
                     super::version_line()
                 )
             };
@@ -174,6 +174,24 @@ fn launch_error(reason: &str) -> &str {
         "--inspect-root" => "请核对 --inspect-root，合成目录必须位于本地固定 NTFS 卷。",
         _ => reason,
     }
+}
+
+#[cfg(any(all(windows, target_arch = "x86_64"), test))]
+fn foreground_upgrade(
+    url: &str,
+    credential: &str,
+    direct: bool,
+) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, crate::wire::ConnectFailure> {
+    let mut request = crate::wire::upgrade(url, credential)?;
+    if direct {
+        request.headers_mut().insert(
+            clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
+                clowder_protocol::DAEMON_CAPABILITY_WINDOWS_DIRECT_CHAT,
+            ),
+        );
+    }
+    Ok(request)
 }
 
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
@@ -321,7 +339,8 @@ mod tests {
         assert!(text.starts_with(&format!("{} · Windows x64\n", super::super::version_line())));
         for label in [
             "OpenCode 实例离线自检通过",
-            "程序启动和模型未经验证，当前不可用",
+            "离线自检不验证启动和模型，也不启用直聊",
+            "前台直聊",
             "配对",
             "连接",
             "启动 Agent",
@@ -346,7 +365,7 @@ mod tests {
             "未通过",
             "实例不可用",
             "binary",
-            "未经验证",
+            "不验证启动和模型",
             "暂不支持",
             "文件",
             "Git",
@@ -374,7 +393,12 @@ mod tests {
 
     #[test]
     fn presence_has_no_tool_capabilities_and_refuses_target_actions() {
-        let request = crate::wire::upgrade("wss://127.0.0.1/", "synthetic").unwrap();
+        let upgrade = |direct| foreground_upgrade("wss://127.0.0.1/", "synthetic", direct).unwrap();
+        assert_eq!(
+            upgrade(true).headers()[clowder_protocol::DAEMON_CAPABILITIES_HEADER],
+            "windows_direct_chat"
+        );
+        let request = upgrade(false);
         assert!(
             !request
                 .headers()

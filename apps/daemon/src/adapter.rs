@@ -10,13 +10,19 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+#[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+#[cfg(unix)]
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -1432,6 +1438,7 @@ impl AdapterRegistry {
     /// `HermesStubFactory` are retained historical names, but they are real
     /// production factories that check executable availability and launch the
     /// actual adapters; instances configured for them probe real tool output.
+    #[cfg(unix)]
     pub fn with_builtin_tools() -> Self {
         let mut registry = Self::with_default_opencode();
         registry.register(Arc::new(crate::codex::CodexStubFactory));
@@ -1439,7 +1446,14 @@ impl AdapterRegistry {
         registry
     }
 
+    // The trial registers only the already verified foreground instance.
+    #[cfg(windows)]
+    pub fn with_builtin_tools() -> Self {
+        Self::new()
+    }
+
     /// Registry containing only the built-in OpenCode v2 adapter.
+    #[cfg(unix)]
     pub fn with_default_opencode() -> Self {
         let mut registry = Self::new();
         registry.register(Arc::new(crate::opencode::OpenCodeAdapterFactory));
@@ -1579,14 +1593,17 @@ impl CleanupOutcome {
     }
 }
 
+#[cfg(unix)]
 type CleanupJob = Box<dyn FnOnce(&tokio::runtime::Runtime) + Send>;
 
 /// Reserve a single-use cleanup worker *before* acquiring a child or
 /// home. Launch fails if either resource is unavailable. No thread
 /// creation, runtime construction or shared queue is needed on Drop.
 #[derive(Clone)]
+#[cfg(unix)]
 pub(crate) struct CleanupWorker(std::sync::mpsc::SyncSender<CleanupJob>);
 
+#[cfg(unix)]
 impl CleanupWorker {
     pub(crate) async fn reserve() -> Result<Self, AdapterError> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<CleanupJob>(1);
@@ -1839,6 +1856,7 @@ pub fn report_cleanup_outcomes(outcomes: &[CleanupOutcome]) {
 
 /// Bounded asynchronous write policy for managed stdio children.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(unix)]
 pub enum StdioWritePolicy {
     /// One pending target-probe frame: the 250 ms budget covers queue wait
     /// and pipe writes. Cancellation before any byte is written is safe and
@@ -1854,6 +1872,7 @@ pub enum StdioWritePolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(unix)]
 pub enum StdioWriteErrorKind {
     Closed,
     CancelledBeforeWrite,
@@ -1863,10 +1882,12 @@ pub enum StdioWriteErrorKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(unix)]
 pub struct StdioWriteError {
     kind: StdioWriteErrorKind,
 }
 
+#[cfg(unix)]
 impl StdioWriteError {
     fn new(kind: StdioWriteErrorKind) -> Self {
         Self { kind }
@@ -1877,6 +1898,7 @@ impl StdioWriteError {
     }
 }
 
+#[cfg(unix)]
 impl std::fmt::Display for StdioWriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self.kind {
@@ -1892,19 +1914,26 @@ impl std::fmt::Display for StdioWriteError {
     }
 }
 
+#[cfg(unix)]
 impl std::error::Error for StdioWriteError {}
 
 /// Upper bound for one probe stdin frame write, including queue wait.
+#[cfg(unix)]
 const STDIN_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+#[cfg(unix)]
 const STDIO_WRITE_QUEUE_CAPACITY: usize = 32;
+#[cfg(unix)]
 const STDIO_ACTOR_POLL_SLICE: Duration = Duration::from_millis(4);
+#[cfg(unix)]
 const STDIO_WRITE_POLL_SLICE: Duration = Duration::from_millis(5);
 
 /// Command-path-scoped failure injection: only the explicitly configured
 /// executable path gets the non-blocking setup failure, so concurrent tests
 /// and unrelated launches keep their normal conditions.
+#[cfg(unix)]
 static FAIL_STDIN_NONBLOCK_COMMANDS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+#[cfg(unix)]
 fn canonical_command_program(program: &Path) -> PathBuf {
     std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf())
 }
@@ -1912,6 +1941,7 @@ fn canonical_command_program(program: &Path) -> PathBuf {
 /// Test-only seam: force non-blocking stdin setup to fail only for launches of
 /// this exact command path.
 #[doc(hidden)]
+#[cfg(unix)]
 pub fn configure_stdin_nonblock_failure_for_test(binary: &Path, fail: bool) {
     let key = canonical_command_program(binary);
     let mut entries = FAIL_STDIN_NONBLOCK_COMMANDS
@@ -1923,6 +1953,7 @@ pub fn configure_stdin_nonblock_failure_for_test(binary: &Path, fail: bool) {
     }
 }
 
+#[cfg(unix)]
 fn stdin_nonblock_failure_configured(cmd: &Command) -> bool {
     let program = canonical_command_program(Path::new(cmd.get_program()));
     FAIL_STDIN_NONBLOCK_COMMANDS
@@ -1934,17 +1965,22 @@ fn stdin_nonblock_failure_configured(cmd: &Command) -> bool {
 /// Ownership is sampled at the signal site, independent of lifecycle state.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
+#[cfg(unix)]
 pub struct ManagedSignal {
     pub target: i32,
     pub owned: bool,
 }
 
 #[doc(hidden)]
+#[cfg(unix)]
 pub struct SignalAudit(Arc<Mutex<Vec<ManagedSignal>>>);
+#[cfg(unix)]
 type AuditObserver = std::sync::Weak<Mutex<Vec<ManagedSignal>>>;
+#[cfg(unix)]
 static PROCESS_SIGNAL_AUDIT: Mutex<Vec<AuditObserver>> = Mutex::new(Vec::new());
 
 #[doc(hidden)]
+#[cfg(unix)]
 pub fn begin_process_signal_audit_for_test() -> SignalAudit {
     let audit = SignalAudit(Arc::default());
     let mut observers = PROCESS_SIGNAL_AUDIT
@@ -1955,10 +1991,12 @@ pub fn begin_process_signal_audit_for_test() -> SignalAudit {
     audit
 }
 #[doc(hidden)]
+#[cfg(unix)]
 pub fn take_process_signal_audit_for_test(audit: SignalAudit) -> Vec<ManagedSignal> {
     audit.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+#[cfg(unix)]
 pub(crate) fn audit_managed_signal(target: i32) {
     let mut observers = PROCESS_SIGNAL_AUDIT
         .lock()
@@ -1992,6 +2030,7 @@ pub(crate) fn audit_managed_signal(target: i32) {
 
 /// Observe exit without releasing the PID. Only the child owner may
 /// sweep the group, finish temporary resource cleanup and finally reap.
+#[cfg(unix)]
 fn child_exited(pid: u32, blocking: bool) -> std::io::Result<bool> {
     let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
     // SAFETY: waitid fills the supplied siginfo and does not reap the child.
@@ -2016,6 +2055,7 @@ fn child_exited(pid: u32, blocking: bool) -> std::io::Result<bool> {
     Ok(unsafe { info.assume_init().si_pid() } != 0)
 }
 
+#[cfg(unix)]
 pub(crate) fn try_reap_group(
     child: &mut Child,
     group: bool,
@@ -2023,6 +2063,7 @@ pub(crate) fn try_reap_group(
     try_reap_with_cleanup(child, group, &mut None)
 }
 
+#[cfg(unix)]
 fn try_reap_with_cleanup(
     child: &mut Child,
     group: bool,
@@ -2047,6 +2088,7 @@ fn try_reap_with_cleanup(
 
 /// Default bound for a single `write_stdin` call when no explicit timeout is
 /// supplied. A child that stops reading stdin can never stall callers forever.
+#[cfg(unix)]
 pub const DEFAULT_STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Managed stdio child process with process-group isolation, bounded stderr
@@ -2057,6 +2099,7 @@ pub const DEFAULT_STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// as Hermes) without requiring `tokio/process`. Stdin writes are nonblocking
 /// with a bounded timeout and self-wake pipe so a child that stops reading
 /// stdin cannot stall `pid()`, `has_exited()`, shutdown, or drop paths.
+#[cfg(unix)]
 pub struct BoundedStdioProcess {
     pid: u32,
     writer: std::sync::OnceLock<Arc<ProcessInner>>,
@@ -2071,6 +2114,7 @@ pub struct BoundedStdioProcess {
     policy: StdioShutdownPolicy,
 }
 
+#[cfg(unix)]
 struct ManagedLifecycleInner {
     before_reap: Option<Box<dyn FnOnce() + Send>>,
     child: Child,
@@ -2085,6 +2129,7 @@ struct ManagedLifecycleInner {
 /// `wait` confirmed the child was reaped; `IdentityLost` is terminal after an
 /// `ECHILD` where the process is confirmed gone or no longer our child so we
 /// never signal a reused PID/PGID.
+#[cfg(unix)]
 enum LifecycleSlot {
     Owned(ManagedLifecycleInner),
     Reclaiming,
@@ -2096,6 +2141,7 @@ enum LifecycleSlot {
 /// stopped/shutdown-done and delete controlled directories for confirmed
 /// reclamation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(unix)]
 pub(crate) enum ReclaimStatus {
     /// Normal bounded shutdown confirmed the child exited and was reaped.
     Reclaimed,
@@ -2115,6 +2161,7 @@ pub(crate) enum ReclaimStatus {
     IdentityLost,
 }
 
+#[cfg(unix)]
 impl ReclaimStatus {
     pub(crate) fn is_reclaimed(self) -> bool {
         matches!(self, Self::Reclaimed | Self::ReclaimedAfterFailure)
@@ -2131,11 +2178,13 @@ impl ReclaimStatus {
 
 /// RAII lease for the lifecycle object. Dropping an unconfirmed lease restores
 /// `Owned` so a panic/JoinError/wait error never loses the ability to reap.
+#[cfg(unix)]
 struct ReclaimLease {
     slot: Arc<Mutex<LifecycleSlot>>,
     inner: Option<ManagedLifecycleInner>,
 }
 
+#[cfg(unix)]
 impl ReclaimLease {
     fn new(slot: Arc<Mutex<LifecycleSlot>>, inner: ManagedLifecycleInner) -> Self {
         Self {
@@ -2163,6 +2212,7 @@ impl ReclaimLease {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ReclaimLease {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
@@ -2175,6 +2225,7 @@ impl Drop for ReclaimLease {
     }
 }
 
+#[cfg(unix)]
 fn take_owned_lifecycle(
     slot: &Arc<Mutex<LifecycleSlot>>,
 ) -> Result<Option<ReclaimLease>, ReclaimStatus> {
@@ -2196,6 +2247,7 @@ fn take_owned_lifecycle(
     }
 }
 
+#[cfg(unix)]
 impl std::fmt::Debug for BoundedStdioProcess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let pid = self.pid();
@@ -2268,14 +2320,17 @@ fn set_stdin_nonblocking(stdin: &ChildStdin) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn stdin_closed_error(message: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, message)
 }
 
+#[cfg(unix)]
 fn stdin_timeout_error() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::TimedOut, "stdin write timed out")
 }
 
+#[cfg(unix)]
 fn empty_shutdown_report() -> ProcessShutdownReport {
     ProcessShutdownReport {
         pid: None,
@@ -2286,6 +2341,7 @@ fn empty_shutdown_report() -> ProcessShutdownReport {
     }
 }
 
+#[cfg(unix)]
 pub(crate) struct StdioSpawnFailure {
     pub(crate) identity_lost: bool,
     pub(crate) error: AdapterError,
@@ -2295,6 +2351,7 @@ pub(crate) struct StdioSpawnFailure {
     pub(crate) retained: Option<Arc<BoundedStdioProcess>>,
 }
 
+#[cfg(unix)]
 impl StdioSpawnFailure {
     fn confirmed(error: AdapterError) -> Self {
         Self {
@@ -2321,30 +2378,36 @@ impl StdioSpawnFailure {
     }
 }
 
+#[cfg(unix)]
 struct OrphanedStdioEntry {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     lifecycle: Arc<Mutex<LifecycleSlot>>,
     _keep_alive: Option<Arc<BoundedStdioProcess>>,
 }
 
+#[cfg(unix)]
 static ORPHANED_STDIO_PROCESSES: std::sync::OnceLock<
     std::sync::Mutex<std::collections::VecDeque<OrphanedStdioEntry>>,
 > = std::sync::OnceLock::new();
 
+#[cfg(unix)]
 fn orphaned_stdio_processes()
 -> &'static std::sync::Mutex<std::collections::VecDeque<OrphanedStdioEntry>> {
     ORPHANED_STDIO_PROCESSES
         .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
 }
 
+#[cfg(unix)]
 static ORPHAN_FALLBACK_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
+#[cfg(unix)]
 pub(crate) fn register_orphan_fallback_hook(hook: fn()) {
     let _ = ORPHAN_FALLBACK_HOOK.set(hook);
 }
 
 /// Two independent consumers each claim only one entry at a time. A blocked
 /// wait cannot reserve another child's turn or silence the stop-slot hook.
+#[cfg(unix)]
 fn retry_orphaned_stdio_processes() {
     let entry = orphaned_stdio_processes()
         .lock()
@@ -2368,25 +2431,33 @@ fn retry_orphaned_stdio_processes() {
     }
 }
 
+#[cfg(unix)]
 const ORPHAN_WORKERS: u64 = 2;
+#[cfg(unix)]
 static ORPHAN_WORKERS_STARTED: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(unix)]
 fn orphan_workers_ready() -> bool {
     ORPHAN_WORKERS_STARTED.load(Ordering::SeqCst) == ORPHAN_WORKERS
 }
 
+#[cfg(unix)]
 static ORPHAN_RECOVERY_LEASE: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
 static ORPHAN_RECOVERY_NEXT: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(unix)]
 fn orphan_recovery_lock() -> &'static Mutex<()> {
     static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+#[cfg(unix)]
 struct OrphanRetryLease {
     id: u64,
 }
 
+#[cfg(unix)]
 impl Drop for OrphanRetryLease {
     fn drop(&mut self) {
         let _ =
@@ -2394,6 +2465,7 @@ impl Drop for OrphanRetryLease {
     }
 }
 
+#[cfg(unix)]
 fn orphan_recovery_loop() {
     loop {
         std::thread::sleep(Duration::from_millis(50));
@@ -2405,6 +2477,7 @@ fn orphan_recovery_loop() {
 }
 
 // Called under orphan_recovery_lock. A partial start is retained on retry.
+#[cfg(unix)]
 fn try_start_orphan_recovery_thread() -> bool {
     while !orphan_workers_ready() {
         if std::thread::Builder::new()
@@ -2419,6 +2492,7 @@ fn try_start_orphan_recovery_thread() -> bool {
     true
 }
 
+#[cfg(unix)]
 pub(crate) fn ensure_orphan_recovery_driver() -> bool {
     if orphan_workers_ready() {
         return true;
@@ -2437,6 +2511,7 @@ pub(crate) fn ensure_orphan_recovery_driver() -> bool {
     false
 }
 
+#[cfg(unix)]
 fn schedule_orphan_recovery_retry() -> bool {
     if orphan_workers_ready() {
         return true;
@@ -2484,6 +2559,7 @@ fn schedule_orphan_recovery_retry() -> bool {
     }
 }
 
+#[cfg(unix)]
 fn retain_orphaned_lifecycle(
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     lifecycle: Arc<Mutex<LifecycleSlot>>,
@@ -2500,6 +2576,7 @@ fn retain_orphaned_lifecycle(
     let _ = ensure_orphan_recovery_driver();
 }
 
+#[cfg(unix)]
 pub(crate) fn retain_orphaned_stdio_process(process: Arc<BoundedStdioProcess>) {
     process.wake_stdin_waiters();
     process.orphaned.store(true, Ordering::SeqCst);
@@ -2508,6 +2585,7 @@ pub(crate) fn retain_orphaned_stdio_process(process: Arc<BoundedStdioProcess>) {
     retain_orphaned_lifecycle(stdin, lifecycle, Some(process));
 }
 
+#[cfg(unix)]
 impl BoundedStdioProcess {
     /// Configure `cmd` with piped `stdin`/`stdout`/`stderr` and Unix process
     /// group isolation (`setpgid(0, 0)`), spawn it, and start a fixed-buffer
@@ -3302,6 +3380,7 @@ impl BoundedStdioProcess {
     }
 }
 
+#[cfg(unix)]
 impl Drop for BoundedStdioProcess {
     fn drop(&mut self) {
         if self.orphaned.load(Ordering::SeqCst) {
@@ -3321,6 +3400,7 @@ impl Drop for BoundedStdioProcess {
 
 /// Configure Unix process-group isolation (`setpgid(0, 0)`) on `cmd` so child
 /// and descendant processes can be terminated atomically without orphans.
+#[cfg(unix)]
 pub(crate) fn configure_isolated_process_group(cmd: &mut Command) -> bool {
     #[cfg(unix)]
     {
@@ -3345,6 +3425,7 @@ pub(crate) fn configure_isolated_process_group(cmd: &mut Command) -> bool {
 /// Drain an upstream stderr pipe using fixed bounded memory (4 KiB) and
 /// discard every byte so noisy stderr never deadlocks pipes or leaks into
 /// errors/logs.
+#[cfg(unix)]
 pub(crate) fn spawn_bounded_stderr_drain(stderr: impl Read + Send + 'static) {
     match spawn_bounded_stderr_drain_checked(stderr) {
         Ok(()) => {}
@@ -3352,6 +3433,7 @@ pub(crate) fn spawn_bounded_stderr_drain(stderr: impl Read + Send + 'static) {
     }
 }
 
+#[cfg(unix)]
 fn spawn_bounded_stderr_drain_checked(
     mut stderr: impl Read + Send + 'static,
 ) -> std::io::Result<()> {
@@ -3370,6 +3452,7 @@ fn spawn_bounded_stderr_drain_checked(
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn read_proc_ppid_and_starttime(pid: u32) -> Option<(u32, u64)> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after_comm = text.rfind(')')?;
@@ -3381,6 +3464,7 @@ fn read_proc_ppid_and_starttime(pid: u32) -> Option<(u32, u64)> {
     Some((ppid, starttime))
 }
 
+#[cfg(unix)]
 pub(crate) fn read_child_start_time_ticks(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -3393,6 +3477,7 @@ pub(crate) fn read_child_start_time_ticks(pid: u32) -> Option<u64> {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn is_identity_lost_after_wait_error(
     err: &std::io::Error,
     pid: u32,
@@ -3434,12 +3519,14 @@ pub(crate) fn is_identity_lost_after_wait_error(
     }
 }
 
+#[cfg(unix)]
 enum ExitWait {
     Exited,
     Running,
     Error(std::io::Error),
 }
 
+#[cfg(unix)]
 fn wait_until_exited(
     child: &mut Child,
     cleanup: &mut Option<Box<dyn FnOnce() + Send>>,
@@ -3466,6 +3553,7 @@ fn wait_until_exited(
     }
 }
 
+#[cfg(unix)]
 fn close_shared_stdin(stdin: &Arc<Mutex<Option<ChildStdin>>>) {
     let mut guard = stdin
         .lock()
@@ -3473,6 +3561,7 @@ fn close_shared_stdin(stdin: &Arc<Mutex<Option<ChildStdin>>>) {
     drop(guard.take());
 }
 
+#[cfg(unix)]
 fn shutdown_report(
     pid: Option<u32>,
     started: Instant,
@@ -3489,6 +3578,7 @@ fn shutdown_report(
     }
 }
 
+#[cfg(unix)]
 fn kill_child_process_group(child: &mut Child, process_group: bool, force_kill: bool) {
     #[cfg(unix)]
     {
@@ -3522,6 +3612,7 @@ fn kill_child_process_group(child: &mut Child, process_group: bool, force_kill: 
     }
 }
 
+#[cfg(unix)]
 impl ManagedLifecycleInner {
     fn wait_after_kill(&mut self) -> std::io::Result<std::process::ExitStatus> {
         if self.before_reap.is_some()
@@ -3534,6 +3625,7 @@ impl ManagedLifecycleInner {
     }
 }
 
+#[cfg(unix)]
 fn force_kill_lease(
     mut lease: ReclaimLease,
     started: Instant,
@@ -3601,6 +3693,7 @@ fn force_kill_lease(
     }
 }
 
+#[cfg(unix)]
 fn force_kill_lifecycle(
     slot: &Arc<Mutex<LifecycleSlot>>,
     stdin: Option<&Arc<Mutex<Option<ChildStdin>>>>,
@@ -3620,6 +3713,7 @@ fn force_kill_lifecycle(
     }
 }
 
+#[cfg(unix)]
 fn shutdown_stdio_inner(
     mut lease: ReclaimLease,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
@@ -3635,6 +3729,7 @@ fn shutdown_stdio_inner(
     (report, status)
 }
 
+#[cfg(unix)]
 fn shutdown_stdio_borrowed(
     lease: &mut ReclaimLease,
     stdin: &Arc<Mutex<Option<ChildStdin>>>,
@@ -3750,6 +3845,7 @@ fn shutdown_stdio_borrowed(
     }
 }
 
+#[cfg(unix)]
 fn reap_exited(lifecycle: &Mutex<LifecycleSlot>) -> bool {
     let mut slot = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
     let LifecycleSlot::Owned(inner) = &mut *slot else {
@@ -3781,8 +3877,10 @@ fn reap_exited(lifecycle: &Mutex<LifecycleSlot>) -> bool {
 
 /// The connection closes this gate under the same lock as the final
 /// nonblocking write. No queue wait or pipe polling holds this lock.
+#[cfg(unix)]
 pub(crate) type StdioWriteGate = Arc<Mutex<bool>>;
 
+#[cfg(unix)]
 struct StdioWriteJob {
     closed: Option<StdioWriteGate>,
     bytes: Vec<u8>,
@@ -3792,11 +3890,13 @@ struct StdioWriteJob {
     reply: StdioWriteReply,
 }
 
+#[cfg(unix)]
 enum StdioWriteReply {
     Async(tokio::sync::oneshot::Sender<Result<(), StdioWriteError>>),
     Sync(Arc<SyncWriteWait>),
 }
 
+#[cfg(unix)]
 impl StdioWriteReply {
     fn send(self, result: Result<(), StdioWriteError>) {
         match self {
@@ -3808,11 +3908,13 @@ impl StdioWriteReply {
     }
 }
 
+#[cfg(unix)]
 struct SyncWriteWait {
     state: Mutex<Option<Result<(), StdioWriteError>>>,
     ready: std::sync::Condvar,
 }
 
+#[cfg(unix)]
 impl SyncWriteWait {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -3868,11 +3970,13 @@ impl SyncWriteWait {
     }
 }
 
+#[cfg(unix)]
 struct StdioQueueState {
     jobs: std::collections::VecDeque<StdioWriteJob>,
     closed: bool,
 }
 
+#[cfg(unix)]
 struct ProcessInner {
     lifecycle: Arc<Mutex<LifecycleSlot>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
@@ -3883,6 +3987,7 @@ struct ProcessInner {
     space_cv: std::sync::Condvar,
     space_notify: tokio::sync::Notify,
 }
+#[cfg(unix)]
 impl ProcessInner {
     fn write_admission_closed(&self) -> bool {
         self.stdin_closed.load(Ordering::Acquire)
@@ -3903,6 +4008,7 @@ impl ProcessInner {
         self.space_notify.notify_waiters();
     }
 }
+#[cfg(unix)]
 impl ProcessInner {
     fn submit_sync(
         &self,
@@ -4092,6 +4198,7 @@ impl ProcessInner {
     }
 }
 
+#[cfg(unix)]
 fn write_error_to_io(error: StdioWriteError) -> std::io::Error {
     use std::io::{Error, ErrorKind};
     let kind = match error.kind() {
@@ -4104,6 +4211,7 @@ fn write_error_to_io(error: StdioWriteError) -> std::io::Error {
     Error::new(kind, error.to_string())
 }
 
+#[cfg(unix)]
 fn stdio_actor_main(inner: Arc<ProcessInner>) {
     while !inner.write_admission_closed() && !reap_exited(&inner.lifecycle) {
         let job = {
@@ -4145,6 +4253,7 @@ fn stdio_actor_main(inner: Arc<ProcessInner>) {
     inner.actor_exited();
 }
 
+#[cfg(unix)]
 fn run_stdio_write(inner: &ProcessInner, job: &StdioWriteJob) -> Result<(), StdioWriteError> {
     #[cfg(unix)]
     {
@@ -4361,11 +4470,13 @@ pub fn project_model_for_tool(
 
 /// Maximum single NDJSON frame the shared stdio/JSON-RPC helper accepts
 /// before failing closed as `FrameTooLarge`.
+#[cfg(unix)]
 pub const MAX_STDIO_RPC_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Redacted failure classes of the shared stdio/JSON-RPC helper. `Display`
 /// never includes frame payload, stderr or native ids.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(unix)]
 pub enum StdioRpcError {
     FrameTooLarge,
     NonObjectFrame,
@@ -4378,6 +4489,7 @@ pub enum StdioRpcError {
     Timeout,
 }
 
+#[cfg(unix)]
 impl std::fmt::Display for StdioRpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
@@ -4395,15 +4507,18 @@ impl std::fmt::Display for StdioRpcError {
     }
 }
 
+#[cfg(unix)]
 impl std::error::Error for StdioRpcError {}
 
 /// Maximum consecutive empty lines `BoundedFrameReader::next_json` skips in
 /// one call before failing closed as `MalformedFrame`.
+#[cfg(unix)]
 pub const MAX_CONSECUTIVE_EMPTY_FRAMES: usize = 64;
 
 /// Bounded NDJSON frame reader over a child's stdout. Frames are split on
 /// bytes and only then decoded strictly as UTF-8; oversized frames fail closed
 /// instead of growing memory.
+#[cfg(unix)]
 pub struct BoundedFrameReader {
     stdout: ChildStdout,
     stop: Option<Arc<AtomicBool>>,
@@ -4411,6 +4526,7 @@ pub struct BoundedFrameReader {
     max_frame_bytes: usize,
 }
 
+#[cfg(unix)]
 impl BoundedFrameReader {
     pub fn new(stdout: ChildStdout, max_frame_bytes: usize) -> Self {
         Self {
@@ -4516,12 +4632,14 @@ impl BoundedFrameReader {
 /// id is still pending and the generation is current. Late frames from a
 /// replaced generation are dropped.
 #[derive(Debug)]
+#[cfg(unix)]
 pub struct RequestIdBinder {
     generation: u64,
     next_id: u64,
     pending: HashSet<u64>,
 }
 
+#[cfg(unix)]
 impl RequestIdBinder {
     pub fn new(generation: u64) -> Self {
         Self {
@@ -4574,6 +4692,7 @@ impl RequestIdBinder {
 
 /// Fail closed unless the peer negotiated one of the explicitly supported
 /// protocol versions.
+#[cfg(unix)]
 pub fn require_protocol_version(
     supported: &[&str],
     found: Option<&str>,
@@ -4589,6 +4708,7 @@ pub fn require_protocol_version(
 /// `platform_supported` is `false` off Linux, where `/proc` attribution does
 /// not exist: callers must treat that as fail-closed instead of a clean sweep.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(unix)]
 pub struct McpProcessCleanupReport {
     pub matched: Vec<u32>,
     pub sigterm_sent: usize,
@@ -4599,6 +4719,7 @@ pub struct McpProcessCleanupReport {
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn proc_environ_markers(pid: u32) -> Option<Vec<Vec<u8>>> {
     let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
     Some(
@@ -4610,11 +4731,13 @@ fn proc_environ_markers(pid: u32) -> Option<Vec<Vec<u8>>> {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[cfg(unix)]
 fn proc_environ_markers(_pid: u32) -> Option<Vec<Vec<u8>>> {
     None
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn proc_stat_fields(pid: u32) -> Option<(libc::pid_t, libc::pid_t, u8)> {
     // Fields after the `(comm)` token: state is field 3, pgrp field 5 and
     // ppid field 4; `comm` may contain spaces and parentheses.
@@ -4628,11 +4751,13 @@ fn proc_stat_fields(pid: u32) -> Option<(libc::pid_t, libc::pid_t, u8)> {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[cfg(unix)]
 fn proc_stat_fields(_pid: u32) -> Option<(libc::pid_t, libc::pid_t, u8)> {
     None
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn list_proc_pids() -> Vec<u32> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -4649,10 +4774,12 @@ fn list_proc_pids() -> Vec<u32> {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[cfg(unix)]
 fn list_proc_pids() -> Vec<u32> {
     Vec::new()
 }
 
+#[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -4678,6 +4805,7 @@ fn process_alive(pid: u32) -> bool {
 /// alone would match the same-named server of every location. The invalid
 /// `(location=None, server=Some)` combination therefore matches nothing
 /// (fail closed); `(None, None)` is the whole-instance sweep used on shutdown.
+#[cfg(unix)]
 pub(crate) fn find_mcp_process_tree(
     instance_id: &str,
     canonical_location: Option<&str>,
@@ -4742,6 +4870,7 @@ pub(crate) fn find_mcp_process_tree(
     result
 }
 
+#[cfg(unix)]
 fn signal_mcp_tree(tree: &[u32], signal: libc::c_int) -> usize {
     let own_pgid = unsafe { libc::getpgrp() };
     let mut signalled = 0usize;
@@ -4778,6 +4907,7 @@ fn signal_mcp_tree(tree: &[u32], signal: libc::c_int) -> usize {
 /// `term_grace`, then SIGKILL and rescan. Blocking; call through
 /// `spawn_blocking`. Never signals Clowder's own process group.
 #[cfg(not(target_os = "linux"))]
+#[cfg(unix)]
 pub fn cleanup_mcp_processes(
     instance_id: &str,
     canonical_location: Option<&str>,
@@ -4799,6 +4929,7 @@ pub fn cleanup_mcp_processes(
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub fn cleanup_mcp_processes(
     instance_id: &str,
     canonical_location: Option<&str>,
@@ -4867,6 +4998,7 @@ pub fn cleanup_mcp_processes(
 /// Shared bounded termination helper for child processes that do not expose
 /// interactive stdin (e.g. `opencode serve`), using isolated process-group
 /// SIGTERM -> grace -> SIGKILL + reap.
+#[cfg(unix)]
 pub(crate) fn stop_managed_child(
     child: &mut Child,
     process_group: bool,
