@@ -24022,8 +24022,16 @@ async fn queue_sync_replay_converges_uncertain_head_and_materializes_next_once()
         capabilities: None,
     }];
     daemon2.send_chat_sync_done(&env_id, gen2, "alice", sync_done_sessions.clone());
+    // The daemon records receipt before its ACK. The server commits q2 and its event together.
     wait_until(
-        || daemon2.chat_submits().len() == 1,
+        || {
+            daemon2.chat_submits().len() == 1
+                && db_query_str(
+                    &fixture.db,
+                    "SELECT state FROM queued_supplements WHERE queue_id = ?1",
+                    &q2_id,
+                ) == "materialized"
+        },
         "q2 materialized after chat_sync_done",
     )
     .await;
