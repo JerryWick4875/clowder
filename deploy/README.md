@@ -23,6 +23,26 @@ deploy/install.sh --prefix "$CLOWDER" --package ./clowder-linux-x86_64.tar.gz --
 
 记下 `printf '%s\n' "$CLOWDER"` 输出的安装根绝对路径。将配置、身份、证书及数据保存在安装根外。接下来可按[证书与启动 Server](../docs/self-hosting.md#证书与启动-server)准备可信 HTTPS 并启动服务，后续命令中的 `CLOWDER` 始终指向实际安装根。
 
+## 局域网双入口
+
+默认仍使用 HTTPS。若能接受同网人员读取或篡改密码、会话、邀请和工作指令的风险，请先限制路由和防火墙，不做公网发布、端口转发或反向代理。按[局域网 HTTP 工作台](../docs/self-hosting.md#局域网-http-工作台)初始化账号，选择纯 HTTP（不接设备）或双入口（浏览器 HTTP，Daemon HTTPS/WSS）。HTTP 下请在「会话」查看待办，没有系统通知。
+
+双入口使用与安装版本匹配的 `deploy/` 目录。除安装依赖外，还需 OpenSSL 3 和可读的 `/proc`。从 `deploy/` 的上一级目录，用原普通账号执行。把 IP 换成本机回环或 RFC1918 私有 IPv4，两个端口可省略，默认值如下。
+
+```bash
+private="$HOME/clowder-self"
+python3 -B deploy/serve-lan.py --prefix "$CLOWDER" --database "$private/clowder.db" \
+  --tls-dir "$private/tls" --bind 192.168.1.20 --port 8080 --https-port 8443
+```
+
+- 用可信本地存储（ext2/3/4、XFS、Btrfs、ZFS 或 tmpfs），不要在易失存储留唯一副本。使用绝对路径，安装目录本人所有且他人不可写。数据库和 TLS 目录的父目录均在安装根外，限本人访问（0700），数据库为 0600。不要使用链接、目录别名或嵌套挂载。保证各级路径可信，无人并发改动。
+- 脚本核对安装清单和摘要。首次在新目录生成仅用于该 IP 的一年期证书，目录 0700，只保留 0600 的 `ca.pem`、`server.pem`、`server.key`。不保留签发私钥和签名请求。重启核对并复用原件，不自动补齐或换证。只通过可信渠道交付公开的 `ca.pem`，独立核对摘要。浏览器和系统无需安装 CA。
+- 进程直接切换到前台 Server，不注册服务。参数错误退出 2，准备失败退出 1。此后沿用 [Server 退出码](../apps/server/README.md#命令与退出码)与信号处理。数据库结构或账号异常、端口占用时两个入口都不会启动，已生成的材料保留。请核对安装版本、数据库、地址和端口，保留旁文件，不要重新初始化。端口必须是 1 到 65535 之间的不同整数。
+- 证书报错时核对系统时间、权限和完整性。可用 `openssl x509 -in "$private/tls/server.pem" -noout -dates -ext subjectAltName` 查看有效期与 IP。不要跳过验证或退回纯 HTTP。材料缺失时优先从可信备份恢复整套原件。
+- 到期前或地址变化时，等工作结束，依次停止 Daemon、Server。保留原件，改用新的 `--tls-dir` 路径启动，再向每个 Daemon 交付并核对新的公开 CA。HTTPS 地址和端口不变时保留身份，用新 CA 重启 `connect`。IP 或 HTTPS 端口改变后，原身份绑定旧地址，需撤销旧环境并用独立的新状态目录重新配对。仅更改端口无需换证。
+
+部署回归可在构建工作区程序后运行 `python3 -B deploy/test-doctor.py -v -k lan_start`，依赖见[离线诊断](#linux-离线诊断)。
+
 ## 生成 Linux 离线包
 
 在 Linux x86_64 上，用普通账号从可信的干净检出[完成源码安装](../docs/self-hosting.md#从源码安装)。打包还需要 Python 3.11+ 和 GNU binutils 的 `readelf`。只使用自己刚从当前提交构建的安装目录，打包时不要修改它。脚本会运行其中的 Server 和 Daemon 查询版本。配置、证书、身份和状态始终单独存放。
