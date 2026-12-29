@@ -1221,6 +1221,135 @@ test('完整文本可试改并按行对照，返回保留选区，取消后原�
   expect(fetchMock).toHaveBeenCalledTimes(2)
 })
 
+async function openDraft(...checks: (Response | Promise<Response>)[]) {
+  const user = userEvent.setup()
+  const fetchMock = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(json(200, treeBody([fileNode()])))
+    .mockResolvedValueOnce(json(200, readBody('README.md', { content: 'base\r\n' })))
+  for (const check of checks) fetchMock.mockReturnValueOnce(Promise.resolve(check))
+  vi.stubGlobal('fetch', fetchMock)
+  const onSessionExpired = vi.fn()
+  const props = { ...defaultProps, onSessionExpired }
+  const { rerender } = render(<SessionFiles {...props} />)
+  const click = (name: string) => user.click(screen.getByRole('button', { name }))
+  await user.click(await screen.findByRole('treeitem'))
+  await click('编辑临时副本')
+  const editor = screen.getByRole('textbox', { name: '临时副本' })
+  fireEvent.change(editor, { target: { value: 'mine' } })
+  return { click, editor, fetchMock, onSessionExpired, rerender, props }
+}
+
+test('核对磁盘只读取同一文件，保留核对期间输入，分别对照同一原文', async () => {
+  const pending = deferred<Response>()
+  const { click, editor, fetchMock } = await openDraft(pending.promise)
+  await click('核对磁盘内容')
+  expect(screen.getByText(/正在重新读取/)).toBeTruthy()
+  fireEvent.change(editor, { target: { value: 'latest' } })
+  await act(async () => pending.resolve(json(200, readBody('README.md', {
+    content: 'peer\n', digest: 'b'.repeat(64),
+  }))))
+  expect(screen.getByText(/本次读取的内容与原文不同/)).toBeTruthy()
+  expect(editor).toHaveProperty('value', 'latest')
+  await click('查看磁盘改动')
+  const rows = () => screen.getAllByRole('listitem').map(item => item.textContent)
+  expect(rows()).toEqual(['− 1 base CRLF', '+ 1 peer LF'])
+  await click('查看改动')
+  expect(rows()).toEqual(['− 1 base CRLF', '+ 1 latest 末尾无换行'])
+  await click('返回编辑')
+  expect(screen.getByRole('textbox')).toBe(editor)
+  expect(fetchMock.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET'])).toEqual([
+    ['/api/sessions/clw_ses_a/files/tree?expected_generation=7', 'GET'],
+    ['/api/sessions/clw_ses_a/files/read?expected_generation=7&path=README.md', 'GET'],
+    ['/api/sessions/clw_ses_a/files/read?expected_generation=7&path=README.md', 'GET'],
+  ])
+})
+
+test('核对磁盘重新发起即撤下旧结论，超时和截断都可重试，比较保留换行差异', async () => {
+  const same = () => json(200, readBody('README.md', { content: 'base\r\n' }))
+  const pending = deferred<Response>()
+  const { click, editor } = await openDraft(
+    same(), pending.promise,
+    json(200, readBody('README.md', {
+      content: 'base\r\n', complete: false, truncated: true, truncation_reason: 'max_bytes', digest: null,
+    })),
+    json(200, readBody('README.md', { content: 'base\n', digest: 'b'.repeat(64) })),
+    same(),
+  )
+  const check = () => click('核对磁盘内容')
+  await check()
+  expect(screen.getByText('本次读取的内容与原文相同。')).toBeTruthy()
+  await check()
+  expect(screen.queryByText(/与原文相同/)).toBeNull()
+  await act(async () => pending.resolve(json(504, errorBody('read', 'timeout'))))
+  expect(screen.getByRole('alert').textContent).toContain('超时')
+  await check()
+  expect(screen.getByRole('alert').textContent).toContain('完整')
+  expect(screen.queryByText(/与原文相同/)).toBeNull()
+  await check()
+  expect(screen.getByText(/本次读取的内容与原文不同/)).toBeTruthy()
+  await click('查看磁盘改动')
+  expect(screen.getByText('LF')).toBeTruthy()
+  await check()
+  expect(screen.queryByRole('list', { name: '改动行' })).toBeNull()
+  expect(screen.getByText('本次读取的内容与原文相同。')).toBeTruthy()
+  expect(screen.getByRole('textbox')).toBe(editor)
+  expect(editor).toHaveProperty('value', 'mine')
+})
+
+test('核对磁盘的迟到结果不能让新草稿过期，也不能越过代次更新', async () => {
+  const first = deferred<Response>()
+  const second = deferred<Response>()
+  const { click, onSessionExpired, rerender, props } = await openDraft(
+    first.promise, second.promise, json(200, treeBody([], { binding: bindingFor({ connection_generation: 8 }) })),
+  )
+  await click('核对磁盘内容')
+  await click('取消编辑')
+  await click('编辑临时副本')
+  await click('核对磁盘内容')
+  await act(async () => first.resolve(json(401, {})))
+  expect(onSessionExpired).not.toHaveBeenCalled()
+  expect(screen.getByText(/正在重新读取/)).toBeTruthy()
+  rerender(<SessionFiles {...props} connectionGeneration={8} />)
+  await act(async () => second.resolve(json(200, readBody('README.md'))))
+  expect(screen.queryByRole('textbox')).toBeNull()
+  expect(screen.queryByText(/本次读取/)).toBeNull()
+})
+
+test.each([
+  [200, readBody('README.md', { binding: { ...bindingFor(), account: 'other' } }), '不一致'],
+  [401, {}, '登录已失效'],
+  [403, errorBody('read', 'forbidden'), '没有读取'],
+  [409, errorBody('read', 'generation_mismatch'), '连接代次'],
+] as const)('核对磁盘时失权或绑定变化清除旧内容，HTTP %i', async (status, body, message) => {
+  const { click, onSessionExpired } = await openDraft(json(status, body))
+  await click('核对磁盘内容')
+  expect(screen.getByRole('alert').textContent).toContain(message)
+  expect(onSessionExpired).toHaveBeenCalledTimes(status === 401 ? 1 : 0)
+  expect(screen.queryByText(/本次读取/)).toBeNull()
+  expect(screen.queryByRole('textbox')).toBeNull()
+  expect(screen.queryByRole('button', { name: '编辑临时副本' })).toBeNull()
+  expect(screen.queryByText(/base/)).toBeNull()
+})
+
+test('取消核对磁盘保留输入，迟到的结果不能成为下一次结论或引用依据', async () => {
+  const pending = deferred<Response>()
+  const observed = vi.fn()
+  const { click, editor, props, rerender, fetchMock } = await openDraft(
+    pending.promise, json(200, readBody('README.md', { content: 'base\r\n' })),
+  )
+  rerender(<SessionFiles {...props} onReferenceObserved={observed} />)
+  await click('核对磁盘内容')
+  await click('取消核对')
+  expect(fetchMock.mock.calls[2]?.[1]?.signal?.aborted).toBe(true)
+  expect(screen.queryByText(/正在重新读取/)).toBeNull()
+  await click('核对磁盘内容')
+  await act(async () => pending.resolve(json(200, readBody('README.md', { digest: 'b'.repeat(64) }))))
+  expect(screen.getByText('本次读取的内容与原文相同。')).toBeTruthy()
+  expect(observed).toHaveBeenCalledTimes(1)
+  expect(observed.mock.calls[0]?.[0]).toMatchObject({ status: 'usable', digest: 'a'.repeat(64) })
+  expect(editor).toHaveProperty('value', 'mine')
+})
+
 test('临时副本按原换行和 UTF-8 字节计入 512 KiB 上限，超限时保留上一次有效内容', async () => {
   const user = userEvent.setup()
   const fetchMock = vi.fn(async (input: RequestInfo | URL) =>

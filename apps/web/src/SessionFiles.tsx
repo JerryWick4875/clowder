@@ -194,6 +194,15 @@ const REFERENCE_BREAKING_CODES = new Set([
   'not_found',
 ])
 
+// A failed read normally leaves the draft intact. Losing the authority or
+// binding that made the original editable invalidates the preview itself.
+const DRAFT_INVALIDATING_CODES = new Set([
+  'unauthenticated', 'forbidden', 'permission_denied', 'not_found', 'invalid_directory',
+  'binding_mismatch', 'session_binding_mismatch', 'generation_mismatch', 'target_generation_mismatch',
+  'environment_revoked', 'environment_mismatch', 'instance_not_found', 'account_mismatch',
+  'execution_account_mismatch', 'execution_account_unavailable',
+])
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
@@ -819,6 +828,56 @@ export function SessionFiles({
     )
   }
 
+  function readFile(path: string, signal: AbortSignal) {
+    return fetchFileEnvelope(
+      `/api/sessions/${encodeURIComponent(sessionId)}/files/read?expected_generation=${generation}&path=${encodeURIComponent(path)}`,
+      {
+        action: 'read',
+        sessionId,
+        environmentId,
+        childTarget,
+        root: directory,
+        generation,
+        path,
+      },
+      signal,
+    )
+  }
+
+  async function reread(signal: AbortSignal) {
+    const { path, binding } = preview
+    const read = beginReferenceRead?.({ sessionId, kind: 'file', path, diffScope: null })
+    function failed(code: string) {
+      if (REFERENCE_BREAKING_CODES.has(code)) reportReferenceObservation(path, { reason: code }, read?.token)
+      if (DRAFT_INVALIDATING_CODES.has(code)) {
+        setEditing(null)
+        setPreview(emptyPreview({ status: 'error', path, errorCode: code }))
+        if (code === 'unauthenticated') onSessionExpired()
+      }
+      return { error: errorMessage(code) }
+    }
+    try {
+      const result = await readFile(path, signal)
+      if (signal.aborted || result.kind === 'cancelled') return { error: '已取消核对。' }
+      if (result.kind === 'error') return failed(result.code)
+      const file = result.envelope
+      if (!binding || !file.binding || binding.account !== file.binding.account ||
+          binding.instance_id !== file.binding.instance_id || binding.system_account !== file.binding.system_account) {
+        return failed('binding_mismatch')
+      }
+      if (file.content_kind !== 'text' || file.content === null || !file.complete || file.truncated ||
+          file.truncation_reason !== null || file.error !== null || !file.digest || !REFERENCE_SHA256.test(file.digest) ||
+          !validFileText(file.content, file.size_bytes)) {
+        reportReferenceObservation(path, { reason: file.truncated ? 'truncated' : 'incomplete' }, read?.token)
+        return { error: '无法读取完整的 UTF-8 文本，请检查文件格式和大小。' }
+      }
+      reportReferenceObservation(path, { digest: file.digest }, read?.token)
+      return { content: file.content }
+    } finally {
+      read?.end()
+    }
+  }
+
   function startPreview(path: string, focusCancel = false) {
     if (blocker) return
     previewController.current?.abort()
@@ -828,23 +887,10 @@ export function SessionFiles({
     previewController.current = controller
     if (focusCancel) pendingFocus.current = 'preview-cancel'
     setPreview(emptyPreview({ status: 'loading', path }))
-    const generationAtRequest = generation
     const read = beginReferenceRead?.({ sessionId, kind: 'file', path, diffScope: null }) ?? null
     previewRead.current = read
     async function settlePreview() {
-      const result = await fetchFileEnvelope(
-        `/api/sessions/${encodeURIComponent(sessionId)}/files/read?expected_generation=${generationAtRequest}&path=${encodeURIComponent(path)}`,
-        {
-          action: 'read',
-          sessionId,
-          environmentId,
-          childTarget,
-          root: directory,
-          generation: generationAtRequest,
-          path,
-        },
-        controller.signal,
-      )
+      const result = await readFile(path, controller.signal)
       if (epoch !== previewEpoch.current) return
       if (result.kind === 'cancelled') {
         setPreview(emptyPreview({ status: 'cancelled', path }))
@@ -1333,7 +1379,13 @@ export function SessionFiles({
             </div>
           )}
           {editing === preview && editable && preview.content !== null ? (
-            <FileDraft guard={guard} path={preview.path} original={preview.content} cancel={() => setEditing(null)} />
+            <FileDraft
+              guard={guard}
+              path={preview.path}
+              original={preview.content}
+              reread={reread}
+              cancel={() => setEditing(null)}
+            />
           ) : preview.status === 'ready' && (
             <>
               <div className={styles.previewHeader}>

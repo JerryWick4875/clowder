@@ -1,5 +1,5 @@
 import { Badge, Button } from '@clowder/ui'
-import { memo, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type RefObject } from 'react'
+import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { fileDraftDiff } from './fileDraftDiff'
 import styles from './SessionFiles.module.css'
 
@@ -106,14 +106,20 @@ export function useFileDraftGuard(parent?: DraftGuard) {
   return { guard, canLeave }
 }
 
-export function FileDraft({ path, original, cancel, guard }: {
+type CheckResult = { content: string } | { error: string }
+
+export function FileDraft({ path, original, cancel, guard, reread }: {
   guard: DraftGuard
   path: string
   original: string
   cancel: () => void
+  reread: (signal: AbortSignal) => Promise<CheckResult>
 }) {
   const editor = useRef<HTMLTextAreaElement>(null)
-  const [comparing, setComparing] = useState(false)
+  const [view, setView] = useState<'edit' | 'draft' | 'disk'>('edit')
+  const [check, setCheck] = useState<CheckResult | 'loading' | null>(null)
+  const request = useRef<AbortController | null>(null)
+  const disk = check && check !== 'loading' && 'content' in check ? check.content : null
   const [text, setText] = useState(original)
   const [error, setError] = useState('')
   const initial = useMemo(() => normalize(original), [original])
@@ -122,6 +128,22 @@ export function FileDraft({ path, original, cancel, guard }: {
   const mixed = useMemo(() => initial.replaceAll('\n', ending) !== original, [initial, ending, original])
   const history = useRef<DraftHistory>({ changes: [], cursor: 0 })
   const dirty = text !== original
+
+  useLayoutEffect(() => () => request.current?.abort(), [])
+
+  async function checkFile() {
+    if (check === 'loading') {
+      request.current?.abort()
+      setCheck(null)
+      return
+    }
+    if (view === 'disk') setView('edit')
+    setCheck('loading')
+    const controller = new AbortController()
+    request.current = controller
+    const result = await reread(controller.signal)
+    if (!controller.signal.aborted) setCheck(result)
+  }
 
   function change(input: HTMLTextAreaElement, inputType: string) {
     const limit = '仅支持不含空字符且不超过 512 KiB 的 UTF-8 文本。'
@@ -146,8 +168,8 @@ export function FileDraft({ path, original, cancel, guard }: {
 
   // Keep the textarea mounted so selection and native undo survive a round trip.
   useEffect(() => {
-    if (!comparing) editor.current?.focus()
-  }, [comparing])
+    if (view === 'edit') editor.current?.focus()
+  }, [view])
 
   // Only expose the leave decision to the surrounding navigation, never the text.
   useImperativeHandle(guard, () => dirty, [dirty])
@@ -161,13 +183,28 @@ export function FileDraft({ path, original, cancel, guard }: {
     <>
       <div className={styles.previewHeader}>
         <p className={styles.previewPath}><code>{path}</code></p>
-        <Button onClick={() => setComparing(!comparing)}>{comparing ? '返回编辑' : '查看改动'}</Button>
+        <Button onClick={() => setView(view === 'draft' ? 'edit' : 'draft')}>
+          {view === 'draft' ? '返回编辑' : '查看改动'}
+        </Button>
         <Button onClick={cancel}>取消编辑</Button>
       </div>
       <div className={styles.previewHeader} role="status">
         <span className={styles.meta}>临时副本 · 仅在本页，不写入文件</span>
         {dirty && <Badge tone="warning">尚未保存</Badge>}
       </div>
+      <div className={styles.previewHeader}>
+        <Button onClick={checkFile}>{check === 'loading' ? '取消核对' : '核对磁盘内容'}</Button>
+        {disk !== null && disk !== original && (
+          <Button onClick={() => setView(view === 'disk' ? 'edit' : 'disk')}>
+            {view === 'disk' ? '返回编辑' : '查看磁盘改动'}
+          </Button>
+        )}
+      </div>
+      {check === 'loading' && <p role="status">正在重新读取文件…</p>}
+      {disk !== null && <p role="status">本次读取的内容与原文{disk === original ? '相同' : '不同'}。</p>}
+      {check && check !== 'loading' && 'error' in check && (
+        <p className={styles.errorText} role="alert">本次无法核对。{check.error}</p>
+      )}
       {error && (
         <p className={styles.errorText} role="alert">
           本次输入未采用。{error}
@@ -180,16 +217,17 @@ export function FileDraft({ path, original, cancel, guard }: {
         autoCapitalize="off"
         spellCheck={false}
         ref={editor}
-        hidden={comparing}
+        hidden={view !== 'edit'}
         value={value}
         onChange={event => change(event.currentTarget, (event.nativeEvent as InputEvent).inputType)}
       />
-      {comparing && <DraftDiff original={original} draft={text} />}
+      {view === 'draft' && <DraftDiff original={original} draft={text} label="临时副本" />}
+      {view === 'disk' && disk !== null && <DraftDiff original={original} draft={disk} label="本次磁盘内容" />}
     </>
   )
 }
 
-const DraftDiff = memo(function DraftDiff({ original, draft }: { original: string; draft: string }) {
+const DraftDiff = memo(function DraftDiff({ original, draft, label }: { original: string; draft: string; label: string }) {
   const { changes, limit } = fileDraftDiff(original, draft)
   const boundary = limit === 'bytes' ? '增删行合计 512 KiB' : '每份文本 2000 行'
   if (!changes) return (
@@ -199,8 +237,8 @@ const DraftDiff = memo(function DraftDiff({ original, draft }: { original: strin
   )
   if (!changes.length) return <p role="status">与读取时的原文相同。</p>
   return (
-    <section className={styles.draftDiff} aria-label="读取时原文与临时副本的改动">
-      <p className={styles.meta}>− 读取时原文　+ 临时副本（仅显示改动行）</p>
+    <section className={styles.draftDiff} aria-label={`读取时原文与${label}的改动`}>
+      <p className={styles.meta}>− 读取时原文　+ {label}（仅显示改动行）</p>
       {limit && <p role="status">已达到预览上限（{boundary}），改动已完整显示。</p>}
       <ul tabIndex={0} aria-label="改动行">
         {changes.map(({ side, number, line }) => {
