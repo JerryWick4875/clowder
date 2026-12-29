@@ -75,6 +75,71 @@ class Doctor(unittest.TestCase):
         self.assertIn(message, output)
         return output
 
+    def lan_start(self):
+        self.prefix.chmod(0o700)
+        subprocess.run([self.server, "init", "--database", self.db], check=True,
+                       input=secrets.token_hex().encode(), capture_output=True)
+        # Stop the real Server at bind, after it has loaded the certificate and key.
+        busy = socket.socket()
+        self.addCleanup(busy.close)
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        self.tls = self.root / "tls"
+        return ["python3", "-B", "deploy/serve-lan.py", "--prefix", self.prefix,
+                "--database", self.db, "--tls-dir", self.tls,
+                "--https-port", str(busy.getsockname()[1]), "--bind", "127.0.0.1"]
+
+    def test_lan_start_reuses_matching_cert(self):
+        args = self.lan_start()
+        result = subprocess.run(args, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("无法监听 https://127.0.0.1:", result.stderr.decode())
+        self.assertEqual(self.tls.stat().st_mode & 0o7777, 0o700)
+        self.assertEqual({p.name: p.stat().st_mode & 0o7777 for p in self.tls.iterdir()},
+                         {"ca.pem": 0o600, "server.pem": 0o600, "server.key": 0o600})
+        subprocess.run(["openssl", "verify", "-CAfile", "ca.pem", "-verify_ip", "127.0.0.1",
+                        "server.pem"], cwd=self.tls, check=True, capture_output=True)
+        self.check(1, "无法监听 https://127.0.0.1:", args, cold=False)
+
+        self.check(1, "地址", [*args[:-1], "127.0.0.2"], cold=False)
+        ca = self.tls / "ca.pem"
+        original = ca.read_bytes()
+        shutil.copyfile(self.cert, ca)
+        self.check(1, "证书", args, cold=False)
+        shutil.copyfile(self.tls / "server.pem", ca)
+        self.check(1, "证书", args, cold=False)
+        ca.write_bytes(original)
+        subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+                        "-out", self.tls / "server.key"], check=True, capture_output=True)
+        self.check(1, "私钥不匹配", args, cold=False)
+
+    def test_lan_start_rejects_invalid_options_before_writing(self):
+        args = self.lan_start()
+        marker = secrets.token_hex()
+        for invalid in ([*args, "--port", marker], [*args, "--port", args[-3]],
+                        [*args[:-1], "0.0.0.0"], [*args[:-1], "192.0.2.10"],
+                        [*args, "--bind", marker], [*args, "--unknown", marker]):
+            output = self.check(2, "用法", invalid, cold=False)
+            self.assertFalse(marker in output)
+
+    def test_lan_start_rejects_partial_or_wrong_owner(self):
+        args = self.lan_start()
+        self.tls.mkdir(mode=0o700)
+        self.check(1, "不完整", args, cold=False)
+        for name in ("server.pem", "ca.pem", "server.key"):
+            (self.tls / name).touch(mode=0o600)
+        key = self.tls / "server.key"
+        # Present a root-owned regular file without changing any host ownership.
+        foreign = ["bwrap", "--ro-bind", "/", "/", "--ro-bind", "/usr/bin/true", key]
+        self.check(1, "所属账号", foreign + args, cold=False)
+        key.chmod(0o640)
+        self.check(1, "权限", args, cold=False)
+        key.unlink()
+        key.symlink_to(self.db)
+        self.check(1, "链接", args, cold=False)
+        self.db.chmod(0o644)
+        self.check(1, "数据库权限", args, cold=False)
+
     def server_backup(self):
         subprocess.run([self.server, "init", "--database", self.db], check=True,
                        input=secrets.token_hex().encode(), capture_output=True)

@@ -11,6 +11,8 @@
 
 两种方式都用 `CLOWDER` 指向实际安装根。记下 `printf '%s\n' "$CLOWDER"` 输出的绝对路径，终端二还要用。证书、数据库、身份和配置均放在安装根外。不要将密码、私钥、邀请代码或工具凭据放进仓库、网址、命令行参数或日志。
 
+默认使用 HTTPS。想通过内网 IP 直接访问，免去浏览器安装证书的步骤，可选择[局域网 HTTP 工作台](#局域网-http-工作台)。
+
 ## 证书与启动 Server
 
 **2. 准备可信 HTTPS。** 以下示例使用新的私有目录。若 `$HOME/clowder-self` 已存在，请先停下，避免覆盖原有证书或状态。
@@ -127,6 +129,55 @@ set -a; . "$HOME/.config/litellm/client.env"; set +a
 **7. 发送并核对回复。** 用终端一准备的示例文件试聊。输入“请只读取当前目录的 example.txt，原样回复文件内容”，点「发送」。需要审批时先核对动作和路径。重连后若会话列表出现「待核对审批」，该项暂不计入可处理的待办。点开只会核对当前操作，确认可用后仍须自己决定。核对未通过可返回列表重试。
 
 看到读取记录、回复与示例文件内容相符且本轮成功，才算完成。失败时按会话提示检查工具和模型服务。结果不明时先[核对原会话](../apps/web/README.md#正式入口)，不要重复发送。体验结束后等任务完成，先在终端二、再在终端一按 Ctrl-C，移除临时 CA 信任。
+
+## 局域网 HTTP 工作台
+
+**同网人员可能读取或篡改密码、登录会话、一次性邀请、文件和指令，甚至操作接入的设备。** 只在能承担风险的网络开启，限制路由和防火墙，只放行需要的设备。不要转发端口、使用代理或向公网发布。地址检查无法阻止端口转发。没有把握时沿用[可信 HTTPS](#证书与启动-server)。
+
+完成第 1 步安装后，在配套 `deploy/` 的上一级目录运行。把示例 IP 换成 Server 本机实际的私有 IPv4。只允许 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16` 或回环 `127.0.0.0/8` 原址直连。手机上的回环地址指向手机自己。
+
+```bash
+umask 077
+private="$HOME/clowder-self"
+ip=192.168.1.20
+```
+
+首次使用时，新建私有目录并按提示输入两次密码。若已初始化，请把 `private` 指向原目录，跳过这一步。不要同时运行两个 Server 打开同一个库。
+
+```bash
+mkdir -m 700 "$private" &&
+  "$CLOWDER/bin/clowder-server" init --database "$private/clowder.db" --username admin
+```
+
+### 只用浏览器，不接入设备
+
+不需要证书。请确保当前终端没有设置 `CLOWDER_TLS_CERT` 和 `CLOWDER_TLS_KEY`。此模式不能配对或接入 Daemon。
+
+```bash
+"$CLOWDER/bin/clowder-server" serve --http --bind "$ip" --port 8080 \
+  --database "$private/clowder.db" --web-dir "$CLOWDER/web"
+```
+
+### 用浏览器调度设备
+
+改用下面的前台命令，同时启动 HTTP 工作台和 Daemon 所需的 HTTPS。需要 OpenSSL 3 和[配套部署工具](../deploy/README.md#局域网双入口)。首次启动请留出尚不存在的 `tls` 子目录，重启使用原命令。
+
+```bash
+python3 -B deploy/serve-lan.py --prefix "$CLOWDER" --database "$private/clowder.db" \
+  --tls-dir "$private/tls" --bind "$ip"
+```
+
+两种模式都用浏览器直接打开 `http://192.168.1.20:8080/`，无需域名或给浏览器安装证书。每次打开或刷新先确认风险，再登录或恢复会话。留意页面上的明文提示。HTTP 使用同源 WS，与 HTTPS 独立登录和退出。点「会话」查看站内待办、处理提问和审批。HTTP 不提供系统提醒、后台推送、主屏安装、令牌管理或 CLI 设备授权。
+
+双入口模式还需在目标设备接入 Daemon。
+
+1. 从 Server 本机**只复制公开证书** `$private/tls/ca.pem`，通过可信渠道交给目标账号，在其私有目录中另用新文件名保存，例如 `$HOME/clowder-self/lan-ca.pem`。保留原有证书以便回退，换证时也不要覆盖旧文件。在 Server 运行 `sha256sum "$private/tls/ca.pem"`，在目标设备运行 `sha256sum "$HOME/clowder-self/lan-ca.pem"`，通过独立的可信渠道核对完整摘要和 HTTPS 地址。不要信任 HTTP 页面提供的证书或摘要，不要传输 `server.key`、账号数据库或 Daemon 身份。无需更改系统信任。
+2. 在目标设备安装同版程序。按第 2 步的目录示例准备目标账号的 `daemon-state`、`work` 和 `opencode-instance`，若私有目录已存在，只新建缺少的子目录。无需手工签证书。在「环境与配对」核对地址，再创建邀请。邀请也经明文传输，只批准与预期设备和系统账号一致的申请。
+3. 继续[首次配对](#首次配对)和[配置 Daemon](#配置-daemon-与真实-opencode-实例)。把 `pair` 和 `connect` 两处的参数都换成 `--server https://192.168.1.20:8443 --ca-cert "$HOME/clowder-self/lan-ca.pem"`，按实际地址和文件位置填写。Daemon 仍验证 TLS，通过 HTTPS 和 WSS 接入。已在原地址配对的设备保留原状态，直接运行 `connect`。
+
+打不开时先检查实际 IP、端口、防火墙和代理设置。设备离线时检查是否用了双入口、HTTPS 地址和匹配的 CA。[证书轮换与启动排错](../deploy/README.md#局域网双入口)说明了端口冲突、地址变化和证书过期时如何处理。
+
+关闭明文入口前先在各浏览器退出 HTTP 会话，等任务完成，依次停下 Daemon 和 Server。按[可信 HTTPS 方式](#证书与启动-server)重启。仅停服务不会撤销现有会话，如怀疑泄露，还要处理受影响的凭据。
 
 ## 从源码安装
 
