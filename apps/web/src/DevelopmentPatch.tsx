@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { Button } from '@clowder/ui'
+import { Button, Checkbox } from '@clowder/ui'
+import type { Binding } from './TicketPreview'
 import { newRequestId } from './requestId'
 import css from './TicketPreview.module.css'
 
@@ -50,7 +51,16 @@ export function usePatchInbox(trial: PatchTrial | undefined, csrfToken: string, 
   return { pending: trial && pending, failed: trial && failed }
 }
 
-export function validPatches(run: Patches, files: string[]) {
+export function validPatches(run: Patches, files: string[], review: boolean) {
+  if (run.test_exit != null && !Number.isSafeInteger(run.test_exit)) return false
+  if (review) {
+    if (run.pending !== null) return false
+  } else if (run.revision === 1) {
+    if (run.phase !== 'Waiting' || run.pending !== null || run.receipts.length || run.test_exit != null) return false
+  } else {
+    if (run.phase !== 'Waiting' && run.phase !== 'Confirmed') return false
+    if ((run.phase === 'Waiting') !== (run.pending !== null)) return false
+  }
   const digest = (text: string) => /^[a-f0-9]{64}$/.test(text)
   const valid = (patch: Patch) => patch && /^[a-f0-9]{32}$/.test(patch.item) && files.includes(patch.path) &&
     patch.diff.startsWith('@@ -') && patch.diff.endsWith('\n') && digest(patch.before) && digest(patch.after) && patch.before !== patch.after
@@ -60,11 +70,13 @@ export function validPatches(run: Patches, files: string[]) {
         answer.decision === 'reject' && native_status === 'declined' && readback === answer.patch.before))
 }
 
-export function DevelopmentPatch({ run, review, submit }: {
+export function DevelopmentPatch({ scope, run, review, submit }: {
+  scope: NonNullable<Binding['development_v1']>
   run: Patches
   review: boolean
   submit: (answer?: Answer) => void
 }) {
+  const [selected, setSelected] = useState(false)
   const patch = run.pending
   return <section className={css.patch}>
     <h2>Codex · 单次文件审批</h2>
@@ -80,8 +92,10 @@ export function DevelopmentPatch({ run, review, submit }: {
     {review ? <p role="alert">本次结果待核对。请按原授权号查询，不要重发。</p>
       : run.phase === 'Confirmed' ? <p>本轮已结束。</p>
       : run.phase === 'Waiting' && run.revision === 1 && !patch ? <>
-        <p>以只读模式启动一轮离线 Codex。每次申请均需本人核对。</p>
-        <Button onClick={() => submit()}>启动离线开发会话</Button>
+        <Checkbox checked={selected} onCheckedChange={setSelected}
+          label={`受限工作树写入 · Codex ${scope.codex_version} · 仅限 ${scope.files.join('、')}`} />
+        <p>只为本轮启用。Codex 在只读沙箱中运行，每次写入工作树都需本人单独批准。</p>
+        <Button disabled={!selected} onClick={() => submit()}>启动离线开发会话</Button>
       </> : run.phase === 'Waiting' && patch ? <>
         <p>审批待办 · {patch.item}</p>
         <strong>修改 {patch.path}</strong>
