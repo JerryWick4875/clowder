@@ -13,11 +13,18 @@ const MAX_BYTES: u64 = 512 * 1024;
 const GH_TIMEOUT: Duration = Duration::from_secs(5);
 const GH_FAILED: (i32, &str) = (EXIT_DEVICE, "gh_failed");
 
-async fn get_issue(repo: &str, number: u64) -> Result<Value, (i32, &'static str)> {
+mod ticket;
+
+async fn get(
+    repo: &str,
+    number: u64,
+    suffix: &str,
+    filter: &str,
+) -> Result<Value, (i32, &'static str)> {
     let mut child = Command::new("gh")
         .args(["api", "--hostname", "github.com", "--method", "GET"])
-        .arg(format!("repos/{repo}/issues/{number}"))
-        .args(["--jq", "del(.body, .body_text, .body_html)"])
+        .arg(format!("repos/{repo}/issues/{number}{suffix}"))
+        .args(["--jq", filter])
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env_remove("GH_DEBUG")
@@ -30,8 +37,11 @@ async fn get_issue(repo: &str, number: u64) -> Result<Value, (i32, &'static str)
         .map_err(|_| (EXIT_USAGE, "gh_unavailable"))?;
 
     let data = read_gh(&mut child, GH_TIMEOUT).await?;
-    let body: Value =
-        serde_json::from_slice(&data).map_err(|_| (EXIT_DEVICE, "invalid_response"))?;
+    serde_json::from_slice(&data).map_err(|_| (EXIT_DEVICE, "invalid_response"))
+}
+
+async fn get_issue(repo: &str, number: u64) -> Result<Value, (i32, &'static str)> {
+    let body = get(repo, number, "", "del(.body, .body_text, .body_html)").await?;
     project(&body, repo, number).map_err(|error| (EXIT_DEVICE, error))
 }
 
@@ -159,7 +169,16 @@ fn target(args: &[String]) -> Result<(String, u64), &'static str> {
 }
 
 pub async fn issue(args: &[String]) -> i32 {
+    run(args, false).await
+}
+
+pub async fn ticket(args: &[String]) -> i32 {
+    run(args, true).await
+}
+
+async fn run(args: &[String], with_context: bool) -> i32 {
     let result = match target(args) {
+        Ok((repo, number)) if with_context => ticket::read(&repo, number).await,
         Ok((repo, number)) => get_issue(&repo, number).await,
         Err(error) => Err((EXIT_USAGE, error)),
     };

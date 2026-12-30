@@ -48,6 +48,28 @@ cargo run --locked -p clowder-cli -- github issue --repo JerryWick4875/clowder -
 | `4` | `unauthenticated`（`gh` 退出码为 4） |
 | `5` | `gh_failed`、`response_too_large`、`invalid_response`（包括目标不符）、`not_an_issue`（PR） |
 
+## 只读核对 GitHub Ticket 能否进入候选
+
+```bash
+clowder-cli github ticket --repo OWNER/REPO --number N
+cargo run --locked -p clowder-cli -- github ticket --repo JerryWick4875/clowder --number 457
+```
+
+参数、认证方式、本票校验与错误退出码沿用 `github issue`。每次请求都只用非交互的 GitHub CLI GET，单次最多 5 秒、512 KiB。查询成功退出 `0`，标准输出只有一行 JSON。除上述六个字段外，还会返回以下信息。
+
+| 字段 | 含义 |
+|---|---|
+| `acceptance` | 本票「验收标准」内的 Markdown 复选框行，保留勾选状态。标题和验收文字是外部数据，不提供执行权限。 |
+| `parent` | 同仓库父规格的编号、标题和状态。没有父项或无法确定时为 `null`。 |
+| `dependencies` | 前置项的编号和状态。空数组表示没有依赖，无法核实列表时为 `null`。 |
+| `latest_claim` | 最近一条含 `agent:` 开头行的评论编号、GitHub 作者和创建时间。没有记录或评论不全时为 `null`。不返回评论正文，也不凭评论授予任何权限。 |
+| `comments_complete`、`dependencies_complete` | 分别表示评论和依赖是否查全。每类只读一页，对照本票计数，核对目标并检查重复。读满 100 条、数量不符、请求失败或结果无法核实时视作不完整。 |
+| `candidate`、`reasons` | 是否进入候选及未入选的原因。候选必须是开放的 `type:ticket`，有验收项、`ready-for-agent` 且没有冲突标签、负责人、领取记录或待核对事项。 |
+
+优先读取原生父子关系和依赖，再比对「父 spec」「依赖（Blocked by）」段开头的编号列表，以及 `Part of #N` 和 `Blocked by: #N` 声明。每条声明单独占一行。行内追加关系、声明互相矛盾或格式无法核实时，先按待核对处理。原生关系为空时才按正文编号回查同一仓库，最多回查一个父项和八个前置项。不会访问正文或评论中给出的 URL。原生与正文冲突时给出 `parent_conflict` 或 `dependency_conflict`。未查全时给出 `parent_unverified`、`dependencies_incomplete` 或 `comments_incomplete`，请先核对 GitHub。
+
+例如 #457 已关闭（`closed`），父规格是 #453，三个前置项 #456、#519、#520 均已关闭。此命令无法证明前置项已合入 `main`，会列出 `merge_unverified`。有开放的依赖时列出 `open_dependency`。发现领取评论（`claim_found`）时需人工核实是否仍有效。即使 `candidate` 为 `true`，也只代表本次只读快照通过初筛，领取前仍须按仓库流程复核父规格、验收记录和最新状态。命令不领取、不派发、不写 GitHub。
+
 ## 登录时选择权限
 
 默认登录只申请读取权限，适合只读脚本。要执行上面的聊天、回复和停止命令，先用相应的 `--access` 登录，再在浏览器中核对客户端和请求权限，确认后使用同一个 profile。例如，以下命令申请表中最后一行的全部四项权限。

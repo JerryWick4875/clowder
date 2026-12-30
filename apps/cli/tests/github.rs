@@ -29,13 +29,18 @@ fn fake_gh(dir: &Path, script: &str) {
 }
 
 fn cli(dir: &Path, args: &[&str]) -> Command {
+    let mut command = github(dir, "issue");
+    command.args(args);
+    command
+}
+
+fn github(dir: &Path, subcommand: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_clowder-cli"));
     command
         .env_clear()
         .env("PATH", dir)
         .current_dir(dir)
-        .args(["github", "issue"])
-        .args(args);
+        .args(["github", subcommand]);
     command
 }
 
@@ -219,4 +224,186 @@ fn stops_gh_when_its_output_exceeds_the_limit() {
     let dir = tempdir().unwrap();
     fake_gh(dir.path(), r#"printf '%524289s' x"#);
     reject(&mut cli(dir.path(), &ARGS), 5, "response_too_large");
+}
+
+fn ticket() -> Value {
+    let mut root = issue();
+    root["body"] = json!("## 验收标准\n- [ ] AC01 — 单行输出\n## 其他\nprivate");
+    root["labels"] = json!([{"name":"type:ticket"},{"name":"ready-for-agent"}]);
+    root["assignees"] = json!([]);
+    root["comments"] = json!(0);
+    root["issue_dependencies_summary"] = json!({"total_blocked_by":0,"blocked_by":0});
+    root
+}
+
+fn context(root: &Value, comments: Value, blockers: Value) -> Value {
+    let dir = tempdir().unwrap();
+    fake_gh(
+        dir.path(),
+        r#"
+        [ "$1 $2 $3 $4 $5" = "api --hostname github.com --method GET" ]
+        case "$6" in
+            repos/Cat-Lab/cli.test/issues/41) printf '%s' "$PARENT" ;;
+            repos/Cat-Lab/cli.test/issues/40) printf '%s' "$DEP" ;;
+            repos/Cat-Lab/cli.test/issues/42) printf '%s' "$ROOT" ;;
+            repos/Cat-Lab/cli.test/issues/42/comments\?per_page=100) printf '%s' "$COMMENTS" ;;
+            repos/Cat-Lab/cli.test/issues/42/dependencies/blocked_by\?per_page=100) printf '%s' "$BLOCKERS" ;;
+            *) exit 1 ;;
+        esac
+    "#,
+    );
+    let out = github(dir.path(), "ticket")
+        .args(ARGS)
+        .env("ROOT", root.to_string())
+        .env("PARENT", related(41, "type:spec").to_string())
+        .env("DEP", related(40, "type:ticket").to_string())
+        .env("COMMENTS", comments.to_string())
+        .env("BLOCKERS", blockers.to_string())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty());
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!result.to_string().contains("private"));
+    result
+}
+
+#[test]
+fn standalone_ticket_only_reports_a_candidate_with_acceptance_data() {
+    let result = context(&ticket(), json!([]), json!([]));
+    assert_eq!(result["acceptance"], json!(["- [ ] AC01 — 单行输出"]));
+    assert_eq!(result["candidate"], true);
+    assert_eq!(result["reasons"], json!([]));
+}
+
+#[test]
+fn incomplete_or_claimed_tickets_explain_why_they_cannot_start() {
+    let claim = json!({"id":9, "issue_url":issue()["url"], "user":{"login":"bob"},
+        "created_at":"2026-01-03T00:00:00Z",
+        "body":"agent: private | branch: feat/42-cli | started: today\nprivate"});
+    let mut root = ticket();
+    root["comments"] = json!(1);
+    let result = context(&root, json!([claim]), json!([]));
+    assert_eq!(result["candidate"], false);
+    assert_eq!(result["latest_claim"]["author"], "bob");
+    assert_eq!(result["comments_complete"], true);
+    assert_eq!(result["reasons"], json!(["claim_found"]));
+
+    for (field, value, reason) in [
+        ("state", json!("closed"), "closed"),
+        (
+            "labels",
+            json!([{"name":"type:ticket"}]),
+            "missing_ready_label",
+        ),
+        (
+            "labels",
+            json!([{"name":"ready-for-agent"}]),
+            "missing_ticket_label",
+        ),
+        ("assignees", issue()["assignees"].clone(), "assigned"),
+        ("body", json!(""), "missing_acceptance"),
+        ("comments", json!(2), "comments_incomplete"),
+    ] {
+        let mut root = ticket();
+        root[field] = value;
+        let result = context(&root, json!([]), json!([]));
+        assert_eq!(result["candidate"], false, "{reason}");
+        assert_eq!(result["reasons"], json!([reason]));
+    }
+}
+
+fn related(number: u64, kind: &str) -> Value {
+    let mut data = issue();
+    data["number"] = json!(number);
+    data["labels"] = json!([{"name":kind}]);
+    data["state"] = json!("closed");
+    for key in ["url", "html_url"] {
+        data[key] = json!(
+            data[key]
+                .as_str()
+                .unwrap()
+                .replace("/42", &format!("/{number}"))
+        );
+    }
+    data
+}
+
+#[test]
+fn native_relations_must_be_complete_and_consistent_with_the_ticket() {
+    let parent = related(41, "type:spec");
+    let blocker = related(40, "type:ticket");
+    let mut root = ticket();
+    root["parent_issue_url"] = parent["url"].clone();
+    root["issue_dependencies_summary"]["total_blocked_by"] = json!(1);
+    root["body"] = json!(
+        "## 验收标准\n- [x] AC01 — 单行输出\n## 父 spec\n#41（对应 #41 AC01）\n## 依赖（Blocked by）\n#40。依据 #41。"
+    );
+    let result = context(&root, json!([]), json!([blocker]));
+    assert_eq!(result["parent"]["number"], 41);
+    assert_eq!(result["dependencies"][0]["state"], "closed");
+    assert_eq!(result["dependencies_complete"], true);
+    assert_eq!(result["candidate"], false);
+    assert_eq!(result["reasons"], json!(["merge_unverified"]));
+    let partial = context(&root, json!([]), json!([]));
+    assert_eq!(partial["dependencies_complete"], false);
+    assert_eq!(partial["candidate"], false);
+
+    root["body"] = json!("Part of #39\nBlocked by: #38\n## 验收标准\n- [ ] AC01 — 结果");
+    let conflict = context(&root, json!([]), json!([blocker]));
+    for reason in ["parent_conflict", "dependency_conflict"] {
+        assert!(
+            conflict["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(reason))
+        );
+    }
+}
+
+#[test]
+fn body_fallback_requires_verified_same_repository_issues() {
+    for (declaration, reason) in [
+        ("Part of #41。Blocked by: #40", "dependencies_incomplete"),
+        (
+            "## 依赖（Blocked by）\nNone。Blocked by: #40",
+            "dependencies_incomplete",
+        ),
+        ("Blocked by: None。Part of #39", "parent_unverified"),
+        ("## 补充\n说明。blocked  by：#40", "dependencies_incomplete"),
+    ] {
+        let mut root = ticket();
+        root["parent_issue_url"] = related(41, "type:spec")["url"].clone();
+        root["body"] = json!(format!("{declaration}\n## 验收标准\n- [ ] AC01 — 结果"));
+        let result = context(&root, json!([]), json!([]));
+        assert_eq!(result["candidate"], false, "{declaration}");
+        assert_eq!(result["reasons"], json!([reason]));
+    }
+    for declaration in [
+        "None（可立即开始）\n#40",
+        "None（待确认）、#40",
+        "None。前置为 #40",
+        "#40（已关闭）、#39",
+    ] {
+        let mut root = ticket();
+        root["body"] = json!(format!(
+            "## 验收标准\n- [ ] AC01 — 结果\n## 依赖（Blocked by）\n{declaration}"
+        ));
+        let uncertain = context(&root, json!([]), json!([]));
+        assert_eq!(uncertain["candidate"], false);
+        assert_eq!(uncertain["dependencies_complete"], false);
+    }
+    let mut root = ticket();
+    root["body"] = json!("Part of #41\nBlocked by: #40\n## 验收标准\n- [ ] AC01 — 结果");
+    let result = context(&root, json!([]), json!([]));
+    assert_eq!(result["parent"]["number"], 41);
+    assert_eq!(
+        result["dependencies"],
+        json!([{"number":40,"state":"closed"}])
+    );
+    assert_eq!(result["candidate"], false);
+    root["body"] = json!("Blocked by: #39\n## 验收标准\n- [ ] AC01 — 结果");
+    let unknown = context(&root, json!([]), json!([]));
+    assert_eq!(unknown["candidate"], false);
+    assert_eq!(unknown["reasons"], json!(["dependencies_incomplete"]));
 }
