@@ -6,7 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod candidate;
 mod strict_json;
+pub use candidate::*;
 pub mod worktree;
 pub use strict_json::{StrictJson, StrictValue};
 pub use worktree::*;

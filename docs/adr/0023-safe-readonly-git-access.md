@@ -123,3 +123,9 @@
 - 无新增第三方 Rust crate 或 Cargo 依赖（复用工作区既有 `libc`、`sha2`、`serde`、`serde_json`、`tokio`）。
 - 保持 `PROTOCOL_VERSION = 1` 与 Server `SCHEMA_VERSION = 6`：旧 Daemon 忽略未知 `git_request` 帧，Server 超时返回 `504 timeout` 且不触碰仓库或启动 Agent；新 Daemon 连接旧 Server（缺 `connection_generation`）时对 `git_request` 按 `generation_mismatch` fail-closed 拒绝。
 - 同步更新 `packages/protocol/README.md`、`apps/server/README.md`、`apps/daemon/README.md`；S3-3b 与 S3-4a 直接消费本 ADR 冻结的 REST 路径、信封字段、错误码与完整 diff `digest` 语义。
+
+### 专用工作树的提交审阅例外（#534）
+
+[ADR-0042](0042-development-contract.md) 允许本人核对本次绑定的提交。仅在独立 HTTPS 试用、已独占绑定的专用 Linux 工作树、双方另行协商 `candidate_diff_v1` 时开放。普通会话、Bearer、文件和 Git 路由的权限及两种 scope 均不变。浏览器不能传路径、引用、版本或命令。Server 从本人本次尝试的原始绑定读取基线提交和树，以新请求核对同一配对、连接代次、根会话和当前任务，回复前重查。无法核对就拒绝，不回退。
+
+Daemon 在同一私有快照内限定完整小写对象 ID，关闭对象替换，核实基线与当前 HEAD 的树和祖先关系。允许固定的 `rev-parse --verify`、`merge-base --is-ancestor` 和仅这两个提交之间的 `diff --numstat -z` 与文本差异。禁用重命名检测、外部差异、文本转换及颜色。改名分列删除和新增。再次从现场独立核实同一干净候选及清单。沿用既有受限进程、并发、时限和响应上限。最多 1,000 项，清单与补丁分别限 512 KiB。二进制标明省略，补丁超限或编码不可用时整段不展示。清单不完整、版本变化或失权时不返回部分结果。结果只代表读取时刻，不生成会话引用或授权后续动作。

@@ -42,6 +42,8 @@
 
 ## 专用工作树只读核对
 
+审阅已提交差异还需协议 1 的 `candidate_diff_v1` 和下述工作树核对能力。Server 发送 `compare_candidate`，含本次 `probe` 和原绑定的 `base` 版本。Daemon 在 `candidate_comparison` 的 `request` 回显原请求，`diff` 为核对失败的 null 或候选 `version`、`files`（相对路径、二进制标识）与 `patch`。补丁类型为 `text`（带 content）、`list_limit`（清单超过 1,000 项或 512 KiB，省略整个清单和补丁）、`too_large`（补丁超过 512 KiB）或 `non_text`（非文本）。仅 Server 用原绑定发起，响应须匹配请求和再次核对的工作树版本。详见 [candidate.rs](src/candidate.rs) 和 [ADR-0023](../../docs/adr/0023-safe-readonly-git-access.md)。
+
 协议 1 的可选能力 `worktree_inspection_v1` 仅由[专用 Linux 连接](../../apps/daemon/README.md#仅核对专用工作树)在升级时声明。旧端不声明就不发送。Server 仅在独立试用中发送 `inspect_worktree`，携带新生成的内部请求号、当前连接代次与两端独立登记的 `permit`。Daemon 对照本机登记、配对、UID、既有会话和实际仓库，返回 `worktree_inspection`。其中 `probe` 回显原始请求内容（无 type），`version` 包含提交 `head`、Git 树 `tree`、SHA-256 清单 `manifest`。核对失败时 `version` 为空。未知字段、缺能力、晚到、失联、目标或代次不符均不能确认。帧结构见 [worktree.rs](src/worktree.rs)。沿用只读 Git 调度队列、时限与取消机制，旧 Git 帧、文件接口和普通聊天无新增权限。
 
 ## 候选检查

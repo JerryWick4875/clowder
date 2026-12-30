@@ -3,6 +3,7 @@ import { Badge, Button, Input } from '@clowder/ui'
 import { BookOpenCheck, GitBranch } from 'lucide-react'
 import { ProjectChecks } from './ProjectChecks'
 import { newRequestId } from './requestId'
+import { CandidateDiff } from './CandidateDiff'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
 
@@ -160,7 +161,7 @@ export function TicketPreview(props: Trial) {
           ? <Button variant="primary" onClick={() => void read(ticket)}>进入确认页</Button>
           : <div role="status">暂不能确认。{ticket.reasons.map(key => Object.hasOwn(reasons, key) ? reasons[key] : '信息待核对').join('。')}</div>}
     </article>}
-    {props.binding && !busy && <WorktreeBinding key={input + String(confirming)}
+    {props.binding && !busy && <WorktreeBinding key={JSON.stringify([repo, revision, input, confirming])}
       {...props} number={/^[1-9]\d*$/.test(input) ? Number(input) : 0}
       digest={confirming ? ticket?.ticket_digest : undefined} />}
   </main>
@@ -168,7 +169,7 @@ export function TicketPreview(props: Trial) {
 
 type Action = 'inspect' | 'confirm' | 'lookup' | 'inspect_claim' | 'claim'
 
-interface Binding {
+export interface Binding {
   request_id: string
   number: number
   revision: string
@@ -316,6 +317,8 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
             <dt>{view.comment_id ? '领取评论' : '计划评论'}</dt><dd>{view.comment_id && `#${view.comment_id} · `}{view.comment}</dd>
           </>}
         </dl>
+        {view.task_id && view.bound_request && !view.needs_review && !view.confirmation &&
+          <CandidateDiff binding={view} csrfToken={csrfToken} revalidate={revalidate} />}
         {view.confirmation && view.actor && <fieldset className={css.approvals}>
           <legend>逐项确认领取 · 仅隔离替身</legend>
           {[`添加负责人 @${view.actor}`, '添加 in-progress，移除 ready-for-agent', `追加评论 ${view.comment}`].map((label, i) =>

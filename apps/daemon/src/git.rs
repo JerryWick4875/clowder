@@ -525,6 +525,7 @@ fn is_forbidden_config_entry(section: &str, key: &str, value: &str) -> bool {
 #[cfg(target_os = "linux")]
 mod linux_git {
     mod binding;
+    mod candidate;
     use super::*;
     use std::ffi::{CStr, CString, OsString};
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -4734,7 +4735,36 @@ mod unit_tests {
             assert_eq!(std::fs::read_to_string(&extra).unwrap(), "keep");
             std::fs::remove_file(extra).unwrap();
             assert_eq!(std::fs::read(git.join("index")).unwrap(), index);
+            std::fs::write(fx.workspace.join("file"), "candidate\n").unwrap();
+            std::fs::write(fx.workspace.join("image"), [0, 1]).unwrap();
+            clean_git(&fx.workspace, &["add", "."]);
+            clean_git(&fx.workspace, &["commit", "-m", "candidate"]);
+            let compare = |base| service.candidate_diff(&permit, probe.clone(), Some(1), base);
+            let diff = compare(original.clone()).await.unwrap();
+            assert_ne!(diff.version.head, original.head);
+            assert_eq!(diff.files.len(), 2);
+            assert_eq!(diff.files[0].path, "file");
+            assert!(diff.files[1].binary);
+            assert!(
+                matches!(diff.patch, clowder_protocol::CandidatePatch::Text(ref text)
+                if text.contains("-base") && text.contains("+candidate"))
+            );
+            let mut wrong_tree = original.clone();
+            wrong_tree.tree = diff.version.tree;
+            assert!(compare(wrong_tree).await.is_none());
+            let mut arbitrary = original.clone();
+            arbitrary.head = "HEAD~1".into();
+            assert!(compare(arbitrary).await.is_none());
+            std::fs::write(fx.workspace.join("file"), vec![b'x'; GIT_DIFF_MAX_BYTES]).unwrap();
+            clean_git(&fx.workspace, &["commit", "-am", "large"]);
+            let large = compare(original.clone()).await.unwrap();
+            assert!(matches!(
+                large.patch,
+                clowder_protocol::CandidatePatch::TooLarge
+            ));
+            assert_eq!(large.files.len(), 2);
             clean_git(&fx.workspace, &["switch", "-c", "feat/moved"]);
+            assert!(compare(original).await.is_none());
             assert!(inspect(probe).await.is_none());
         }
 

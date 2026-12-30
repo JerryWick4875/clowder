@@ -118,6 +118,53 @@ test('binding requires a reviewed baseline, a lost reply can only be queried', a
   expect(requests).toEqual(['inspect', 'confirm', 'lookup'])
 })
 
+test('candidate comparison refuses mismatched binding, stale responses and revoked access', async () => {
+  const base = 'a'.repeat(40)
+  const binding = { session_id: 'root', environment_id: 'linux', instance_id: 'tool', system_account: 'test',
+    directory: '/project/work', branch: 'feat/42', base, generation: 3,
+    task_id: 'task', bound_request: 'bound', needs_review: false }
+  let access = true
+  let attempt = 0
+  let release!: () => void
+  const fetch = vi.fn(async (url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    const view = { ...input, ...binding }
+    if (url === '/api/github/binding') return Response.json(view)
+    attempt++
+    if (attempt === 5) await new Promise<void>(resolve => { release = resolve })
+    return Response.json({ ...view, base: attempt === 1 ? 'b'.repeat(40) : base,
+      diff: { version: { head: 'c'.repeat(40), tree: 'd'.repeat(40), manifest: 'e'.repeat(64) },
+        files: attempt === 3 ? [] : [{ path: 'note', binary: false }],
+        patch: attempt === 3 ? { kind: 'list_limit' } : { kind: 'text', content: '+candidate' } } })
+  })
+  vi.stubGlobal('fetch', fetch)
+  const { rerender } = render(<TicketPreview binding repo={repo} revision="trial" csrfToken="session" revalidate={async () => access} />)
+  const select = (value: string) => fireEvent.change(screen.getByLabelText('票号'), { target: { value } })
+  select('42')
+  fireEvent.click(screen.getByText('查询绑定'))
+  const compare = await screen.findByText('查看候选差异')
+  fireEvent.click(compare)
+  expect((await screen.findByRole('alert')).textContent).toContain('绑定或基线')
+  expect(screen.queryByText('+candidate')).toBeNull()
+  fireEvent.click(compare)
+  await screen.findByText('+candidate')
+  expect(JSON.parse(String(fetch.mock.calls[2]?.[1].body))).toEqual({ repo, revision: 'trial', number: 42,
+    task_id: 'task', bound_request: 'bound', request_id: expect.any(String) })
+  fireEvent.click(compare)
+  expect((await screen.findByRole('alert')).textContent).toContain('文件清单超限')
+  expect(screen.queryByText('+candidate')).toBeNull()
+  access = false
+  fireEvent.click(compare)
+  expect((await screen.findByRole('alert')).textContent).toContain('登录或权限')
+  expect(screen.queryByText('+candidate')).toBeNull()
+  access = true
+  fireEvent.click(compare)
+  rerender(<TicketPreview binding repo={repo} revision="other" csrfToken="session" revalidate={async () => true} />)
+  await act(async () => release())
+  expect(screen.queryByText('+candidate')).toBeNull()
+  expect(screen.queryByText('查看候选差异')).toBeNull()
+})
+
 test('claim requires the displayed assignee, labels and comment and only queries after a lost response', async () => {
   const requests: Array<Record<string, unknown>> = []
   let full = true
