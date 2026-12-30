@@ -942,6 +942,12 @@ export function TargetSelection({
           </>
         )}
 
+      {directChat && selectedInstance?.tool === 'codex' && selectedInstance.status === 'available' && (
+        <p role="status" className={styles.notice}>
+          Clowder 目前以只读模式启动 Codex，适合审阅代码。如需写入文件，请另行确认哪些环境支持写入。
+        </p>
+      )}
+
       {selectedEnvironment &&
         selectedEnvironment.status === 'online' &&
         selectedInstance &&

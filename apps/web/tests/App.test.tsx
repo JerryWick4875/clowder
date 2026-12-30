@@ -1755,14 +1755,21 @@ test('切换环境、实例或环境掉线时丢弃旧目录校验结果，不�
       environment: { id: environmentId, connection_generation: 1 },
       instances: [
         {
-          id: 'opencode-work',
-          tool: 'opencode',
-          tool_label: 'OpenCode',
+          id: 'review',
+          tool: 'codex',
+          tool_label: 'Codex',
           system_account: 'alice',
           status: 'available',
         },
         {
-          id: 'opencode-alt',
+          id: 'audit',
+          tool: 'codex',
+          tool_label: 'Codex',
+          system_account: 'alice',
+          status: 'available',
+        },
+        {
+          id: 'codex-alt',
           tool: 'opencode',
           tool_label: 'OpenCode',
           system_account: 'alice',
@@ -1776,7 +1783,7 @@ test('切换环境、实例或环境掉线时丢弃旧目录校验结果，不�
       return json(200, {
         target: {
           environment_id: 'env_desktop_alice',
-          instance_id: 'opencode-work',
+          instance_id: 'review',
           directory: '/work/b',
           canonical_directory: '/real/work/b',
           connection_generation: 1,
@@ -1801,7 +1808,9 @@ test('切换环境、实例或环境掉线时丢弃旧目录校验结果，不�
   await user.click(await screen.findByRole('option', { name: /laptop · alice.*env_laptop_alice/ }))
   await target.findByRole('list', { name: '实例核对' })
   await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
-  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.click(await screen.findByRole('option', { name: /Codex · review/ }))
+  expect(target.getByText(/Clowder 目前以只读模式启动 Codex.*适合审阅.*写入.*另行确认/)).toBeTruthy()
+  expect(checkCalls).toBe(0)
   await user.type(target.getByLabelText('工作目录'), '/work/a')
   await user.click(target.getByRole('button', { name: '校验目录' }))
   expect(target.getByRole('button', { name: '校验目录' }).getAttribute('aria-busy')).toBe('true')
@@ -1814,7 +1823,7 @@ test('切换环境、实例或环境掉线时丢弃旧目录校验结果，不�
       json(200, {
         target: {
           environment_id: 'env_laptop_alice',
-          instance_id: 'opencode-work',
+          instance_id: 'review',
           directory: '/work/a',
           canonical_directory: '/old/work/a',
           connection_generation: 1,
@@ -1832,6 +1841,7 @@ test('切换环境、实例或环境掉线时丢弃旧目录校验结果，不�
     )
     await oldCheck
   })
+  expect(target.queryByText(/只读模式/)).toBeNull()
   expect(target.queryByText('实际目录：「/old/work/a」')).toBeNull()
   expect(target.queryByText(/Stale Model/)).toBeNull()
   expect(target.queryByRole('combobox', { name: '思考强度' })).toBeNull()
@@ -1839,25 +1849,33 @@ test('切换环境、实例或环境掉线时丢弃旧目录校验结果，不�
   // Validate desktop, then switch instance: old validated options must disappear.
   await target.findByRole('list', { name: '实例核对' })
   await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
-  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.click(await screen.findByRole('option', { name: /Codex · review/ }))
   await user.type(target.getByLabelText('工作目录'), '/work/b')
   await user.click(target.getByRole('button', { name: '校验目录' }))
   expect(await target.findByText('实际目录：「/real/work/b」')).toBeTruthy()
   expect(target.getByRole('combobox', { name: '模型' })).toBeTruthy()
 
   await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
-  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-alt/ }))
+  await user.click(await screen.findByRole('option', { name: /Codex · audit/ }))
+  expect(target.queryByText('实际目录：「/real/work/b」')).toBeNull()
+  expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
+  expect(target.getByText(/只读模式/)).toBeTruthy()
+
+  await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
+  await user.click(await screen.findByRole('option', { name: /OpenCode · codex-alt/ }))
+  expect(target.queryByText(/只读模式/)).toBeNull()
   expect(target.queryByText('实际目录：「/real/work/b」')).toBeNull()
   expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
 
   // Re-select and validate, then push a WSS status change for the selected environment.
   await user.click(target.getByRole('combobox', { name: 'Agent 实例' }))
-  await user.click(await screen.findByRole('option', { name: /OpenCode · opencode-work/ }))
+  await user.click(await screen.findByRole('option', { name: /Codex · review/ }))
   const directory = target.getByLabelText('工作目录')
   await user.clear(directory)
   await user.type(directory, '/work/b')
   await user.click(target.getByRole('button', { name: '校验目录' }))
   expect(await target.findByRole('combobox', { name: '模型' })).toBeTruthy()
+  expect(target.getByText(/只读模式/)).toBeTruthy()
   const socket = FakeWebSocket.instances[0]!
   socket.open()
   await act(async () => {
@@ -1870,6 +1888,7 @@ test('切换环境、实例或环境掉线时丢弃旧目录校验结果，不�
     })
   })
   expect(await target.findByText(/该运行环境已离线，无法查询实例或校验目录/)).toBeTruthy()
+  expect(target.queryByText(/只读模式/)).toBeNull()
   expect(target.queryByText('实际目录：「/real/work/b」')).toBeNull()
   expect(target.queryByRole('combobox', { name: '模型' })).toBeNull()
 })
