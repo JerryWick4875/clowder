@@ -2807,6 +2807,83 @@ mod linux_git {
     }
 }
 
+/// Inspect only a dedicated linked checkout against a pre-approved common directory.
+/// Use the same shadow metadata and limited Git subprocesses as read-only status.
+#[cfg(target_os = "linux")]
+pub(crate) fn check_candidate(
+    workspace: &PinnedAllowedRoot,
+    common: &PinnedAllowedRoot,
+) -> Result<(String, String, String, PathBuf), GitOpError> {
+    let cancelled = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(GIT_REQUEST_TIMEOUT_SECS);
+    let repo = linux_git::resolve_and_validate_repo(
+        workspace.canonical_path(),
+        std::slice::from_ref(workspace),
+        std::slice::from_ref(common),
+        deadline,
+        &cancelled,
+    )?;
+    if !repo.is_worktree || repo.commondir_canonical != common.canonical_path() {
+        return Err(GitOpError::InvalidDirectory);
+    }
+    let read = |args: &[&str]| {
+        let run = linux_git::run_git_command(
+            Path::new(DEFAULT_GIT_BINARY),
+            &repo,
+            &args
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>(),
+            MAX_STATUS_STDOUT_BYTES,
+            deadline,
+            &cancelled,
+            #[cfg(test)]
+            None,
+        )?;
+        if run.exit_code != Some(0) || run.truncated_output {
+            return Err(GitOpError::GitFailed);
+        }
+        Ok(run.stdout)
+    };
+    // Status alone may hide assume-unchanged, skip-worktree or a dirty
+    // submodule. Only ordinary indexed files are supported in this profile.
+    let index = read(&["ls-files", "--stage", "-v", "-z"])?;
+    if index.split(|b| *b == 0).any(|line| {
+        !line.is_empty() && !line.starts_with(b"H 100644 ") && !line.starts_with(b"H 100755 ")
+    }) {
+        return Err(GitOpError::InvalidDirectory);
+    }
+    let status = read(&[
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--branch",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--ignore-submodules=dirty",
+    ])?;
+    if status
+        .split(|b| *b == 0)
+        .any(|line| !line.is_empty() && !line.starts_with(b"# "))
+    {
+        return Err(GitOpError::InvalidDirectory);
+    }
+    let parsed = parse_porcelain_v2_z(&status, 1, false)?;
+    let tree = read(&["rev-parse", "--verify", "HEAD^{tree}"])?;
+    let tree = std::str::from_utf8(&tree)
+        .map_err(|_| GitOpError::InvalidGitMetadata)?
+        .trim_end();
+    if !matches!(tree.len(), 40 | 64) || !tree.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(GitOpError::InvalidGitMetadata);
+    }
+    Ok((
+        parsed.branch.ok_or(GitOpError::InvalidDirectory)?,
+        parsed.head_oid.ok_or(GitOpError::InvalidDirectory)?,
+        tree.to_owned(),
+        repo.gitdir_canonical,
+    ))
+}
+
 fn parse_status_xy_char(byte: u8) -> GitChangeKind {
     match byte {
         b'.' => GitChangeKind::Unmodified,

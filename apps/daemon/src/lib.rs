@@ -6,6 +6,8 @@ pub mod acp;
 pub mod adapter;
 #[cfg(any(unix, all(windows, target_arch = "x86_64")))]
 pub mod chat;
+#[cfg(target_os = "linux")]
+pub mod checks;
 #[cfg(unix)]
 pub mod codex;
 #[cfg(unix)]
