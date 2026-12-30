@@ -1151,26 +1151,29 @@ async fn git_timeout_kills_process_group_and_releases_permit_after_reap() {
     // refs and objects into the shadow Git directory inside the 200 ms deadline.
     run_git_setup(&fx.workspace, &["init", "-b", "main"]);
 
-    let pid_file = fx.outside.join("grandchild.pid");
-    let fake_git = fx.outside.join("slow-git.sh");
+    let fake_git = fx.outside.join("slow-git");
+    let pid_file = fake_git.with_extension("pid");
     // The grandchild signals readiness itself, while still in the fake Git's group.
     // In a POSIX subshell $$ is the parent shell's PID. exec preserves the child's PID.
-    std::fs::write(
-        &fake_git,
-        format!(
-            r#"#!/bin/sh
+    let script = r#"#!/bin/sh
 (
     read -r pid comm state parent group rest < /proc/self/stat || exit 1
     [ "$parent" = "$$" ] && [ "$group" = "$$" ] || exit 1
-    echo "$pid" > '{}' || exit 1
+    echo "$pid" > "$0.pid" || exit 1
     exec sleep 60
 ) &
 wait "$!"
-"#,
-            pid_file.display()
-        ),
-    )
-    .unwrap();
+"#;
+    // Only the writer opens the script for writing. A concurrent fork of the test
+    // process could otherwise inherit that descriptor and block exec with ETXTBSY.
+    let status = Command::new("/bin/sh")
+        .env_clear()
+        .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
+        .arg(script)
+        .arg(&fake_git)
+        .status()
+        .expect("start slow Git script writer");
+    assert!(status.success(), "writing slow Git script failed: {status}");
     std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let timeout = Duration::from_millis(200);
