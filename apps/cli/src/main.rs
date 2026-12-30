@@ -1,6 +1,6 @@
 use clowder_cli::{
-    EXIT_AUTH, EXIT_DEVICE, EXIT_NETWORK, EXIT_OK, EXIT_USAGE, args::parse_args, http::client,
-    interaction, profile, query, recovery, stop, submit,
+    EXIT_AUTH, EXIT_DEVICE, EXIT_NETWORK, EXIT_OK, EXIT_USAGE, args::parse_args, github,
+    http::client, interaction, profile, query, recovery, stop, submit,
 };
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -206,10 +206,21 @@ async fn query_command(args: &[String]) -> i32 {
 
 #[tokio::main]
 async fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(std::ffi::OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        // std::env::args would panic and print untrusted argument bytes.
+        output(json!({"error":"invalid_arguments"}));
+        std::process::exit(EXIT_USAGE);
+    };
     let code = match args.first().map(String::as_str) {
         Some("device") if args.get(1).map(String::as_str) == Some("login") => {
             device_login(&args[2..]).await
+        }
+        Some("github") if args.get(1).map(String::as_str) == Some("issue") => {
+            github::issue(&args[2..]).await
         }
         Some("query") => query_command(&args[1..]).await,
         Some("recovery") => recovery::run(&args[1..]).await,

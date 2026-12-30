@@ -22,6 +22,32 @@ cargo run --locked -p clowder-cli -- stop --profile work --session SESSION_ID --
 cargo run --locked -p clowder-cli -- stop --profile work --session SESSION_ID --generation 7 --wait 15
 ```
 
+## 只读查看一张 GitHub Issue
+
+在已配置 GitHub CLI（`gh`）的本机执行以下命令。这个子命令不需要登录 Clowder，不读写 profile，也不接收或保存凭据。
+
+```bash
+clowder-cli github issue --repo OWNER/REPO --number N
+cargo run --locked -p clowder-cli -- github issue --repo JerryWick4875/clowder --number 457
+```
+
+只接受这两个参数。`OWNER` 为 1–39 个 ASCII 字母、数字或单连字符，首尾必须是字母或数字。`REPO` 为 1–100 个 ASCII 字母、数字、点、下划线或连字符，不能是 `.` 或 `..`。`N` 为十进制正整数（不超过 `u64` 上限）。
+
+命令只调用一次非交互的 `gh api --hostname github.com --method GET repos/OWNER/REPO/issues/N`，由 `gh` 过滤正文。CLI 最多读取 512 KiB，在 5 秒内等待读取与进程退出，核对响应的仓库、编号和链接。仓库名忽略大小写，输出保留参数的写法。成功时退出码为 `0`，标准输出只有一行 JSON。例如以下结果表示一张尚未关闭、没有标签和负责人的 Issue。
+
+```json
+{"assignees":[],"labels":[],"number":1,"repo":"example/demo","state":"open","title":"完善说明"}
+```
+
+`state` 为 `open` 或 `closed`，`labels` 为标签名列表，`assignees` 为 GitHub 登录名列表。命令不读取评论、不判断能否领取。仓库名或返回字段若含可识别的 GitHub 或 Clowder token 样式，也会拒绝。失败只输出一行 `{"error":"<错误码>"}`，不回显原始响应和诊断信息。
+
+| 退出码 | 错误码 |
+|---|---|
+| `2` | `missing_repo`、`invalid_repo`、`missing_number`、`invalid_number`、`invalid_arguments`、`gh_unavailable`（无法启动） |
+| `3` | `gh_timeout` |
+| `4` | `unauthenticated`（`gh` 退出码为 4） |
+| `5` | `gh_failed`、`response_too_large`、`invalid_response`（包括目标不符）、`not_an_issue`（PR） |
+
 ## 登录时选择权限
 
 默认登录只申请读取权限，适合只读脚本。要执行上面的聊天、回复和停止命令，先用相应的 `--access` 登录，再在浏览器中核对客户端和请求权限，确认后使用同一个 profile。例如，以下命令申请表中最后一行的全部四项权限。
@@ -48,7 +74,7 @@ token 只从 profile 读取并放在 HTTPS `Authorization: Bearer` 请求头，�
 
 ## 只读查询
 
-所有查询都使用已授权 owner 的 profile；会话列表、会话详情与事件读取复用 `read_targets` scope。查询命令不提交消息、不回复交互、不停止任务、不创建或撤销 token，也不修改本地 profile。
+所有 `query` 子命令都使用已授权 owner 的 profile；会话列表、会话详情与事件读取复用 `read_targets` scope。查询命令不提交消息、不回复交互、不停止任务、不创建或撤销 token，也不修改本地 profile。
 
 | 命令 | 必填参数 | 对应只读接口与结果 |
 |---|---|---|
