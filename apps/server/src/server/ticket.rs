@@ -35,6 +35,8 @@ struct Registration {
 struct Sandbox {
     #[serde(default)]
     reports: bool,
+    #[serde(default)]
+    draft_pr: bool,
     socket: String,
     actor: String,
     actor_id: u64,
@@ -115,6 +117,7 @@ impl Registration {
             && if let Some(mock) = &record.claim_sandbox {
                 cfg!(target_os = "linux")
                     && record.binding.is_some()
+                    && (!mock.draft_pr || record.candidate_push_v1.is_some())
                     && record.token.is_empty()
                     && record.identity_sha256.is_empty()
                     && Path::new(&mock.socket).is_absolute()
@@ -262,6 +265,7 @@ pub(super) struct Trial {
     authority: u64,
     commits: Mutex<HashMap<String, check::CommitPending>>,
     pushes: Mutex<HashMap<String, check::PushPending>>,
+    drafts: Mutex<HashMap<String, check::DraftPending>>,
     report_previews: Mutex<HashMap<String, binding::report::Preview>>,
     pending: Mutex<HashMap<String, binding::Confirmation>>,
 }
@@ -315,6 +319,7 @@ impl Trial {
             checks: Mutex::default(),
             commits: Mutex::default(),
             pushes: Mutex::default(),
+            drafts: Mutex::default(),
             proofs: Mutex::default(),
             authority: OsRng.next_u64().max(1),
             report_previews: Mutex::new(HashMap::new()),

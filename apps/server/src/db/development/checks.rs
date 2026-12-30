@@ -5,7 +5,10 @@ use clowder_protocol::{
     CANDIDATE_COMMIT, CANDIDATE_PUSH, CheckReport, CheckResult, CommitIntent, CommitReport,
     CommitResult, PROJECT_CHECK, PushIntent, PushPermit, PushReport, PushResult, WorktreeVersion,
 };
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+const DRAFT_PR: &str = "draft_pr";
 
 #[derive(Serialize)]
 pub(crate) struct CheckEntry {
@@ -23,6 +26,7 @@ enum Intent<'a> {
     Check,
     Commit(&'a CommitIntent),
     Push(&'a PushIntent),
+    Draft(&'a Value),
 }
 
 impl DevelopmentTask {
@@ -64,6 +68,7 @@ impl DevelopmentTasks<'_> {
                 Some(PROJECT_CHECK) => return Ok(Step::Check),
                 Some(CANDIDATE_COMMIT) => return Ok(Step::Commit),
                 Some(CANDIDATE_PUSH) => return Ok(Step::Push),
+                Some(DRAFT_PR) => return Ok(Step::Deliver),
                 _ => {}
             }
         }
@@ -292,6 +297,59 @@ impl DevelopmentTasks<'_> {
         self.begin_local(owner, login, request, old, None, Intent::Commit(intent))
     }
 
+    pub(crate) fn draft(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+    ) -> Result<Option<LocalEntry<Value, Value>>, StoreError> {
+        Ok(self.history(owner, task, DRAFT_PR)?.pop())
+    }
+
+    pub(crate) fn begin_draft(
+        &self,
+        owner: i64,
+        login: i64,
+        old: &DevelopmentTask,
+        request: &str,
+        command: &Value,
+    ) -> Result<DevelopmentTask, StoreError> {
+        if old.claim.is_none() || command["operation"] != request {
+            return Err(StoreError::RequestConflict);
+        }
+        self.begin_local(owner, login, request, old, None, Intent::Draft(command))
+    }
+
+    pub(crate) fn confirm_draft(
+        &self,
+        owner: i64,
+        login: i64,
+        prior: &DevelopmentTask,
+        created: &Value,
+    ) -> Result<(), StoreError> {
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        reports::authorize(&tx, owner, login, prior)?;
+        if prior.phase != Phase::Unknown
+            || current(&tx, owner, &prior.task_id)?.as_ref() != Some(prior)
+            || tx.execute(
+                "UPDATE development_requests SET snapshot=json_set(snapshot,'$.phase','Confirmed',
+                '$.revision',(snapshot->>'$.revision')+1,'$.check.report',json(?),'$.check.ended',?)
+                WHERE account_id=? AND request_id=? AND current AND snapshot->>'$.check.recipe'=?",
+                params![
+                    encode(created)?,
+                    crate::auth::now_unix_secs(),
+                    owner,
+                    prior.request_id,
+                    DRAFT_PR
+                ],
+            )? != 1
+        {
+            return Err(StoreError::RequestConflict);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn begin_check(
         &self,
         owner: i64,
@@ -316,22 +374,31 @@ impl DevelopmentTasks<'_> {
             Intent::Check => PROJECT_CHECK,
             Intent::Commit(_) => CANDIDATE_COMMIT,
             Intent::Push(_) => CANDIDATE_PUSH,
+            Intent::Draft(_) => DRAFT_PR,
         };
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !old.check_ready()
             || current(&tx, owner, &old.task_id)?.as_ref() != Some(old)
-            || !tx
-                .prepare(
-                    "SELECT 1 FROM login_sessions WHERE id=? AND account_id=? AND expires_at>?",
-                )?
-                .exists(params![login, owner, crate::auth::now_unix_secs()])?
+            || (recipe == DRAFT_PR
+                && tx
+                    .prepare(
+                        "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=?
+                    AND snapshot->>'$.check.recipe'=?",
+                    )?
+                    .exists(params![owner, old.task_id, DRAFT_PR])?)
         {
             return Err(StoreError::RequestConflict);
         }
-        verify_target(&tx, owner, &old.target)?;
+        reports::authorize(&tx, owner, login, old)?;
         let mut task = old.clone();
-        task.phase = Phase::Sent;
+        // The HTTP caller may disappear immediately after commit. A draft
+        // starts unresolved; only readback of the original effect can settle it.
+        task.phase = if recipe == DRAFT_PR {
+            Phase::Unknown
+        } else {
+            Phase::Sent
+        };
         task.revision += 1;
         task.request_id = request.into();
         if let Some(version) = version {
@@ -352,6 +419,13 @@ impl DevelopmentTasks<'_> {
             params![owner, request, &digest[..], encode(&task)?, recipe, encode(old.phase)?, login,encode(intent)?],
         )? != 1 {
             return Err(StoreError::RequestConflict);
+        }
+        if recipe == DRAFT_PR {
+            tx.execute(
+                "UPDATE development_requests SET snapshot=json_set(snapshot,'$.check.started',?)
+                WHERE account_id=? AND request_id=? AND current",
+                params![crate::auth::now_unix_secs(), owner, request],
+            )?;
         }
         tx.commit()?;
         Ok(task)

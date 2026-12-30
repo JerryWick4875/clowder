@@ -838,3 +838,70 @@ fn development_authorization_reserves_only_a_fresh_root_once() {
         1
     );
 }
+
+#[test]
+fn draft_pr_keeps_the_claim_and_prevents_recreation_even_after_recovery() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let store = Store::open_initialized(&path).unwrap();
+    let login = store
+        .create_login_session(1, &[1; 32], "csrf", 0, i64::MAX)
+        .unwrap();
+    let mut db = store.development_tasks();
+    let mut task = db.bind(1, login, "bind", &target()).unwrap().task;
+    let claim = Claim {
+        bound_request: "bind".into(),
+        request_id: "claim".into(),
+        actor: "alice".into(),
+        actor_id: 9,
+        repo: "demo/client".into(),
+        digest: "digest".into(),
+        comment: "agent: one".into(),
+    };
+    let intent = json!({"operation":"draft"});
+    assert!(db.begin_draft(1, login, &task, "draft", &intent).is_err());
+    use ClaimEffect::*;
+    for effect in [Assign, AddProgress, RemoveReady, Comment] {
+        let sent = db.claim(1, login, &task, &claim, effect).unwrap().task;
+        let outcome = if effect == Comment {
+            Outcome::Commented(7)
+        } else {
+            Outcome::Succeeded
+        };
+        task = db.settle(1, &sent, outcome).unwrap();
+    }
+    assert!(
+        db.begin_draft(1, login + 1, &task, "draft", &intent)
+            .is_err()
+    );
+    assert!(db.begin_draft(1, login, &task, "peer", &intent).is_err());
+    let pending = db.begin_draft(1, login, &task, "draft", &intent).unwrap();
+    assert_eq!(pending.phase, Phase::Unknown);
+    assert_eq!(db.overview_step(1, &pending).unwrap(), Step::Deliver);
+    assert!(
+        db.begin_draft(1, login, &task, "peer", &json!({"operation":"peer"}))
+            .is_err()
+    );
+    drop(store);
+    let store = Store::open_initialized(&path).unwrap();
+    store.recover_on_startup(3).unwrap();
+    let db = store.development_tasks();
+    assert!(db.draft(2, &task).unwrap().is_none());
+    assert_eq!(db.draft(1, &task).unwrap().unwrap().intent, intent);
+    let created = json!({"number":73,"id":573,"url":"https://github.com/demo/client/pull/73"});
+    assert!(db.confirm_draft(1, login + 1, &pending, &created).is_err());
+    db.confirm_draft(1, login, &pending, &created).unwrap();
+    assert!(db.confirm_draft(1, login, &pending, &created).is_err());
+    let current = db.current(1, &task.task_id).unwrap().unwrap();
+    assert_eq!(current.phase, Phase::Confirmed);
+    assert_eq!(current.claim, Some(claim));
+    assert_eq!(
+        db.draft(1, &current).unwrap().unwrap().report,
+        Some(created)
+    );
+    assert!(
+        db.begin_draft(1, login, &current, "retry", &json!({"operation":"retry"}))
+            .is_err()
+    );
+}

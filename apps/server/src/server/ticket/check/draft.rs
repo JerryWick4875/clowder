@@ -1,0 +1,421 @@
+//! Draft publication is a separate, one-shot effect on the claim sandbox.
+use super::*;
+use crate::db::development::Phase;
+use clowder_protocol::{PushAction, PushRequest, PushResult};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Input {
+    bound_request: String,
+    claim_request: String,
+    original: Option<String>,
+}
+
+pub(in crate::server::ticket) struct DraftPending {
+    login: i64,
+    task: DevelopmentTask,
+    command: Value,
+    expires: Instant,
+}
+
+impl Trial {
+    async fn draft_state(
+        &self,
+        state: &AppState,
+        task: &DevelopmentTask,
+        p: &WorktreePermit,
+        generation: u64,
+        operation: &str,
+    ) -> Option<(Value, Value)> {
+        let claim = task.claim.as_ref()?;
+        let b = &task.target.binding;
+        let t = &task.target.ticket;
+        let owner = self.registration.account_id;
+        let tasks = state.store.development_tasks();
+        let push = tasks.pushes(owner, task).ok()?.pop()?;
+        let intent = &push.intent;
+        if intent.permit != *self.registration.candidate_push_v1.as_ref()?
+            || intent.task_id != task.task_id
+            || intent.attempt_id != task.attempt_id
+            || intent.authority != b.authority_revision
+            || intent.generation != b.generation
+            || intent.base != b.base
+            || intent.version.head != b.head
+            || intent.version.tree != b.tree
+            || intent.version.manifest != b.manifest
+            || intent.operation_id != push.request_id
+            || push.report.as_ref()?.result != PushResult::Pushed
+        {
+            return None;
+        }
+        let probe = || WorktreeProbe {
+            request_id: auth::generate_token(),
+            permit: p.clone(),
+            generation,
+        };
+        if state.targets.inspect_worktree(probe()).await.ok()? != intent.version {
+            return None;
+        }
+        let remote = state
+            .targets
+            .candidate_push(PushRequest {
+                probe: probe(),
+                intent: push.intent,
+                action: PushAction::Lookup,
+            })
+            .await
+            .ok()?;
+        if remote.report != push.report || remote.observed?.head.as_ref() != Some(&b.head) {
+            return None;
+        }
+        let preview = self.claim_readback(task).await?.1;
+        let parent = &preview.ticket["parent"];
+        if parent["state"] != "open" {
+            return None;
+        }
+        let target = json!({"repo":claim.repo,"repo_id":t.repository_id,"number":t.number,"issue_id":t.ticket_id,
+            "branch":b.branch,"base":"main","base_sha":b.base,"head":b.head,"tree":b.tree,"parents":[b.base]});
+        let current = self
+            .get(format!("repos/{}/draft-target/{}", claim.repo, t.number))
+            .await?;
+        if current["target"] != target {
+            return None;
+        }
+        let count = preview.ticket["acceptance"].as_array()?.len();
+        let (kind, _) = b.branch.split_once('/')?;
+        let title = format!("{kind}: 提交第 {} 号任务的候选改动", t.number);
+        let body = body(t.number, parent["number"].as_u64()?, &b.head, count)?;
+        let command = json!({"operation":operation,"actor":claim.actor,"actor_id":claim.actor_id,
+            "task_id":task.task_id,"attempt_id":task.attempt_id,"claim_request":claim.request_id,
+            "push_request":push.request_id,"target":target,"ticket_digest":preview.proof_digest(),
+            "parent":parent["number"],"parent_id":parent["issue_id"],"draft":true,"title":title,"body":body});
+        Some((command, current))
+    }
+
+    pub(super) async fn draft(
+        &self,
+        state: &AppState,
+        login: i64,
+        input: &super::Input,
+        task: &DevelopmentTask,
+        p: &WorktreePermit,
+        draft: &Input,
+    ) -> Option<Value> {
+        let owner = self.registration.account_id;
+        let tasks = state.store.development_tasks();
+        let b = &task.target.binding;
+        let claim = task.claim.as_ref()?;
+        let sandbox = self.registration.claim_sandbox.as_ref()?;
+        if !sandbox.draft_pr
+            || sandbox.actor != claim.actor
+            || sandbox.actor_id != claim.actor_id
+            || sandbox.number != input.number
+            || sandbox.issue_id != task.target.ticket.ticket_id
+            || claim.repo != input.repo
+            || draft.bound_request != claim.bound_request
+            || draft.claim_request != claim.request_id
+        {
+            return None;
+        }
+        let mut view = json!({"request_id":input.request_id,"repo":input.repo,"number":input.number,
+            "task_id":task.task_id,"revision":input.revision,"bound_request":claim.bound_request,
+            "claim_request":claim.request_id,"actor":claim.actor,"base":b.base,"branch":b.branch});
+        let valid = || {
+            tasks.check_root(owner, p).ok()?;
+            state
+                .store
+                .is_login_session_valid(login, auth::now_unix_secs())
+                .ok()?
+                .then_some(())
+        };
+        let prior = tasks.draft(owner, task).ok()?;
+        let (record, prior, reply) = if input.action == Action::History {
+            let Some(prior) = prior else {
+                if draft.original.is_some() {
+                    return None;
+                }
+                valid()?;
+                view["empty"] = json!(true);
+                return Some(view);
+            };
+            if draft
+                .original
+                .as_ref()
+                .is_some_and(|s| s != &prior.request_id)
+            {
+                return None;
+            }
+            (task.clone(), prior, None)
+        } else {
+            if !task.check_ready()
+                || self.authority != b.authority_revision
+                || draft.original.is_some()
+                || prior.is_some()
+                || tasks.by_request(owner, &input.request_id).ok()?.is_some()
+            {
+                return None;
+            }
+            let pending = if let Some(key) = &input.confirmation {
+                Some(self.drafts.lock().ok()?.remove(key)?)
+            } else {
+                None
+            };
+            let (command, current) = self
+                .draft_state(state, task, p, b.generation, &input.request_id)
+                .await?;
+            if current != json!({"target":command["target"],"pulls":[]}) {
+                return None;
+            }
+            let Some(preview) = pending else {
+                valid()?;
+                if tasks.current(owner, &task.task_id).ok()?? != *task
+                    || !state
+                        .targets
+                        .is_generation_current(&p.environment_id, b.generation)
+                {
+                    return None;
+                }
+                let mut previews = self.drafts.lock().ok()?;
+                previews.retain(|_, v| v.expires > Instant::now());
+                if previews.len() >= 32
+                    || previews
+                        .values()
+                        .any(|v| v.command["operation"] == input.request_id)
+                {
+                    return None;
+                }
+                let key = auth::generate_token();
+                view["confirmation"] = json!(key);
+                view["original"] = json!(input.request_id);
+                view["draft"] = json!({"head":b.head,"tree":b.tree,"title":command["title"],"body":command["body"]});
+                previews.insert(
+                    key,
+                    DraftPending {
+                        login,
+                        task: task.clone(),
+                        command,
+                        expires: Instant::now() + Duration::from_secs(120),
+                    },
+                );
+                return Some(view);
+            };
+            if preview.login != login || preview.task != *task || preview.command != command {
+                return None;
+            }
+            let record = state.targets.with_generation_current(
+                &p.environment_id,
+                b.generation,
+                || {
+                    if preview.expires <= Instant::now() {
+                        return None;
+                    }
+                    tasks
+                        .begin_draft(owner, login, task, &input.request_id, &command)
+                        .ok()
+                },
+            )??;
+            let reply = Self::read_json(
+                self.client
+                    .post("http://trial.invalid/drafts")
+                    .json(&command),
+            )
+            .await;
+            (
+                record,
+                tasks.draft(owner, task).ok()??,
+                Some(reply.unwrap_or(Value::Null)),
+            )
+        };
+        view["original"] = json!(prior.request_id);
+        let observed = async {
+            let generation = state.presence.current_generation(&p.environment_id)?;
+            if reply.is_some() && generation != b.generation {
+                return None;
+            }
+            let receipt = self.get(format!("drafts/{}", prior.request_id)).await?;
+            if reply.is_some_and(|r| r != receipt) {
+                return None;
+            }
+            let (command, current) = self
+                .draft_state(state, &record, p, generation, &prior.request_id)
+                .await?;
+            if command != prior.intent {
+                return None;
+            }
+            let created = verified(&command, &receipt, &current)?;
+            state
+                .targets
+                .with_generation_current(&p.environment_id, generation, || {
+                    if let Some(saved) = prior.report {
+                        if saved != created || tasks.current(owner, &task.task_id).ok()?? != record
+                        {
+                            return None;
+                        }
+                    } else {
+                        if record.request_id != prior.request_id || record.phase != Phase::Unknown {
+                            return None;
+                        }
+                        tasks.confirm_draft(owner, login, &record, &created).ok()?;
+                    }
+                    Some(created)
+                })?
+        }
+        .await;
+        valid()?;
+        if let Some(created) = observed {
+            view["created"] = created;
+        }
+        Some(view)
+    }
+}
+
+// The ledger proves attribution. The complete PR set proves uniqueness,
+// current contents and draft state independently of that receipt.
+fn verified(command: &Value, receipt: &Value, current: &Value) -> Option<Value> {
+    let target = &command["target"];
+    let repo = target["repo"].as_str()?;
+    let created = &receipt["created"];
+    let number = created["number"].as_u64()?;
+    let id = created["id"].as_u64()?;
+    let url = format!("https://github.com/{repo}/pull/{number}");
+    if !(1..=9_007_199_254_740_991).contains(&number)
+        || target["number"] == number
+        || command["parent"] == number
+        || id == 0
+        || target["issue_id"] == id
+        || command["parent_id"].as_str()?.parse::<u64>().ok()? == id
+        || created != &json!({"number":number,"id":id,"url":url})
+    {
+        return None;
+    }
+    let mut expected = command.clone();
+    expected["created"] = created.clone();
+    if receipt != &expected {
+        return None;
+    }
+    expected["state"] = json!("open");
+    (current == &json!({"target":target,"pulls":[expected]})).then(|| created.clone())
+}
+
+#[test]
+fn draft_pr_requires_the_only_open_pull_and_exact_operation_before_returning_its_url() {
+    let command = json!({"operation":"one","target":{"repo":"demo/client","number":42,"issue_id":542,
+        "base":"main","base_sha":"a","head":"b","tree":"c","parents":["a"]},
+        "parent":3,"parent_id":"503","task_id":"task","attempt_id":"first","actor_id":9,"draft":true});
+    let created = json!({"number":73,"id":573,"url":"https://github.com/demo/client/pull/73"});
+    let mut receipt = command.clone();
+    receipt["created"] = created.clone();
+    let mut pull = receipt.clone();
+    pull["state"] = json!("open");
+    let current = json!({"target":command["target"],"pulls":[pull]});
+    assert_eq!(verified(&command, &receipt, &current), Some(created));
+    for key in [
+        "operation",
+        "target",
+        "attempt_id",
+        "actor_id",
+        "draft",
+        "created",
+    ] {
+        let mut other = receipt.clone();
+        other[key] = Value::Null;
+        assert!(verified(&command, &other, &current).is_none(), "{key}");
+    }
+    for key in ["parents", "base_sha", "head", "tree"] {
+        let mut other = current.clone();
+        other["target"][key] = Value::Null;
+        assert!(verified(&command, &receipt, &other).is_none(), "{key}");
+    }
+    for key in ["state", "actor_id", "operation", "draft", "target"] {
+        let mut other = current.clone();
+        other["pulls"][0][key] = Value::Null;
+        assert!(verified(&command, &receipt, &other).is_none(), "{key}");
+    }
+    let mut duplicate = current.clone();
+    duplicate["pulls"] = json!([pull, pull]);
+    assert!(verified(&command, &receipt, &duplicate).is_none());
+    for (key, bad) in [
+        ("number", json!(3)),
+        ("id", json!(542)),
+        ("id", json!(503)),
+        ("url", json!("https://github.com/demo/other/pull/73")),
+    ] {
+        let mut changed = receipt.clone();
+        let mut remote = current.clone();
+        remote["pulls"][0]["created"][key] = bad.clone();
+        changed["created"][key] = bad;
+        assert!(verified(&command, &changed, &remote).is_none(), "{key}");
+    }
+}
+
+#[test]
+fn draft_pr_template_only_closes_the_ticket_and_leaves_acceptance_unverified() {
+    let text = body(42, 3, &"a".repeat(40), 2).unwrap();
+    assert!(text.contains("Spec: #3\n- Closes #42"));
+    assert_eq!(text.matches("Closes").count(), 1);
+    assert!(text.contains("| AC02 | BLOCKED |"));
+    assert!(!text.contains("PASS"));
+    for heading in [
+        "## 概述",
+        "## 验收标准",
+        "## 证据",
+        "## 行为验证报告",
+        "## 执行信息（Agent 工具 / 模型）",
+        "## 关联 spec / ticket",
+        "## 评审",
+        "## 合并风险",
+    ] {
+        assert!(text.contains(heading), "{heading}");
+    }
+    assert!(body(42, 42, &"a".repeat(40), 1).is_none());
+}
+
+fn body(number: i64, parent: u64, head: &str, count: usize) -> Option<String> {
+    // Neither ticket prose nor arbitrary commit text may provide closing keywords.
+    if parent == number as u64 || parent == 0 || count == 0 {
+        return None;
+    }
+    let rows = (1..=count)
+        .map(|i| format!("| AC{i:02} | BLOCKED | 待核实 |"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = format!(
+        "## 概述
+
+本次草稿对应第 {number} 号任务，候选提交 `{head}`。
+
+## 验收标准
+
+| AC | 结果 | 证据 |
+|---|---|---|
+{rows}
+
+## 证据
+
+待补充检查命令、退出码与统计。
+
+## 行为验证报告
+
+BLOCKED，待核实验证结果并补充报告。
+
+## 执行信息（Agent 工具 / 模型）
+
+| 步骤 | Agent 工具 | 模型 | 说明 |
+|---|---|---|---|
+| 实现 / 开发 | 未知 | 未知 | 待核实 |
+
+## 关联 spec / ticket
+
+- Spec: #{parent}
+- Closes #{number}
+
+## 评审
+
+待独立评审规格符合度和工程质量。
+
+## 合并风险
+
+尚未核实，不可合并。"
+    );
+    (text.len() <= 65536).then_some(text)
+}

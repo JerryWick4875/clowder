@@ -446,3 +446,41 @@ test('development approval names the new root and file scope and recovers only b
   expect(requests[1]).toMatchObject({ development_v1: scope, confirmation: 'confirm' })
   expect(new Set(requests.map(r => r.request_id)).size).toBe(1)
 })
+
+test('draft PR shows the approved version and recovers a lost creation by the original request only', async () => {
+  const requests: Array<{ action: string; request_id: string }> = []
+  const base = 'a'.repeat(40)
+  const head = 'b'.repeat(40)
+  const branch = 'feat/42-demo'
+  const url = `https://github.com/${repo}/pull/73`
+  vi.stubGlobal('fetch', async (path: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    const source = { ...input, base, branch, task_id: 'task', bound_request: 'bound', claim_request: 'claim', actor: 'tester' }
+    if (path === '/api/github/binding') return Response.json({ ...source, directory: '/work', session_id: 'root',
+      environment_id: 'linux', instance_id: 'tool', generation: 1, system_account: 'trial', needs_review: false,
+      verified: true, effect: 'Comment', comment: 'agent: one', comment_id: '7', draft_pr: true })
+    expect(path).toBe('/api/github/draft')
+    requests.push(input)
+    if (input.action === 'confirm') throw new Error('lost')
+    const draft = { head, tree: 'c'.repeat(40), title: 'feat: 保留草稿', body: 'Spec: #3\nCloses #42' }
+    return Response.json({ ...source, draft, original: requests[0]?.request_id,
+      ...(input.action === 'inspect' ? { confirmation: 'once' } : { created: { number: 73, url } }) })
+  })
+  render(<TicketPreview sandbox binding repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  fireEvent.change(screen.getByLabelText('票号'), { target: { value: '42' } })
+  fireEvent.click(screen.getByText('查询绑定'))
+  fireEvent.click(await screen.findByText('核对草稿 PR'))
+  await screen.findByText(head)
+  expect(screen.getByText(/Closes #42/)).toBeTruthy()
+  const confirm = screen.getByText('确认创建草稿 PR')
+  fireEvent.click(confirm)
+  fireEvent.click(confirm)
+  await screen.findByRole('alert')
+  expect(screen.queryByText('核对草稿 PR')).toBeNull()
+  fireEvent.click(screen.getByText('查询草稿 PR'))
+  await screen.findByText(url)
+  expect(screen.queryByText('确认创建草稿 PR')).toBeNull()
+  expect(requests.map(r => r.action)).toEqual(['inspect', 'confirm', 'history'])
+  expect(requests[1]?.request_id).toBe(requests[0]?.request_id)
+  expect(requests[2]).toMatchObject({ draft: { original: requests[0]?.request_id } })
+})

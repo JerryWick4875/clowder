@@ -245,6 +245,7 @@ fn router_for(state: AppState, transport: Transport) -> Router {
         .route("/api/github/binding", post(ticket::binding::handle))
         .route("/api/github/commit", post(ticket::check::handle))
         .route("/api/github/push", post(ticket::check::handle))
+        .route("/api/github/draft", post(ticket::check::handle))
         .route("/api/github/check", post(ticket::check::handle))
         .route(
             "/api/github/proof",

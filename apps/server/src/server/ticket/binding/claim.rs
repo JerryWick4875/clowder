@@ -187,6 +187,9 @@ impl Trial {
         response["actor"] = json!(plan.actor);
         response["comment"] = json!(plan.comment);
         response["verified"] = json!(verified.is_some());
+        if effect == Comment && self.registration.claim_sandbox.as_ref()?.draft_pr {
+            response["draft_pr"] = json!(true);
+        }
         if effect == Comment && self.registration.claim_sandbox.as_ref()?.reports {
             response["reports"] = json!(true);
         }
