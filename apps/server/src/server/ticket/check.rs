@@ -2,11 +2,13 @@
 //! cannot cancel the observer or reissue an ambiguous operation.
 use super::*;
 mod commit;
+mod push;
 use crate::db::development::DevelopmentTask;
 use clowder_protocol::{
     PROJECT_CHECK, ProjectCheck, WorktreePermit, WorktreeProbe, WorktreeVersion,
 };
 pub(super) use commit::CommitPending;
+pub(super) use push::PushPending;
 use std::time::Instant;
 
 #[derive(serde::Deserialize, PartialEq)]
@@ -28,6 +30,7 @@ pub(in crate::server) struct Input {
     task_id: String,
     confirmation: Option<String>,
     commit: Option<commit::Input>,
+    push: Option<push::Input>,
 }
 
 pub(super) struct Pending {
@@ -57,7 +60,9 @@ pub(in crate::server) async fn handle(
     if !matches!(browser.transport, Transport::Https)
         || context.account_id != registration.account_id
         || context.username != registration.username
-        || if uri.path() == "/api/github/commit" {
+        || if uri.path() == "/api/github/push" {
+            registration.candidate_push_v1.is_none()
+        } else if uri.path() == "/api/github/commit" {
             registration.candidate_commit_v1.is_none()
         } else {
             registration.check_recipe.as_deref() != Some(PROJECT_CHECK)
@@ -74,7 +79,8 @@ pub(in crate::server) async fn handle(
     if input.revision != trial.revision
         || input.repo != registration.repo
         || (uri.path() == "/api/github/commit") != input.commit.is_some()
-        || (input.commit.is_some() && uri.query().is_some())
+        || (uri.path() == "/api/github/push") != input.push.is_some()
+        || ((input.commit.is_some() || input.push.is_some()) && uri.query().is_some())
     {
         return denied();
     }
@@ -114,6 +120,26 @@ pub(in crate::server) async fn handle(
 }
 
 impl Trial {
+    async fn ticket_digest(&self, task: &DevelopmentTask, number: i64) -> Option<String> {
+        let mock = self.registration.claim_sandbox.as_ref()?;
+        let preview = if task.claim.is_some() {
+            self.claim_readback(task).await?.1
+        } else {
+            let preview = self
+                .registration
+                .preview(number as u64, |path| self.get(path))
+                .await?;
+            if preview.ticket["issue_id"].as_str()?.parse::<i64>().ok()? != mock.issue_id
+                || preview.ticket["candidate"] != true
+                || preview.ticket["parent"]["state"] != "open"
+            {
+                return None;
+            }
+            preview
+        };
+        Some(preview.proof_digest())
+    }
+
     async fn check(
         &self,
         state: &AppState,
@@ -122,6 +148,9 @@ impl Trial {
         task: &DevelopmentTask,
         p: &WorktreePermit,
     ) -> Option<Value> {
+        if let Some(push) = &input.push {
+            return self.push(state, login, input, task, p, push).await;
+        }
         if let Some(commit) = &input.commit {
             return self.commit(state, login, input, task, p, commit).await;
         }

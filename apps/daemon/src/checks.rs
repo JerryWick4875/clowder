@@ -147,6 +147,7 @@ pub enum Recipe {
     JustfileV1,
     ProjectV1,
     CommitV1,
+    PushV1,
     #[cfg(test)]
     QuietV1,
 }
@@ -194,6 +195,8 @@ pub struct Receipt {
     pub project: Option<clowder_protocol::CheckReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<clowder_protocol::CommitReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<clowder_protocol::PushReport>,
 }
 
 impl std::fmt::Debug for Check {
@@ -380,7 +383,10 @@ impl LocalChecks {
 
     /// Blocking observer. Run on a dedicated thread independent of the waiter.
     pub fn run(&self, check: &Check) -> Result<Receipt, Error> {
-        if matches!(check.recipe, Recipe::ProjectV1 | Recipe::CommitV1) {
+        if matches!(
+            check.recipe,
+            Recipe::ProjectV1 | Recipe::CommitV1 | Recipe::PushV1
+        ) {
             return Err(Error::Unverified);
         }
         self.run_with(check, |receipt| self.observe(receipt))
@@ -406,6 +412,7 @@ impl LocalChecks {
             waiter: None,
             project: None,
             commit: None,
+            push: None,
             outcome: Outcome::Starting,
         };
         {
@@ -448,7 +455,7 @@ impl LocalChecks {
         let input = verify()?;
         let directory = format!("/proc/self/fd/{}", work.fd().as_raw_fd());
         let mut cmd = match check.recipe {
-            Recipe::ProjectV1 | Recipe::CommitV1 => return Err(Error::Unverified),
+            Recipe::ProjectV1 | Recipe::CommitV1 | Recipe::PushV1 => return Err(Error::Unverified),
             #[cfg(test)]
             Recipe::QuietV1 => {
                 let mut cmd = Command::new("/usr/bin/sleep");

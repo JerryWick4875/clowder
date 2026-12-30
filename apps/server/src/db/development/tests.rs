@@ -653,6 +653,7 @@ fn candidate_commit_requires_its_own_receipt_and_preserves_an_uncertain_revision
         .unwrap();
     let mut tasks = store.development_tasks();
     let mut origin = target();
+    origin.binding.branch = "feat/548-demo".into();
     origin.binding.head = "1".repeat(40);
     origin.binding.base = origin.binding.head.clone();
     let bound = tasks.bind(1, login, "bound", &origin).unwrap().task;
@@ -696,6 +697,39 @@ fn candidate_commit_requires_its_own_receipt_and_preserves_an_uncertain_revision
     assert_eq!(done.target.binding.head, "7".repeat(40));
     assert_eq!(done.target.binding.base, origin.binding.base);
     assert!(tasks.checks(1, &done).unwrap().is_empty());
+    use clowder_protocol::{PushPermit, PushRemote, PushReport, PushResult};
+    let permit = PushPermit {
+        number: 548,
+        remote: (2, 9),
+        pre_push: "c".repeat(64),
+    };
+    let request = "push-first-00000001";
+    assert!(tasks.push_intent(1, &bound, request, &permit).is_err());
+    let push = tasks.push_intent(1, &done, request, &permit).unwrap();
+    assert_eq!(push.expected, None);
+    let dispatched = tasks.begin_push(1, login, &done, &push).unwrap();
+    assert!(tasks.begin_push(1, login, &done, &push).is_err());
+    assert_eq!(tasks.overview_step(1, &dispatched).unwrap(), Step::Push);
+    let mut published = PushReport {
+        result: PushResult::Pushed,
+        started_ms: 1,
+        ended_ms: 2,
+        hook_exit: None,
+        git_exit: Some(0),
+        remote: Some(PushRemote {
+            head: report.head.clone(),
+        }),
+    };
+    assert!(tasks.finish_push(1, &dispatched, Some(&published)).is_err());
+    published.hook_exit = Some(0);
+    tasks.finish_push(1, &dispatched, Some(&published)).unwrap();
+    let done = tasks.current(1, &bound.task_id).unwrap().unwrap();
+    assert!(
+        tasks
+            .push_intent(1, &done, "second-push-000001", &permit)
+            .is_err()
+    );
+    assert_eq!(tasks.pushes(1, &done).unwrap()[0].report, Some(published));
     intent.revision = done.revision + 1;
     intent.head = done.target.binding.head.clone();
     let next = tasks.begin_commit(1, login, "two", &done, &intent).unwrap();

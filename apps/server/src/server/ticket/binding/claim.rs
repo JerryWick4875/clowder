@@ -176,6 +176,9 @@ impl Trial {
         if self.registration.candidate_commit_v1.is_some() {
             response["candidate_commit_v1"] = json!(true);
         }
+        if self.registration.candidate_push_v1.is_some() {
+            response["candidate_push_v1"] = json!(true);
+        }
         if let Some(recipe) = &self.registration.check_recipe {
             response["check_recipe"] = json!(recipe);
         }

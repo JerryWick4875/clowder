@@ -530,6 +530,7 @@ mod linux_git {
     mod binding;
     mod candidate;
     mod commit;
+    mod push;
     use super::*;
     use std::ffi::{CStr, CString, OsString};
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -4673,7 +4674,7 @@ mod unit_tests {
             std::fs::write(main.join(".gitignore"), "*.tmp").unwrap();
             clean_git(&main, &["add", "."]);
             clean_git(&main, &["commit", "-m", "base"]);
-            clean_git(&main, &["worktree", "add", "-b", "feat/demo", "../work"]);
+            clean_git(&main, &["worktree", "add", "-b", "feat/42-demo", "../work"]);
             let common = main.join(".git");
             let git = common.join("worktrees/work");
             let directories = [project, &fx.workspace, &git, &common].map(|p| {
@@ -4695,7 +4696,7 @@ mod unit_tests {
                 common_dir: common.display().to_string(),
                 directories,
                 config_sha256: sha256_hex(&std::fs::read(common.join("config")).unwrap()),
-                branch: "feat/demo".into(),
+                branch: "feat/42-demo".into(),
             };
             let probe = WorktreeProbe {
                 request_id: "binding_request_0001".into(),
@@ -4765,9 +4766,9 @@ mod unit_tests {
             assert_ne!(plan.tree, original.tree);
             let remote = common.join("refs/remotes/origin/feat");
             std::fs::create_dir_all(&remote).unwrap();
-            std::fs::write(remote.join("demo"), format!("{}\n", original.head)).unwrap();
+            std::fs::write(remote.join("42-demo"), format!("{}\n", original.head)).unwrap();
             assert!(preview(&request).is_none());
-            std::fs::remove_file(remote.join("demo")).unwrap();
+            std::fs::remove_file(remote.join("42-demo")).unwrap();
             std::fs::write(hooks.join("post-commit"), script).unwrap();
             assert!(preview(&request).is_none());
             std::fs::remove_file(hooks.join("post-commit")).unwrap();
@@ -4793,6 +4794,82 @@ mod unit_tests {
             assert!(
                 matches!(diff.patch, clowder_protocol::CandidatePatch::Text(ref text)
                 if text.contains("-base") && text.contains("+candidate"))
+            );
+            use clowder_protocol::{PushAction, PushIntent, PushPermit, PushRequest};
+            let state = tempfile::tempdir().unwrap();
+            let bare = state.path().join("push.git");
+            clean_git(
+                state.path(),
+                &[
+                    "init",
+                    "--bare",
+                    "--template=",
+                    "--initial-branch=main",
+                    "push.git",
+                ],
+            );
+            std::fs::set_permissions(&bare, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let meta = bare.metadata().unwrap();
+            let registration = PushPermit {
+                pre_push: sha256_hex(script),
+                number: 42,
+                remote: (meta.dev(), meta.ino()),
+            };
+            let push = PushRequest {
+                probe: probe.clone(),
+                action: PushAction::Inspect,
+                intent: PushIntent {
+                    task_id: "task-request-00001".into(),
+                    attempt_id: "attempt-request-00001".into(),
+                    operation_id: probe.request_id.clone(),
+                    generation: 1,
+                    authority: 1,
+                    revision: 4,
+                    permit: registration.clone(),
+                    base: original.head.clone(),
+                    version: diff.version.clone(),
+                    expected: None,
+                },
+            };
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let preview_push = || {
+                service
+                    .push_request(
+                        &permit,
+                        &registration,
+                        push.clone(),
+                        Some(1),
+                        state.path(),
+                        rx.clone(),
+                    )
+                    .observed
+            };
+            assert!(preview_push().is_none());
+            std::fs::write(hooks.join("pre-push"), script).unwrap();
+            std::fs::set_permissions(
+                hooks.join("pre-push"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            assert_eq!(preview_push().unwrap().head, None);
+            // A valid worktree alone cannot authorize a push. The local
+            // journal must also identify the candidate as our own commit.
+            std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut unverified = push.clone();
+            unverified.action = PushAction::Publish;
+            assert!(
+                crate::checks::project::record_push(&unverified, state.path(), |_| {
+                    panic!("no local commit receipt for this attempt")
+                })
+                .is_none()
+            );
+            std::fs::create_dir(bare.join("refs/heads/feat")).unwrap();
+            let branch = bare.join("refs/heads/feat/42-demo");
+            std::fs::write(&branch, "ref: refs/heads/main\n").unwrap();
+            assert!(preview_push().is_none());
+            assert_eq!(
+                std::fs::read_to_string(&branch).unwrap(),
+                "ref: refs/heads/main\n"
             );
             let mut wrong_tree = original.clone();
             wrong_tree.tree = diff.version.tree;

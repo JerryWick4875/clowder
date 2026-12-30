@@ -215,6 +215,7 @@ pub enum Step {
     Implement,
     Check,
     Commit,
+    Push,
     Deliver,
 }
 
@@ -606,7 +607,7 @@ impl DevelopmentTask {
                 task.step = match self.step {
                     Step::Implement => Step::Check,
                     Step::Check => Step::Deliver,
-                    Step::Deliver | Step::Commit | Step::Claim(_) => {
+                    Step::Deliver | Step::Commit | Step::Push | Step::Claim(_) => {
                         return Err(StoreError::RequestConflict);
                     }
                 };

@@ -244,6 +244,7 @@ fn router_for(state: AppState, transport: Transport) -> Router {
         .route("/api/github/candidate", post(ticket::candidate::handle))
         .route("/api/github/binding", post(ticket::binding::handle))
         .route("/api/github/commit", post(ticket::check::handle))
+        .route("/api/github/push", post(ticket::check::handle))
         .route("/api/github/check", post(ticket::check::handle))
         .route(
             "/api/github/proof",
@@ -7494,6 +7495,8 @@ async fn daemon_websocket(
             windows_direct_chat: false,
             candidate_commit: https_only.is_some()
                 && daemon_supports(&headers, clowder_protocol::CANDIDATE_COMMIT),
+            candidate_push: https_only.is_some()
+                && daemon_supports(&headers, clowder_protocol::CANDIDATE_PUSH),
             project_check: daemon_supports(&headers, clowder_protocol::PROJECT_CHECK),
             worktree_inspection: daemon_supports(&headers, clowder_protocol::WORKTREE_CAPABILITY),
             candidate_diff: https_only.is_some()
@@ -8879,6 +8882,10 @@ async fn run_daemon_reader<St>(
                             && let Ok(clowder_protocol::CommitFrame::CommitReply(reply))=serde_json::from_str(text.as_str())
                         {
                             state.targets.complete_commit(&git_pending,reply);
+                        } else if frame_type==Some("push_reply")
+                            && let Ok(clowder_protocol::PushFrame::PushReply(reply))=serde_json::from_str(text.as_str())
+                        {
+                            state.targets.complete_push(&git_pending,reply);
                         } else if frame_type==Some("project_receipt")
                             && let Ok(clowder_protocol::WorktreeFrame::ProjectReceipt(receipt))=serde_json::from_str(text.as_str())
                         {

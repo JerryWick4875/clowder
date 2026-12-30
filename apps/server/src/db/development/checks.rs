@@ -2,8 +2,8 @@
 //! remains an immutable history entry when a new request becomes current.
 use super::*;
 use clowder_protocol::{
-    CANDIDATE_COMMIT, CheckReport, CheckResult, CommitIntent, CommitReport, CommitResult,
-    PROJECT_CHECK, WorktreeVersion,
+    CANDIDATE_COMMIT, CANDIDATE_PUSH, CheckReport, CheckResult, CommitIntent, CommitReport,
+    CommitResult, PROJECT_CHECK, PushIntent, PushPermit, PushReport, PushResult, WorktreeVersion,
 };
 use sha2::{Digest, Sha256};
 
@@ -15,6 +15,14 @@ pub(crate) struct CheckEntry {
     pub manifest: String,
     pub phase: Phase,
     pub report: Option<CheckReport>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Intent<'a> {
+    Check,
+    Commit(&'a CommitIntent),
+    Push(&'a PushIntent),
 }
 
 impl DevelopmentTask {
@@ -52,6 +60,7 @@ impl DevelopmentTasks<'_> {
             match recipe.as_deref() {
                 Some(PROJECT_CHECK) => return Ok(Step::Check),
                 Some(CANDIDATE_COMMIT) => return Ok(Step::Commit),
+                Some(CANDIDATE_PUSH) => return Ok(Step::Push),
                 _ => {}
             }
         }
@@ -108,14 +117,31 @@ impl DevelopmentTasks<'_> {
         &self,
         owner: i64,
         task: &DevelopmentTask,
-    ) -> Result<Vec<CommitEntry>, StoreError> {
+    ) -> Result<Vec<LocalEntry<CommitIntent, CommitReport>>, StoreError> {
+        self.history(owner, task, CANDIDATE_COMMIT)
+    }
+
+    pub(crate) fn pushes(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+    ) -> Result<Vec<LocalEntry<PushIntent, PushReport>>, StoreError> {
+        self.history(owner, task, CANDIDATE_PUSH)
+    }
+
+    fn history<I: serde::de::DeserializeOwned, R: serde::de::DeserializeOwned>(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+        recipe: &str,
+    ) -> Result<Vec<LocalEntry<I, R>>, StoreError> {
         let db = self.connection();
         let mut stmt = db.prepare(
             "SELECT request_id,phase,snapshot->>'$.check.intent',snapshot->>'$.check.report'
             FROM development_requests WHERE account_id=? AND task_id=? AND snapshot->>'$.attempt_id'=?
             AND snapshot->>'$.check.recipe'=? ORDER BY snapshot->>'$.revision'")?;
         let rows = stmt.query_map(
-            params![owner, task.task_id, task.attempt_id, CANDIDATE_COMMIT],
+            params![owner, task.task_id, task.attempt_id, recipe],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -127,7 +153,7 @@ impl DevelopmentTasks<'_> {
         )?;
         rows.map(|row| {
             let (request_id, phase, intent, report) = row?;
-            Ok(CommitEntry {
+            Ok(LocalEntry {
                 request_id,
                 phase,
                 intent: serde_json::from_str(&intent).map_err(|_| StoreError::InvalidSchema)?,
@@ -137,6 +163,111 @@ impl DevelopmentTasks<'_> {
             })
         })
         .collect()
+    }
+
+    // A check may have moved the recorded HEAD to a manually created commit.
+    // Require our own latest commit receipt, and derive the lease only from
+    // this attempt's last verified push, never from a newly observed remote.
+    pub(crate) fn push_intent(
+        &self,
+        owner: i64,
+        old: &DevelopmentTask,
+        request: &str,
+        permit: &PushPermit,
+    ) -> Result<PushIntent, StoreError> {
+        let b = &old.target.binding;
+        let committed = self
+            .commits(owner, old)?
+            .into_iter()
+            .rev()
+            .find(|c| {
+                c.report
+                    .as_ref()
+                    .is_some_and(|r| r.result == CommitResult::Committed)
+            })
+            .ok_or(StoreError::RequestConflict)?;
+        let report = committed.report.ok_or(StoreError::RequestConflict)?;
+        if !old.check_ready()
+            || !permit.valid_for(&b.branch)
+            || permit.number != old.target.ticket.number
+            || report.head.as_ref() != Some(&b.head)
+            || report.parent.as_ref() != Some(&b.base)
+            || report.tree.as_ref() != Some(&b.tree)
+            || committed.intent.plan.manifest != b.manifest
+            || committed.intent.authority != b.authority_revision
+        {
+            return Err(StoreError::RequestConflict);
+        }
+        let expected = self
+            .pushes(owner, old)?
+            .into_iter()
+            .rev()
+            .find(|e| {
+                e.report
+                    .as_ref()
+                    .is_some_and(|r| r.result == PushResult::Pushed)
+            })
+            .map(|e| e.intent.version.head);
+        let intent = PushIntent {
+            operation_id: request.into(),
+            task_id: old.task_id.clone(),
+            attempt_id: old.attempt_id.clone(),
+            generation: b.generation,
+            revision: old.revision + 1,
+            authority: b.authority_revision,
+            permit: permit.clone(),
+            base: b.base.clone(),
+            expected,
+            version: WorktreeVersion {
+                head: b.head.clone(),
+                tree: b.tree.clone(),
+                manifest: b.manifest.clone(),
+            },
+        };
+        intent
+            .valid()
+            .then_some(intent)
+            .ok_or(StoreError::RequestConflict)
+    }
+
+    pub(crate) fn begin_push(
+        &self,
+        owner: i64,
+        login: i64,
+        old: &DevelopmentTask,
+        intent: &PushIntent,
+    ) -> Result<DevelopmentTask, StoreError> {
+        if self.push_intent(owner, old, &intent.operation_id, &intent.permit)? != *intent {
+            return Err(StoreError::RequestConflict);
+        }
+        self.begin_local(
+            owner,
+            login,
+            &intent.operation_id,
+            old,
+            None,
+            Intent::Push(intent),
+        )
+    }
+
+    pub(crate) fn finish_push(
+        &self,
+        owner: i64,
+        sent: &DevelopmentTask,
+        report: Option<&PushReport>,
+    ) -> Result<(), StoreError> {
+        if report.is_some_and(|r| !r.valid_for(&sent.target.binding.head)) {
+            return Err(StoreError::RequestConflict);
+        }
+        let known = report.is_some_and(|r| r.result != PushResult::Unknown);
+        self.finish_local(
+            owner,
+            sent,
+            CANDIDATE_PUSH,
+            known,
+            encode(report)?,
+            &sent.target.binding,
+        )
     }
 
     pub(crate) fn begin_commit(
@@ -155,7 +286,7 @@ impl DevelopmentTasks<'_> {
         {
             return Err(StoreError::RequestConflict);
         }
-        self.begin_local(owner, login, request, old, None, Some(intent))
+        self.begin_local(owner, login, request, old, None, Intent::Commit(intent))
     }
 
     pub(crate) fn begin_check(
@@ -166,7 +297,7 @@ impl DevelopmentTasks<'_> {
         old: &DevelopmentTask,
         version: &WorktreeVersion,
     ) -> Result<DevelopmentTask, StoreError> {
-        self.begin_local(owner, login, request, old, Some(version), None)
+        self.begin_local(owner, login, request, old, Some(version), Intent::Check)
     }
 
     fn begin_local(
@@ -176,12 +307,12 @@ impl DevelopmentTasks<'_> {
         request: &str,
         old: &DevelopmentTask,
         version: Option<&WorktreeVersion>,
-        intent: Option<&CommitIntent>,
+        intent: Intent<'_>,
     ) -> Result<DevelopmentTask, StoreError> {
-        let recipe = if intent.is_some() {
-            CANDIDATE_COMMIT
-        } else {
-            PROJECT_CHECK
+        let recipe = match intent {
+            Intent::Check => PROJECT_CHECK,
+            Intent::Commit(_) => CANDIDATE_COMMIT,
+            Intent::Push(_) => CANDIDATE_PUSH,
         };
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -206,7 +337,7 @@ impl DevelopmentTasks<'_> {
             binding.tree = version.tree.clone();
             binding.manifest = version.manifest.clone();
         }
-        let digest = Sha256::digest(encode((recipe, login, old, version, intent))?);
+        let digest = Sha256::digest(encode((recipe, login, old, version, &intent))?);
         tx.execute(
             "UPDATE development_requests SET current=0 WHERE account_id=? AND task_id=? AND current",
             params![owner, old.task_id],
@@ -323,9 +454,9 @@ impl DevelopmentTasks<'_> {
 }
 
 #[derive(Serialize)]
-pub(crate) struct CommitEntry {
+pub(crate) struct LocalEntry<I, R> {
     pub request_id: String,
     pub phase: String,
-    pub intent: CommitIntent,
-    pub report: Option<CommitReport>,
+    pub intent: I,
+    pub report: Option<R>,
 }
