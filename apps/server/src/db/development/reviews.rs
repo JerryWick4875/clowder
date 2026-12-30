@@ -4,7 +4,7 @@ use super::*;
 use clowder_protocol::{ReviewRequest, ReviewTarget};
 use serde_json::Value;
 
-fn authorize(
+pub(super) fn authorize(
     db: &Connection,
     owner: i64,
     login: i64,
@@ -42,7 +42,7 @@ fn find(
     let text=db.query_row(
         "SELECT snapshot->>'$.review' FROM development_requests WHERE account_id=? AND task_id=?
         AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.review' IS NOT NULL
-        AND ((?5 IS NULL AND snapshot->>'$.target.binding.head'=?4) OR request_id=?5)",
+        AND ((?5 IS NULL AND phase!='Terminated' AND snapshot->>'$.target.binding.head'=?4) OR request_id=?5)",
         params![owner,task.task_id,task.attempt_id,task.target.binding.head,original],
         |r|r.get::<_,String>(0)
     ).optional()?;
@@ -132,6 +132,24 @@ impl DevelopmentTasks<'_> {
         find(&tx, owner, task, original)
     }
 
+    pub(crate) fn review_snapshot(
+        &self,
+        owner: i64,
+        login: i64,
+        task: &DevelopmentTask,
+        target: &ReviewTarget,
+        operation: Option<&str>,
+    ) -> Result<(Option<Value>, Value), StoreError> {
+        let mut db = self.connection();
+        let tx = db.transaction()?;
+        authorize(&tx, owner, login, task, target)?;
+        let review = find(&tx, owner, task, operation)?;
+        Ok((
+            review,
+            Self::resource_status(&tx, owner, task, clowder_protocol::REVIEW_CAPABILITY)?,
+        ))
+    }
+
     pub(crate) fn begin_review(
         &self,
         owner: i64,
@@ -190,6 +208,13 @@ impl DevelopmentTasks<'_> {
         {
             return Err(StoreError::RequestConflict);
         }
+        resources::enqueue(
+            &tx,
+            owner,
+            login,
+            operation,
+            clowder_protocol::REVIEW_CAPABILITY,
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -221,6 +246,7 @@ impl DevelopmentTasks<'_> {
         if updated != 1 {
             return Err(StoreError::RequestConflict);
         }
+        resources::finish(&tx, owner, operation, true)?;
         tx.commit()?;
         Ok(())
     }

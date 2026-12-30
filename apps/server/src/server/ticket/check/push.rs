@@ -20,7 +20,7 @@ pub(in crate::server::ticket) struct PushPending {
 
 impl Trial {
     pub(super) async fn push(
-        &self,
+        self: &Arc<Self>,
         state: &AppState,
         login: i64,
         input: &super::Input,
@@ -54,11 +54,12 @@ impl Trial {
             permit: p.clone(),
             generation,
         };
+        let mut recovered = None;
         if input.action == Action::History {
-            let mut history = tasks.pushes(owner, task).ok()?;
+            let history = tasks.pushes(owner, task).ok()?;
             let entry = match &push.original {
-                Some(id) => history.iter_mut().find(|e| e.request_id == *id),
-                None => history.last_mut(),
+                Some(id) => history.iter().find(|e| e.request_id == *id),
+                None => history.last(),
             };
             if let Some(entry) = entry
                 && entry.intent.permit == *permit
@@ -73,13 +74,30 @@ impl Trial {
                     .await
             {
                 response["observed"] = json!(reply.observed);
-                // Show a recovered receipt without accepting a late frame,
-                // settling the unknown operation or granting new authority.
-                if entry.phase == "Unknown" && entry.report.is_none() {
-                    entry.report = reply.report;
+                if entry.phase == "Unknown"
+                    && entry.request_id == task.request_id
+                    && let Some(report) = reply.report
+                {
+                    if let Some(observed) = reply.observed.as_ref()
+                        && (report.result != clowder_protocol::PushResult::Unknown
+                            || same_version(state, p, current, &entry.intent.version).await)
+                    {
+                        let _ = state.targets.with_generation_current(
+                            &p.environment_id,
+                            current,
+                            || {
+                                tasks.confirm_resource_end(
+                                    owner,
+                                    login,
+                                    task,
+                                    ResourceReceipt::Push(&report, observed),
+                                )
+                            },
+                        );
+                    }
+                    recovered = Some(report);
                 }
             }
-            response["history"] = json!(history);
         } else {
             if !ready
                 || push.original.is_some()
@@ -115,7 +133,28 @@ impl Trial {
                     action: PushAction::Publish,
                 };
                 let state = state.clone();
+                let trial = self.clone();
                 tokio::spawn(async move {
+                    let verify = async {
+                        if trial
+                            .ticket_digest(&sent, sent.target.ticket.number)
+                            .await?
+                            != pending.ticket
+                        {
+                            return None;
+                        }
+                        let mut inspect = request.clone();
+                        inspect.action = PushAction::Inspect;
+                        let reply = state.targets.candidate_push(inspect).await.ok()?;
+                        (reply.observed?.head == request.intent.expected && reply.report.is_none())
+                            .then_some(())
+                    };
+                    if !trial
+                        .acquire(&state, login, &sent, &sent.request_id, None, verify)
+                        .await
+                    {
+                        return;
+                    }
                     let report = state
                         .targets
                         .candidate_push(request)
@@ -175,8 +214,16 @@ impl Trial {
                     },
                 );
             }
-            response["history"] = json!(tasks.pushes(owner, task).ok()?);
         }
+        let (mut history, resource) = tasks.push_snapshot(owner, task).ok()?;
+        if let Some(report) = recovered
+            && let Some(entry) = history.iter_mut().find(|e| e.request_id == task.request_id)
+            && entry.report.is_none()
+        {
+            entry.report = Some(report);
+        }
+        response["history"] = json!(history);
+        response["resource"] = resource;
         state
             .store
             .is_login_session_valid(login, auth::now_unix_secs())

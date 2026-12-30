@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Button } from '@clowder/ui'
+import { ResourceQueue, type ResourceStatus } from './ResourceQueue'
 import { newRequestId } from './requestId'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
@@ -17,6 +18,7 @@ type Props = {
 }
 
 type View = {
+  resource?: ResourceStatus
   operation: string
   check_request: string
   current_check?: string
@@ -126,6 +128,7 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
       {busy && <p role="status">正在核对审核请求…</p>}
       {original && <div>审核请求 {original}</div>}
       {error && <p role="alert" className={styles.error}>{error}</p>}
+      <ResourceQueue value={view?.resource} />
       {view && <>
         {view.current_check && <>
           <div>原审核检查 {view.check_request}</div>

@@ -519,6 +519,9 @@ fn project_checks_preserve_the_original_binding_failure_and_uncertain_retry() {
     );
     assert_eq!(tasks.overview_step(1, &first).unwrap(), Step::Check);
     assert_eq!(first.next(), Some(Next::Executor));
+    tasks
+        .acquire_resource(1, login, &first, "first", None)
+        .unwrap();
     tasks.finish_check(1, &first, Some(&failed)).unwrap();
     let current = tasks.current(1, &bound.task_id).unwrap().unwrap();
     assert_eq!(current.target.binding.base, "base");
@@ -554,6 +557,9 @@ fn project_checks_preserve_the_original_binding_failure_and_uncertain_retry() {
     let second = tasks
         .begin_check(1, login, "retry", &current, &version)
         .unwrap();
+    tasks
+        .acquire_resource(1, login, &second, "retry", None)
+        .unwrap();
     assert!(save("late", Some("draft")).is_err());
     assert_eq!(tasks.proof(1, &second).unwrap(), None);
     assert!(tasks.finish_check(1, &first, None).is_err());
@@ -572,6 +578,13 @@ fn project_checks_preserve_the_original_binding_failure_and_uncertain_retry() {
     assert_eq!(current.next(), Some(Next::User));
     let history = tasks.checks(1, &current).unwrap();
     assert_eq!(history.len(), 2);
+    tasks
+        .confirm_resource_end(1, login, &current, ResourceReceipt::Check(&failed))
+        .unwrap();
+    assert_eq!(
+        tasks.check_snapshot(1, &current).unwrap().1["latest"]["ended"],
+        true
+    );
     assert_eq!(history[0].report, Some(failed));
     assert_eq!(history[1].phase, Phase::Unknown);
     assert!(tasks.checks(2, &current).unwrap().is_empty());
@@ -710,6 +723,9 @@ fn candidate_commit_requires_its_own_receipt_and_preserves_an_uncertain_revision
     let dispatched = tasks.begin_push(1, login, &done, &push).unwrap();
     assert!(tasks.begin_push(1, login, &done, &push).is_err());
     assert_eq!(tasks.overview_step(1, &dispatched).unwrap(), Step::Push);
+    tasks
+        .acquire_resource(1, login, &dispatched, request, None)
+        .unwrap();
     let mut published = PushReport {
         result: PushResult::Pushed,
         started_ms: 1,
@@ -722,7 +738,13 @@ fn candidate_commit_requires_its_own_receipt_and_preserves_an_uncertain_revision
     };
     assert!(tasks.finish_push(1, &dispatched, Some(&published)).is_err());
     published.hook_exit = Some(0);
+    let (pending, busy) = tasks.push_snapshot(1, &dispatched).unwrap();
     tasks.finish_push(1, &dispatched, Some(&published)).unwrap();
+    let (settled, free) = tasks.push_snapshot(1, &dispatched).unwrap();
+    assert!(pending[0].report.is_none());
+    assert_eq!(busy["latest"]["ended"], false);
+    assert_eq!(settled[0].report.as_ref(), Some(&published));
+    assert_eq!(free["latest"]["ended"], true);
     let done = tasks.current(1, &bound.task_id).unwrap().unwrap();
     assert!(
         tasks
@@ -902,6 +924,8 @@ fn proof_publication_reserves_one_revision_until_readback() {
     let check = db
         .begin_check(1, login, "check", &current(), &version)
         .unwrap();
+    db.acquire_resource(1, login, &current(), "check", None)
+        .unwrap();
     db.finish_check(
         1,
         &check,
@@ -989,6 +1013,8 @@ fn proof_publication_reserves_one_revision_until_readback() {
             .is_err()
     );
     review("review").unwrap();
+    db.acquire_resource(1, login, &current, "review", Some(&request.probe.target))
+        .unwrap();
     assert!(review("concurrent").is_err());
     assert!(save("blocked", Some("saved"), proof.clone()).is_err());
     assert!(
@@ -1354,4 +1380,125 @@ fn task_worktree_reservation_survives_restart_and_only_binds_verified_inodes() {
     assert_eq!(bound.phase, Phase::Waiting);
     assert_eq!(tasks.for_worktree(1, (1, 50)).unwrap(), Some(bound));
     assert_eq!(tasks.for_worktree(1, (0, 42)).unwrap(), None);
+}
+
+#[test]
+fn one_device_runs_confirmed_requests_in_order_and_retains_an_unverified_holder() {
+    use clowder_protocol::{CheckReport, CheckResult, WorktreeVersion};
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    Connection::open(&path).unwrap().execute_batch("
+        UPDATE pairing_invitations SET created_by_account_id=1 WHERE environment_id='env2';
+        UPDATE chat_sessions SET account_id=1, directory='/other', canonical_directory='/other' WHERE id='peer';
+    ").unwrap();
+    let store = Store::open_initialized(&path).unwrap();
+    let login = store
+        .create_login_session(1, &[1; 32], "csrf", 0, i64::MAX)
+        .unwrap();
+    let mut tasks = store.development_tasks();
+    let first = tasks.bind(1, login, "one", &target()).unwrap().task;
+    let mut other = target();
+    other.ticket.number = 552;
+    other.ticket.ticket_id = 99;
+    other.binding.worktree = (1, 6);
+    other.binding.git_dir = (1, 7);
+    other.binding.session_id = "peer".into();
+    other.binding.environment_id = "env2".into();
+    other.binding.directory = "/other".into();
+    other.binding.branch = "feat/second".into();
+    let second = tasks.bind(1, login, "two", &other).unwrap().task;
+    let version = WorktreeVersion {
+        head: "a".repeat(40),
+        tree: "b".repeat(40),
+        manifest: "c".repeat(64),
+    };
+    let a = tasks
+        .begin_check(1, login, "check-a", &first, &version)
+        .unwrap();
+    let b = tasks
+        .begin_check(1, login, "check-b", &second, &version)
+        .unwrap();
+    assert!(
+        tasks
+            .begin_check(1, login, "check-a", &second, &version)
+            .is_err()
+    );
+    let failed = CheckReport {
+        result: CheckResult::Finished,
+        started_ms: Some(7),
+        ended_ms: Some(12),
+        elapsed_ms: Some(5),
+        exit_code: Some(1),
+        summary: Default::default(),
+    };
+    assert!(tasks.finish_check(1, &b, Some(&failed)).is_err());
+
+    let acquire =
+        |task: &DevelopmentTask| tasks.acquire_resource(1, login, task, &task.request_id, None);
+    assert!(acquire(&b).is_err());
+    assert!(
+        tasks
+            .acquire_resource(1, login + 1, &a, "check-a", None)
+            .is_err()
+    );
+    acquire(&a).unwrap();
+    assert!(acquire(&a).is_err());
+    assert!(acquire(&b).is_err());
+    let (_, status) = tasks.check_snapshot(1, &b).unwrap();
+    assert_eq!(status["active"], 2);
+    assert_eq!(status["holder"]["number"], 548);
+    assert!(status["latest"]["elapsed_ms"].is_null());
+    tasks.finish_check(1, &a, Some(&failed)).unwrap();
+    acquire(&b).unwrap();
+    let c = tasks
+        .begin_check(
+            1,
+            login,
+            "retry",
+            &tasks.current(1, &a.task_id).unwrap().unwrap(),
+            &version,
+        )
+        .unwrap();
+    tasks.finish_check(1, &b, None).unwrap();
+    assert!(!tasks.at_front(1, &c.request_id).unwrap());
+    drop(store);
+    let store = Store::open_initialized(&path).unwrap();
+    store.recover_on_startup(1).unwrap();
+    let tasks = store.development_tasks();
+    let (_, status) = tasks.check_snapshot(1, &a).unwrap();
+    assert_eq!(status["holder"]["number"], 552);
+    assert_eq!(status["holder"]["uncertain"], true);
+    assert_eq!(status["latest"]["ended"], true);
+    assert_eq!(
+        tasks.checks(1, &c).unwrap()[1]
+            .report
+            .as_ref()
+            .unwrap()
+            .result,
+        CheckResult::NotRun
+    );
+    assert!(tasks.finish_check(1, &b, Some(&failed)).is_err());
+
+    let unknown = tasks.current(1, &b.task_id).unwrap().unwrap();
+    let release =
+        |report| tasks.confirm_resource_end(1, login, &unknown, ResourceReceipt::Check(&report));
+    assert!(release(CheckReport::unknown()).is_err());
+    let mut terminal = failed.clone();
+    terminal.result = CheckResult::Unknown;
+    terminal.exit_code = Some(143);
+    assert!(release(terminal.clone()).is_err());
+    terminal.exit_code = Some(1);
+    release(terminal).unwrap();
+    assert!(release(failed).is_err());
+    assert_eq!(
+        tasks.current(1, &b.task_id).unwrap().unwrap().phase,
+        Phase::Unknown
+    );
+    let (history, status) = tasks.check_snapshot(1, &b).unwrap();
+    assert!(status["holder"].is_null());
+    assert_eq!(status["latest"]["ended"], true);
+    assert_eq!(
+        history[0].report.as_ref().unwrap().result,
+        CheckResult::Unknown
+    );
 }

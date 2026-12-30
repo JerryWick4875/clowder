@@ -59,12 +59,12 @@ impl GitService {
         Some(())
     }
 
-    pub(crate) fn review_snapshot(
+    pub(crate) fn review_identity(
         &self,
         local: &WorktreePermit,
         request: &clowder_protocol::ReviewRequest,
         generation: Option<u64>,
-        destination: &Path,
+        current: u64,
     ) -> Option<()> {
         let probe = &request.probe;
         if local.session_id != "new"
@@ -82,11 +82,22 @@ impl GitService {
             local,
             &WorktreeProbe {
                 request_id: request.request_id.clone(),
-                generation: probe.generation,
+                generation: current,
                 permit: local.clone(),
             },
             generation,
-        )?;
+        )
+    }
+
+    pub(crate) fn review_snapshot(
+        &self,
+        local: &WorktreePermit,
+        request: &clowder_protocol::ReviewRequest,
+        generation: Option<u64>,
+        destination: &Path,
+    ) -> Option<()> {
+        let probe = &request.probe;
+        self.review_identity(local, request, generation, probe.generation)?;
         let _permit = self.concurrency.try_acquire(&local.session_id)?;
         match inspect(
             local,

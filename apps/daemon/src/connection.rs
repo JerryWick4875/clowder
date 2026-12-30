@@ -203,6 +203,10 @@ where
             clowder_protocol::DAEMON_CAPABILITIES_HEADER,
             HeaderValue::from_static(clowder_protocol::PROJECT_CHECK),
         );
+        request.headers_mut().append(
+            clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+            HeaderValue::from_static(clowder_protocol::PROJECT_LOOKUP),
+        );
     }
     #[cfg(target_os = "linux")]
     if development
@@ -216,6 +220,12 @@ where
     }
     #[cfg(target_os = "linux")]
     if let Some(instance) = &development {
+        if instance.reviewer() {
+            request.headers_mut().append(
+                clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+                HeaderValue::from_static(clowder_protocol::REVIEW_LOOKUP),
+            );
+        }
         request.headers_mut().append(
             clowder_protocol::DAEMON_CAPABILITIES_HEADER,
             HeaderValue::from_static(if instance.reviewer() {
@@ -556,13 +566,19 @@ where
                                 }
                             });
                         } else if let Some(local)=binding.as_ref()
-                            && let Ok(StrictJson(clowder_protocol::ReviewFrame::ReviewRequest(request)))=serde_json::from_str::<StrictJson<clowder_protocol::ReviewFrame>>(text.as_str()){
+                            && let Ok(StrictJson(frame))=serde_json::from_str::<StrictJson<clowder_protocol::ReviewFrame>>(text.as_str()){
+                            use clowder_protocol::ReviewFrame;
+                            let (request,lookup)=match frame {
+                                ReviewFrame::ReviewRequest(request)=>(request,None),
+                                ReviewFrame::LookupReview{request,generation}=>(request,Some(generation)),
+                                ReviewFrame::ReviewReply(_)=>continue,
+                            };
                             #[cfg(target_os="linux")]
                             if let Some(instance)=development.clone(){
                                 let (git,local,mut cancel,replies)=(git.clone(),local.clone(),cancel_rx.clone(),out_tx.clone());
                                 git_tasks.spawn(async move{
                                     if *cancel.borrow(){return;}
-                                    let job=instance.review(&git,&local,&request,server_generation);
+                                    let job=instance.review(&git,&local,&request,server_generation,lookup);
                                     let result=tokio::select! {
                                         biased;
                                         _=cancel.changed()=>return,
@@ -575,7 +591,7 @@ where
                                 });
                             }
                             #[cfg(not(target_os="linux"))]
-                            let _=(local,request);
+                            let _=(local,request,lookup);
                         } else if let Some(local)=binding.as_ref()
                             && let Ok(StrictJson(WorktreeFrame::RunPatch(request)))=serde_json::from_str::<StrictJson<WorktreeFrame>>(text.as_str()){
                             #[cfg(target_os="linux")]
@@ -684,7 +700,11 @@ where
                                 drop((local,permit,git,request,state,cancel,replies));
                             });
                         } else if let (Some(permit), Some(state)) = (binding.as_ref(), check_state.as_ref())
-                            && let Ok(WorktreeFrame::RunProjectCheck(check)) = serde_json::from_str(text.as_str())
+                            && let Some((check,lookup)) = serde_json::from_str(text.as_str()).ok().and_then(|frame|match frame{
+                                WorktreeFrame::RunProjectCheck(check)=>Some((check,None)),
+                                WorktreeFrame::LookupProjectCheck{generation,check}=>Some((check,Some(generation))),
+                                _=>None
+                            })
                         {
                             let permit = Arc::clone(permit);
                             let git = Arc::clone(&git);
@@ -693,9 +713,9 @@ where
                             let cancelled = cancel_rx.clone();
                             git_tasks.spawn_blocking(move || {
                                 #[cfg(target_os="linux")]
-                                let report = git.run_project_check(&permit, &check, server_generation, &state, cancelled);
+                                let report = git.run_project_check(&permit, &check, server_generation, &state, cancelled,lookup);
                                 #[cfg(not(target_os="linux"))]
-                                let report = { drop((permit, git, state, cancelled)); None };
+                                let report = { drop((permit, git, state, cancelled,lookup)); None };
                                 let receipt = clowder_protocol::ProjectReceipt {
                                     check: *check,
                                     report: report.unwrap_or_else(clowder_protocol::CheckReport::unknown),

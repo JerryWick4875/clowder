@@ -301,7 +301,40 @@ fn constraints(body: &str) -> Option<Vec<String>> {
     Some(sections)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Group {
+    resource_group_v1: [Value; 2],
+}
+
+impl Group {
+    fn parse(bytes: &[u8]) -> Option<(Registration, Registration)> {
+        let StrictJson(group) = serde_json::from_slice::<StrictJson<Self>>(bytes).ok()?;
+        let [one, two] = group.resource_group_v1;
+        let first = Registration::parse(one.to_string().as_bytes())?;
+        let other = Registration::parse(two.to_string().as_bytes())?;
+        let a = first.claim_sandbox.as_ref()?;
+        let b = other.claim_sandbox.as_ref()?;
+        let x = first.binding.as_ref()?;
+        let y = other.binding.as_ref()?;
+        (first.username == other.username
+            && first.account_id == other.account_id
+            && first.repo == other.repo
+            && first.repo_id == other.repo_id
+            && (first.check_recipe.is_some() || first.candidate_push_v1.is_some())
+            && (other.check_recipe.is_some() || other.candidate_push_v1.is_some())
+            && a.number != b.number
+            && a.issue_id != b.issue_id
+            && x.environment_id != y.environment_id
+            && x.session_id != y.session_id
+            && x.directories[1] != y.directories[1]
+            && x.branch != y.branch)
+            .then_some((first, other))
+    }
+}
+
 pub(super) struct Trial {
+    other: Option<Arc<Trial>>,
     registration: Registration,
     client: reqwest::Client,
     revision: String,
@@ -329,7 +362,38 @@ impl Trial {
         {
             return Err(invalid());
         }
-        let registration = Registration::parse(&bytes).ok_or_else(invalid)?;
+        let revision = auth::generate_token();
+        if let Some((first, other)) = Group::parse(&bytes) {
+            let other = Self::open(store, other, revision.clone(), None)?;
+            return Self::open(store, first, revision, Some(other));
+        }
+        Self::open(
+            store,
+            Registration::parse(&bytes).ok_or_else(invalid)?,
+            revision,
+            None,
+        )
+    }
+
+    // The browser selects a ticket. Only the local registration selects the device.
+    fn select(self: &Arc<Self>, number: i64) -> Option<&Arc<Self>> {
+        let Some(other) = &self.other else {
+            return Some(self);
+        };
+        if number == 0 || self.registration.claim_sandbox.as_ref()?.number == number {
+            Some(self)
+        } else {
+            (other.registration.claim_sandbox.as_ref()?.number == number).then_some(other)
+        }
+    }
+
+    fn open(
+        store: &Store,
+        registration: Registration,
+        revision: String,
+        other: Option<Arc<Self>>,
+    ) -> Result<Arc<Self>, CliError> {
+        let invalid = || CliError::usage("无法核实隔离试用登记。");
         let account = store
             .find_account(&registration.username)
             .map_err(|_| invalid())?
@@ -361,7 +425,8 @@ impl Trial {
         Ok(Arc::new(Self {
             registration,
             client,
-            revision: auth::generate_token(),
+            revision,
+            other,
             permits: Semaphore::new(2),
             inspection: tokio::sync::Mutex::new(()),
             checks: Mutex::default(),
@@ -455,6 +520,9 @@ pub(super) async fn preview(
     }
     let Ok(StrictJson(selection)) = invalid_json(payload) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let Some(trial) = trial.select(selection.number as i64) else {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
     };
     let registration = &trial.registration;
     if !matches!(browser.transport, Transport::Https)

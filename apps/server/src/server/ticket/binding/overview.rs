@@ -73,7 +73,11 @@ impl Trial {
             || !state
                 .targets
                 .is_generation_current(&b.environment_id, b.generation);
+        let Ok(queued) = tasks.resource_waiting(owner, &task.request_id) else {
+            return unverified();
+        };
         let next = match task.next() {
+            Some(Next::Executor) if queued => "server",
             Some(Next::User) => "user",
             Some(Next::Executor) => "executor",
             Some(Next::Server) => "server",
@@ -89,6 +93,7 @@ impl Trial {
         };
         let phase = match task.phase {
             Phase::Waiting => "waiting",
+            Phase::Sent if queued => "queued",
             Phase::Sent => "sent",
             Phase::Confirmed => "confirmed",
             Phase::Unknown => "unknown",

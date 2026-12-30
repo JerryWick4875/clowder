@@ -8,6 +8,8 @@ use clowder_protocol::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+type PushEntry = LocalEntry<PushIntent, PushReport>;
+
 const DRAFT_PR: &str = "draft_pr";
 
 #[derive(Serialize)]
@@ -93,7 +95,27 @@ impl DevelopmentTasks<'_> {
         owner: i64,
         task: &DevelopmentTask,
     ) -> Result<Vec<CheckEntry>, StoreError> {
-        let db = self.connection();
+        Self::read_checks(&self.connection(), owner, task)
+    }
+
+    pub(crate) fn check_snapshot(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+    ) -> Result<(Vec<CheckEntry>, Value), StoreError> {
+        let mut db = self.connection();
+        let tx = db.transaction()?;
+        Ok((
+            Self::read_checks(&tx, owner, task)?,
+            Self::resource_status(&tx, owner, task, PROJECT_CHECK)?,
+        ))
+    }
+
+    fn read_checks(
+        db: &Connection,
+        owner: i64,
+        task: &DevelopmentTask,
+    ) -> Result<Vec<CheckEntry>, StoreError> {
         let mut stmt = db.prepare(
             "SELECT snapshot, snapshot->>'$.check.report' FROM development_requests
              WHERE account_id=? AND task_id=? AND snapshot->>'$.attempt_id'=?
@@ -126,24 +148,36 @@ impl DevelopmentTasks<'_> {
         owner: i64,
         task: &DevelopmentTask,
     ) -> Result<Vec<LocalEntry<CommitIntent, CommitReport>>, StoreError> {
-        self.history(owner, task, CANDIDATE_COMMIT)
+        Self::history(&self.connection(), owner, task, CANDIDATE_COMMIT)
     }
 
     pub(crate) fn pushes(
         &self,
         owner: i64,
         task: &DevelopmentTask,
-    ) -> Result<Vec<LocalEntry<PushIntent, PushReport>>, StoreError> {
-        self.history(owner, task, CANDIDATE_PUSH)
+    ) -> Result<Vec<PushEntry>, StoreError> {
+        Self::history(&self.connection(), owner, task, CANDIDATE_PUSH)
+    }
+
+    pub(crate) fn push_snapshot(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+    ) -> Result<(Vec<PushEntry>, Value), StoreError> {
+        let mut db = self.connection();
+        let tx = db.transaction()?;
+        Ok((
+            Self::history(&tx, owner, task, CANDIDATE_PUSH)?,
+            Self::resource_status(&tx, owner, task, CANDIDATE_PUSH)?,
+        ))
     }
 
     fn history<I: serde::de::DeserializeOwned, R: serde::de::DeserializeOwned>(
-        &self,
+        db: &Connection,
         owner: i64,
         task: &DevelopmentTask,
         recipe: &str,
     ) -> Result<Vec<LocalEntry<I, R>>, StoreError> {
-        let db = self.connection();
         let mut stmt = db.prepare(
             "SELECT request_id,phase,snapshot->>'$.check.intent',snapshot->>'$.check.report'
             FROM development_requests WHERE account_id=? AND task_id=? AND snapshot->>'$.attempt_id'=?
@@ -302,7 +336,7 @@ impl DevelopmentTasks<'_> {
         owner: i64,
         task: &DevelopmentTask,
     ) -> Result<Option<LocalEntry<Value, Value>>, StoreError> {
-        Ok(self.history(owner, task, DRAFT_PR)?.pop())
+        Ok(Self::history(&self.connection(), owner, task, DRAFT_PR)?.pop())
     }
 
     pub(crate) fn begin_draft(
@@ -421,6 +455,9 @@ impl DevelopmentTasks<'_> {
         )? != 1 {
             return Err(StoreError::RequestConflict);
         }
+        if matches!(recipe, PROJECT_CHECK | CANDIDATE_PUSH) {
+            resources::enqueue(&tx, owner, login, request, recipe)?;
+        }
         if recipe == DRAFT_PR {
             tx.execute(
                 "UPDATE development_requests SET snapshot=json_set(snapshot,'$.check.started',?)
@@ -504,6 +541,9 @@ impl DevelopmentTasks<'_> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if sent.phase != Phase::Sent || current(&tx, owner, &sent.task_id)?.as_ref() != Some(sent) {
             return Err(StoreError::RequestConflict);
+        }
+        if matches!(recipe, PROJECT_CHECK | CANDIDATE_PUSH) {
+            resources::finish(&tx, owner, &sent.request_id, known)?;
         }
         if known {
             verify_target(&tx, owner, &sent.target)?;

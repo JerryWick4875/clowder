@@ -987,12 +987,14 @@ fn validated_projection(
 #[derive(Default, Clone, Copy)]
 pub struct DaemonCapabilities {
     pub review: bool,
+    pub review_lookup: bool,
     pub creation: bool,
     pub development: bool,
     pub patch: bool,
     pub candidate_diff: bool,
     pub worktree_inspection: bool,
     pub project_check: bool,
+    pub project_lookup: bool,
     pub candidate_commit: bool,
     pub candidate_push: bool,
     pub windows_direct_chat: bool,
@@ -5141,17 +5143,51 @@ impl TargetBroker {
         &self,
         request: clowder_protocol::ReviewRequest,
     ) -> Option<clowder_protocol::ReviewResult> {
+        self.exchange_review(request, None).await
+    }
+
+    pub(crate) async fn review_ended(
+        &self,
+        request: &clowder_protocol::ReviewRequest,
+        generation: u64,
+    ) -> bool {
+        matches!(
+            self.exchange_review(request.clone(), Some(generation))
+                .await,
+            Some(clowder_protocol::ReviewResult::Ended)
+        )
+    }
+
+    async fn exchange_review(
+        &self,
+        request: clowder_protocol::ReviewRequest,
+        lookup: Option<u64>,
+    ) -> Option<clowder_protocol::ReviewResult> {
+        use clowder_protocol::ReviewFrame;
         let probe = &request.probe;
-        let payload = serde_json::to_string(&clowder_protocol::ReviewFrame::ReviewRequest(
-            Box::new(request.clone()),
-        ))
-        .ok()?;
+        let generation = lookup.unwrap_or(probe.generation);
+        let frame = if lookup.is_some() {
+            if !self
+                .daemon_capabilities(&probe.target.environment_id, generation)
+                .ok()?
+                .review_lookup
+            {
+                return None;
+            }
+            ReviewFrame::LookupReview {
+                request: Box::new(request.clone()),
+                generation,
+            }
+        } else {
+            ReviewFrame::ReviewRequest(Box::new(request.clone()))
+        };
+        let payload = serde_json::to_string(&frame).ok()?;
         let RepositoryReply::Review(reply) = self
             .exchange_repository(
                 request.request_id.clone(),
                 probe.target.environment_id.clone(),
                 probe.target.instance_id.clone(),
-                probe.generation,
+                generation,
                 payload,
                 RepositoryAction::Review,
             )
@@ -5161,7 +5197,7 @@ impl TargetBroker {
             return None;
         };
         if reply.request != request
-            || !self.is_generation_current(&probe.target.environment_id, probe.generation)
+            || !self.is_generation_current(&probe.target.environment_id, generation)
         {
             return None;
         }
@@ -5562,17 +5598,30 @@ impl TargetBroker {
     pub(crate) async fn project_check(
         &self,
         check: clowder_protocol::ProjectCheck,
+        lookup: Option<u64>,
     ) -> Result<clowder_protocol::CheckReport, TargetError> {
         let probe = &check.probe;
-        let payload =
-            serde_json::to_string(&WorktreeFrame::RunProjectCheck(Box::new(check.clone())))
-                .map_err(|_| TargetError::InvalidResponse)?;
+        let frame = if let Some(generation) = lookup {
+            if !self
+                .daemon_capabilities(&probe.permit.environment_id, generation)?
+                .project_lookup
+            {
+                return Err(TargetError::Mismatch);
+            }
+            WorktreeFrame::LookupProjectCheck {
+                generation,
+                check: Box::new(check.clone()),
+            }
+        } else {
+            WorktreeFrame::RunProjectCheck(Box::new(check.clone()))
+        };
+        let payload = serde_json::to_string(&frame).map_err(|_| TargetError::InvalidResponse)?;
         let response = self
             .exchange_repository(
                 probe.request_id.clone(),
                 probe.permit.environment_id.clone(),
                 probe.permit.session_id.clone(),
-                probe.generation,
+                lookup.unwrap_or(probe.generation),
                 payload,
                 RepositoryAction::Check,
             )

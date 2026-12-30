@@ -13,7 +13,7 @@ export type TaskTrial = {
 }
 
 const steps = { claim: '领取', implement: '实现', check: '检查', commit: '提交', push: '推送', deliver: '交付' }
-const phases = { waiting: '等待确认', sent: '已派发', confirmed: '已确认', unknown: '待核对' }
+const phases = { waiting: '等待确认', queued: '等待设备名额', sent: '已派发', confirmed: '已确认', unknown: '待核对' }
 const owners = { user: '本人', executor: '执行端', server: '中心服务' }
 
 type Task = {

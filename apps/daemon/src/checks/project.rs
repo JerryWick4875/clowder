@@ -24,9 +24,14 @@ impl GitService {
         generation: Option<u64>,
         state: &Path,
         cancelled: watch::Receiver<bool>,
+        lookup: Option<u64>,
     ) -> Option<CheckReport> {
         let probe = &request.probe;
-        self.verify_probe(local, probe, generation)?;
+        let mut current = probe.clone();
+        if let Some(generation) = lookup {
+            current.generation = generation;
+        }
+        self.verify_probe(local, &current, generation)?;
         if request.recipe != PROJECT_CHECK
             || state.starts_with(&local.project)
             || Path::new(&local.project).starts_with(state)
@@ -62,6 +67,10 @@ impl GitService {
             },
             recipe: Recipe::ProjectV1,
         };
+        if lookup.is_some() {
+            let receipt = recorded(state, &check)?;
+            return receipt.project;
+        }
         let checks = LocalChecks::open(state, &check).ok()?;
         let receipt = checks
             .run_with(&check, |receipt| {
