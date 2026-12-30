@@ -1,6 +1,7 @@
 //! Owner-only GitHub reads. A separate credential-free local sandbox can simulate claims.
 use super::*;
 pub(super) mod binding;
+pub(super) mod candidate;
 pub(super) mod check;
 use serde_json::Value;
 use sha2::{Digest, Sha256};

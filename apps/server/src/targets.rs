@@ -415,12 +415,14 @@ enum RepositoryAction {
     Git,
     Inspect,
     Check,
+    Candidate,
 }
 
 enum RepositoryReply {
     Check(Box<clowder_protocol::ProjectReceipt>),
     Git(GitResponse),
     Inspection(WorktreeInspection),
+    Candidate(Box<clowder_protocol::CandidateComparison>),
 }
 
 pub struct GitPendingRequest {
@@ -972,6 +974,7 @@ fn validated_projection(
 
 #[derive(Default, Clone, Copy)]
 pub struct DaemonCapabilities {
+    pub candidate_diff: bool,
     pub worktree_inspection: bool,
     pub project_check: bool,
     pub windows_direct_chat: bool,
@@ -5108,6 +5111,14 @@ impl TargetBroker {
         self.complete_read(pending, RepositoryReply::Git(response))
     }
 
+    pub(crate) fn complete_candidate(
+        &self,
+        pending: &GitPendingMap,
+        reply: clowder_protocol::CandidateComparison,
+    ) -> bool {
+        self.complete_read(pending, RepositoryReply::Candidate(Box::new(reply)))
+    }
+
     pub(crate) fn complete_inspection(
         &self,
         pending: &GitPendingMap,
@@ -5129,6 +5140,7 @@ impl TargetBroker {
             RepositoryReply::Check(r) => &r.check.probe.request_id,
             RepositoryReply::Git(git) => &git.request_id,
             RepositoryReply::Inspection(reply) => &reply.probe.request_id,
+            RepositoryReply::Candidate(reply) => &reply.request.probe.request_id,
         };
         let _gate = self.lock_gate();
         let waiter = {
@@ -5220,6 +5232,42 @@ impl TargetBroker {
         Ok((generation, response))
     }
 
+    pub(crate) async fn candidate_diff(
+        &self,
+        request: clowder_protocol::CandidateRequest,
+    ) -> Result<clowder_protocol::CandidateDiff, TargetError> {
+        if !request.base.valid() {
+            return Err(TargetError::InvalidResponse);
+        }
+        let probe = &request.probe;
+        let serialized = serde_json::to_string(
+            &clowder_protocol::CandidateFrame::CompareCandidate(request.clone()),
+        )
+        .map_err(|_| TargetError::InvalidResponse)?;
+        let RepositoryReply::Candidate(reply) = self
+            .exchange_repository(
+                probe.request_id.clone(),
+                probe.permit.environment_id.clone(),
+                probe.permit.session_id.clone(),
+                probe.generation,
+                serialized,
+                RepositoryAction::Candidate,
+            )
+            .await?
+        else {
+            return Err(TargetError::Mismatch);
+        };
+        if reply.request != request
+            || !self.is_generation_current(&probe.permit.environment_id, probe.generation)
+        {
+            return Err(TargetError::Mismatch);
+        }
+        reply
+            .diff
+            .filter(|diff| diff.valid_for(&request.base))
+            .ok_or(TargetError::InvalidResponse)
+    }
+
     pub(crate) async fn inspect_worktree(
         &self,
         probe: WorktreeProbe,
@@ -5244,17 +5292,7 @@ impl TargetBroker {
             return Err(TargetError::Mismatch);
         }
         let version = reply.version.ok_or(TargetError::InvalidResponse)?;
-        let valid = |s: &str| {
-            s.bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        };
-        if !matches!(version.head.len(), 40 | 64)
-            || version.head.len() != version.tree.len()
-            || version.manifest.len() != 64
-            || !valid(&version.head)
-            || !valid(&version.tree)
-            || !valid(&version.manifest)
-        {
+        if !version.valid() {
             return Err(TargetError::InvalidResponse);
         }
         Ok(version)
@@ -5355,6 +5393,8 @@ impl TargetBroker {
             if entry.daemon_capabilities.windows_direct_chat
                 || action != RepositoryAction::Git && !entry.daemon_capabilities.worktree_inspection
                 || action == RepositoryAction::Check && !entry.daemon_capabilities.project_check
+                || action == RepositoryAction::Candidate
+                    && !entry.daemon_capabilities.candidate_diff
             {
                 return Err(TargetError::Mismatch);
             }

@@ -382,6 +382,8 @@ clowder-daemon mcp-bridge --help
 
 Linux 上按[隔离试用要求](../server/README.md#专用工作树绑定)准备工作树和已有会话，停止原进程、隔离其他写者后，使用配对时的私有状态目录运行 `clowder-daemon connect --server https://trial.example --ca-cert /private/ca.pem --state-dir /private/trial --binding-trial`。从可信本机管道只输入自己核实过的 `binding` 对象并关闭管道，最多 8192 字节。不要传入 Server 登记全文。不能同时使用 `--instances` 或 `CLOWDER_DAEMON_INSTANCES`。此连接不加载可执行的工具实例，不能用于普通工具工作。
 
+此连接另行声明 [candidate_diff_v1](../../packages/protocol/README.md#专用工作树只读核对)。Server 可请求比较原绑定基线和此刻的干净 HEAD。Daemon 在同一私有快照核对提交、树和祖先关系，再读取清单与补丁。每次请求仍需通过以下检查。
+
 核对有效 UID、配对和本地会话，逐段无链接打开已登记目录，使用原有只读 Git 快照核对当前分支、提交和树。只接受普通、无硬链接的已提交文件。逐一比较实际内容、可执行位和 Git 对象，记录 SHA-256 清单摘要。忽略文件、额外目录、子模块、转换后与原始内容不同、工作树专用配置、清单不完整均拒绝。最多检查 2 万项、256 MiB、32 层目录，沿用 5 秒时限。没有创建、修复或清理动作。同 UID 进程及挂载来源的隔离须由部署者保证。
 
 ## 离线检查环境

@@ -179,6 +179,10 @@ where
     if binding.is_some() {
         request.headers_mut().append(
             clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+            HeaderValue::from_static(clowder_protocol::CANDIDATE_DIFF_CAPABILITY),
+        );
+        request.headers_mut().append(
+            clowder_protocol::DAEMON_CAPABILITIES_HEADER,
             HeaderValue::from_static(clowder_protocol::WORKTREE_CAPABILITY),
         );
     }
@@ -465,6 +469,30 @@ where
                                 }
                                 if let Ok(serialized) = serde_json::to_string(&response) {
                                     let _ = replies.send(Message::Text(serialized.into()));
+                                }
+                            });
+                        } else if let Some(permit) = binding.as_ref()
+                            && let Ok(clowder_protocol::CandidateFrame::CompareCandidate(request)) = serde_json::from_str(text.as_str())
+                        {
+                            let git = Arc::clone(&git);
+                            let permit = Arc::clone(permit);
+                            let replies = out_tx.clone();
+                            let mut cancelled = cancel_rx.clone();
+                            git_tasks.spawn(async move {
+                                #[cfg(target_os="linux")]
+                                let diff = tokio::select! {
+                                    biased;
+                                    _ = cancelled.changed() => return,
+                                    diff = git.candidate_diff(&permit, request.probe.clone(), server_generation, request.base.clone()) => diff,
+                                };
+                                #[cfg(not(target_os="linux"))]
+                                let diff = { drop((permit, git, &mut cancelled)); None };
+                                let reply = clowder_protocol::CandidateFrame::CandidateComparison(
+                                    clowder_protocol::CandidateComparison { request, diff }
+                                );
+                                if let Ok(text) = serde_json::to_string(&reply)
+                                    && text.len() <= clowder_protocol::GIT_RESPONSE_MAX_BYTES {
+                                    let _ = replies.send(Message::Text(text.into()));
                                 }
                             });
                         } else if let Some(permit) = binding.as_ref()

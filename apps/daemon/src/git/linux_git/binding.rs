@@ -84,6 +84,20 @@ fn inspect(
     cancelled: &AtomicBool,
     destination: Option<&Path>,
 ) -> Option<WorktreeState<WorktreeVersion>> {
+    Some(
+        match inspect_snapshot(p, deadline, cancelled, destination)? {
+            WorktreeState::Clean((version, _)) => WorktreeState::Clean(version),
+            WorktreeState::Changed => WorktreeState::Changed,
+        },
+    )
+}
+
+pub(super) fn inspect_snapshot(
+    p: &WorktreePermit,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    destination: Option<&Path>,
+) -> Option<WorktreeState<(WorktreeVersion, ValidatedGitRepo)>> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != p.uid {
         return None;
@@ -196,11 +210,14 @@ fn inspect(
     if Instant::now() >= deadline {
         return None;
     }
-    Some(WorktreeState::Clean(WorktreeVersion {
-        head,
-        tree,
-        manifest: format!("{:x}", audit.digest.finalize()),
-    }))
+    Some(WorktreeState::Clean((
+        WorktreeVersion {
+            head,
+            tree,
+            manifest: format!("{:x}", audit.digest.finalize()),
+        },
+        repo,
+    )))
 }
 
 // Status may hide changes behind index flags or conversions. Walk the actual
