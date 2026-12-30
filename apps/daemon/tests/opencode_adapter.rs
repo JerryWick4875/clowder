@@ -345,6 +345,7 @@ async fn verify_direct_continuation(variant: &str, restart: bool) {
 
 fn opencode_child(work: &TempDir) -> DelegationSubmit {
     DelegationSubmit {
+        manual_interactions: false,
         message_type: "delegation_submit".into(),
         delegation_id: "dlg_0123456789abcdef01234567".into(),
         child_request_id: "creq_0123456789abcdef0123456".into(),
@@ -1661,6 +1662,42 @@ async fn permission_and_form_routes_map_wire_shapes_and_never_auto_reply() {
         "state": {"status": "pending"}
     }});
 
+    // The last binding/detail read may race a turn ending or a changed
+    // snapshot. Neither approval denial nor form cancellation may escape.
+    use clowder_daemon::adapter::DelegatedInteraction;
+    let mut changed = form_detail.info.clone();
+    changed.fields[0].options[1].label = "changed".into();
+    let mut changed_permission = detail.clone();
+    changed_permission.resources = vec!["other".into()];
+    let answer = serde_json::Map::from_iter([("q0".into(), json!("blue"))]);
+    for (decision, active) in [
+        (DelegatedInteraction::Reject(&detail, None), false),
+        (
+            DelegatedInteraction::Reject(&changed_permission, None),
+            true,
+        ),
+        (DelegatedInteraction::Cancel(&form_detail.info, None), false),
+        (DelegatedInteraction::Cancel(&changed, None), true),
+        (
+            DelegatedInteraction::Answer(&form_detail.info, answer.clone()),
+            false,
+        ),
+        (DelegatedInteraction::Answer(&changed, answer), true),
+    ] {
+        assert_eq!(
+            adapter
+                .apply_delegated_interaction(decision, Box::pin(async move { active }))
+                .await,
+            Err(AdapterError::InteractionNotPending)
+        );
+    }
+    assert!(
+        handle
+            .requests()
+            .iter()
+            .all(|(method, _, _)| method == "GET")
+    );
+
     // Replying with the label instead of the corresponding value is rejected locally.
     let mut wrong = serde_json::Map::new();
     wrong.insert("q0".into(), json!("Blue"));
@@ -1732,6 +1769,33 @@ async fn permission_and_form_routes_map_wire_shapes_and_never_auto_reply() {
         perm_replies
             .iter()
             .all(|(_, _, b)| b.as_ref().unwrap()["decision"] != "auto")
+    );
+
+    // Invalid preflight data is a local failure, whereas a 200 with an
+    // error body after delivery must leave the action unconfirmed.
+    handle.clear_requests();
+    handle.state.lock().unwrap().interaction_write_status = 200;
+    let cancel = || DelegatedInteraction::Cancel(&form_detail.info, None);
+    assert!(matches!(
+        adapter
+            .apply_delegated_interaction(cancel(), Box::pin(async { true }))
+            .await,
+        Err(AdapterError::Unknown(_))
+    ));
+    handle.state.lock().unwrap().form_detail = json!({"data": []});
+    assert!(matches!(
+        adapter
+            .apply_delegated_interaction(cancel(), Box::pin(async { true }))
+            .await,
+        Err(AdapterError::Protocol(_))
+    ));
+    assert_eq!(
+        handle
+            .requests()
+            .iter()
+            .filter(|(method, _, _)| method == "DELETE")
+            .count(),
+        1
     );
 
     // Interrupt response boolean is exact; idle false preserved.

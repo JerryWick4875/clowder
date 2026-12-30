@@ -26,6 +26,7 @@ pub const DAEMON_WS_PATH: &str = "/api/daemon/ws";
 pub const DAEMON_CAPABILITIES_HEADER: &str = "x-clowder-daemon-capabilities";
 pub const DAEMON_CAPABILITY_BOT_MEMORY: &str = "bot_memory";
 pub const DAEMON_CAPABILITY_BOT_PROMPT: &str = "bot_prompt";
+pub const DAEMON_CAPABILITY_DELEGATION_INTERACTIONS: &str = "delegation_interactions";
 pub const DAEMON_CAPABILITY_DELEGATION_SUPPLEMENT: &str = "delegation_supplement";
 pub const DAEMON_CAPABILITY_CHAT_REFERENCES: &str = "chat_references";
 pub const DAEMON_CAPABILITY_WINDOWS_DIRECT_CHAT: &str = "windows_direct_chat";

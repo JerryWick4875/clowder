@@ -662,6 +662,8 @@ pub struct TargetConnection {
 pub struct SessionTargetCapabilitiesView {
     #[serde(skip)]
     pub(crate) unconfirmed: Vec<String>,
+    #[serde(skip)]
+    pub(crate) delegation_request: Option<String>,
     pub interactions: Vec<String>,
     pub supports_interrupt: bool,
     pub interrupt_capability: &'static str,
@@ -962,6 +964,7 @@ pub struct DaemonCapabilities {
     pub chat_references: bool,
     pub bot_prompt: bool,
     pub bot_memory: bool,
+    pub delegation_interactions: bool,
 }
 
 enum WindowsProbe {
@@ -996,6 +999,9 @@ struct ConnectionEntry {
     /// Session-level records keyed by `(instance_id, session_id)`. They can
     /// only narrow the instance-level record of the same generation.
     session_capabilities: HashMap<(String, String), SessionCapabilities>,
+    // Ownership lasts from the initial ACK to the matching terminal. An
+    // ordinary capability refresh must not erase or replace this binding.
+    delegation_requests: HashMap<(String, String), String>,
     invalidated: watch::Sender<bool>,
 }
 
@@ -1292,6 +1298,7 @@ impl TargetBroker {
                 delegation_cancel_pending: Arc::clone(&delegation_cancel_pending),
                 capabilities: HashMap::new(),
                 session_capabilities: HashMap::new(),
+                delegation_requests: HashMap::new(),
                 invalidated,
             },
         );
@@ -1476,6 +1483,14 @@ impl TargetBroker {
                             == Some(generation)
                 })
                 .ok_or(TargetError::GenerationMismatch)?;
+            // A browser takeover transfers control, not the child turn.
+            // This also covers the interval before the first prompt exists.
+            if entry
+                .delegation_requests
+                .contains_key(&(session.instance_id.clone(), session.id.clone()))
+            {
+                return Err(TargetError::ConcurrencyLimit);
+            }
             let windows = entry.daemon_capabilities.windows_direct_chat;
             if !entry.permits_chat_directory(&session.instance_id, &session.canonical_directory)
                 || windows
@@ -3353,6 +3368,9 @@ impl TargetBroker {
             if entry.daemon_capabilities.windows_direct_chat {
                 return Err(TargetError::Mismatch);
             }
+            if submit.manual_interactions && !entry.daemon_capabilities.delegation_interactions {
+                return Err(TargetError::Mismatch);
+            }
             let mut waiters = entry
                 .delegation_submit_pending
                 .lock()
@@ -3450,10 +3468,63 @@ impl TargetBroker {
                 .map_err(|_| TargetError::Timeout)?,
         };
         let result = self
-            .with_generation_current(&environment_id, expected_generation, || settle(&ack))
+            .with_generation_current(&environment_id, expected_generation, || {
+                let result = settle(&ack);
+                // Install the session-specific narrowing before unblocking the
+                // reader. Its very next frame may already be the first prompt.
+                if submit.manual_interactions
+                    && ack.ok
+                    && ack.supports_delegation
+                    && valid_interaction_capabilities(&ack.interactions)
+                    && let Some(entry) = self
+                        .connections
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_mut(&environment_id)
+                {
+                    let key = (submit.instance_id, submit.child_session_id);
+                    entry
+                        .delegation_requests
+                        .insert(key.clone(), submit.child_request_id);
+                    entry.session_capabilities.insert(
+                        key,
+                        SessionCapabilities {
+                            interactions: Some(ack.interactions.clone()),
+                            supports_interrupt: Some(ack.supports_interrupt),
+                            ..SessionCapabilities::default()
+                        },
+                    );
+                }
+                result
+            })
             .ok_or(TargetError::GenerationMismatch)?;
         let _ = settled.send(());
         Ok((ack, result))
+    }
+
+    pub(crate) fn finish_delegated_turn(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        instance_id: &str,
+        session_id: &str,
+        request_id: &str,
+    ) {
+        let _gate = self.lock_gate();
+        let mut connections = self.connections.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = connections
+            .get_mut(environment_id)
+            .filter(|e| e.generation == generation)
+        {
+            let key = (instance_id.to_owned(), session_id.to_owned());
+            if entry
+                .delegation_requests
+                .get(&key)
+                .is_some_and(|bound| bound == request_id)
+            {
+                entry.delegation_requests.remove(&key);
+            }
+        }
     }
 
     pub(crate) fn is_delegation_cancel_active_locked(
@@ -3750,6 +3821,7 @@ impl TargetBroker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut unconfirmed = Vec::new();
+        let mut delegation_request = None;
         let (projection, interactions, interrupt_capability) = match connections
             .get(environment_id)
             .filter(|entry| entry.generation == generation)
@@ -3764,6 +3836,12 @@ impl TargetBroker {
                     entry
                         .session_capabilities
                         .get(&(instance_id.to_owned(), session_id.to_owned()))
+                });
+                delegation_request = session_id.and_then(|id| {
+                    entry
+                        .delegation_requests
+                        .get(&(instance_id.to_owned(), id.to_owned()))
+                        .cloned()
                 });
                 let source = record.interaction_source(session);
                 if !entry.daemon_capabilities.windows_direct_chat
@@ -3792,6 +3870,7 @@ impl TargetBroker {
             ),
         };
         SessionTargetCapabilitiesView {
+            delegation_request,
             unconfirmed,
             interactions,
             supports_interrupt: interrupt_capability == Some(true),
@@ -5247,6 +5326,58 @@ mod chat_waiter_tests {
     use crate::presence::Presence;
     use std::sync::Arc;
 
+    #[test]
+    fn negotiated_first_turn_excludes_ordinary_chat_until_matching_terminal() {
+        let broker = TargetBroker::new(Arc::new(Presence::new()));
+        let connection = broker.connect("env").unwrap();
+        let generation = connection.generation;
+        let session = crate::db::ChatSessionRecord {
+            id: "child".into(),
+            account_id: 1,
+            environment_id: "env".into(),
+            instance_id: "oc".into(),
+            directory: "/work".into(),
+            canonical_directory: "/work".into(),
+            provider_id: "local".into(),
+            model_id: "test".into(),
+            variant: String::new(),
+            created_at: 1,
+            updated_at: 1,
+            device_name: String::new(),
+            system_account: "test".into(),
+            first_message: None,
+            needs_verification: false,
+            verification_reason: None,
+            continuation_unavailable_reason: None,
+            bot_id: None,
+            bot_snapshot: None,
+        };
+        broker
+            .connections
+            .lock()
+            .unwrap()
+            .get_mut("env")
+            .unwrap()
+            .delegation_requests
+            .insert(
+                (session.instance_id.clone(), session.id.clone()),
+                "first".into(),
+            );
+        broker.set_session_capabilities(
+            "env",
+            generation,
+            "oc",
+            "child",
+            SessionCapabilityUpdate::Clear,
+        );
+        let submit = || broker.with_chat_directory(&session, generation, || ());
+        assert_eq!(submit(), Err(TargetError::ConcurrencyLimit));
+        broker.finish_delegated_turn("env", generation, "oc", "child", "stale");
+        assert_eq!(submit(), Err(TargetError::ConcurrencyLimit));
+        broker.finish_delegated_turn("env", generation, "oc", "child", "first");
+        assert_eq!(submit(), Ok(()));
+    }
+
     #[tokio::test]
     async fn duplicate_chat_waiter_does_not_replace_or_remove_first_registration() {
         let presence = Arc::new(Presence::new());
@@ -5562,6 +5693,7 @@ mod generation_gate_tests {
         generation: u64,
     ) -> (DelegationSubmit, DelegationSubmitAck) {
         let submit = DelegationSubmit {
+            manual_interactions: false,
             message_type: clowder_protocol::DELEGATION_SUBMIT_TYPE.into(),
             delegation_id: "dlg_0123456789abcdef01234567".into(),
             child_request_id: "creq_0123456789abcdef0123456".into(),

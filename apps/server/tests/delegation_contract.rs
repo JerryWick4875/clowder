@@ -689,6 +689,7 @@ fn delegation_protocol_all_11_frames_and_nested_dtos_roundtrip_and_bounds() {
     validate_delegation_result(&result).unwrap();
 
     let submit = DelegationSubmit {
+        manual_interactions: false,
         message_type: DELEGATION_SUBMIT_TYPE.into(),
         delegation_id: "dlg_0123456789abcdef01234567".into(),
         child_request_id: "creq_0123456789abcdef0123456".into(),

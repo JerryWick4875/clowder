@@ -79,6 +79,8 @@ struct Activity {
     phase: &'static str,
     pending: Vec<Pending>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    takeover_checks: Vec<Pending>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     capability_checks: Vec<CapabilityCheck>,
     processing_count: usize,
     needs_verification: bool,
@@ -93,6 +95,8 @@ struct CapabilityCheck {
 
 #[derive(Serialize)]
 struct Pending {
+    #[serde(skip)]
+    needs_takeover: bool,
     interaction_id: String,
     kind: String,
     #[serde(skip)]
@@ -118,7 +122,7 @@ WITH events AS (
     FROM chat_sessions s JOIN chat_events e ON e.session_id = s.id
     WHERE s.account_id = ?1 GROUP BY e.session_id, e.request_id
 ), turns AS (
-    SELECT r.session_id, r.request_id, r.state, r.environment_id,
+    SELECT r.session_id, r.request_id, r.attempt_id, r.state, r.environment_id,
            ev.progress, ev.terminal_seq,
            max(max(r.updated_at, coalesce(ev.last_event, r.updated_at))) OVER by_session AS last_turn,
            -- Match chat_session_detail: first active accepted turn, otherwise the last insertion.
@@ -141,15 +145,26 @@ SELECT s.id AS session_id, max(s.updated_at, r.last_turn, coalesce(t.last_intera
        s.environment_id, s.instance_id, i.connection_generation,
        CASE WHEN i.state = 'pending' AND i.kind = 'question' THEN i.spec_json END AS question,
        r.state AS request_state, terminal.payload AS terminal,
-       coalesce(rec.needs_verification, 0) AS recovery,
+       coalesce(rec.needs_verification, 0) OR coalesce(d.id=r.attempt_id AND d.needs_verification,0) AS recovery,
        d.id AS delegation_id, d.parent_session_id, d.controller_epoch,
+       coalesce(d.controller_kind = 'parent_session', 0) AS needs_takeover,
        coalesce(identity.status = 'active' AND s.environment_id IN (
            SELECT environment_id FROM pairing_invitations
            WHERE created_by_account_id = ?1 AND status = 'consumed'
        ) AND (d.id IS NULL OR (
            ?2 AND d.account_id = s.account_id AND parent.account_id = s.account_id
-           AND d.controller_kind = 'http_browser' AND d.controller_id = 'account:' || s.account_id
            AND d.controller_epoch > 0 AND d.terminal_at IS NULL
+           AND ((d.controller_kind = 'http_browser' AND d.controller_id = 'account:' || s.account_id)
+             OR (d.child_request_id = r.request_id AND r.attempt_id = d.id
+               AND d.controller_kind = 'parent_session' AND d.controller_id = d.parent_session_id AND d.controller_epoch = 1))
+           AND (d.child_request_id <> r.request_id OR r.attempt_id <> d.id OR (
+               d.state = 'waiting' AND d.needs_verification = 0
+               AND d.caller_kind = 'http_browser' AND d.parent_delegation_id IS NULL
+               AND d.caller_id = 'account:' || s.account_id AND d.controller_epoch IN (1,2)
+               AND NOT EXISTS(SELECT 1 FROM cancel_operation_targets WHERE delegation_id = d.id)
+               AND coalesce((SELECT kind FROM chat_events WHERE session_id = s.id AND request_id = r.request_id
+                   AND kind IN ('stop_requested','stop_failed') ORDER BY seq DESC LIMIT 1), '') <> 'stop_requested'
+           ))
            AND d.target_connection_generation = i.connection_generation
            AND d.target_system_account = identity.system_account
            AND d.target_environment_id = s.environment_id AND d.target_instance_id = s.instance_id
@@ -285,6 +300,7 @@ fn read_activity(
                 updated_at: row.get("activity_time")?,
                 phase,
                 pending: Vec::new(),
+                takeover_checks: Vec::new(),
                 capability_checks: Vec::new(),
                 processing_count: 0,
                 needs_verification: verify || row.get::<_, bool>("recovery")?,
@@ -315,6 +331,7 @@ fn read_activity(
                 };
                 let interaction_id = row.get("interaction_id")?;
                 item.pending.push(Pending {
+                    needs_takeover: row.get("needs_takeover")?,
                     interaction_id,
                     kind: row.get("kind")?,
                     generation: row.get("connection_generation")?,
@@ -349,7 +366,7 @@ impl Activity {
             .pending
             .extract_if(.., |entry| !capabilities.interactions.contains(&entry.kind))
         {
-            if capabilities.unconfirmed.contains(&item.kind) {
+            if !item.needs_takeover && capabilities.unconfirmed.contains(&item.kind) {
                 self.needs_verification = true;
                 self.capability_checks.push(CapabilityCheck {
                     connection_generation: generation,
@@ -357,6 +374,10 @@ impl Activity {
                 });
             }
         }
+        // Parent-controlled prompts are navigation hints only. They do not
+        // become actionable until the browser explicitly takes control.
+        self.takeover_checks
+            .extend(self.pending.extract_if(.., |entry| entry.needs_takeover));
         if !self.pending.is_empty() {
             self.phase = "waiting";
         }

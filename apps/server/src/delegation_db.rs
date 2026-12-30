@@ -1198,6 +1198,47 @@ pub struct DelegationRecord {
     pub terminal_at: Option<i64>,
 }
 
+impl DelegationRecord {
+    pub(crate) fn manual_interactions_allowed(&self) -> bool {
+        self.caller_kind == DelegationPrincipalKind::HttpBrowser
+            && self.parent_delegation_id.is_none()
+            && self.caller_id == format!("account:{}", self.account_id)
+            && ((self.controller_kind == DelegationPrincipalKind::ParentSession
+                && self.controller_id == self.parent_session_id
+                && self.controller_epoch == 1)
+                || (self.controller_kind == DelegationPrincipalKind::HttpBrowser
+                    && self.controller_id == self.caller_id
+                    && self.controller_epoch == 2))
+            && !self.needs_verification
+            && !self.state.is_terminal()
+    }
+
+    pub(crate) fn may_answer_first_turn(&self, tx: &Connection) -> Result<bool, rusqlite::Error> {
+        Ok(self.controller_kind == DelegationPrincipalKind::HttpBrowser
+            && self.state == DelegationState::Waiting
+            && self.can_receive_first_turn_prompt(tx)?)
+    }
+
+    fn can_receive_first_turn_prompt(&self, tx: &Connection) -> Result<bool, rusqlite::Error> {
+        if !self.manual_interactions_allowed() {
+            return Ok(false);
+        }
+        tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM cancel_operation_targets WHERE delegation_id = ?1)
+               AND coalesce((SELECT kind FROM chat_events
+                    WHERE session_id = ?2 AND request_id = ?3
+                      AND kind IN ('stop_requested','stop_failed','terminal')
+                    ORDER BY seq DESC LIMIT 1), '') NOT IN ('stop_requested','terminal')",
+            params![
+                self.id,
+                self.reserved_child_session_id,
+                self.child_request_id
+            ],
+            |row| row.get(0),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ControllerIdentity<'a> {
     pub(crate) kind: DelegationPrincipalKind,
@@ -3722,6 +3763,13 @@ impl Store {
         child_session_id: &str,
     ) -> Result<Option<DelegationRecord>, StoreError> {
         let conn = self.conn.lock().expect("database mutex poisoned");
+        Self::child_delegation_tx(&conn, child_session_id)
+    }
+
+    pub(crate) fn child_delegation_tx(
+        conn: &Connection,
+        child_session_id: &str,
+    ) -> Result<Option<DelegationRecord>, StoreError> {
         let sql = format!("{DELEGATION_SELECT} WHERE child_session_id = ?1");
         let row = conn
             .query_row(&sql, params![child_session_id], read_delegation_row)
@@ -4311,6 +4359,59 @@ impl Store {
         Ok(updated)
     }
 
+    fn project_initial_interaction(
+        tx: &Connection,
+        delegation: &DelegationRecord,
+        interaction: &clowder_protocol::ChatEventData,
+        now: i64,
+    ) -> Result<ChatEventRecord, DelegationDbError> {
+        use clowder_protocol::ChatEventData;
+        verify_child_consistency_tx(tx, &delegation.id, delegation.account_id)?;
+        let (kind, item) = match interaction {
+            ChatEventData::Permission {
+                permission_id,
+                working_directory,
+                ..
+            } if working_directory == &delegation.target_canonical_directory => {
+                ("permission", permission_id)
+            }
+            ChatEventData::Question { form_id, .. } => ("question", form_id),
+            _ => return Err(DelegationDbError::InvalidRequest),
+        };
+        let session = &delegation.reserved_child_session_id;
+        let request = &delegation.child_request_id;
+        // The chat projection uses the real request key. Never attach to an
+        // ordinary continuation, even on a request-id collision.
+        tx.execute(
+            "INSERT INTO chat_requests
+                (request_id,session_id,account_id,environment_id,instance_id,directory,canonical_directory,
+                 provider_id,model_id,variant,text,references_json,state,attempt_id,created_at,updated_at)
+             SELECT child_request_id,child_session_id,account_id,target_environment_id,target_instance_id,
+                    target_directory,target_canonical_directory,target_provider_id,target_model_id,target_variant,
+                    task_text,'[]','accepted',id,created_at,?2
+             FROM delegations WHERE id = ?1 AND NOT EXISTS
+                (SELECT 1 FROM chat_requests WHERE session_id = ?3)",
+            params![delegation.id, now, session])?;
+        let payload =
+            serde_json::to_string(interaction).map_err(|_| DelegationDbError::InvalidRequest)?;
+        let inserted = tx.execute(
+            "INSERT INTO chat_interactions
+                (session_id, interaction_id, request_id, environment_id, connection_generation,
+                 kind,item_id,state,spec_json,created_at,updated_at)
+             SELECT session_id, ?1, request_id, environment_id, ?2, ?3, ?4, 'pending', ?5, ?6, ?6
+             FROM chat_requests WHERE session_id = ?7 AND request_id = ?8 AND attempt_id = ?9
+                AND state = 'accepted' AND NOT EXISTS
+                   (SELECT 1 FROM chat_events WHERE session_id = ?7 AND request_id = ?8 AND kind = 'terminal')",
+            params![format!("{kind}:{item}"),i64::try_from(delegation.target_connection_generation).map_err(|_| DelegationDbError::InvalidStateTransition)?,kind,item,payload,
+                now,session,request,delegation.id])?;
+        if inserted != 1 {
+            return Err(DelegationDbError::BindingMismatch);
+        }
+        Ok(Self::append_event_with_identity_tx(
+            tx, session, request, None, None, kind, &payload, now,
+        )?)
+    }
+
     /// Persist a validated Daemon `delegation_event` with 512-row FIFO retention,
     /// a strict 512-row exact-duplicate window, strict `last_daemon_seq + 1`
     /// continuity, terminal monotonicity and a lifecycle `uncertain` guard.
@@ -4349,13 +4450,22 @@ impl Store {
         }
         validate_delegation_event_data(&frame.event)
             .map_err(|_| DelegationDbError::InvalidRequest)?;
-        let payload_json =
-            serde_json::to_string(&frame.event).map_err(|_| DelegationDbError::InvalidRequest)?;
+        // Keep prompts out of delegation history and parent views. Compare
+        // canonical digests in the bounded duplicate window.
+        let payload_json = if matches!(&frame.event, DelegationEventData::Interaction { .. }) {
+            use sha2::{Digest, Sha256};
+            let bytes =
+                serde_json::to_vec(&frame.event).map_err(|_| DelegationDbError::InvalidRequest)?;
+            serde_json::json!({"kind":"status","state":"waiting","digest":format!("{:x}",Sha256::digest(bytes))}).to_string()
+        } else {
+            serde_json::to_string(&frame.event).map_err(|_| DelegationDbError::InvalidRequest)?
+        };
         let kind = match &frame.event {
             DelegationEventData::Status { state } => match state {
                 clowder_protocol::DelegationDaemonStatus::Running => "status",
                 clowder_protocol::DelegationDaemonStatus::Waiting => "waiting",
             },
+            DelegationEventData::Interaction { .. } => "waiting",
             DelegationEventData::Progress { .. } => "progress",
             DelegationEventData::ResultSummary { .. } => "result_summary",
             DelegationEventData::Terminal { .. } => "terminal",
@@ -4447,6 +4557,7 @@ impl Store {
             return Err(DelegationDbError::InvalidStateTransition);
         }
 
+        let mut chat_events = Vec::new();
         let mut became_terminal = false;
         let mut terminal_state_reached: Option<DelegationTerminalState> = None;
         match &frame.event {
@@ -4460,6 +4571,24 @@ impl Store {
                      SET state = ?1, uncertain_reason = NULL, needs_verification = 0, updated_at = ?2
                      WHERE id = ?3 AND state IN ('running', 'waiting')",
                     params![target_state, now, frame.delegation_id],
+                )?;
+            }
+            DelegationEventData::Interaction { interaction } => {
+                if delegation.caller_kind != DelegationPrincipalKind::HttpBrowser
+                    || delegation.parent_delegation_id.is_some()
+                {
+                    return Err(DelegationDbError::InvalidStateTransition);
+                }
+                // A prompt in flight at takeover/cancellation cannot authorize a
+                // new action. Consume its sequence so a terminal can still arrive.
+                if delegation.can_receive_first_turn_prompt(tx)? {
+                    let projected =
+                        Self::project_initial_interaction(tx, &delegation, interaction, now)?;
+                    chat_events.push((delegation.account_id, projected));
+                }
+                tx.execute(
+                    "UPDATE delegations SET state='waiting',updated_at=?1 WHERE id=?2",
+                    params![now, delegation.id],
                 )?;
             }
             DelegationEventData::Progress { .. } => {}
@@ -4528,7 +4657,6 @@ impl Store {
         )?;
         let mut updated = read_delegation_tx(tx, &frame.delegation_id)?
             .ok_or_else(|| DelegationDbError::Internal("delegation missing after event".into()))?;
-        let mut chat_events = Vec::new();
         if let Some(term_state) = terminal_state_reached {
             if term_state == DelegationTerminalState::Cancelled {
                 cancel_queued_supplements_for_delegation_tx(
@@ -4540,6 +4668,36 @@ impl Store {
             }
             chat_events =
                 converge_cancel_targets_on_delegation_terminal_tx(tx, &updated, term_state, now)?;
+            let projected: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE session_id=?1 AND request_id=?2 AND attempt_id=?3)
+                  AND NOT EXISTS(SELECT 1 FROM chat_events WHERE session_id=?1 AND request_id=?2 AND kind='terminal')",
+                params![frame.child_session_id,frame.child_request_id,updated.id], |row| row.get(0))?;
+            if projected {
+                let status = if term_state == DelegationTerminalState::Cancelled {
+                    "interrupted"
+                } else {
+                    term_state.as_str()
+                };
+                let terminal = Self::append_event_with_identity_tx(
+                    tx,
+                    &frame.child_session_id,
+                    &frame.child_request_id,
+                    None,
+                    None,
+                    "terminal",
+                    &serde_json::json!({"kind":"terminal","status":status}).to_string(),
+                    now,
+                )?;
+                chat_events.push((updated.account_id, terminal));
+                for event in Self::expire_open_interactions_tx(
+                    tx,
+                    &frame.child_session_id,
+                    &frame.child_request_id,
+                    now,
+                )? {
+                    chat_events.push((updated.account_id, event));
+                }
+            }
             updated = read_delegation_tx(tx, &frame.delegation_id)?.ok_or_else(|| {
                 DelegationDbError::Internal("delegation missing after cancel convergence".into())
             })?;
@@ -5921,6 +6079,7 @@ impl Store {
                                          WHERE r.session_id = ?1
                                            AND r.account_id = ?2
                                            AND r.state = 'accepted'
+                                           AND NOT EXISTS (SELECT 1 FROM delegations d WHERE d.id=r.attempt_id AND d.child_request_id=r.request_id)
                                            AND NOT EXISTS (
                                                SELECT 1 FROM chat_events e
                                                WHERE e.session_id = r.session_id
@@ -9440,6 +9599,167 @@ mod tests {
         let (store, _) = Store::open_for_init(path).unwrap();
         store.create_initial_account("alice", "hash", 1).unwrap();
         store
+    }
+
+    #[test]
+    fn browser_first_turn_waits_and_fences_manual_permission() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = open_test_store(&dir.path().join("db"));
+        let (id, parent, child, request, env) = (
+            "dlg_prompt_0123456789",
+            "ses_parent_0123456789",
+            "ses_child_0123456789",
+            "creq_prompt_0123456789",
+            "env_prompt",
+        );
+        seed_env(&store, 1, env, "alice_os");
+        seed_session(&store, parent, 1, env);
+        let browser = ControllerIdentity {
+            kind: DelegationPrincipalKind::HttpBrowser,
+            id: "account:1",
+        };
+        store
+            .create_delegation_with_controller(
+                make_new_delegation(
+                    id,
+                    parent,
+                    browser.kind,
+                    browser.id,
+                    None,
+                    "rk_prompt",
+                    &"b".repeat(64),
+                    env,
+                    request,
+                    child,
+                ),
+                None,
+                None,
+                10,
+            )
+            .unwrap();
+        store
+            .confirm_delegation_child_session(id, request, child, 1, 11)
+            .unwrap();
+        let mut frame = DelegationEventFrame {
+            message_type: clowder_protocol::DELEGATION_EVENT_TYPE.into(),
+            delegation_id: id.into(),
+            child_request_id: request.into(),
+            child_session_id: child.into(),
+            environment_id: env.into(),
+            connection_generation: 1,
+            daemon_seq: 1,
+            event_id: format!("{request}:1"),
+            event: DelegationEventData::Interaction {
+                interaction: Box::new(clowder_protocol::ChatEventData::Permission {
+                    permission_id: "p".into(),
+                    action: "write".into(),
+                    resources: vec![],
+                    message: Some("private".into()),
+                    source_tool: None,
+                    working_directory: "/work".into(),
+                    options: vec!["once".into(), "reject".into()],
+                }),
+            },
+        };
+        let first = store.append_daemon_delegation_event(&frame, 12).unwrap();
+        let super::AppendDelegationEventResult::Inserted {
+            delegation, event, ..
+        } = first
+        else {
+            panic!()
+        };
+        assert_eq!(delegation.state, clowder_protocol::DelegationState::Waiting);
+        assert!(!event.payload_json.contains("private"));
+        assert!(matches!(
+            store.append_daemon_delegation_event(&frame, 12).unwrap(),
+            super::AppendDelegationEventResult::Duplicate { .. }
+        ));
+        let detail = store.chat_session_detail(child, 1).unwrap().unwrap();
+        assert_eq!(detail.active_request_id.as_deref(), Some(request));
+        assert_eq!(detail.pending_interaction_count, 1);
+        let claim = |decision, epoch, generation| {
+            let mut expected = detail.interactions[0].clone();
+            expected.connection_generation = generation;
+            store.claim_chat_interaction_with_controller(
+                &expected,
+                1,
+                decision,
+                None,
+                None,
+                14,
+                Some(ControllerExpectation {
+                    identity: browser,
+                    expected_epoch: Some(epoch),
+                    bearer_token_id: None,
+                }),
+            )
+        };
+        assert!(matches!(
+            claim("reject", 1, 1),
+            Err(ControlWriteError::Delegation(
+                DelegationDbError::StaleControllerEpoch
+            ))
+        ));
+        store
+            .takeover_delegation(id, 1, browser, 1, None, 13)
+            .unwrap();
+        assert_eq!(
+            store
+                .chat_session_detail(child, 1)
+                .unwrap()
+                .unwrap()
+                .initial_delegation
+                .unwrap()["can_reply"],
+            true
+        );
+        for (decision, generation) in [("once", 1), ("reject", 2)] {
+            assert!(matches!(
+                claim(decision, 2, generation),
+                Err(ControlWriteError::Delegation(
+                    DelegationDbError::InvalidStateTransition
+                ))
+            ));
+        }
+        store
+            .takeover_delegation(id, 1, browser, 2, None, 15)
+            .unwrap();
+        for epoch in [1, 2] {
+            assert!(matches!(
+                claim("reject", epoch, 1),
+                Err(ControlWriteError::Delegation(
+                    DelegationDbError::StaleControllerEpoch
+                ))
+            ));
+        }
+        assert!(matches!(
+            claim("reject", 3, 1),
+            Err(ControlWriteError::Delegation(
+                DelegationDbError::InvalidStateTransition
+            ))
+        ));
+        frame.daemon_seq = 2;
+        frame.event_id = format!("{request}:2");
+        store.append_daemon_delegation_event(&frame, 16).unwrap();
+        assert_eq!(
+            store
+                .chat_session_detail(child, 1)
+                .unwrap()
+                .unwrap()
+                .interactions
+                .len(),
+            1
+        );
+        frame.daemon_seq = 3;
+        frame.event_id = format!("{request}:3");
+        frame.event = DelegationEventData::Terminal {
+            state: DelegationTerminalState::Cancelled,
+            error_code: None,
+            summary: None,
+        };
+        store.append_daemon_delegation_event(&frame, 16).unwrap();
+        let after = store.chat_session_detail(child, 1).unwrap().unwrap();
+        assert_eq!(after.active_request_id, None);
+        assert_eq!(after.interactions[0].state, "expired");
     }
 
     fn seed_running_delegation_for_queue(

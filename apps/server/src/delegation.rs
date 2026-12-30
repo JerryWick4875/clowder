@@ -4896,6 +4896,7 @@ pub(crate) async fn resolve_delegation_target_http(
 async fn dispatch_and_maybe_wait(
     state: &AppState,
     delegation: DelegationRecord,
+    manual_interactions: bool,
     wait_timeout_secs: u64,
 ) -> (DelegationRecord, bool) {
     let references: Vec<DelegationChatReferenceWire> =
@@ -4905,6 +4906,7 @@ async fn dispatch_and_maybe_wait(
             .map(DelegationChatReferenceWire::from)
             .collect();
     let submit = DelegationSubmit {
+        manual_interactions,
         message_type: DELEGATION_SUBMIT_TYPE.to_owned(),
         delegation_id: delegation.id.clone(),
         child_request_id: delegation.child_request_id.clone(),
@@ -5523,8 +5525,23 @@ pub(crate) async fn create_delegation_http(
         }
     };
 
-    let (final_record, _timed_out) =
-        dispatch_and_maybe_wait(&state, created, payload.wait_timeout_secs).await;
+    let interactions = probe.capabilities.interactions;
+    let manual_interactions = created.manual_interactions_allowed()
+        && probe.tool == clowder_protocol::TOOL_OPENCODE
+        && [interactions.permission, interactions.question]
+            .iter()
+            .any(|entry| entry.state == clowder_protocol::ResolvedCapabilityState::Supported)
+        && state
+            .targets
+            .daemon_capabilities(&created.target_environment_id, probe.generation)
+            .is_ok_and(|caps| caps.delegation_interactions);
+    let (final_record, _timed_out) = dispatch_and_maybe_wait(
+        &state,
+        created,
+        manual_interactions,
+        payload.wait_timeout_secs,
+    )
+    .await;
     delegation_detail_response(&final_record, has_files_scope(&context))
 }
 
@@ -5832,8 +5849,13 @@ pub(crate) async fn get_delegation_events_http(
                 .events
                 .into_iter()
                 .map(|event| {
-                    let payload: Value =
+                    let mut payload: Value =
                         serde_json::from_str(&event.payload_json).unwrap_or(Value::Null);
+                    if event.kind == "waiting"
+                        && let Some(value) = payload.as_object_mut()
+                    {
+                        value.remove("digest");
+                    }
                     json!({
                         "seq": event.seq,
                         "daemon_seq": event.daemon_seq,
@@ -6954,7 +6976,7 @@ pub(crate) async fn handle_delegation_call_with_limiter(
                         guard.finish_used();
                     }
                     let (final_rec, timed_out) =
-                        dispatch_and_maybe_wait(&state, record, wait_timeout_secs).await;
+                        dispatch_and_maybe_wait(&state, record, false, wait_timeout_secs).await;
                     let summary = final_rec
                         .result_summary_json
                         .as_deref()
@@ -7319,6 +7341,29 @@ pub(crate) fn handle_delegation_event(
         tracing::warn!("delegation event rejected by protocol/binding guard");
         return None;
     }
+    if let clowder_protocol::DelegationEventData::Interaction { interaction } = &frame.event {
+        let child = state
+            .store
+            .find_delegation_by_child_session(&frame.child_session_id)
+            .ok()??;
+        let view = state.targets.session_capabilities_view(
+            conn_environment_id,
+            conn_generation,
+            &child.target_instance_id,
+            Some(&frame.child_session_id),
+        );
+        let kind = match interaction.as_ref() {
+            clowder_protocol::ChatEventData::Permission { .. } => "permission",
+            clowder_protocol::ChatEventData::Question { .. } => "question",
+            _ => return None,
+        };
+        if view.delegation_request.as_deref() != Some(frame.child_request_id.as_str())
+            || view.capabilities.tool != clowder_protocol::TOOL_OPENCODE
+            || !view.interactions.iter().any(|entry| entry == kind)
+        {
+            return None;
+        }
+    }
     let now = auth::now_unix_secs();
     let result =
         state
@@ -7341,6 +7386,13 @@ pub(crate) fn handle_delegation_event(
                 broadcast_chat_record(state, account_id, chat_event);
             }
             if became_terminal {
+                state.targets.finish_delegated_turn(
+                    conn_environment_id,
+                    conn_generation,
+                    &delegation.target_instance_id,
+                    &frame.child_session_id,
+                    &frame.child_request_id,
+                );
                 let _ = converge_delegation_result_delivery(state, &delegation.id, now);
             }
             let _ = state.delegation_updates.send(delegation.id);

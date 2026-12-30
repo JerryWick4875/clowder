@@ -30,12 +30,13 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use crate::adapter::{
     AdapterCapabilities, AdapterDirectoryProbe, AdapterFactory, AdapterFuture,
-    AdapterLaunchRequest, AdapterPurpose, AdapterTurn, AgentAdapter, DelegationSessionRequest,
-    McpInjection, McpInjectionError, McpInjectionStatus, McpInjectionSummary, McpLaunchContext,
-    McpLocalLaunchPlan, McpProcessCleanupReport, NativeModelEntry, NativeTurnHandle,
-    ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateOutcome, SessionCreateRequest,
-    TurnRequest, cleanup_mcp_processes, configure_isolated_process_group, mcp_env_wrapper_path,
-    project_model_for_tool, rejected_entry_path, spawn_bounded_stderr_drain, stop_managed_child,
+    AdapterLaunchRequest, AdapterPurpose, AdapterTurn, AgentAdapter, DelegatedInteraction,
+    DelegationSessionRequest, McpInjection, McpInjectionError, McpInjectionStatus,
+    McpInjectionSummary, McpLaunchContext, McpLocalLaunchPlan, McpProcessCleanupReport,
+    NativeModelEntry, NativeTurnHandle, ProcessLifecyclePolicy, SessionAdoptRequest,
+    SessionCreateOutcome, SessionCreateRequest, TurnRequest, cleanup_mcp_processes,
+    configure_isolated_process_group, mcp_env_wrapper_path, project_model_for_tool,
+    rejected_entry_path, spawn_bounded_stderr_drain, stop_managed_child,
     validate_allowed_directory,
 };
 #[cfg(unix)]
@@ -1885,6 +1886,86 @@ impl OpenCodeAdapter {
             .map_err(|_| AdapterError::Protocol("response was not valid JSON".into()))
     }
 
+    // The second upstream read follows the asynchronous binding check. Do
+    // not reuse a normal reply method here: those methods can await another
+    // binding/detail lookup after the caller has checked the turn fence.
+    async fn commit_delegated_interaction(
+        &self,
+        action: DelegatedInteraction<'_>,
+        still_active: AdapterFuture<'_, bool>,
+    ) -> Result<(), AdapterError> {
+        use reqwest::Method;
+        let (method, path, body) = match action {
+            DelegatedInteraction::Reject(expected, message) => {
+                self.verify_session_binding(&expected.session_id).await?;
+                let current = self
+                    .get_permission(&expected.session_id, &expected.id)
+                    .await?;
+                if current != *expected {
+                    return Err(AdapterError::InteractionNotPending);
+                }
+                let mut body = json!({"decision":"reject"});
+                if let Some(message) = message {
+                    body["message"] = Value::String(message.into());
+                }
+                (
+                    Method::POST,
+                    format!(
+                        "/api/session/{}/permission/{}/reply",
+                        url_encode_segment(&expected.session_id),
+                        url_encode_segment(&expected.id)
+                    ),
+                    Some(body),
+                )
+            }
+            DelegatedInteraction::Answer(expected, answer) => {
+                self.verify_delegated_form(expected).await?;
+                validate_form_answer(expected, &answer)?;
+                (
+                    Method::POST,
+                    format!(
+                        "/api/session/{}/form/{}/reply",
+                        url_encode_segment(&expected.session_id),
+                        url_encode_segment(&expected.id)
+                    ),
+                    Some(json!({"answer":answer})),
+                )
+            }
+            DelegatedInteraction::Cancel(expected, message) => {
+                self.verify_delegated_form(expected).await?;
+                (
+                    Method::DELETE,
+                    Self::cancel_form_path(&expected.session_id, &expected.id, message),
+                    None,
+                )
+            }
+        };
+        if !still_active.await {
+            return Err(AdapterError::InteractionNotPending);
+        }
+        let (status, text) = self.send_raw(method, &path, body).await?;
+        // Once sent, an unreadable response cannot establish that the write
+        // was rejected. Only classify pre-write validation errors as conflicts.
+        match status {
+            404 | 409 | 410 => Err(AdapterError::InteractionNotPending),
+            204 => Ok(()),
+            200 if matches!(serde_json::from_str::<bool>(&text), Ok(true)) => Ok(()),
+            200..=299 => Err(AdapterError::Unknown(
+                "unverified interaction receipt".into(),
+            )),
+            _ => Err(classify_http_failure(status, "interaction", &text)),
+        }
+    }
+
+    async fn verify_delegated_form(&self, expected: &FormInfo) -> Result<(), AdapterError> {
+        self.verify_session_binding(&expected.session_id).await?;
+        let current = self.get_form(&expected.session_id, &expected.id).await?;
+        if current.info != *expected || current.state != FormState::Pending {
+            return Err(AdapterError::InteractionNotPending);
+        }
+        Ok(())
+    }
+
     /// Resolve and validate a working directory against the instance's allowed roots.
     pub fn validate_directory(&self, path: &Path) -> Result<PathBuf, AdapterError> {
         validate_allowed_directory(&self.cfg.allowed_directories, path)
@@ -2737,6 +2818,18 @@ impl OpenCodeAdapter {
         message: Option<&str>,
     ) -> Result<(), AdapterError> {
         self.verify_session_binding(session_id).await?;
+        let path = Self::cancel_form_path(session_id, form_id, message);
+        let (status, text) = self.send_raw(reqwest::Method::DELETE, &path, None).await?;
+        if matches!(status, 404 | 409 | 410) {
+            return Err(AdapterError::InteractionNotPending);
+        }
+        if !(200..300).contains(&status) {
+            return Err(classify_http_failure(status, "DELETE", &text));
+        }
+        Ok(())
+    }
+
+    fn cancel_form_path(session_id: &str, form_id: &str, message: Option<&str>) -> String {
         let mut path = format!(
             "/api/session/{}/form/{}",
             url_encode_segment(session_id),
@@ -2746,14 +2839,7 @@ impl OpenCodeAdapter {
             path.push_str("?message=");
             path.push_str(&url_encode(message));
         }
-        let (status, text) = self.send_raw(reqwest::Method::DELETE, &path, None).await?;
-        if matches!(status, 404 | 409 | 410) {
-            return Err(AdapterError::InteractionNotPending);
-        }
-        if !(200..300).contains(&status) {
-            return Err(classify_http_failure(status, "DELETE", &text));
-        }
-        Ok(())
+        path
     }
 
     pub async fn history(&self, session_id: &str) -> Result<SessionHistory, AdapterError> {
@@ -3024,6 +3110,14 @@ impl AgentAdapter for OpenCodeAdapter {
         _turn_handle: &'a NativeTurnHandle,
     ) -> AdapterFuture<'a, Result<bool, AdapterError>> {
         Box::pin(OpenCodeAdapter::interrupt(self, native_session_id))
+    }
+
+    fn apply_delegated_interaction<'a>(
+        &'a self,
+        action: DelegatedInteraction<'a>,
+        still_active: AdapterFuture<'a, bool>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(self.commit_delegated_interaction(action, still_active))
     }
 
     fn get_permission<'a>(

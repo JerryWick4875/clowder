@@ -4227,6 +4227,9 @@ async fn get_chat_session(
     });
     if context.bearer().is_none() {
         body["is_delegation_child"] = json!(detail.is_delegation_child);
+        if let Some(initial) = detail.initial_delegation {
+            body["initial_delegation"] = initial;
+        }
         if !state.targets.permits_delegation_parent(&detail.session) {
             body["delegation_dispatch_allowed"] = json!(false);
         }
@@ -5800,7 +5803,12 @@ fn chat_directory_failure(
     context: &AuthContext,
     session: &crate::db::ChatSessionRecord,
 ) -> TargetProbeFailure {
-    if error == TargetError::Mismatch {
+    if error == TargetError::ConcurrencyLimit {
+        TargetProbeFailure {
+            status: StatusCode::CONFLICT,
+            code: "invalid_state_transition",
+        }
+    } else if error == TargetError::Mismatch {
         TargetProbeFailure {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             code: "invalid_directory",
@@ -7439,7 +7447,11 @@ fn daemon_supports(headers: &HeaderMap, capability: &str) -> bool {
         .any(|token| token == capability)
 }
 
+#[derive(Clone, Copy)]
+struct HttpsOnly;
+
 async fn daemon_websocket(
+    https_only: Option<Extension<HttpsOnly>>,
     State(state): State<AppState>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
@@ -7479,6 +7491,11 @@ async fn daemon_websocket(
             chat_references: daemon_supports(&headers, DAEMON_CAPABILITY_CHAT_REFERENCES),
             bot_memory: daemon_supports(&headers, clowder_protocol::DAEMON_CAPABILITY_BOT_MEMORY),
             bot_prompt: daemon_supports(&headers, clowder_protocol::DAEMON_CAPABILITY_BOT_PROMPT),
+            delegation_interactions: https_only.is_some()
+                && daemon_supports(
+                    &headers,
+                    clowder_protocol::DAEMON_CAPABILITY_DELEGATION_INTERACTIONS,
+                ),
         }
     };
     upgrade
@@ -10551,6 +10568,7 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
     });
 
     let https_port = https.as_ref().map(|(_, addr)| addr.port());
+    let https_only = http.is_none();
     let serve_http = async {
         if let Some((server, addr)) = http {
             let app = router_for(state.clone(), Transport::Lan { addr, https_port });
@@ -10569,6 +10587,9 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
     let serve_https = async {
         if let Some((server, addr)) = https {
             let mut app = build_router(state.clone());
+            if https_only {
+                app = app.layer(Extension(HttpsOnly));
+            }
             if let Some(trial) = trial {
                 app = app.layer(Extension(trial));
             }

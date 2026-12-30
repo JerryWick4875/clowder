@@ -2,7 +2,7 @@
 //!
 //! It consumes structurally validated `delegation_submit` frames, performs the
 //! second-stage binding/capability checks, drives the child-only `ChatService`
-//! seam, maps adapter events onto the four Daemon delegation event variants,
+//! seam, maps adapter events onto negotiated Daemon delegation event variants,
 //! owns a bounded per-connection outbox with exact single-row acknowledgement
 //! cleanup, implements conservative bounded sync recovery, and drops all
 //! unconfirmed state on disconnect. Cancellation belongs to a later S5 lane
@@ -143,7 +143,10 @@ impl SubmitFingerprint {
         field(&mut hasher, submit.directory.as_bytes());
         field(&mut hasher, submit.expected_system_account.as_bytes());
         hasher.update(submit.connection_generation.to_be_bytes());
-        hasher.update([u8::from(submit.allow_create_session)]);
+        hasher.update([
+            u8::from(submit.allow_create_session),
+            u8::from(submit.manual_interactions),
+        ]);
         field(&mut hasher, submit.provider_id.as_bytes());
         field(&mut hasher, submit.model_id.as_bytes());
         field(&mut hasher, submit.variant.as_bytes());
@@ -739,9 +742,27 @@ impl DelegationService {
             let child_id = child_id.clone();
             Box::pin(async move { service.handle_adapter_event(&child_id, event).await })
         };
+        let interaction_sink = submit.manual_interactions.then(|| {
+            let service = Arc::clone(self);
+            let child_id = submit.child_request_id.clone();
+            move |interaction| -> DelegationEventCallback {
+                let service = Arc::clone(&service);
+                let child_id = child_id.clone();
+                Box::pin(async move {
+                    service
+                        .enqueue_event(
+                            &child_id,
+                            DelegationEventData::Interaction {
+                                interaction: Box::new(interaction),
+                            },
+                        )
+                        .await
+                })
+            }
+        });
         let result = self
             .chat
-            .run_delegation_child_turn_with_guard(child_turn, active_guard, sink)
+            .run_delegation_child_turn_with_guard(child_turn, active_guard, sink, interaction_sink)
             .await;
         self.complete_child_turn(&submit.child_request_id, result)
             .await;
