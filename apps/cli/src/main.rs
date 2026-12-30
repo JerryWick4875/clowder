@@ -222,6 +222,9 @@ async fn main() {
         Some("github") if args.get(1).map(String::as_str) == Some("issue") => {
             github::issue(&args[2..]).await
         }
+        Some("github") if args.get(1).map(String::as_str) == Some("ticket") => {
+            github::ticket(&args[2..]).await
+        }
         Some("query") => query_command(&args[1..]).await,
         Some("recovery") => recovery::run(&args[1..]).await,
         Some("interaction") => interaction::run(&args[1..]).await,
