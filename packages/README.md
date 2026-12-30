@@ -4,6 +4,7 @@
 
 ```text
 packages/
+├── github/           CLI 和 Server 共用的单仓票据解析与候选判断
 ├── protocol/         Rust 共享协议
 └── ui/               React 控件与主题
 ```

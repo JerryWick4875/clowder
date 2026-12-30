@@ -44,6 +44,8 @@ flock -n "$slot" env CARGO_BUILD_BUILD_DIR="$slot/target" cargo clean --target-d
 
 ## Rust 后端
 
+[单仓选票试用](apps/server/README.md#单仓选票试用)默认关闭。独立 HTTPS 试用实例的本人可从 Web 按号查看 GitHub 票据、父规格约束和依赖。Server 与 CLI 共用 [packages/github](packages/github) 的解析规则，读取身份各自独立。
+
 [Server](apps/server/README.md) 和 [Daemon](apps/daemon/README.md) 分开构建，共用[协议版本](packages/protocol/README.md)。Server 支持本机初始化账号、HTTPS 服务、配对邀请与运行环境目录；Daemon 通过一次性邀请完成配对后，用独立可撤销凭据主动连接 WSS。在线后可选择已配置的工具实例发起会话、处理审批，在会话中只读查看文件和 Git 差异。命令、环境变量和 HTTPS 证书配置见 [Server 说明](apps/server/README.md) 与 [Daemon 说明](apps/daemon/README.md)。
 
 ```bash

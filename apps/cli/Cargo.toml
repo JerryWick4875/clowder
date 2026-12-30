@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+clowder-github.workspace = true
 # Supplies O_NOFOLLOW/O_CLOEXEC and Unix permission flags for secure profiles.
 libc = "0.2"
 # Generates unpredictable profile temporary-file suffixes.

@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls"] }
+clowder-github.workspace = true
 clowder-offline.workspace = true
 clowder-protocol.workspace = true
 argon2 = "0.5"
@@ -26,7 +28,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
 rcgen = "0.14"
-reqwest = { version = "0.12", default-features = false, features = ["http2", "json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
