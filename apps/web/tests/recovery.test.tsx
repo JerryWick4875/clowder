@@ -3018,3 +3018,69 @@ test.each([
     vi.useRealTimers()
   }
 })
+
+test('开发任务按登录与会话绑定展示，断线及换号后丢弃旧结果', async () => {
+  const Socket = fakeWebSocketClass()
+  vi.stubGlobal('WebSocket', Socket)
+  const trial = { repo: 'demo/client', revision: 'trial', binding: true }
+  const account = { username: 'alice', ticket_trial: trial }
+  const root = makeSession('root', '绑定会话')
+  const detail = detailPayload(root, { requests: [makeRequest('request', root.id, '原对话内容')] })
+  const task = {
+    session_id: root.id, environment_id: root.environment_id, system_account: root.system_account,
+    instance_id: root.instance_id, directory: root.canonical_directory, generation: 7,
+    number: 42, branch: 'feat/42', head: 'c'.repeat(40), tree: 'a'.repeat(40),
+    step: 'implement', phase: 'waiting', next: 'user', needs_review: false,
+  }
+  const reads = vi.fn(async (init: RequestInit) => json(200, { ...JSON.parse(String(init.body)), task }))
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url === '/api/auth/session') return json(200, { account, csrf_token: baseProps.csrfToken })
+    if (url === '/api/environments') return json(200, { environments: [{ ...environments[0], name: 'laptop', schedulable: true }] })
+    if (url === '/api/pairing') return json(200, { invitations: [] })
+    if (url === '/api/sessions') return json(200, { sessions: [makeSession('peer', '普通聊天'), root] })
+    if (url === '/api/session-activity') return json(200, { items: [] })
+    if (url === '/api/sessions/root') return json(200, detail)
+    if (url === '/api/github/binding') return reads(init)
+    throw new Error('Unexpected request ' + url)
+  })
+  render(<App />)
+  await screen.findByText('普通聊天')
+  act(() => Socket.instances[0]!.open())
+  const panel = within(await screen.findByRole('region', { name: '开发任务' }))
+  await panel.findByText('demo/client #42')
+  expect(panel.getByText('下一步 · 本人')).toBeTruthy()
+  fireEvent.click(panel.getByText('运行环境、工作树与版本'))
+  expect(panel.getByText('feat/42')).toBeTruthy()
+  expect(panel.getByText(task.head)).toBeTruthy()
+  expect(panel.getByText(/laptop/)).toBeTruthy()
+  expect(JSON.parse(String(reads.mock.calls[0]![0].body))).toEqual({
+    action: 'overview', repo: trial.repo, revision: trial.revision, request_id: expect.any(String),
+  })
+  fireEvent.click(panel.getByRole('button', { name: '返回原会话' }))
+  await screen.findByText('原对话内容')
+  task.phase = 'unrecognized'
+  fireEvent.click(panel.getByRole('button', { name: '刷新开发任务' }))
+  await panel.findByText(/阶段未核实/)
+  expect(panel.queryByText('下一步 · 本人')).toBeNull()
+  task.session_id = 'missing'
+  fireEvent.click(panel.getByRole('button', { name: '刷新开发任务' }))
+  await panel.findByRole('alert')
+  expect(panel.queryByText('feat/42')).toBeNull()
+  expect(panel.queryByText('返回原会话')).toBeNull()
+  task.session_id = root.id
+  task.phase = 'waiting'
+  fireEvent.click(panel.getByRole('button', { name: '刷新开发任务' }))
+  await panel.findByText('feat/42')
+  fireEvent(window, new Event('offline'))
+  expect(screen.queryByText('feat/42')).toBeNull()
+  expect(screen.queryByText('返回原会话')).toBeNull()
+  fireEvent(window, new Event('online'))
+  await screen.findByText('feat/42')
+  fireEvent(window, new Event('blur'))
+  expect(screen.queryByText('feat/42')).toBeNull()
+  account.username = 'bob'
+  fireEvent(window, new Event('focus'))
+  await screen.findByText('登录已失效，请重新登录')
+  expect(screen.queryByText('feat/42')).toBeNull()
+  expect(reads).toHaveBeenCalledTimes(5)
+})

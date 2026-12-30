@@ -327,6 +327,7 @@ fn only_the_current_verified_receipt_advances_the_attempt() {
         .unwrap()
         .task;
     assert_eq!((end.phase, end.next()), (Phase::Terminated, None));
+    assert_eq!(db.for_worktree(1, t.binding.worktree).unwrap(), None);
     assert!(db.record(1, "more", &t, Change::Intent(&end)).is_err());
     let retry = db.record(1, "retry", &t, Change::Retry(&end)).unwrap().task;
     assert_eq!(retry.task_id, start.task_id);
@@ -391,6 +392,9 @@ fn binding_requires_the_current_login_and_only_one_ticket_can_reserve_a_path() {
         results.into_iter().find_map(Result::ok).unwrap().task
     });
     let number = winner.target.ticket.number;
+    assert_eq!(tasks.for_worktree(2, (1, 2)).unwrap(), None);
+    assert_eq!(tasks.for_worktree(1, (1, 5)).unwrap(), None);
+    assert_eq!(tasks.for_worktree(1, (1, 2)).unwrap(), Some(winner.clone()));
     assert_eq!(tasks.for_ticket(1, 7, number).unwrap(), Some(winner));
     assert_eq!(tasks.for_ticket(2, 7, number).unwrap(), None);
     assert_eq!(tasks.for_ticket(1, 8, number).unwrap(), None);

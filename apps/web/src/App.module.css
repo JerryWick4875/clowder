@@ -353,6 +353,10 @@ body {
   overflow: auto;
   min-height: 0;
 }
+/* Let the navigation scroll as one when the task details fill its height. */
+.sessionItems[data-with-task] {
+  flex-shrink: 0;
+}
 .sessionItems li {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto auto auto;

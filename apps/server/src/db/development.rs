@@ -85,6 +85,25 @@ impl DevelopmentTasks<'_> {
         ).optional()?.as_deref().map(decode).transpose()
     }
 
+    pub(crate) fn for_worktree(
+        &self,
+        owner: i64,
+        worktree: (u64, u64),
+    ) -> Result<Option<DevelopmentTask>, StoreError> {
+        self.connection()
+            .query_row(
+                "SELECT snapshot FROM development_requests
+                 WHERE current AND phase != 'Terminated' AND account_id=?
+                   AND snapshot->>'$.target.binding.worktree'=?",
+                params![owner, encode(worktree)?],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .as_deref()
+            .map(decode)
+            .transpose()
+    }
+
     pub(crate) fn check_root(
         &self,
         owner: i64,

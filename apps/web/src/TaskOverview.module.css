@@ -1,0 +1,36 @@
+.panel {
+  flex: none;
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+
+.panel header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.panel dl,
+.panel dd {
+  margin: 0;
+  font-size: var(--size-body);
+}
+
+.panel dt {
+  margin-top: var(--space-2);
+  color: var(--muted);
+}
+
+.panel summary {
+  color: var(--accent);
+  cursor: pointer;
+  padding: var(--space-2) 0;
+}
+
+.panel code {
+  font: var(--size-caption) var(--font-code);
+}
