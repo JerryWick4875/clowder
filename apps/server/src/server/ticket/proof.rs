@@ -387,6 +387,12 @@ pub(in crate::server) async fn handle(
     let (Some(Extension(trial)), Some(browser)) = (trial, context.browser()) else {
         return denied();
     };
+    let Ok(StrictJson(input)) = invalid_json(payload) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let Some(trial) = trial.select(input.target.number) else {
+        return denied();
+    };
     let registration = &trial.registration;
     if !registration.proof_drafts
         || !matches!(browser.transport, Transport::Https)
@@ -398,9 +404,6 @@ pub(in crate::server) async fn handle(
     if let Err(error) = require_browser_mutation(&headers, &uri, &context) {
         return error;
     }
-    let Ok(StrictJson(input)) = invalid_json(payload) else {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
-    };
     let t = &input.target;
     if t.revision != trial.revision || t.repo != registration.repo {
         return denied();

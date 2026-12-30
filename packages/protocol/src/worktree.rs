@@ -91,9 +91,14 @@ pub enum WorktreeFrame {
     InspectWorktree(WorktreeProbe),
     WorktreeInspection(WorktreeInspection),
     RunProjectCheck(Box<ProjectCheck>),
+    LookupProjectCheck {
+        generation: u64,
+        check: Box<ProjectCheck>,
+    },
     ProjectReceipt(Box<ProjectReceipt>),
 }
 
+pub const PROJECT_LOOKUP: &str = "project_lookup_v1";
 pub const PROJECT_CHECK: &str = "just_check_v1";
 
 /// Never contains a command line, environment, runtime path or credentials.

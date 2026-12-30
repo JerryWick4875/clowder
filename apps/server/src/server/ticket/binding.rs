@@ -105,9 +105,6 @@ pub(in crate::server) async fn handle(
         return denied();
     };
     let registration = &trial.registration;
-    let Some(p) = registration.binding.as_ref() else {
-        return denied();
-    };
     if !matches!(browser.transport, Transport::Https)
         || context.account_id != registration.account_id
         || context.username != registration.username
@@ -119,6 +116,13 @@ pub(in crate::server) async fn handle(
     }
     let Some(input) = read_input(headers, body, registration.development_patch_v1).await else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let Some(trial) = trial.select(input.number) else {
+        return denied();
+    };
+    let registration = &trial.registration;
+    let Some(p) = registration.binding.as_ref() else {
+        return denied();
     };
     if input.revision != trial.revision || input.repo != registration.repo {
         return denied();

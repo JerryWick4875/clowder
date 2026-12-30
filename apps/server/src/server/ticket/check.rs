@@ -7,7 +7,7 @@ mod publication;
 mod push;
 mod review;
 mod verdict;
-use crate::db::development::DevelopmentTask;
+use crate::db::development::{DevelopmentTask, ResourceReceipt};
 use clowder_protocol::{
     PROJECT_CHECK, ProjectCheck, WorktreePermit, WorktreeProbe, WorktreeVersion,
 };
@@ -46,6 +46,7 @@ pub(super) struct Pending {
     request_id: String,
     task: DevelopmentTask,
     version: WorktreeVersion,
+    ticket: String,
     expires: Instant,
 }
 
@@ -59,6 +60,12 @@ pub(in crate::server) async fn handle(
 ) -> Response {
     let denied = || error_response(StatusCode::FORBIDDEN, "forbidden");
     let (Some(Extension(trial)), Some(browser)) = (trial, context.browser()) else {
+        return denied();
+    };
+    let Ok(StrictJson(input)) = invalid_json(payload) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let Some(trial) = trial.select(input.number) else {
         return denied();
     };
     let registration = &trial.registration;
@@ -93,9 +100,6 @@ pub(in crate::server) async fn handle(
     if let Err(error) = require_browser_mutation(&headers, &uri, &context) {
         return error;
     }
-    let Ok(StrictJson(input)) = invalid_json(payload) else {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
-    };
     if input.revision != trial.revision
         || input.repo != registration.repo
         || (uri.path() == "/api/github/commit") != input.commit.is_some()
@@ -143,7 +147,17 @@ pub(in crate::server) async fn handle(
     let response = trial.check(&state, browser.session_id, &input, &task, p);
     let seconds = if input.review.is_some() { 40 } else { 15 };
     match tokio::time::timeout(Duration::from_secs(seconds), response).await {
-        Ok(Some(data)) => ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response(),
+        Ok(Some(data)) => {
+            if !matches!(
+                state
+                    .store
+                    .is_login_session_valid(browser.session_id, auth::now_unix_secs()),
+                Ok(true)
+            ) {
+                return denied();
+            }
+            ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response()
+        }
         _ => error_response(StatusCode::CONFLICT, "unverified"),
     }
 }
@@ -169,8 +183,75 @@ impl Trial {
         Some(preview.proof_digest())
     }
 
-    async fn check(
+    // A lost HTTP response cannot stop the observer. Only a queued request
+    // may be skipped. Once acquired, an ambiguous dispatch owns the slot.
+    async fn acquire(
         &self,
+        state: &AppState,
+        login: i64,
+        task: &DevelopmentTask,
+        request: &str,
+        review: Option<&clowder_protocol::ReviewProbe>,
+        verify: impl Future<Output = Option<()>>,
+    ) -> bool {
+        let owner = self.registration.account_id;
+        let db = state.store.development_tasks();
+        let b = &task.target.binding;
+        let current = || {
+            state
+                .targets
+                .is_generation_current_locked(&b.environment_id, b.generation)
+                && review.is_none_or(|p| {
+                    state
+                        .targets
+                        .is_generation_current_locked(&p.target.environment_id, p.generation)
+                })
+        };
+        let admitted = async {
+            while !db.at_front(owner, request).ok()? {
+                if !state.targets.with_generation_gate(current)
+                    || !state
+                        .store
+                        .is_login_session_valid(login, auth::now_unix_secs())
+                        .ok()?
+                {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            tokio::time::timeout(Duration::from_secs(40), verify)
+                .await
+                .ok()??;
+            state.targets.with_generation_gate(|| {
+                if !current() || self.authority != b.authority_revision {
+                    return None;
+                }
+                db.acquire_resource(owner, login, task, request, review.map(|p| &p.target))
+                    .ok()
+            })
+        }
+        .await;
+        if admitted.is_none() && db.skip_resource(owner, request).is_err() {
+            tracing::warn!("resource queue request needs verification");
+        }
+        admitted.is_some()
+    }
+
+    async fn check_ticket(&self, task: &DevelopmentTask) -> Option<String> {
+        let ticket = &task.target.ticket;
+        let preview = if task.claim.is_some() {
+            self.claim_readback(task).await?.1
+        } else {
+            self.registration
+                .preview(ticket.number as u64, |path| self.get(path))
+                .await?
+        };
+        (preview.ticket["issue_id"].as_str()?.parse::<i64>().ok()? == ticket.ticket_id)
+            .then(|| preview.proof_digest())
+    }
+
+    async fn check(
+        self: &Arc<Self>,
         state: &AppState,
         login: i64,
         input: &Input,
@@ -217,23 +298,12 @@ impl Trial {
             if !can_run || tasks.by_request(owner, &input.request_id).ok()?.is_some() {
                 return None;
             }
-            if task.claim.is_some() {
-                self.readback(task).await?;
-            } else {
-                let preview = self
-                    .registration
-                    .preview(input.number as u64, |path| self.get(path))
-                    .await?;
-                if preview.ticket["issue_id"].as_str()?.parse::<i64>().ok()?
-                    != task.target.ticket.ticket_id
-                {
-                    return None;
-                }
-            }
+            let ticket = self.check_ticket(task).await?;
             if let Some(key) = &input.confirmation {
                 let pending = self.checks.lock().ok()?.remove(key)?;
                 if pending.login != login
                     || pending.task != *task
+                    || pending.ticket != ticket
                     || pending.request_id != input.request_id
                 {
                     return None;
@@ -260,8 +330,24 @@ impl Trial {
                     authority: self.authority,
                 };
                 let state = state.clone();
+                let trial = self.clone();
                 tokio::spawn(async move {
-                    let report = state.targets.project_check(check).await.ok();
+                    let verify = async {
+                        if trial.check_ticket(&sent).await? != ticket {
+                            return None;
+                        }
+                        let mut probe = check.probe.clone();
+                        probe.request_id = auth::generate_token();
+                        (state.targets.inspect_worktree(probe).await.ok()? == check.version)
+                            .then_some(())
+                    };
+                    if !trial
+                        .acquire(&state, login, &sent, &sent.request_id, None, verify)
+                        .await
+                    {
+                        return;
+                    }
+                    let report = state.targets.project_check(check, None).await.ok();
                     let tasks = state.store.development_tasks();
                     let current = state.targets.with_generation_current(
                         &sent.target.binding.environment_id,
@@ -297,19 +383,58 @@ impl Trial {
                         request_id: input.request_id.clone(),
                         task: task.clone(),
                         version,
+                        ticket,
                         expires: Instant::now() + Duration::from_secs(120),
                     },
                 );
             }
         }
-        if !state
-            .store
-            .is_login_session_valid(login, auth::now_unix_secs())
-            .ok()?
+
+        if input.action == Action::History
+            && task.phase == crate::db::development::Phase::Unknown
+            && let Some(entry) = tasks.checks(owner, task).ok()?.pop()
+            && entry.request_id == task.request_id
+            && entry.report.as_ref().is_none_or(|r| {
+                r.result == clowder_protocol::CheckResult::Unknown
+                    || r.result == clowder_protocol::CheckResult::Incomplete
+            })
+            && let Some(current) = state.presence.current_generation(&p.environment_id)
         {
-            return None;
+            let original = ProjectCheck {
+                probe: probe(task.request_id.clone()),
+                version: WorktreeVersion {
+                    head: b.head.clone(),
+                    tree: b.tree.clone(),
+                    manifest: b.manifest.clone(),
+                },
+                recipe: PROJECT_CHECK.into(),
+                task_id: task.task_id.clone(),
+                attempt_id: task.attempt_id.clone(),
+                revision: task.revision.checked_sub(1)?,
+                authority: b.authority_revision,
+            };
+            if let Ok(report) = state
+                .targets
+                .project_check(original.clone(), Some(current))
+                .await
+                && (report.result != clowder_protocol::CheckResult::Unknown
+                    || report.exit_code.is_some()
+                        && same_version(state, p, current, &original.version).await)
+            {
+                let _ = state
+                    .targets
+                    .with_generation_current(&p.environment_id, current, || {
+                        tasks.confirm_resource_end(
+                            owner,
+                            login,
+                            task,
+                            ResourceReceipt::Check(&report),
+                        )
+                    });
+            }
         }
-        let history = tasks.checks(owner, task).ok()?;
+        let (history, resource) = tasks.check_snapshot(owner, task).ok()?;
+        response["resource"] = resource;
         if self.registration.proof_drafts {
             response["proof_drafts"] = json!(true);
             if self
@@ -343,4 +468,22 @@ impl Trial {
         response["history"] = json!(history);
         Some(response)
     }
+}
+
+async fn same_version(
+    state: &AppState,
+    p: &WorktreePermit,
+    generation: u64,
+    version: &WorktreeVersion,
+) -> bool {
+    let probe = WorktreeProbe {
+        request_id: auth::generate_token(),
+        permit: p.clone(),
+        generation,
+    };
+    state
+        .targets
+        .inspect_worktree(probe)
+        .await
+        .is_ok_and(|v| &v == version)
 }

@@ -224,7 +224,9 @@ test('project checks require a fresh version and never retry a lost confirmation
     actions.push(input.action)
     if (input.action === 'inspect') {
       operation = input.request_id
-      return Response.json({ ...body, history: [], can_run: true, version, confirmation: 'short-lived' })
+      return Response.json({ ...body, history: [], can_run: true, version, confirmation: 'short-lived',
+        resource: { active: 2, holder: { number: 46, kind: 'candidate_push_v1', elapsed_ms: 9000, uncertain: false }, latest: null },
+      })
     }
     if (input.action === 'confirm') throw new Error('offline')
     return Response.json({ ...body, history: [{ ...version, request_id: operation, phase: 'Unknown', report: null }], can_run: false })
@@ -235,6 +237,7 @@ test('project checks require a fresh version and never retry a lost confirmation
   fireEvent.click(await screen.findByText('查询绑定'))
   fireEvent.click(await screen.findByText('核对候选版本'))
   await screen.findByText(version.tree)
+  expect(screen.getByText(/#46 · 推送 · 已占用 9 秒/)).toBeTruthy()
   expect(screen.getByText('核对领取内容')).toBeTruthy()
   expect(actions).toEqual(['inspect'])
   fireEvent.click(screen.getByText('确认运行 just check'))

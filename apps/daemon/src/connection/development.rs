@@ -107,12 +107,23 @@ impl Instance {
         local: &WorktreePermit,
         request: &clowder_protocol::ReviewRequest,
         generation: Option<u64>,
+        lookup: Option<u64>,
     ) -> Option<clowder_protocol::ReviewResult> {
         if !self.reviewer() || !clowder_protocol::is_valid_chat_request_id(&request.request_id) {
             return None;
         }
         let _slot = self.slot.try_acquire().ok()?;
         self.check_binary().await?;
+        if let Some(current) = lookup {
+            return clowder_daemon::codex::patch::review_end(
+                git,
+                local,
+                request,
+                generation,
+                current,
+                &self.state,
+            );
+        }
         clowder_daemon::codex::patch::review(
             git,
             local,

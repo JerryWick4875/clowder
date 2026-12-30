@@ -118,7 +118,7 @@ impl Trial {
     }
 
     pub(super) async fn request_review(
-        &self,
+        self: &Arc<Self>,
         state: &AppState,
         login: i64,
         input: &super::Input,
@@ -149,9 +149,10 @@ impl Trial {
             "request_id":input.request_id,"task_id":task.task_id,"bound_request":review.bound_request,
             "check_request":review.check_request,"target":target,"head":b.head,"tree":b.tree,"manifest":b.manifest});
         let latest = db.checks(owner, task).ok()?.pop()?;
-        let prior = db
-            .review(owner, login, task, target, review.original.as_deref())
+        let (prior, resource) = db
+            .review_snapshot(owner, login, task, target, review.original.as_deref())
             .ok()?;
+        view["resource"] = resource;
         if input.action == Action::History || saving {
             let prior = prior?;
             if review
@@ -163,6 +164,29 @@ impl Trial {
                     && review.check_request != latest.request_id)
             {
                 return None;
+            }
+            let operation = prior["operation"].as_str()?;
+            if input.action == Action::History
+                && prior["answer"].is_null()
+                && view["resource"]["latest"]["request_id"] == operation
+                && view["resource"]["latest"]["ended"] == false
+                && view["resource"]["holder"]["uncertain"] == true
+                && let Some(current) = state.presence.current_generation(&target.environment_id)
+                && let Ok(request) =
+                    serde_json::from_value::<ReviewRequest>(prior["request"].clone())
+                && state.targets.review_ended(&request, current).await
+                && matches!(
+                    state
+                        .targets
+                        .with_generation_current(&target.environment_id, current, || db
+                            .confirm_review_end(owner, login, task, operation, &request)),
+                    Some(Ok(()))
+                )
+            {
+                view["resource"] = db
+                    .review_snapshot(owner, login, task, target, Some(operation))
+                    .ok()?
+                    .1;
             }
             let version = &prior["request"]["probe"]["version"];
             view["head"] = version["head"].clone();
@@ -288,10 +312,32 @@ impl Trial {
         })?;
         // Losing the HTTP response must not cancel the observer or grant a second turn.
         let (state, task) = (state.clone(), task.clone());
+        let trial = self.clone();
+        let checked = review.check_request.clone();
+        let snapshot = db.review_snapshot(owner, login, &task, target, Some(&input.request_id));
         tokio::spawn(async move {
-            if let Some(ReviewResult::Completed(answer)) =
-                state.targets.review(request.clone()).await
+            let verify = async {
+                let p = trial.registration.binding.as_ref()?;
+                let (original, prompt, _) = trial
+                    .review_prompt(&state, &task, p, &request.probe, &checked)
+                    .await?;
+                (original == publication && request.job.as_ref()?.prompt == prompt).then_some(())
+            };
+            if !trial
+                .acquire(
+                    &state,
+                    login,
+                    &task,
+                    &operation,
+                    Some(&request.probe),
+                    verify,
+                )
+                .await
             {
+                return;
+            }
+            let reply = state.targets.review(request.clone()).await;
+            if let Some(ReviewResult::Completed(answer)) = &reply {
                 let b = &task.target.binding;
                 let saved = state.targets.with_generation_current(
                     &request.probe.target.environment_id,
@@ -306,15 +352,28 @@ impl Trial {
                         state
                             .store
                             .development_tasks()
-                            .finish_review(owner, login, &task, &operation, &request, &answer)
+                            .finish_review(owner, login, &task, &operation, &request, answer)
                             .ok()
                     },
                 );
-                if saved.flatten().is_none() {
-                    tracing::warn!("review receipt needs verification");
+                if saved.flatten().is_some() {
+                    return;
                 }
             }
+            if state
+                .store
+                .development_tasks()
+                .review_stopped(
+                    owner,
+                    &operation,
+                    matches!(reply, Some(ReviewResult::Completed(_))),
+                )
+                .is_err()
+            {
+                tracing::warn!("review receipt needs verification");
+            }
         });
+        view["resource"] = snapshot.ok()?.1;
         view["completed"] = json!(false);
         Some(view)
     }

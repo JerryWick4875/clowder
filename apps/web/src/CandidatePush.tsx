@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Button } from '@clowder/ui'
 import type { Binding } from './TicketPreview'
+import { ResourceQueue, type ResourceStatus } from './ResourceQueue'
 import { newRequestId } from './requestId'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
@@ -30,9 +31,10 @@ function valid(intent: Intent, binding: Binding, request: string) {
     (intent.expected === null || (oid(intent.expected) && intent.expected !== intent.version.head))
 }
 function result({ report, phase, intent }: Entry) {
-  if (phase === 'Sent') return '已派发，请查询原请求'
+  if (phase === 'Sent') return '尚未完成，请查询原请求'
   if (phase === 'Waiting' || phase === 'Confirmed') {
-    if (report?.result === 'pushed' && report.git_exit === 0 && report.hook_exit === 0 &&
+    if (!report) return '未派发，请重新核对推送目标'
+    if (report.result === 'pushed' && report.git_exit === 0 && report.hook_exit === 0 &&
       report.remote?.head === intent.version.head) return '推送已核实'
     if (report?.result === 'rejected') return '原 pre-push 钩子未通过，未推送'
     if (report?.result === 'changed') return '现场或远端已变化，未推送'
@@ -48,6 +50,7 @@ export function CandidatePush({ binding, csrfToken, revalidate, onSubmit }: {
 }) {
   const [preview, setPreview] = useState<Preview>()
   const [original, setOriginal] = useState('')
+  const [resource, setResource] = useState<ResourceStatus>()
   const [history, setHistory] = useState<Entry[]>()
   const [observed, setObserved] = useState<Remote>()
   const [error, setError] = useState('')
@@ -97,6 +100,7 @@ export function CandidatePush({ binding, csrfToken, revalidate, onSubmit }: {
       const unsettled = data.history.some((e: Entry) => e.phase === 'Sent' || e.phase === 'Unknown')
       setReady(!confirm && data.can_run === true && !missing && !unsettled)
       setHistory(data.history)
+      setResource(data.resource)
       setObserved(data.observed)
     } catch {
       if (!controller.signal.aborted) setError(action === 'inspect'
@@ -113,7 +117,7 @@ export function CandidatePush({ binding, csrfToken, revalidate, onSubmit }: {
   const intent = preview?.intent
   return <section className={css.binding} aria-label="推送候选提交">
     <h2>推送候选提交</h2>
-    <p className={styles.note}>仅推送到本机隔离裸仓，不连接 GitHub。执行完整的原 pre-push 钩子。</p>
+    <p className={styles.note}>仅推送到本机隔离裸仓，不连接 GitHub。确认后按设备排队，执行完整的原 pre-push 钩子。</p>
     {intent && <dl>
       <dt>目标仓库</dt><dd>{binding.repo} #{binding.number} · 隔离替身</dd>
       <dt>独占分支</dt><dd>{binding.branch}</dd>
@@ -124,6 +128,7 @@ export function CandidatePush({ binding, csrfToken, revalidate, onSubmit }: {
       <dt>原钩子摘要</dt><dd>{intent.permit.pre_push}</dd>
     </dl>}
     {error && <p role="alert" className={styles.error}>{error}</p>}
+    {!error && !busy && <ResourceQueue value={resource} />}
     <div className={css.actions}>
       {ready && (intent
         ? <Button variant="primary" disabled={busy} onClick={() => void send('confirm')}>确认推送到隔离裸仓</Button>

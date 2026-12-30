@@ -9,6 +9,8 @@ mod checks;
 mod patches;
 mod proof;
 pub(crate) mod reports;
+mod resources;
+pub(crate) use resources::ResourceReceipt;
 mod reviews;
 #[cfg(test)]
 mod tests;
@@ -50,6 +52,7 @@ pub(super) fn validate(conn: &Connection) -> Result<(), StoreError> {
 }
 
 pub(super) fn recover(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<(), StoreError> {
+    resources::recover(tx)?;
     // No native turn survives a Server restart. Expire only unanswered
     // permissions. A claimed answer may have taken effect and stays uncertain.
     let mut waiting = tx.prepare(

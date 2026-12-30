@@ -639,6 +639,53 @@ impl Session {
     }
 }
 
+// This path only opens the sealed turn journal. It must never launch Codex.
+pub fn review_end(
+    git: &GitService,
+    local: &clowder_protocol::WorktreePermit,
+    request: &clowder_protocol::ReviewRequest,
+    generation: Option<u64>,
+    current: u64,
+    state: &Path,
+) -> Option<clowder_protocol::ReviewResult> {
+    use std::io::Read;
+    git.review_identity(local, request, generation, current)?;
+    let job = request.job.as_ref()?;
+    if !job.valid_for(&request.probe) {
+        return None;
+    }
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(state.join(format!("review-{}", job.submit.child_request_id)))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut record = String::new();
+    file.take(513).read_to_string(&mut record).ok()?;
+    review_ended(&record, &job.submit.delegation_id, &job.fingerprint()?)
+        .then_some(clowder_protocol::ReviewResult::Ended)
+}
+
+fn review_ended(record: &str, id: &str, fingerprint: &str) -> bool {
+    if record.len() > 512 || !record.ends_with('\n') {
+        return false;
+    }
+    let Some((start, end)) = record[..record.len() - 1].split_once('\n') else {
+        return false;
+    };
+    let Some(started) = start.strip_prefix(&format!("{id} {fingerprint} ")) else {
+        return false;
+    };
+    let Some((hash, ended)) = end.split_once(' ') else {
+        return false;
+    };
+    hash.len() == 64
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && matches!((started.parse::<u64>(),ended.parse::<u64>()), (Ok(a),Ok(b)) if a>0 && b>=a)
+}
+
 // A separate process, private HOME and new native thread even for the probe.
 // No write overlays and no approval handler are installed for a review.
 pub async fn review(
@@ -727,6 +774,20 @@ pub async fn review(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn only_an_exact_complete_review_journal_proves_the_turn_ended() {
+        let start = format!("delegate {} 12\n", digest(b"prompt"));
+        let full = format!("{start}{} 13\n", digest(b"answer"));
+        let ended = |s: &str| review_ended(s, "delegate", &digest(b"prompt"));
+        assert!(ended(&full));
+        assert!(!ended(&start));
+        assert!(!ended(full.trim_end()));
+        assert!(!ended(&format!("{start}bad 13\n")));
+        assert!(!ended(&format!("{start}{} 11\n", digest(b"answer"))));
+        assert!(!review_ended(&full, "another", &digest(b"prompt")));
+        assert!(!review_ended(&full, "delegate", &digest(b"another")));
+    }
+
     #[test]
     fn approval_requires_the_original_file_change_in_this_turn() {
         let change = json!({"threadId":"t","turnId":"u","item":{"id":"a","type":"fileChange","changes":[

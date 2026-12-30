@@ -7499,6 +7499,7 @@ async fn daemon_websocket(
     } else {
         crate::targets::DaemonCapabilities {
             windows_direct_chat: false,
+            review_lookup: daemon_supports(&headers, clowder_protocol::REVIEW_LOOKUP),
             review: https_only.is_some()
                 && daemon_supports(&headers, clowder_protocol::REVIEW_CAPABILITY)
                 && !daemon_supports(&headers, clowder_protocol::TASK_WORKTREE)
@@ -7519,6 +7520,7 @@ async fn daemon_websocket(
             candidate_push: https_only.is_some()
                 && daemon_supports(&headers, clowder_protocol::CANDIDATE_PUSH),
             project_check: daemon_supports(&headers, clowder_protocol::PROJECT_CHECK),
+            project_lookup: daemon_supports(&headers, clowder_protocol::PROJECT_LOOKUP),
             worktree_inspection: daemon_supports(&headers, clowder_protocol::WORKTREE_CAPABILITY),
             candidate_diff: https_only.is_some()
                 && daemon_supports(&headers, clowder_protocol::CANDIDATE_DIFF_CAPABILITY),

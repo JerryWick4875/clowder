@@ -3,6 +3,7 @@ import { Button } from '@clowder/ui'
 import { ProofPublication } from './ProofPublication'
 import { ReviewRequest } from './ReviewRequest'
 import { ProofDraft } from './ProofDraft'
+import { ResourceQueue, type ResourceStatus } from './ResourceQueue'
 import { newRequestId } from './requestId'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
@@ -95,6 +96,7 @@ function Receipt({ entry, first }: { entry: Entry; first: boolean }) {
 }
 
 export function ProjectChecks({ bound, task, number, repo, revision, review, onCheck, csrfToken, revalidate }: Props) {
+  const [resource, setResource] = useState<ResourceStatus>()
   const [history, setHistory] = useState<Entry[]>()
   const [proofs, setProofs] = useState<{ current?: string; publish: boolean; review: boolean; available: boolean }>()
   const [saved, setSaved] = useState(0)
@@ -141,6 +143,7 @@ export function ProjectChecks({ bound, task, number, repo, revision, review, onC
       setProofs(data.proof_drafts === true ? { current: data.proof_check, publish: data.proof_publication === true,
         review: data.review_v1 === true, available: data.review_available === true } : undefined)
       setHistory(data.history)
+      setResource(data.resource)
     } catch {
       if (!controller.signal.aborted) {
         setError(true)
@@ -160,7 +163,7 @@ export function ProjectChecks({ bound, task, number, repo, revision, review, onC
     <h2>候选检查 · just check v1</h2>
     <p className={styles.note}>只检查当前已提交的干净版本。计数来自测试输出，供核对。不会推送或发布。</p>
     {preview && <><VersionDetails value={preview.version} />
-      <p>确认后将在独立的离线环境运行以上版本的完整检查。</p></>}
+      <p>确认后按设备排队，在独立的离线环境运行以上版本的完整检查。</p></>}
     <div role="status">
       {busy && '正在核对…'}
       {submitted && <p>本次检查请求 {submitted}</p>}
@@ -170,6 +173,7 @@ export function ProjectChecks({ bound, task, number, repo, revision, review, onC
       </p>}
     </div>
     {error && <p className={styles.error} role="alert">检查待核对。请查询原请求，确认连接、配方与工作树状态。</p>}
+    {!error && !busy && <ResourceQueue value={resource} />}
     <div className={css.actions}>
       {canRun && (preview
         ? <Button variant="primary" disabled={busy} onClick={() => void send('confirm')}>确认运行 just check</Button>
