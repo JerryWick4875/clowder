@@ -412,6 +412,7 @@ type FilePendingMap = FilePendingResponses;
 
 #[derive(PartialEq)]
 enum RepositoryAction {
+    Review,
     Patch,
     Development,
     Push,
@@ -423,6 +424,7 @@ enum RepositoryAction {
 }
 
 enum RepositoryReply {
+    Review(Box<clowder_protocol::ReviewReply>),
     Patch(Box<clowder_protocol::PatchReply>),
     Development(Box<clowder_protocol::DevelopmentInspection>),
     Push(Box<clowder_protocol::PushReply>),
@@ -982,6 +984,7 @@ fn validated_projection(
 
 #[derive(Default, Clone, Copy)]
 pub struct DaemonCapabilities {
+    pub review: bool,
     pub development: bool,
     pub patch: bool,
     pub candidate_diff: bool,
@@ -5123,6 +5126,45 @@ impl TargetBroker {
         self.complete_read(pending, RepositoryReply::Git(response))
     }
 
+    pub(crate) fn complete_review(
+        &self,
+        pending: &GitPendingMap,
+        response: Box<clowder_protocol::ReviewReply>,
+    ) -> bool {
+        self.complete_read(pending, RepositoryReply::Review(response))
+    }
+
+    pub(crate) async fn review(
+        &self,
+        request: clowder_protocol::ReviewRequest,
+    ) -> Option<clowder_protocol::ReviewResult> {
+        let probe = &request.probe;
+        let payload = serde_json::to_string(&clowder_protocol::ReviewFrame::ReviewRequest(
+            Box::new(request.clone()),
+        ))
+        .ok()?;
+        let RepositoryReply::Review(reply) = self
+            .exchange_repository(
+                request.request_id.clone(),
+                probe.target.environment_id.clone(),
+                probe.target.instance_id.clone(),
+                probe.generation,
+                payload,
+                RepositoryAction::Review,
+            )
+            .await
+            .ok()?
+        else {
+            return None;
+        };
+        if reply.request != request
+            || !self.is_generation_current(&probe.target.environment_id, probe.generation)
+        {
+            return None;
+        }
+        reply.result
+    }
+
     pub(crate) fn complete_candidate(
         &self,
         pending: &GitPendingMap,
@@ -5181,6 +5223,7 @@ impl TargetBroker {
 
     fn complete_read(&self, pending: &GitPendingMap, response: RepositoryReply) -> bool {
         let id = match &response {
+            RepositoryReply::Review(r) => &r.request.request_id,
             RepositoryReply::Push(r) => &r.request.probe.request_id,
             RepositoryReply::Commit(r) => &r.request.target.probe.request_id,
             RepositoryReply::Check(r) => &r.check.probe.request_id,
@@ -5571,6 +5614,7 @@ impl TargetBroker {
                 return Err(TargetError::GenerationMismatch);
             }
             if entry.daemon_capabilities.windows_direct_chat
+                || action == RepositoryAction::Review && !entry.daemon_capabilities.review
                 || action == RepositoryAction::Patch && !entry.daemon_capabilities.patch
                 || matches!(
                     action,
@@ -5578,7 +5622,10 @@ impl TargetBroker {
                 ) != entry.daemon_capabilities.development
                 || !matches!(
                     action,
-                    RepositoryAction::Git | RepositoryAction::Development | RepositoryAction::Patch
+                    RepositoryAction::Git
+                        | RepositoryAction::Development
+                        | RepositoryAction::Patch
+                        | RepositoryAction::Review
                 ) && !entry.daemon_capabilities.worktree_inspection
                 || action == RepositoryAction::Push && !entry.daemon_capabilities.candidate_push
                 || action == RepositoryAction::Commit && !entry.daemon_capabilities.candidate_commit
@@ -5670,7 +5717,7 @@ impl TargetBroker {
             RepositoryAction::Check | RepositoryAction::Commit | RepositoryAction::Push
         ) {
             Duration::from_secs(6 * 3600)
-        } else if action == RepositoryAction::Patch {
+        } else if matches!(action, RepositoryAction::Patch | RepositoryAction::Review) {
             Duration::from_secs(100)
         } else {
             self.git_timeout

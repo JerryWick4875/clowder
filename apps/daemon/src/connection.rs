@@ -204,7 +204,7 @@ where
     #[cfg(target_os = "linux")]
     if development
         .as_ref()
-        .is_some_and(|d| d.offline_model_port.is_some())
+        .is_some_and(|d| !d.reviewer() && d.offline_model_port.is_some())
     {
         request.headers_mut().append(
             clowder_protocol::DAEMON_CAPABILITIES_HEADER,
@@ -212,10 +212,14 @@ where
         );
     }
     #[cfg(target_os = "linux")]
-    if development.is_some() {
+    if let Some(instance) = &development {
         request.headers_mut().append(
             clowder_protocol::DAEMON_CAPABILITIES_HEADER,
-            HeaderValue::from_static(clowder_protocol::DEVELOPMENT_CAPABILITY),
+            HeaderValue::from_static(if instance.reviewer() {
+                clowder_protocol::REVIEW_CAPABILITY
+            } else {
+                clowder_protocol::DEVELOPMENT_CAPABILITY
+            }),
         );
     }
     let inspection = binding.as_ref();
@@ -542,6 +546,27 @@ where
                                     let _ = replies.send(Message::Text(text.into()));
                                 }
                             });
+                        } else if let Some(local)=binding.as_ref()
+                            && let Ok(StrictJson(clowder_protocol::ReviewFrame::ReviewRequest(request)))=serde_json::from_str::<StrictJson<clowder_protocol::ReviewFrame>>(text.as_str()){
+                            #[cfg(target_os="linux")]
+                            if let Some(instance)=development.clone(){
+                                let (git,local,mut cancel,replies)=(git.clone(),local.clone(),cancel_rx.clone(),out_tx.clone());
+                                git_tasks.spawn(async move{
+                                    if *cancel.borrow(){return;}
+                                    let job=instance.review(&git,&local,&request,server_generation);
+                                    let result=tokio::select! {
+                                        biased;
+                                        _=cancel.changed()=>return,
+                                        r=tokio::time::timeout(Duration::from_secs(90),job)=>r.ok().flatten(),
+                                    };
+                                    let frame=clowder_protocol::ReviewFrame::ReviewReply(Box::new(clowder_protocol::ReviewReply{request:*request,result}));
+                                    if let Ok(text)=serde_json::to_string(&frame) && text.len()<=clowder_protocol::DAEMON_WS_MAX_MESSAGE_BYTES{
+                                        let _=replies.send(Message::Text(text.into()));
+                                    }
+                                });
+                            }
+                            #[cfg(not(target_os="linux"))]
+                            let _=(local,request);
                         } else if let Some(local)=binding.as_ref()
                             && let Ok(StrictJson(WorktreeFrame::RunPatch(request)))=serde_json::from_str::<StrictJson<WorktreeFrame>>(text.as_str()){
                             #[cfg(target_os="linux")]

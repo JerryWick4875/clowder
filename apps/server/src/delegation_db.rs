@@ -3011,7 +3011,7 @@ fn append_delegation_event_fifo_tx(
     })
 }
 
-fn check_owner_has_capability_tx(
+pub(crate) fn check_owner_has_capability_tx(
     tx: &Connection,
     account_id: i64,
     capability: Capability,

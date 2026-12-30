@@ -11,7 +11,7 @@ pub(super) struct Input {
 }
 
 impl Trial {
-    async fn publication_command(
+    pub(super) async fn publication_command(
         &self,
         state: &AppState,
         task: &DevelopmentTask,
@@ -334,7 +334,7 @@ fn expected_comment(command: &Value, ledger: &Value) -> Option<Value> {
     )
 }
 
-fn verified(command: &Value, ledger: &Value, comment: &Value) -> Option<Value> {
+pub(super) fn verified(command: &Value, ledger: &Value, comment: &Value) -> Option<Value> {
     let expected = expected_comment(command, ledger)?;
     (expected == *comment)
         .then(|| json!({"url":expected["url"],"attachments":expected["attachments"]}))

@@ -16,6 +16,7 @@ struct Registration {
     development_patch_v1: bool,
     development_v1: Option<clowder_protocol::DevelopmentScope>,
     check_recipe: Option<String>,
+    review_v1: Option<clowder_protocol::ReviewTarget>,
     candidate_commit_v1: Option<clowder_protocol::CommitPermit>,
     candidate_push_v1: Option<clowder_protocol::PushPermit>,
     #[serde(default)]
@@ -52,6 +53,8 @@ struct Preview {
     ticket: Value,
     can_comment: bool,
     body_digest: String,
+    parent_sections: Vec<String>,
+    body: String,
 }
 
 impl Preview {
@@ -68,6 +71,17 @@ impl Registration {
         // GitHub's installation repository list does not name the installation.
         let identity = Sha256::digest(format!("{}:{}", record.installation_id, record.token));
         (record.isolated_https
+            && record.review_v1.as_ref().is_none_or(|target| {
+                target.valid()
+                    && record
+                        .claim_sandbox
+                        .as_ref()
+                        .is_some_and(|s| s.proof_publication)
+                    && record
+                        .binding
+                        .as_ref()
+                        .is_some_and(|p| target.environment_id != p.environment_id)
+            })
             && record.candidate_push_v1.as_ref().is_none_or(|permit| {
                 record.candidate_commit_v1.is_some()
                     && record
@@ -206,7 +220,8 @@ impl Registration {
         let parent = parent?;
         let parent_id = parent["id"].as_u64().filter(|p| *p > 0 && *p != id)?;
         ticket["parent"]["issue_id"] = json!(parent_id.to_string());
-        ticket["parent"]["constraints"] = json!(constraints(parent["body"].as_str()?)?);
+        let parent_sections = constraints(parent["body"].as_str()?)?;
+        ticket["parent"]["constraints"] = json!(parent_sections.join("\n\n"));
         ticket["issue_id"] = json!(id.to_string());
         if let Some(mock) = &self.claim_sandbox {
             if id != mock.issue_id as u64 {
@@ -229,13 +244,15 @@ impl Registration {
         // github::read requires a short page even after we append the claim.
         Some(Preview {
             ticket,
+            parent_sections,
             body_digest: binding::digest(&root["body"]),
+            body: root["body"].as_str()?.to_owned(),
             can_comment: root["comments"].as_u64()? < 99,
         })
     }
 }
 
-fn constraints(body: &str) -> Option<String> {
+fn constraints(body: &str) -> Option<Vec<String>> {
     let mut sections = Vec::new();
     for heading in [
         "## 验收标准",
@@ -258,7 +275,7 @@ fn constraints(body: &str) -> Option<String> {
         }
         sections.push(format!("{}\n{}", &heading[3..], section.trim()));
     }
-    Some(sections.join("\n\n"))
+    Some(sections)
 }
 
 pub(super) struct Trial {

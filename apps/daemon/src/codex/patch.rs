@@ -237,7 +237,7 @@ impl Protocol {
         copy: &Path,
         port: u16,
         files: &[String],
-    ) -> Option<(Self, Turn)> {
+    ) -> Option<(Self, String)> {
         // The trial host must have no network interface other than loopback.
         // Only its local offline provider is used. Codex's own read-only
         // sandbox provides a further boundary for ordinary shell commands.
@@ -361,11 +361,17 @@ impl Protocol {
             return None;
         }
         let thread = info["thread"]["id"].as_str()?.to_owned();
-        let prompt = format!(
-            "Review the synthetic project. Propose one file update per patch for {}. Run python3 -B test.py if available.",
-            files.join(", ")
-        );
-        let info = io
+        if thread.is_empty()
+            || (files.is_empty()
+                && (info["thread"]["turns"] != json!([]) || info["model"] != "gpt-5.4"))
+        {
+            return None;
+        }
+        Some((io, thread))
+    }
+
+    async fn start(&mut self, thread: String, prompt: &str) -> Option<Turn> {
+        let info = self
             .call(
                 3,
                 "turn/start",
@@ -378,7 +384,7 @@ impl Protocol {
         if thread.is_empty() || turn.is_empty() {
             return None;
         }
-        Some((io, Turn::new(thread, turn)))
+        Some(Turn::new(thread, turn))
     }
 }
 
@@ -414,8 +420,13 @@ impl Session {
         fs::DirBuilder::new().mode(0o700).create(&path).ok()?;
         let copy = CopyDir(path);
         let workspace = git.patch_workspace(&request.target, &request.base, &copy.0)?;
-        let (io, turn) =
+        let prompt = format!(
+            "Review the synthetic project. Propose one file update per patch for {}. Run python3 -B test.py if available.",
+            request.target.scope.files.join(", ")
+        );
+        let (mut io, thread) =
             Protocol::launch(binary, &copy.0, port, &request.target.scope.files).await?;
+        let turn = io.start(thread, &prompt).await?;
         Some(Self {
             original: request.clone(),
             workspace,
@@ -624,6 +635,90 @@ impl Session {
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+// A separate process, private HOME and new native thread even for the probe.
+// No write overlays and no approval handler are installed for a review.
+pub async fn review(
+    git: &GitService,
+    local: &clowder_protocol::WorktreePermit,
+    request: &clowder_protocol::ReviewRequest,
+    generation: Option<u64>,
+    binary: &File,
+    state: &Path,
+    port: u16,
+) -> Option<clowder_protocol::ReviewResult> {
+    use clowder_protocol::ReviewResult;
+    if !clowder_protocol::is_valid_chat_request_id(&request.request_id)
+        || request
+            .job
+            .as_ref()
+            .is_some_and(|job| !job.valid_for(&request.probe))
+    {
+        return None;
+    }
+    let path = state.join(format!("copy-{}", request.request_id));
+    fs::DirBuilder::new().mode(0o700).create(&path).ok()?;
+    let copy = CopyDir(path);
+    git.review_snapshot(local, request, generation, &copy.0)?;
+    let (mut io, thread) = Protocol::launch(binary, &copy.0, port, &[]).await?;
+    let Some(job) = &request.job else {
+        return Some(ReviewResult::ReadOnly);
+    };
+    let mut record = File::options()
+        .create_new(true)
+        .mode(0o600)
+        .write(true)
+        .open(state.join(format!("review-{}", job.submit.child_request_id)))
+        .ok()?;
+    writeln!(
+        record,
+        "{} {} {}",
+        job.submit.delegation_id,
+        job.fingerprint()?,
+        now()
+    )
+    .ok()?;
+    record.sync_all().ok()?;
+    File::open(state).ok()?.sync_all().ok()?;
+    let turn = io.start(thread, &job.prompt).await?;
+    let mut answer = None;
+    loop {
+        let frame = io.read().await?;
+        let data = &frame["params"];
+        if !frame["id"].is_null() {
+            return None;
+        }
+        match frame["method"].as_str()? {
+            "error" => return None,
+            "item/started" | "item/completed" if data["item"]["type"] == "fileChange" => {
+                return None;
+            }
+            "item/completed" if data["item"]["type"] == "agentMessage" => {
+                let text = data["item"]["text"].as_str()?;
+                if !turn.matches(data)
+                    || text.trim().is_empty()
+                    || text.len() > clowder_protocol::MAX_DELEGATION_RESULT_SUMMARY_BYTES
+                {
+                    return None;
+                }
+                answer = Some(text.to_owned());
+            }
+            "turn/completed" => {
+                if data["threadId"] != turn.thread
+                    || data["turn"]["id"] != turn.turn
+                    || data["turn"]["status"] != "completed"
+                {
+                    return None;
+                }
+                let result = answer?;
+                writeln!(record, "{} {}", digest(result.as_bytes()), now()).ok()?;
+                record.sync_all().ok()?;
+                return Some(ReviewResult::Completed(result));
+            }
+            _ => {}
         }
     }
 }

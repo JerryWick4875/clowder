@@ -16,13 +16,15 @@ pub(super) type Active = tokio::sync::Mutex<Option<Session>>;
 #[serde(deny_unknown_fields)]
 pub(super) struct Registration {
     pub binding: WorktreePermit,
-    development_v1: DevelopmentScope,
+    development_v1: Option<DevelopmentScope>,
+    #[serde(default)]
+    review_v1: bool,
     codex_binary: PathBuf,
     offline_model_port: Option<u16>,
 }
 
 pub(super) struct Instance {
-    scope: DevelopmentScope,
+    scope: Option<DevelopmentScope>,
     path: PathBuf,
     binary: File,
     stamp: (u64, u64, i64, i64),
@@ -52,7 +54,10 @@ impl Instance {
         let path = &entry.codex_binary;
         let permit = &entry.binding;
         if permit.session_id != "new"
-            || !entry.development_v1.valid()
+            || match &entry.development_v1 {
+                Some(scope) => entry.review_v1 || !scope.valid(),
+                None => !entry.review_v1 || entry.offline_model_port.is_none(),
+            }
             || entry.offline_model_port.is_some_and(|port| {
                 port < 1024
                     || !state.is_absolute()
@@ -92,6 +97,34 @@ impl Instance {
         })
     }
 
+    pub(super) fn reviewer(&self) -> bool {
+        self.scope.is_none()
+    }
+
+    pub(super) async fn review(
+        &self,
+        git: &GitService,
+        local: &WorktreePermit,
+        request: &clowder_protocol::ReviewRequest,
+        generation: Option<u64>,
+    ) -> Option<clowder_protocol::ReviewResult> {
+        if !self.reviewer() || !clowder_protocol::is_valid_chat_request_id(&request.request_id) {
+            return None;
+        }
+        let _slot = self.slot.try_acquire().ok()?;
+        self.check_binary().await?;
+        clowder_daemon::codex::patch::review(
+            git,
+            local,
+            request,
+            generation,
+            &self.binary,
+            &self.state,
+            self.offline_model_port?,
+        )
+        .await
+    }
+
     pub(super) async fn inspect(
         &self,
         git: &GitService,
@@ -107,7 +140,7 @@ impl Instance {
             }
             turn.inspect(&request)?
         } else {
-            git.inspect_development(local, &self.scope, request, generation)
+            git.inspect_development(local, self.scope.as_ref()?, request, generation)
                 .await?
         };
         self.check_binary().await?;
@@ -141,7 +174,12 @@ impl Instance {
             .await
             .ok()?;
         (child.wait().await.ok()?.success()
-            && output == format!("codex-cli {}\n", self.scope.codex_version).as_bytes()
+            && output
+                == format!(
+                    "codex-cli {}\n",
+                    self.scope.as_ref().map_or("0.179.0", |s| &s.codex_version)
+                )
+                .as_bytes()
             && stamp(self.path.metadata().ok()?) == self.stamp)
             .then_some(())
     }
@@ -160,7 +198,7 @@ impl Instance {
         let probe = &request.target.probe;
         if generation != Some(probe.generation)
             || !clowder_protocol::development_root(&probe.permit.session_id)
-            || request.target.scope != self.scope
+            || &request.target.scope != self.scope.as_ref()?
         {
             return None;
         }
@@ -169,7 +207,12 @@ impl Instance {
         let mut turn = if request.answer.is_none() {
             if guard.is_some()
                 || git
-                    .inspect_development(local, &self.scope, request.target.clone(), generation)
+                    .inspect_development(
+                        local,
+                        self.scope.as_ref()?,
+                        request.target.clone(),
+                        generation,
+                    )
                     .await?
                     != request.base
             {
