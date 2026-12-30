@@ -1,7 +1,7 @@
 //! Local Linux check receipts. Only trusted, pre-authorized callers may open a
 //! runner, never the wire, a model or a candidate process. No deployment entry.
 
-mod project;
+pub(crate) mod project;
 mod summary;
 use crate::files::PinnedAllowedRoot;
 use crate::targets::current_system_account;
@@ -146,6 +146,7 @@ impl Candidate {
 pub enum Recipe {
     JustfileV1,
     ProjectV1,
+    CommitV1,
     #[cfg(test)]
     QuietV1,
 }
@@ -191,6 +192,8 @@ pub struct Receipt {
     pub waiter: Option<(u64, Waiter)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<clowder_protocol::CheckReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<clowder_protocol::CommitReport>,
 }
 
 impl std::fmt::Debug for Check {
@@ -199,7 +202,7 @@ impl std::fmt::Debug for Check {
     }
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::UNIX_EPOCH
         .elapsed()
         .unwrap_or_default()
@@ -377,7 +380,7 @@ impl LocalChecks {
 
     /// Blocking observer. Run on a dedicated thread independent of the waiter.
     pub fn run(&self, check: &Check) -> Result<Receipt, Error> {
-        if check.recipe == Recipe::ProjectV1 {
+        if matches!(check.recipe, Recipe::ProjectV1 | Recipe::CommitV1) {
             return Err(Error::Unverified);
         }
         self.run_with(check, |receipt| self.observe(receipt))
@@ -402,6 +405,7 @@ impl LocalChecks {
             exit_code: None,
             waiter: None,
             project: None,
+            commit: None,
             outcome: Outcome::Starting,
         };
         {
@@ -444,7 +448,7 @@ impl LocalChecks {
         let input = verify()?;
         let directory = format!("/proc/self/fd/{}", work.fd().as_raw_fd());
         let mut cmd = match check.recipe {
-            Recipe::ProjectV1 => return Err(Error::Unverified),
+            Recipe::ProjectV1 | Recipe::CommitV1 => return Err(Error::Unverified),
             #[cfg(test)]
             Recipe::QuietV1 => {
                 let mut cmd = Command::new("/usr/bin/sleep");

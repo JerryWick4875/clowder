@@ -98,6 +98,46 @@ pub(super) fn inspect_snapshot(
     cancelled: &AtomicBool,
     destination: Option<&Path>,
 ) -> Option<WorktreeState<(WorktreeVersion, ValidatedGitRepo)>> {
+    let WorktreeState::Clean((repo, project, head_snapshot)) =
+        pin_checkout(p, deadline, cancelled)?
+    else {
+        return Some(WorktreeState::Changed);
+    };
+    let WorktreeState::Clean((branch, head, tree)) =
+        worktree_head(&repo, deadline, cancelled).ok()?
+    else {
+        return Some(WorktreeState::Changed);
+    };
+    if branch != p.branch {
+        return Some(WorktreeState::Changed);
+    }
+    let WorktreeState::Clean(manifest) = audit_tree(
+        &repo,
+        &project,
+        &head_snapshot,
+        "HEAD",
+        deadline,
+        cancelled,
+        destination,
+    )?
+    else {
+        return Some(WorktreeState::Changed);
+    };
+    Some(WorktreeState::Clean((
+        WorktreeVersion {
+            head,
+            tree,
+            manifest,
+        },
+        repo,
+    )))
+}
+
+pub(super) fn pin_checkout(
+    p: &WorktreePermit,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Option<WorktreeState<(ValidatedGitRepo, PinnedAllowedRoot, ScannedFileSnapshot)>> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != p.uid {
         return None;
@@ -154,18 +194,22 @@ pub(super) fn inspect_snapshot(
     {
         return None;
     }
-    let WorktreeState::Clean((branch, head, tree)) =
-        worktree_head(&repo, deadline, cancelled).ok()?
-    else {
-        return Some(WorktreeState::Changed);
-    };
-    if branch != p.branch {
-        return Some(WorktreeState::Changed);
-    }
+    Some(WorktreeState::Clean((repo, project, head_snapshot)))
+}
+
+pub(super) fn audit_tree(
+    repo: &ValidatedGitRepo,
+    project: &PinnedAllowedRoot,
+    head_snapshot: &ScannedFileSnapshot,
+    tree: &str,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    destination: Option<&Path>,
+) -> Option<WorktreeState<String>> {
     let listing = run_git_command(
         Path::new(DEFAULT_GIT_BINARY),
-        &repo,
-        &["ls-tree", "-rz", "HEAD"].map(OsString::from),
+        repo,
+        &["ls-tree", "-rz", tree].map(OsString::from),
         MAX_STATUS_STDOUT_BYTES,
         deadline,
         cancelled,
@@ -197,9 +241,9 @@ pub(super) fn inspect_snapshot(
     verify_file_snapshot(
         repo.gitdir_fd.as_fd(),
         "HEAD",
-        git.st_dev,
+        repo.gitdir_dev,
         MAX_POINTER_FILE_BYTES,
-        &head_snapshot,
+        head_snapshot,
         GitOpError::InvalidGitMetadata,
     )
     .ok()?;
@@ -210,13 +254,9 @@ pub(super) fn inspect_snapshot(
     if Instant::now() >= deadline {
         return None;
     }
-    Some(WorktreeState::Clean((
-        WorktreeVersion {
-            head,
-            tree,
-            manifest: format!("{:x}", audit.digest.finalize()),
-        },
-        repo,
+    Some(WorktreeState::Clean(format!(
+        "{:x}",
+        audit.digest.finalize()
     )))
 }
 

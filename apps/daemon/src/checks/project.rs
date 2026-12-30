@@ -130,7 +130,7 @@ fn recipe(root: &Path) -> bool {
     .all(|(path, expected)| std::fs::read(root.join(path)).as_deref().ok() == Some(*expected))
 }
 
-fn sandbox(runtime: &Path, input: &Path, status: i32) -> Command {
+pub(crate) fn sandbox_base(runtime: &Path, input: &Path, status: i32) -> Command {
     let mut cmd = Command::new("/usr/bin/bwrap");
     cmd.env_clear()
         .current_dir("/")
@@ -182,14 +182,7 @@ fn sandbox(runtime: &Path, input: &Path, status: i32) -> Command {
             "/tmp/target",
             "--json-status-fd",
         ])
-        .arg(status.to_string())
-        .args([
-            "--",
-            "/usr/bin/just",
-            "--justfile",
-            "/work/justfile",
-            "check",
-        ]);
+        .arg(status.to_string());
     // SAFETY: only async-signal-safe calls. bwrap consumes the independent
     // status channel and closes it before exec of the untrusted process.
     unsafe {
@@ -210,7 +203,19 @@ fn sandbox(runtime: &Path, input: &Path, status: i32) -> Command {
     cmd
 }
 
-fn inner_code(status: impl Read) -> Option<i32> {
+fn sandbox(runtime: &Path, input: &Path, status: i32) -> Command {
+    let mut cmd = sandbox_base(runtime, input, status);
+    cmd.args([
+        "--",
+        "/usr/bin/just",
+        "--justfile",
+        "/work/justfile",
+        "check",
+    ]);
+    cmd
+}
+
+pub(crate) fn inner_code(status: impl Read) -> Option<i32> {
     let mut text = String::new();
     status.take(4096).read_to_string(&mut text).ok()?;
     let mut records = text.lines();
@@ -294,4 +299,77 @@ pub(super) fn settle(report: &mut CheckReport, unchanged: Option<bool>, copy: &P
         }
     }
     Outcome::Exited(code)
+}
+
+pub(crate) fn record_commit(
+    request: &clowder_protocol::CommitRequest,
+    state: &Path,
+    execute: impl FnOnce(&Path) -> Option<clowder_protocol::CommitReport>,
+) -> Option<clowder_protocol::CommitReport> {
+    use clowder_protocol::CommitResult;
+    let intent = request.intent.as_ref()?;
+    let probe = &request.target.probe;
+    let local = &probe.permit;
+    if state.starts_with(&local.project)
+        || Path::new(&local.project).starts_with(state)
+        || !clowder_protocol::is_valid_chat_request_id(&intent.task_id)
+        || !clowder_protocol::is_valid_chat_request_id(&intent.attempt_id)
+    {
+        return None;
+    }
+    let check = Check {
+        operation_id: probe.request_id.clone(),
+        task_id: intent.task_id.clone(),
+        attempt_id: intent.attempt_id.clone(),
+        revision: intent.revision,
+        authorization_revision: intent.authority,
+        binding: FileSessionBinding {
+            account: local.username.clone(),
+            session_id: local.session_id.clone(),
+            environment_id: local.environment_id.clone(),
+            instance_id: local.instance_id.clone(),
+            system_account: local.system_account.clone(),
+            connection_generation: probe.generation,
+            root: local.directory.clone(),
+        },
+        candidate: Candidate {
+            branch: local.branch.clone(),
+            head: request.target.head.clone(),
+            tree: intent.plan.tree.clone(),
+            manifest: Some(format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(request).ok()?)
+            )),
+            common: local.common_dir.clone().into(),
+            directories: local.directories[1..].try_into().ok()?,
+            uid: local.uid,
+            justfile: None,
+        },
+        recipe: Recipe::CommitV1,
+    };
+    let checks = LocalChecks::open(state, &check).ok()?;
+    checks
+        .run_with(&check, |receipt| {
+            let path = state.join(format!("commit-{}", check.operation_id));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .map_err(|_| Error::Storage)?;
+            let copy = InputCopy(path);
+            receipt.outcome = Outcome::Running;
+            receipt.started_ms = Some(now());
+            checks.store(receipt)?;
+            let report = execute(&copy.0).ok_or(Error::Unverified)?;
+            receipt.started_ms = Some(report.started_ms);
+            receipt.ended_ms = Some(report.ended_ms);
+            receipt.exit_code = report.exit_code;
+            receipt.outcome = match report.result {
+                CommitResult::Unknown => Outcome::NeedsVerification,
+                _ => report.exit_code.map_or(Outcome::NotRun, Outcome::Exited),
+            };
+            receipt.commit = Some(report);
+            Ok(())
+        })
+        .ok()?
+        .commit
 }

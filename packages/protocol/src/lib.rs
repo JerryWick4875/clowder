@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 pub mod candidate;
+pub mod commit;
+pub use commit::*;
 mod strict_json;
 pub use candidate::*;
 pub mod worktree;

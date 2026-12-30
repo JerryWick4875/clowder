@@ -625,3 +625,75 @@ fn reports_keep_the_claim_and_fence_duplicate_or_uncertain_writes_across_restart
     );
     assert_eq!(db.current(1, &task.task_id).unwrap(), Some(task));
 }
+
+#[test]
+fn candidate_commit_requires_its_own_receipt_and_preserves_an_uncertain_revision() {
+    use clowder_protocol::{CommitIntent, CommitPermit, CommitPlan, CommitReport, CommitResult};
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let store = Store::open_initialized(&path).unwrap();
+    let login = store
+        .create_login_session(1, &[1; 32], "csrf", 0, i64::MAX)
+        .unwrap();
+    let mut tasks = store.development_tasks();
+    let mut origin = target();
+    origin.binding.head = "1".repeat(40);
+    origin.binding.base = origin.binding.head.clone();
+    let bound = tasks.bind(1, login, "bound", &origin).unwrap().task;
+    let mut intent = CommitIntent {
+        task_id: bound.task_id.clone(),
+        attempt_id: bound.attempt_id.clone(),
+        revision: 2,
+        authority: origin.binding.authority_revision,
+        head: origin.binding.head.clone(),
+        permit: CommitPermit {
+            files: vec!["file".into()],
+            pre_commit: "2".repeat(64),
+            commit_msg: "3".repeat(64),
+        },
+        plan: CommitPlan {
+            tree: "4".repeat(40),
+            manifest: "5".repeat(64),
+            index: "6".repeat(64),
+            changes: vec!["M".into()],
+        },
+        message: "fix: 修复草稿".into(),
+    };
+    let sent = tasks
+        .begin_commit(1, login, "one", &bound, &intent)
+        .unwrap();
+    assert_eq!(tasks.overview_step(1, &sent).unwrap(), Step::Commit);
+    assert!(tasks.finish_check(1, &sent, None).is_err());
+    let mut report = CommitReport {
+        result: CommitResult::Committed,
+        started_ms: 1,
+        ended_ms: 2,
+        exit_code: Some(0),
+        head: Some("7".repeat(40)),
+        parent: Some(origin.binding.base.clone()),
+        tree: Some("8".repeat(40)),
+    };
+    assert!(tasks.finish_commit(1, &sent, Some(&report)).is_err());
+    report.tree = Some(intent.plan.tree.clone());
+    tasks.finish_commit(1, &sent, Some(&report)).unwrap();
+    let done = tasks.current(1, &bound.task_id).unwrap().unwrap();
+    assert_eq!(done.target.binding.head, "7".repeat(40));
+    assert_eq!(done.target.binding.base, origin.binding.base);
+    assert!(tasks.checks(1, &done).unwrap().is_empty());
+    intent.revision = done.revision + 1;
+    intent.head = done.target.binding.head.clone();
+    let next = tasks.begin_commit(1, login, "two", &done, &intent).unwrap();
+    drop(store);
+    let store = Store::open_initialized(&path).unwrap();
+    store.recover_on_startup(5).unwrap();
+    let tasks = store.development_tasks();
+    assert!(tasks.finish_commit(1, &next, Some(&report)).is_err());
+    let history = tasks.commits(1, &done).unwrap();
+    assert_eq!(history[0].report, Some(report));
+    assert_eq!(history[1].phase, "Unknown");
+    assert!(
+        tasks
+            .begin_commit(1, login, "retry", &done, &intent)
+            .is_err()
+    );
+}

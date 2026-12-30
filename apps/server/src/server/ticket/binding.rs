@@ -369,6 +369,9 @@ impl Input {
         let mut value = self.view(&task.target.binding);
         value["task_id"] = json!(task.task_id);
         value["bound_request"] = json!(bound);
+        if registration.candidate_commit_v1.is_some() {
+            value["candidate_commit_v1"] = json!(true);
+        }
         if let Some(recipe) = &registration.check_recipe {
             value["check_recipe"] = json!(recipe);
         }

@@ -213,6 +213,7 @@ pub enum Step {
     Claim(ClaimEffect),
     Implement,
     Check,
+    Commit,
     Deliver,
 }
 
@@ -604,7 +605,9 @@ impl DevelopmentTask {
                 task.step = match self.step {
                     Step::Implement => Step::Check,
                     Step::Check => Step::Deliver,
-                    Step::Deliver | Step::Claim(_) => return Err(StoreError::RequestConflict),
+                    Step::Deliver | Step::Commit | Step::Claim(_) => {
+                        return Err(StoreError::RequestConflict);
+                    }
                 };
                 task.phase = Phase::Sent;
             }

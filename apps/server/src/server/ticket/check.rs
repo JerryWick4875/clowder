@@ -1,10 +1,12 @@
 //! One short-lived Web confirmation per inspected candidate. HTTP disconnects
 //! cannot cancel the observer or reissue an ambiguous operation.
 use super::*;
+mod commit;
 use crate::db::development::DevelopmentTask;
 use clowder_protocol::{
     PROJECT_CHECK, ProjectCheck, WorktreePermit, WorktreeProbe, WorktreeVersion,
 };
+pub(super) use commit::CommitPending;
 use std::time::Instant;
 
 #[derive(serde::Deserialize, PartialEq)]
@@ -25,6 +27,7 @@ pub(in crate::server) struct Input {
     revision: String,
     task_id: String,
     confirmation: Option<String>,
+    commit: Option<commit::Input>,
 }
 
 pub(super) struct Pending {
@@ -54,7 +57,11 @@ pub(in crate::server) async fn handle(
     if !matches!(browser.transport, Transport::Https)
         || context.account_id != registration.account_id
         || context.username != registration.username
-        || registration.check_recipe.as_deref() != Some(PROJECT_CHECK)
+        || if uri.path() == "/api/github/commit" {
+            registration.candidate_commit_v1.is_none()
+        } else {
+            registration.check_recipe.as_deref() != Some(PROJECT_CHECK)
+        }
     {
         return denied();
     }
@@ -64,7 +71,11 @@ pub(in crate::server) async fn handle(
     let Ok(StrictJson(input)) = invalid_json(payload) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    if input.revision != trial.revision || input.repo != registration.repo {
+    if input.revision != trial.revision
+        || input.repo != registration.repo
+        || (uri.path() == "/api/github/commit") != input.commit.is_some()
+        || (input.commit.is_some() && uri.query().is_some())
+    {
         return denied();
     }
     if !clowder_protocol::is_valid_chat_request_id(&input.request_id)
@@ -97,7 +108,7 @@ pub(in crate::server) async fn handle(
     }
     let response = trial.check(&state, browser.session_id, &input, &task, p);
     match tokio::time::timeout(Duration::from_secs(15), response).await {
-        Ok(Some(data)) => Json(data).into_response(),
+        Ok(Some(data)) => ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response(),
         _ => error_response(StatusCode::CONFLICT, "unverified"),
     }
 }
@@ -111,6 +122,9 @@ impl Trial {
         task: &DevelopmentTask,
         p: &WorktreePermit,
     ) -> Option<Value> {
+        if let Some(commit) = &input.commit {
+            return self.commit(state, login, input, task, p, commit).await;
+        }
         let owner = self.registration.account_id;
         let tasks = state.store.development_tasks();
         let b = &task.target.binding;
