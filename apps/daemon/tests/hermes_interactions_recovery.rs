@@ -39,6 +39,7 @@ use tempfile::TempDir;
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
+const PYTHON: &str = "/usr/bin/python3";
 const FAKE_HERMES: &str = r#"#!/usr/bin/env python3
 import json
 import os
@@ -820,8 +821,6 @@ fn write_fake(dir: &Path, scenario: &Value) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let script = dir.join("fake-hermes-acp");
     std::fs::write(&script, FAKE_HERMES).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(
         dir.join("fake-scenario.json"),
         serde_json::to_vec(scenario).unwrap(),
@@ -844,7 +843,7 @@ struct Fixture {
     workspace: PathBuf,
     other_workspace: PathBuf,
     root: PathBuf,
-    binary: PathBuf,
+    script: PathBuf,
     log_path: PathBuf,
     pids_path: PathBuf,
     marker_path: PathBuf,
@@ -905,7 +904,7 @@ fn make_fixture_with_config(scenario: &Value, extra: Option<String>) -> Fixture 
             }
         }
     }
-    let binary = write_fake(&fake_dir, &scenario);
+    let script = write_fake(&fake_dir, &scenario);
 
     let source_dir = base.join("readonly-source");
     std::fs::create_dir_all(source_dir.join("installs")).unwrap();
@@ -927,8 +926,10 @@ fn make_fixture_with_config(scenario: &Value, extra: Option<String>) -> Fixture 
     let def = InstanceDef {
         id,
         tool: "hermes".into(),
-        binary: binary.clone(),
-        args: Vec::new(),
+        // Keep the freshly written fixture as data, even if a concurrent fork
+        // still holds its writer when the adapter starts.
+        binary: PYTHON.into(),
+        args: vec![script.to_str().unwrap().to_owned()],
         env_allowlist: Vec::new(),
         config_sources: vec![
             ConfigSource {
@@ -957,7 +958,7 @@ fn make_fixture_with_config(scenario: &Value, extra: Option<String>) -> Fixture 
         workspace,
         other_workspace,
         root,
-        binary,
+        script,
         log_path,
         pids_path,
         marker_path,
@@ -968,7 +969,7 @@ fn make_fixture_with_config(scenario: &Value, extra: Option<String>) -> Fixture 
 
 /// Rewrite the fake scenario before (re)launching the agent process.
 fn write_scenario(fixture: &Fixture, scenario: &Value) {
-    let fake_dir = fixture.binary.parent().unwrap();
+    let fake_dir = fixture.script.parent().unwrap();
     std::fs::write(
         fake_dir.join("fake-scenario.json"),
         serde_json::to_vec(scenario).unwrap(),
@@ -3313,8 +3314,9 @@ async fn hermes_fork_invalid_cwd_orphan_is_detected() {
 
 fn spawn_fake_client(work: &Path, scenario: &Value) -> AcpClient {
     let script = write_fake(work, scenario);
-    let mut cmd = Command::new(&script);
-    cmd.env_clear()
+    let mut cmd = Command::new(PYTHON);
+    cmd.arg(&script)
+        .env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env("HOME", work)
         .env("TMPDIR", work);
@@ -5885,6 +5887,11 @@ async fn hermes_stale_adapter_drop_never_kills_the_new_generation_on_the_same_ho
     // and the new owner's shutdown cleans the home to zero.
     for new_generation_runs_first in [true, false] {
         let fixture = make_fixture(&json!({}), false);
+        // Model a concurrent child retaining a writable handle to the script.
+        let _writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fixture.script)
+            .unwrap();
         let old_child_signals = fixture.root.join("old-child-signals.txt");
         let new_agent_signals = fixture.root.join("new-agent-signals.txt");
         let new_child_signals = fixture.root.join("new-child-signals.txt");
