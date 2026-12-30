@@ -206,6 +206,7 @@ impl Trial {
         let Preview {
             ticket,
             can_comment,
+            ..
         } = tokio::time::timeout(Duration::from_secs(15), read)
             .await
             .ok()??;

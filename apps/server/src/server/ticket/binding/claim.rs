@@ -97,20 +97,25 @@ impl Trial {
         &self,
         task: &DevelopmentTask,
     ) -> Option<Value> {
+        Some(self.claim_readback(task).await?.0)
+    }
+
+    pub(in crate::server::ticket) async fn claim_readback(
+        &self,
+        task: &DevelopmentTask,
+    ) -> Option<(Value, Preview)> {
         let plan = task.claim.as_ref()?;
         let Step::Claim(effect) = task.step else {
             return None;
         };
         let mut command = self.command(task, plan, effect)?;
         let receipt = self.get(format!("claims/{}", plan.operation(effect))).await;
-        let Preview {
-            ticket,
-            can_comment,
-        } = self
+        let preview = self
             .registration
             .preview(task.target.ticket.number as u64, |path| self.get(path))
             .await?;
-        if effect != Comment && !can_comment {
+        let ticket = &preview.ticket;
+        if effect != Comment && !preview.can_comment {
             return None;
         }
         let comments = if effect == Comment {
@@ -132,8 +137,8 @@ impl Trial {
         } else {
             Value::Null
         };
-        (receipt.as_ref() == Some(&command) && matches(plan, effect, ticket, &comments))
-            .then_some(command)
+        (receipt.as_ref() == Some(&command) && matches(plan, effect, ticket.clone(), &comments))
+            .then_some((command, preview))
     }
 
     pub(super) async fn claim_view(
@@ -212,6 +217,7 @@ impl Trial {
                 let Preview {
                     ticket,
                     can_comment,
+                    ..
                 } = self
                     .registration
                     .preview(input.number as u64, |path| self.get(path))

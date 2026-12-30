@@ -246,6 +246,10 @@ fn router_for(state: AppState, transport: Transport) -> Router {
         .route("/api/github/commit", post(ticket::check::handle))
         .route("/api/github/check", post(ticket::check::handle))
         .route(
+            "/api/github/proof",
+            post(ticket::proof::handle).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
             "/api/tokens",
             get(list_external_tokens).post(create_external_token),
         )

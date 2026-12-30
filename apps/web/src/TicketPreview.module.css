@@ -48,3 +48,23 @@
   border: 1px solid var(--divider);
   border-radius: var(--radius);
 }
+
+.shot {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.shot img,
+.shot input,
+.proof select {
+  max-width: 100%;
+}
+
+.proof,
+.proof .approvals {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.proof legend {
+  max-width: 100%;
+}

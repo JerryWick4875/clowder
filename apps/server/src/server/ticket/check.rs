@@ -238,7 +238,19 @@ impl Trial {
         {
             return None;
         }
-        response["history"] = json!(tasks.checks(owner, task).ok()?);
+        let history = tasks.checks(owner, task).ok()?;
+        if self.registration.proof_drafts {
+            response["proof_drafts"] = json!(true);
+            // A local commit can supersede the last check without creating another check.
+            if can_run
+                && history
+                    .last()
+                    .is_some_and(|entry| entry.request_id == task.request_id)
+            {
+                response["proof_check"] = json!(task.request_id);
+            }
+        }
+        response["history"] = json!(history);
         Some(response)
     }
 }

@@ -537,9 +537,25 @@ fn project_checks_preserve_the_original_binding_failure_and_uncertain_retry() {
             .as_ref(),
         Some(&bound)
     );
+    let proof = serde_json::json!({"result":"FAIL"});
+    let save = |id, previous| tasks.save_proof(1, login, &current, id, previous, &proof);
+    assert!(
+        tasks
+            .save_proof(1, login + 1, &current, "wrong", None, &proof)
+            .is_err()
+    );
+    save("draft", None).unwrap();
+    assert!(save("competing", None).is_err());
+    assert_eq!(
+        tasks.proof(1, &current).unwrap(),
+        Some(("draft".into(), proof.clone()))
+    );
+    assert_eq!(tasks.proof(2, &current).unwrap(), None);
     let second = tasks
         .begin_check(1, login, "retry", &current, &version)
         .unwrap();
+    assert!(save("late", Some("draft")).is_err());
+    assert_eq!(tasks.proof(1, &second).unwrap(), None);
     assert!(tasks.finish_check(1, &first, None).is_err());
     drop(store);
     let store = Store::open_initialized(&path).unwrap();

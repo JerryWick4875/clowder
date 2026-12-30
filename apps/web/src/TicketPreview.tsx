@@ -351,8 +351,8 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
       }} />}
     {view?.can_claim && view.check_recipe === 'just_check_v1' &&
       <p className={styles.note}>如需在替身领取，请先领取。先运行检查后，本次绑定只能做本地核对。</p>}
-    {view?.task_id && !view.confirmation && view.check_recipe === 'just_check_v1' &&
-      <ProjectChecks key={commit} repo={repo} revision={revision} task={view.task_id} number={number}
+    {view?.task_id && view.bound_request && !view.confirmation && view.check_recipe === 'just_check_v1' &&
+      <ProjectChecks key={commit} bound={view.bound_request} repo={repo} revision={revision} task={view.task_id} number={number}
         onCheck={() => setView(current => current?.can_claim ? { ...current, can_claim: false } : current)}
         review={!!view.needs_review} csrfToken={csrfToken} revalidate={revalidate} />}
     {sandbox && view?.reports && view.task_id && view.actor && view.claim_request && !view.confirmation &&

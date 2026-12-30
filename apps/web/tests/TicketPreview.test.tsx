@@ -322,3 +322,55 @@ test('candidate commit binds the exact message, clears edited previews and only 
   expect(screen.queryByText('确认本地提交')).toBeNull()
   expect(actions).toEqual(['inspect', 'inspect', 'confirm', 'history'])
 })
+
+test('proof preview needs explicit confirmation and expires when a commit supersedes the check', async () => {
+  const actions: string[] = []
+  let current = 'check'
+  const entry = {
+    request_id: 'check', phase: 'Waiting', head: 'a'.repeat(40), tree: 'b'.repeat(40), manifest: 'c'.repeat(64),
+    report: { result: 'finished', started_ms: 1, elapsed_ms: 2, exit_code: 0,
+      summary: { suites: [], first_failure: null, incomplete: false } },
+  }
+  vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    if (url.endsWith('/binding')) return Response.json({
+      ...input, task_id: 'task', session_id: 'root', environment_id: 'linux', instance_id: 'tool', generation: 1,
+      system_account: 'trial', directory: '/work', branch: 'demo', base: 'd'.repeat(40),
+      bound_request: 'bound', needs_review: false, check_recipe: 'just_check_v1',
+    })
+    if (url.endsWith('/check')) return Response.json({
+      ...input, recipe: 'just_check_v1', history: [entry], can_run: true, proof_drafts: true, proof_check: current,
+    })
+    const { target, operation, check_request } = input
+    actions.push(operation.action)
+    const source = { ...target, check_request, head: entry.head, tree: entry.tree, manifest: entry.manifest,
+      criteria: ['AC01 保存文本'], digest: 'd'.repeat(64), previous: null }
+    if (operation.action === 'lookup') return Response.json(source)
+    return Response.json({ ...source, confirmation: 'one', proof: { draft: operation.draft,
+      check: { ...entry }, criteria: source.criteria, gaps: ['证据'], results: ['BLOCKED'], overall: 'BLOCKED', complete: false } })
+  })
+  render(<TicketPreview binding repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  fireEvent.change(screen.getByLabelText('票号'), { target: { value: '42' } })
+  fireEvent.click(screen.getByText('查询绑定'))
+  fireEvent.click(await screen.findByText('查询检查记录'))
+  fireEvent.click(await screen.findByText('整理验收证据'))
+  fireEvent.change(await screen.findByLabelText('改动类型'), { target: { value: 'ci' } })
+  fireEvent.change(screen.getByLabelText('关键边界结论'), { target: { value: 'FAIL' } })
+  fireEvent.change(screen.getByLabelText('本次运行编号或链接'), { target: { value: '123456789' } })
+  fireEvent.click(screen.getByLabelText('新增工作流，无基线运行'))
+  expect(screen.queryByLabelText('基线运行编号或链接')).toBeNull()
+  fireEvent.click(await screen.findByText('预览验收草稿'))
+  expect(await screen.findByText(/关键边界结论.*FAIL/)).toBeTruthy()
+  expect(screen.getByText(/本次运行编号或链接.*123456789/)).toBeTruthy()
+  const save = await screen.findByRole('button', { name: '确认保存草稿' })
+  expect((save as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.click(screen.getByRole('checkbox'))
+  expect((save as HTMLButtonElement).disabled).toBe(false)
+  current = 'amended'
+  fireEvent.click(screen.getByText('查询检查记录'))
+  expect(screen.queryByText('确认保存草稿')).toBeNull()
+  await screen.findByText(/待验 · 请核对本次检查/)
+  expect(screen.queryByText('整理验收证据')).toBeNull()
+  expect(screen.getByText('回看历史草稿')).toBeTruthy()
+  expect(actions).toEqual(['lookup', 'inspect'])
+})
