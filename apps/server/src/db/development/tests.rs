@@ -1245,3 +1245,65 @@ fn patch_claim_is_single_use_and_late_completion_after_restart_is_unknown() {
     assert_eq!(task.phase, Phase::Unknown);
     assert!(tasks.begin_patch(1, login, &task, Some(&answer)).is_err());
 }
+
+#[test]
+fn task_worktree_reservation_survives_restart_and_only_binds_verified_inodes() {
+    use clowder_protocol::WorktreeResult;
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(dir.path());
+    let store = Store::open_initialized(&db).unwrap();
+    let login = store
+        .create_login_session(1, &[1; 32], "alice", 0, i64::MAX)
+        .unwrap();
+    let creation = Creation {
+        login,
+        registration: "same".into(),
+        digest: "ticket".into(),
+        confirmation_hash: "once".into(),
+        result: None,
+    };
+    let mut t = target();
+    t.binding.session_id = format!("dev_{}", "1".repeat(32));
+    t.binding.instance_id = "isolated".into();
+    t.binding.worktree = (0, 42);
+    t.binding.git_dir = (0, 42);
+    let mut tasks = store.development_tasks();
+    let sent = tasks
+        .begin_creation(1, "operation", &t, &creation)
+        .unwrap()
+        .task;
+    assert_eq!(sent.phase, Phase::Sent);
+    assert!(
+        tasks
+            .begin_creation(1, "operation", &t, &creation)
+            .unwrap()
+            .replayed
+    );
+    assert!(tasks.begin_creation(1, "again", &t, &creation).is_err());
+    assert!(
+        store
+            .find_chat_session_for_account(&t.binding.session_id, 1)
+            .unwrap()
+            .is_none()
+    );
+    drop(store);
+    let store = Store::open_initialized(&db).unwrap();
+    store.recover_on_startup(1).unwrap();
+    let tasks = store.development_tasks();
+    let unknown = tasks.by_request(1, "operation").unwrap().unwrap();
+    assert_eq!(unknown.phase, Phase::Unknown);
+    let result = Some(WorktreeResult::Created {
+        worktree: (1, 50),
+        git_dir: (1, 51),
+    });
+    assert!(tasks.finish_creation(1, login, &sent, result).is_err());
+    assert!(
+        tasks
+            .finish_creation(1, login + 1, &unknown, result)
+            .is_err()
+    );
+    let bound = tasks.finish_creation(1, login, &unknown, result).unwrap();
+    assert_eq!(bound.phase, Phase::Waiting);
+    assert_eq!(tasks.for_worktree(1, (1, 50)).unwrap(), Some(bound));
+    assert_eq!(tasks.for_worktree(1, (0, 42)).unwrap(), None);
+}

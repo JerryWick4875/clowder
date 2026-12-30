@@ -1,6 +1,7 @@
 //! A preview is one short-lived, browser-local confirmation of a fixed target.
 //! Claims require separate approval and only run against the local sandbox.
 mod claim;
+mod creation;
 mod development;
 mod overview;
 pub(super) mod report;
@@ -12,6 +13,9 @@ use std::time::Instant;
 #[derive(serde::Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Action {
+    InspectCreation,
+    CreateWorktree,
+    LookupCreation,
     InspectDevelopment,
     AuthorizeDevelopment,
     LookupDevelopment,
@@ -127,7 +131,12 @@ pub(in crate::server) async fn handle(
             | Action::RunPatch
             | Action::PatchInbox
     );
-    if developing != registration.development_v1.is_some()
+    let creating = matches!(
+        input.action,
+        Action::InspectCreation | Action::CreateWorktree | Action::LookupCreation
+    );
+    if creating != registration.task_worktree_v1.is_some()
+        || developing != registration.development_v1.is_some()
         || (input.action == Action::RunPatch) != input.patch.is_some()
         || matches!(input.action, Action::RunPatch | Action::PatchInbox)
             && !registration.development_patch_v1
@@ -145,7 +154,7 @@ pub(in crate::server) async fn handle(
         || clowder_github::contains_secret(&input.request_id)
         || matches!(
             input.action,
-            Action::Confirm | Action::Claim | Action::AuthorizeDevelopment
+            Action::Confirm | Action::Claim | Action::AuthorizeDevelopment | Action::CreateWorktree
         ) != input.confirmation.is_some()
         || (input.action == Action::Claim) != input.approvals.is_some()
         || (input.action == Action::Report) != input.report.is_some()
@@ -153,6 +162,7 @@ pub(in crate::server) async fn handle(
             input.action,
             Action::Lookup
                 | Action::LookupDevelopment
+                | Action::LookupCreation
                 | Action::RunPatch
                 | Action::PatchInbox
                 | Action::Overview
@@ -176,11 +186,29 @@ pub(in crate::server) async fn handle(
     }
     // A trial has one development target. Queue competing reads before
     // loading the revision, outside the deadline for each live inspection.
-    let _inspection = if developing && input.action != Action::RunPatch {
+    let _inspection = if creating || developing && input.action != Action::RunPatch {
         Some(trial.inspection.lock().await)
     } else {
         None
     };
+    if creating {
+        let tasks = state.store.development_tasks();
+        let stored = if input.action == Action::LookupCreation {
+            tasks.for_ticket(owner, p.repo_id, input.number)
+        } else {
+            tasks.by_request(owner, &input.request_id)
+        };
+        match stored {
+            Ok(Some(task)) if input.action != Action::InspectCreation => {
+                return trial
+                    .lookup_creation(&state, browser.session_id, &input, task)
+                    .await
+                    .unwrap_or_else(|| error_response(StatusCode::NOT_FOUND, "not_found"));
+            }
+            Ok(None) if input.action != Action::LookupCreation => {}
+            _ => return error_response(StatusCode::NOT_FOUND, "not_found"),
+        }
+    }
     if developing {
         match state
             .store
@@ -297,7 +325,8 @@ impl Trial {
         let owner = self.registration.account_id;
         let tasks = state.store.development_tasks();
         let scope = self.registration.development_v1.as_ref();
-        if scope.is_none() {
+        let grant = self.registration.task_worktree_v1.as_ref();
+        if scope.is_none() && grant.is_none() {
             tasks.check_root(owner, p).ok()?;
         } else if tasks
             .for_ticket(owner, p.repo_id, input.number)
@@ -328,7 +357,7 @@ impl Trial {
             generation,
             permit: p.clone(),
         };
-        let (version, session_id) = if let Some(scope) = scope {
+        let (version, session_id) = if scope.is_some() || grant.is_some() {
             if ticket["parent"]["state"] != "open" {
                 return None;
             }
@@ -337,14 +366,19 @@ impl Trial {
                 .map(|c| c.target.binding.session_id.clone())
                 .unwrap_or_else(|| format!("dev_{:032x}", rand::random::<u128>()));
             probe.permit.session_id.clone_from(&session_id);
-            (self.inspect_scope(state, probe, scope).await?, session_id)
+            let version = if let Some(scope) = scope {
+                self.inspect_scope(state, probe, scope).await?
+            } else {
+                self.inspect_creation(state, probe, input.number).await?
+            };
+            (version, session_id)
         } else {
             (
                 state.targets.inspect_worktree(probe).await.ok()?,
                 p.session_id.clone(),
             )
         };
-        let target = Target {
+        let mut target = Target {
             ticket: Ticket {
                 host: "github.com".into(),
                 repository_id: p.repo_id,
@@ -369,6 +403,23 @@ impl Trial {
                 authority_revision: self.authority,
             },
         };
+        if let Some(grant) = grant {
+            let (id, name) = grant.target(p.repo_id, input.number)?;
+            if target.ticket.ticket_id != id {
+                return None;
+            }
+            let b = &mut target.binding;
+            b.directory = format!("{}/{name}", p.project);
+            b.branch = name;
+            b.worktree = (0, id as u64);
+            b.git_dir = (0, id as u64);
+            if let Some(c) = prior.as_ref() {
+                if c.target != target {
+                    return None;
+                }
+                return self.create_worktree(state, login, input, c).await;
+            }
+        }
         if input.action == Action::Claim {
             let c = prior?;
             if c.target != target {
@@ -427,6 +478,9 @@ impl Trial {
                 let key = auth::generate_token();
                 let mut response = input.view(&target.binding);
                 response["confirmation"] = json!(key);
+                if grant.is_some() {
+                    response["source"] = json!({"directory":p.directory,"branch":p.branch});
+                }
                 if let Some(scope) = scope {
                     response["development_v1"] = json!(scope);
                 }

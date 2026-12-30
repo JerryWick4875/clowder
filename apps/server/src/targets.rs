@@ -413,6 +413,7 @@ type FilePendingMap = FilePendingResponses;
 #[derive(PartialEq)]
 enum RepositoryAction {
     Review,
+    Creation,
     Patch,
     Development,
     Push,
@@ -425,6 +426,7 @@ enum RepositoryAction {
 
 enum RepositoryReply {
     Review(Box<clowder_protocol::ReviewReply>),
+    Creation(Box<clowder_protocol::WorktreeReply>),
     Patch(Box<clowder_protocol::PatchReply>),
     Development(Box<clowder_protocol::DevelopmentInspection>),
     Push(Box<clowder_protocol::PushReply>),
@@ -985,6 +987,7 @@ fn validated_projection(
 #[derive(Default, Clone, Copy)]
 pub struct DaemonCapabilities {
     pub review: bool,
+    pub creation: bool,
     pub development: bool,
     pub patch: bool,
     pub candidate_diff: bool,
@@ -5224,6 +5227,7 @@ impl TargetBroker {
     fn complete_read(&self, pending: &GitPendingMap, response: RepositoryReply) -> bool {
         let id = match &response {
             RepositoryReply::Review(r) => &r.request.request_id,
+            RepositoryReply::Creation(r) => &r.request.probe.request_id,
             RepositoryReply::Push(r) => &r.request.probe.request_id,
             RepositoryReply::Commit(r) => &r.request.target.probe.request_id,
             RepositoryReply::Check(r) => &r.check.probe.request_id,
@@ -5421,6 +5425,40 @@ impl TargetBroker {
             .ok_or(TargetError::InvalidResponse)
     }
 
+    pub(crate) fn complete_creation(
+        &self,
+        pending: &GitPendingMap,
+        response: Box<clowder_protocol::WorktreeReply>,
+    ) -> bool {
+        self.complete_read(pending, RepositoryReply::Creation(response))
+    }
+
+    pub(crate) async fn task_worktree(
+        &self,
+        request: clowder_protocol::WorktreeRequest,
+    ) -> Option<clowder_protocol::WorktreeReply> {
+        let probe = &request.probe;
+        let payload =
+            serde_json::to_string(&WorktreeFrame::TaskWorktree(Box::new(request.clone()))).ok()?;
+        let RepositoryReply::Creation(reply) = self
+            .exchange_repository(
+                probe.request_id.clone(),
+                probe.permit.environment_id.clone(),
+                probe.permit.session_id.clone(),
+                probe.generation,
+                payload,
+                RepositoryAction::Creation,
+            )
+            .await
+            .ok()?
+        else {
+            return None;
+        };
+        (reply.request == request
+            && self.is_generation_current(&probe.permit.environment_id, probe.generation))
+        .then_some(*reply)
+    }
+
     pub(crate) async fn inspect_worktree(
         &self,
         probe: WorktreeProbe,
@@ -5615,6 +5653,7 @@ impl TargetBroker {
             }
             if entry.daemon_capabilities.windows_direct_chat
                 || action == RepositoryAction::Review && !entry.daemon_capabilities.review
+                || (action == RepositoryAction::Creation) != entry.daemon_capabilities.creation
                 || action == RepositoryAction::Patch && !entry.daemon_capabilities.patch
                 || matches!(
                     action,
@@ -5626,6 +5665,7 @@ impl TargetBroker {
                         | RepositoryAction::Development
                         | RepositoryAction::Patch
                         | RepositoryAction::Review
+                        | RepositoryAction::Creation
                 ) && !entry.daemon_capabilities.worktree_inspection
                 || action == RepositoryAction::Push && !entry.daemon_capabilities.candidate_push
                 || action == RepositoryAction::Commit && !entry.daemon_capabilities.candidate_commit

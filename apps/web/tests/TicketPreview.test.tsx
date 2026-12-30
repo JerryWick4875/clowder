@@ -717,3 +717,33 @@ test('review requires selecting the probed read-only instance and only looks up 
   expect(screen.queryByText('探测只读审核实例')).toBeNull()
   expect(actions[3]).toMatchObject({ action: 'history', review: { check_request: 'repeat' } })
 })
+
+test('creating a task worktree needs a separate approval and never resends after a lost response', async () => {
+  const requests: string[] = []
+  vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+    if (url === '/api/github/ticket') return Response.json({ ...result(options), ticket_digest: 'b'.repeat(64) })
+    const input = JSON.parse(String(options.body))
+    requests.push(input.action)
+    if (input.action === 'create_worktree') throw new Error('disconnected')
+    return Response.json({ ...input, session_id: 'dev_' + 'a'.repeat(32), environment_id: 'linux',
+      instance_id: 'tool', system_account: 'test', directory: '/project/clowder-99-1234',
+      branch: 'clowder-99-1234', base: 'b'.repeat(40), generation: 3,
+      source: { branch: 'baseline', directory: '/project/work' },
+      ...(input.action === 'inspect_creation' ? { confirmation: 'preview' }
+        : { task_id: 'abc', attempt_id: 'first', bound_request: 'lost', creation: 'partial', observed: { directory: true, metadata: true, branch: false }, needs_review: true }) })
+  })
+  render(<TicketPreview creation sandbox repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  lookup('42')
+  fireEvent.click(await screen.findByText('进入确认页'))
+  fireEvent.click(await screen.findByText('预览任务工作树'))
+  await screen.findByText('/project/clowder-99-1234')
+  expect(requests).toEqual(['inspect_creation'])
+  fireEvent.click(screen.getByText('确认创建分支和工作树'))
+  await screen.findByRole('alert')
+  expect(screen.queryByText('确认创建分支和工作树')).toBeNull()
+  fireEvent.click(screen.getByText('核对创建结果'))
+  await screen.findByText(/可能只完成了一部分/)
+  await screen.findByText('目录存在，元数据目录存在，未见指向基线的新分支')
+  expect(screen.queryByText('查看候选差异')).toBeNull()
+  expect(requests).toEqual(['inspect_creation', 'create_worktree', 'lookup_creation'])
+})

@@ -137,6 +137,74 @@ impl DevelopmentTasks<'_> {
         )
     }
 
+    pub(crate) fn begin_creation(
+        &mut self,
+        owner: i64,
+        request: &str,
+        target: &Target,
+        approval: &Creation,
+    ) -> Result<Recorded, StoreError> {
+        self.record_checked(
+            owner,
+            request,
+            target,
+            Change::Create(approval),
+            Some(approval.login),
+            None,
+        )
+    }
+
+    pub(crate) fn finish_creation(
+        &self,
+        owner: i64,
+        login: i64,
+        operation: &DevelopmentTask,
+        result: Option<clowder_protocol::WorktreeResult>,
+    ) -> Result<DevelopmentTask, StoreError> {
+        use clowder_protocol::WorktreeResult;
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !matches!(operation.phase, Phase::Sent | Phase::Unknown)
+            || current(&tx, owner, &operation.task_id)?.as_ref() != Some(operation)
+            || !tx
+                .prepare(
+                    "SELECT 1 FROM login_sessions WHERE id=? AND account_id=? AND expires_at>?",
+                )?
+                .exists(params![login, owner, crate::auth::now_unix_secs()])?
+        {
+            return Err(StoreError::RequestConflict);
+        }
+        let mut task = operation.clone();
+        let creation = task.creation.as_mut().ok_or(StoreError::RequestConflict)?;
+        if creation.result.is_some() && creation.result != result {
+            return Err(StoreError::RequestConflict);
+        }
+        creation.result = result;
+        let b = &mut task.target.binding;
+        task.phase = Phase::Unknown;
+        if let Some(WorktreeResult::Created { worktree, git_dir }) = result {
+            if worktree.0 != b.common_dir.0
+                || git_dir.0 != b.common_dir.0
+                || worktree == git_dir
+                || worktree == b.common_dir
+                || git_dir == b.common_dir
+            {
+                return Err(StoreError::RequestConflict);
+            }
+            b.worktree = worktree;
+            b.git_dir = git_dir;
+            task.phase = Phase::Waiting;
+        }
+        verify_target(&tx, owner, &task.target)?;
+        if task != *operation {
+            task.revision += 1;
+            tx.execute("UPDATE development_requests SET snapshot=? WHERE account_id=? AND request_id=? AND current",
+                params![encode(&task)?,owner,task.request_id])?;
+        }
+        tx.commit()?;
+        Ok(task)
+    }
+
     pub(crate) fn bind(
         &mut self,
         owner: i64,
@@ -334,7 +402,18 @@ pub struct DevelopmentTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) authorization: Option<DevelopmentAuthorization>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) creation: Option<Creation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) patches: Option<patches::Patches>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Creation {
+    pub login: i64,
+    pub registration: String,
+    pub digest: String,
+    pub confirmation_hash: String,
+    pub result: Option<clowder_protocol::WorktreeResult>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,6 +453,7 @@ pub enum Outcome {
 #[derive(Clone, Copy, Serialize)]
 pub enum Change<'a> {
     Start,
+    Create(&'a Creation),
     Claim(&'a DevelopmentTask, &'a Claim, ClaimEffect),
     Intent(&'a DevelopmentTask),
     Terminate(&'a DevelopmentTask),
@@ -539,16 +619,30 @@ impl DevelopmentTasks<'_> {
                 replayed: true,
             });
         }
-        if let Some(approval) = authorization {
+        let creation = match change {
+            Change::Create(c) if login == Some(c.login) && c.result.is_none() => Some(c),
+            Change::Create(_) => return Err(StoreError::RequestConflict),
+            _ => None,
+        };
+        if authorization.is_some() || creation.is_some() {
             let b = &target.binding;
             let now = crate::auth::now_unix_secs();
-            if !approval.scope.valid()
+            if authorization.is_some_and(|approval| !approval.scope.valid())
                 || !clowder_protocol::development_root(&b.session_id)
                 || tx
                     .prepare(
-                        "SELECT 1 FROM chat_sessions WHERE environment_id=? AND instance_id=?",
+                        "SELECT 1 FROM chat_sessions s WHERE environment_id=? AND instance_id=?
+                     AND NOT (? AND EXISTS(SELECT 1 FROM development_requests d
+                         WHERE d.account_id=? AND d.snapshot->>'$.creation.registration'=?
+                         AND d.snapshot->>'$.target.binding.session_id'=s.id))",
                     )?
-                    .exists(params![b.environment_id, b.instance_id])?
+                    .exists(params![
+                        b.environment_id,
+                        b.instance_id,
+                        creation.is_some(),
+                        owner,
+                        creation.map(|c| &c.registration)
+                    ])?
                 || tx.execute(
                     "INSERT INTO chat_sessions
                     (id,account_id,environment_id,instance_id,directory,canonical_directory,
@@ -570,20 +664,25 @@ impl DevelopmentTasks<'_> {
         verify_target(&tx, owner, target)?;
         // Replacing a reserved directory must not silently free its path
         // or allow its root session to take on a second ticket.
-        if login.is_some() && matches!(change,Change::Start) && tx.prepare(
+        if login.is_some() && matches!(change,Change::Start|Change::Create(_)) && tx.prepare(
             "SELECT 1 FROM development_requests WHERE current AND phase != 'Terminated'
                AND (snapshot->>'$.target.binding.directory'=? OR snapshot->>'$.target.binding.session_id'=?)"
         )?.exists(params![target.binding.directory, target.binding.session_id])? {
             return Err(StoreError::RequestConflict);
         }
         let task = match change {
-            Change::Start => DevelopmentTask {
+            Change::Start | Change::Create(_) => DevelopmentTask {
                 task_id: format!("{:032x}", rand::random::<u128>()),
                 attempt_id: format!("{:032x}", rand::random::<u128>()),
                 request_id: request.to_owned(),
                 target: target.clone(),
                 revision: 1,
-                phase: Phase::Waiting,
+                phase: if creation.is_some() {
+                    Phase::Sent
+                } else {
+                    Phase::Waiting
+                },
+                creation: creation.cloned(),
                 step: Step::Implement,
                 claim: None,
                 claim_receipt: None,
@@ -632,7 +731,8 @@ impl DevelopmentTasks<'_> {
     ) -> Result<DevelopmentTask, StoreError> {
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if operation.phase != Phase::Sent
+        if operation.creation.is_some()
+            || operation.phase != Phase::Sent
             || current(&tx, owner, &operation.task_id)?.as_ref() != Some(operation)
         {
             return Err(StoreError::RequestConflict);
@@ -675,7 +775,8 @@ impl DevelopmentTasks<'_> {
 
 impl DevelopmentTask {
     fn advance(&self, target: &Target, change: Change<'_>) -> Result<Self, StoreError> {
-        if self.authorization.is_some()
+        if self.creation.is_some()
+            || self.authorization.is_some()
             || self.target.ticket != target.ticket
             || (!matches!(change, Change::Retry(_)) && self.target != *target)
         {

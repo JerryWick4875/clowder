@@ -31,7 +31,7 @@ enum Intent<'a> {
 
 impl DevelopmentTask {
     pub(crate) fn check_ready(&self) -> bool {
-        if self.authorization.is_some() {
+        if self.creation.is_some() || self.authorization.is_some() {
             return false;
         }
         match self.step {

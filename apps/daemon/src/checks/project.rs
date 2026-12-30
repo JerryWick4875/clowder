@@ -417,22 +417,7 @@ pub(crate) fn record_push(
     };
 
     if request.action == PushAction::Lookup {
-        // An explicit lookup may use a new connection but cannot reserve a
-        // slot, create a journal, or change the original execution record.
-        let db = Connection::open_with_flags(
-            state.join("checks.sqlite"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .ok()?;
-        let raw: String = db
-            .query_row(
-                "SELECT receipt FROM checks WHERE account=? AND operation=?",
-                params![check.binding.account, check.operation_id],
-                |r| r.get(0),
-            )
-            .ok()?;
-        let receipt: Receipt = serde_json::from_str(&raw).ok()?;
-        return (receipt.check == check).then_some(receipt.push).flatten();
+        return recorded(state, &check)?.push;
     }
     if request.action != PushAction::Publish {
         return None;
@@ -517,4 +502,101 @@ fn approved_history(checks: &LocalChecks, intent: &clowder_protocol::PushIntent)
         }
     }
     (committed && expected == intent.expected).then_some(())
+}
+
+fn recorded(state: &Path, check: &Check) -> Option<Receipt> {
+    // An explicit lookup may use a new connection but cannot reserve a
+    // slot, create a journal, or change the original execution record.
+    let db = Connection::open_with_flags(
+        state.join("checks.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .ok()?;
+    let raw: String = db
+        .query_row(
+            "SELECT receipt FROM checks WHERE account=? AND operation=?",
+            params![check.binding.account, check.operation_id],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let receipt: Receipt = serde_json::from_str(&raw).ok()?;
+    (receipt.check == *check).then_some(receipt)
+}
+
+pub(crate) fn record_worktree(
+    request: &clowder_protocol::WorktreeRequest,
+    state: &Path,
+    execute: impl FnOnce(&mut dyn FnMut() -> Option<()>) -> Option<clowder_protocol::WorktreeResult>,
+) -> Option<clowder_protocol::WorktreeResult> {
+    use clowder_protocol::{WorktreeAction, WorktreeResult};
+    let intent = request.intent.as_ref()?;
+    let local = &request.probe.permit;
+    if state.starts_with(&local.project) || Path::new(&local.project).starts_with(state) {
+        return None;
+    }
+    let (_, name) = request.grant.target(local.repo_id, request.number)?;
+    let check = Check {
+        operation_id: intent.operation_id.clone(),
+        task_id: intent.task_id.clone(),
+        attempt_id: intent.attempt_id.clone(),
+        revision: 1,
+        authorization_revision: intent.authority,
+        binding: FileSessionBinding {
+            account: local.username.clone(),
+            session_id: local.session_id.clone(),
+            environment_id: local.environment_id.clone(),
+            instance_id: local.instance_id.clone(),
+            system_account: local.system_account.clone(),
+            connection_generation: intent.generation,
+            root: format!("{}/{name}", local.project),
+        },
+        candidate: Candidate {
+            branch: name,
+            head: intent.base.head.clone(),
+            tree: intent.base.tree.clone(),
+            manifest: Some(format!(
+                "{:x}",
+                Sha256::digest(
+                    serde_json::to_vec(&(intent, local, &request.grant, request.number)).ok()?
+                )
+            )),
+            common: local.common_dir.clone().into(),
+            directories: local.directories[1..].try_into().ok()?,
+            uid: local.uid,
+            justfile: None,
+        },
+        recipe: Recipe::WorktreeV1,
+    };
+    if request.action == WorktreeAction::Lookup {
+        // A running writer has already recorded a possible partial result.
+        // Wait for a later lookup before treating that marker as durable.
+        let reader = directory(&pin(state).ok()?).ok()?;
+        reader.try_lock_shared().ok()?;
+        return recorded(state, &check)?.creation;
+    }
+    if request.action != WorktreeAction::Create {
+        return None;
+    }
+    let checks = LocalChecks::open(state, &check).ok()?;
+    checks
+        .run_with(&check, |receipt| {
+            receipt.started_ms = Some(now());
+            let result = execute(&mut || {
+                // From here on a crash may leave resources. Keep the slot.
+                receipt.creation = Some(WorktreeResult::Partial);
+                receipt.outcome = Outcome::Running;
+                checks.store(receipt).ok()
+            })
+            .ok_or(Error::Unverified)?;
+            receipt.ended_ms = Some(now());
+            receipt.creation = Some(result);
+            receipt.outcome = match result {
+                WorktreeResult::Created { .. } => Outcome::Exited(0),
+                WorktreeResult::Conflict => Outcome::NotRun,
+                WorktreeResult::Partial => Outcome::NeedsVerification,
+            };
+            Ok(())
+        })
+        .ok()?
+        .creation
 }

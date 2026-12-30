@@ -7501,6 +7501,12 @@ async fn daemon_websocket(
             windows_direct_chat: false,
             review: https_only.is_some()
                 && daemon_supports(&headers, clowder_protocol::REVIEW_CAPABILITY)
+                && !daemon_supports(&headers, clowder_protocol::TASK_WORKTREE)
+                && !daemon_supports(&headers, clowder_protocol::WORKTREE_CAPABILITY)
+                && !daemon_supports(&headers, clowder_protocol::DEVELOPMENT_CAPABILITY),
+            creation: https_only.is_some()
+                && daemon_supports(&headers, clowder_protocol::TASK_WORKTREE)
+                && !daemon_supports(&headers, clowder_protocol::REVIEW_CAPABILITY)
                 && !daemon_supports(&headers, clowder_protocol::WORKTREE_CAPABILITY)
                 && !daemon_supports(&headers, clowder_protocol::DEVELOPMENT_CAPABILITY),
             patch: https_only.is_some()
@@ -8908,6 +8914,9 @@ async fn run_daemon_reader<St>(
                         } else if frame_type==Some("review_reply")
                             && let Ok(StrictJson(clowder_protocol::ReviewFrame::ReviewReply(reply)))=serde_json::from_str::<StrictJson<clowder_protocol::ReviewFrame>>(text.as_str()){
                             state.targets.complete_review(&git_pending,reply);
+                        } else if frame_type==Some("task_worktree_reply")
+                            && let Ok(StrictJson(clowder_protocol::WorktreeFrame::TaskWorktreeReply(reply)))=serde_json::from_str::<StrictJson<clowder_protocol::WorktreeFrame>>(text.as_str()){
+                            state.targets.complete_creation(&git_pending,reply);
                         } else if frame_type==Some("patch_reply")
                             && let Ok(StrictJson(clowder_protocol::WorktreeFrame::PatchReply(reply)))=serde_json::from_str::<StrictJson<clowder_protocol::WorktreeFrame>>(text.as_str()){
                             state.targets.complete_patch(&git_pending,reply);

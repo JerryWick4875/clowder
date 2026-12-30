@@ -533,6 +533,7 @@ mod linux_git {
     pub(super) mod binding;
     mod candidate;
     mod commit;
+    mod create;
     mod push;
     use super::*;
     use std::ffi::{CStr, CString, OsString};
@@ -4737,6 +4738,93 @@ mod unit_tests {
                 .clone_from(&local.instance_id);
             let authorize = |r| service.inspect_development(&local, &scope, r, Some(1));
             assert!(authorize(requested.clone()).await == Some(original.clone()));
+            {
+                use clowder_protocol::{
+                    TaskWorktreePermit, WorktreeAction, WorktreeIntent, WorktreeRequest,
+                    WorktreeResult,
+                };
+                let grant = TaskWorktreePermit {
+                    base: original.head.clone(),
+                    tickets: vec![(42, 582), (43, 583), (44, 584), (45, 585), (46, 586)],
+                };
+                let state = tempfile::Builder::new()
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir()
+                    .unwrap();
+                let (_tx, cancel) = tokio::sync::watch::channel(false);
+                let request = |number, action| {
+                    let mut probe = requested.probe.clone();
+                    probe.request_id = format!("inspect_worktree_{number}");
+                    WorktreeRequest {
+                        probe,
+                        grant: grant.clone(),
+                        number,
+                        action,
+                        intent: Some(WorktreeIntent {
+                            operation_id: format!("create_worktree_{number}"),
+                            task_id: format!("verified_task_id_{number}"),
+                            attempt_id: format!("first_attempt_id_{number}"),
+                            generation: 1,
+                            authority: 3,
+                            base: original.clone(),
+                        }),
+                    }
+                };
+                let send = |req| {
+                    service
+                        .task_worktree(&local, &grant, req, Some(1), state.path(), cancel.clone())
+                        .result
+                };
+                // A moved, locked worktree can be offline and still own its path.
+                clean_git(&main, &["worktree", "add", "-b", "held", "../holder"]);
+                clean_git(
+                    &main,
+                    &["worktree", "move", "../holder", "../clowder-99-586"],
+                );
+                clean_git(&main, &["worktree", "lock", "../clowder-99-586"]);
+                let pointer = common.join("worktrees/holder/gitdir");
+                let relative = "../../../../clowder-99-586/.git\n";
+                std::fs::write(&pointer, relative).unwrap();
+                let offline = project.join("clowder-99-586");
+                std::fs::rename(&offline, project.join("offline")).unwrap();
+                for n in [42, 43] {
+                    let create = request(n, WorktreeAction::Create);
+                    let result = send(create.clone());
+                    assert!(
+                        matches!(result, Some(WorktreeResult::Created { .. })),
+                        "{result:?}"
+                    );
+                    let tree = project.join(format!("clowder-99-{}", n + 540));
+                    assert_eq!(
+                        clean_git_stdout(&tree, &["rev-parse", "HEAD"]).trim(),
+                        original.head
+                    );
+                    assert_eq!(clean_git_stdout(&tree, &["status", "--porcelain"]), "");
+                    assert_eq!(send(create), result);
+                    assert_eq!(send(request(n, WorktreeAction::Lookup)), result);
+                }
+                let writer = std::fs::File::open(state.path()).unwrap();
+                writer.try_lock().unwrap();
+                assert!(send(request(42, WorktreeAction::Lookup)).is_none());
+                writer.unlock().unwrap();
+                let first = project.join("clowder-99-582/file");
+                std::fs::write(&first, "personal").unwrap();
+                assert!(send(request(42, WorktreeAction::Lookup)).is_none());
+                assert_eq!(std::fs::read_to_string(first).unwrap(), "personal");
+                std::fs::create_dir(project.join("clowder-99-584")).unwrap();
+                clean_git(&main, &["branch", "clowder-99-585"]);
+                for n in [44, 45, 46] {
+                    assert_eq!(
+                        send(request(n, WorktreeAction::Create)),
+                        Some(WorktreeResult::Conflict)
+                    );
+                }
+                assert!(!offline.exists());
+                assert!(!common.join("refs/heads/clowder-99-586").exists());
+                assert_eq!(std::fs::read_to_string(pointer).unwrap(), relative);
+                assert!(!project.join("clowder-99-585").exists());
+                assert!(!common.join("refs/heads/clowder-99-584").exists());
+            }
             let isolated = tempfile::tempdir().unwrap();
             let mut workspace = service
                 .patch_workspace(&requested, &original, isolated.path())

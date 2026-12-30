@@ -39,7 +39,7 @@ impl GitService {
         self.check_session(local)
     }
 
-    fn verify_identity(
+    pub(super) fn verify_identity(
         &self,
         local: &WorktreePermit,
         probe: &WorktreeProbe,
@@ -359,6 +359,9 @@ impl Audit<'_> {
             let invalid = GitOpError::InvalidDirectory;
             if before.st_mode & libc::S_IFMT == libc::S_IFDIR {
                 let (sub, _) = openat_dir_same_dev(dir, &name, st.st_dev, invalid).ok()?;
+                if let AuditMode::Base(Some(root)) = self.mode {
+                    std::fs::create_dir(root.join(&path)).ok()?;
+                }
                 if let WorktreeState::Changed =
                     self.walk(sub.as_fd(), &format!("{path}/"), depth + 1)?
                 {
@@ -429,15 +432,13 @@ impl Audit<'_> {
                     return Some(WorktreeState::Changed);
                 }
                 if let AuditMode::Base(Some(root)) = self.mode {
+                    use std::io::Write;
                     use std::os::unix::fs::PermissionsExt;
-                    let file = root.join(&path);
-                    std::fs::create_dir_all(file.parent()?).ok()?;
-                    std::fs::write(&file, bytes).ok()?;
-                    std::fs::set_permissions(
-                        file,
-                        std::fs::Permissions::from_mode(meta.st_mode & 0o777),
-                    )
-                    .ok()?;
+                    // Never take over an entry that appeared during publication.
+                    let mut file = std::fs::File::create_new(root.join(&path)).ok()?;
+                    file.write_all(bytes).ok()?;
+                    file.set_permissions(std::fs::Permissions::from_mode(meta.st_mode & 0o777))
+                        .ok()?;
                 }
                 self.digest.update(path);
                 self.digest.update([0]);

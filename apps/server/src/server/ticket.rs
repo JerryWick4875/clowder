@@ -15,6 +15,7 @@ struct Registration {
     #[serde(default)]
     development_patch_v1: bool,
     development_v1: Option<clowder_protocol::DevelopmentScope>,
+    task_worktree_v1: Option<clowder_protocol::TaskWorktreePermit>,
     check_recipe: Option<String>,
     review_v1: Option<clowder_protocol::ReviewTarget>,
     candidate_commit_v1: Option<clowder_protocol::CommitPermit>,
@@ -81,6 +82,16 @@ impl Registration {
                         .binding
                         .as_ref()
                         .is_some_and(|p| target.environment_id != p.environment_id)
+            })
+            && record.task_worktree_v1.as_ref().is_none_or(|grant| {
+                record.binding.as_ref().is_some_and(|p| grant.valid_for(p))
+                    && record.review_v1.is_none()
+                    && record.development_v1.is_none()
+                    && record.candidate_commit_v1.is_none()
+                    && record.check_recipe.is_none()
+                    && record.claim_sandbox.as_ref().is_some_and(|m| {
+                        !m.reports && grant.tickets.first() == Some(&(m.number, m.issue_id))
+                    })
             })
             && record.candidate_push_v1.as_ref().is_none_or(|permit| {
                 record.candidate_commit_v1.is_some()
@@ -186,13 +197,22 @@ impl Registration {
         number: u64,
         get: impl Fn(String) -> F,
     ) -> Option<Preview> {
-        if self
-            .claim_sandbox
-            .as_ref()
-            .is_some_and(|m| number != m.number as u64)
-        {
-            return None;
-        }
+        let sandbox_ticket = if let Some(mock) = &self.claim_sandbox {
+            if let Some(grant) = &self.task_worktree_v1 {
+                Some(
+                    grant
+                        .target(self.repo_id as i64, i64::try_from(number).ok()?)?
+                        .0,
+                )
+            } else {
+                if number != mock.number as u64 {
+                    return None;
+                }
+                Some(mock.issue_id)
+            }
+        } else {
+            None
+        };
         self.check_identity(&get).await?;
         let repo = &self.repo;
         let issue =
@@ -223,8 +243,8 @@ impl Registration {
         let parent_sections = constraints(parent["body"].as_str()?)?;
         ticket["parent"]["constraints"] = json!(parent_sections.join("\n\n"));
         ticket["issue_id"] = json!(id.to_string());
-        if let Some(mock) = &self.claim_sandbox {
-            if id != mock.issue_id as u64 {
+        if let Some(issue_id) = sandbox_ticket {
+            if id != issue_id as u64 {
                 return None;
             }
             ticket["assignee_ids"] = json!(
@@ -393,7 +413,9 @@ pub(super) fn account(id: i64, username: &str, trial: Option<Extension<Arc<Trial
         if trial.registration.claim_sandbox.is_some() {
             account["ticket_trial"]["sandbox"] = json!(true);
         }
-        if trial.registration.development_v1.is_some() {
+        if trial.registration.task_worktree_v1.is_some() {
+            account["ticket_trial"]["task_worktree_v1"] = json!(true);
+        } else if trial.registration.development_v1.is_some() {
             account["ticket_trial"]["development_v1"] = json!(true);
             if trial.registration.development_patch_v1 {
                 account["ticket_trial"]["development_patch_v1"] = json!(true);
