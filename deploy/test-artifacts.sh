@@ -16,7 +16,7 @@ cp -a -- "$web" "$samples/good/web"
 {
   "commit": "$commit",
   "protocol_version": 1,
-  "server_schema": 11,
+  "server_schema": 12,
   "daemon_chat_schema": 5
 }
 JSON

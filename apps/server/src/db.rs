@@ -3,7 +3,6 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
-#[cfg(target_os = "linux")]
 pub mod development;
 mod migration;
 mod organization;
@@ -36,9 +35,9 @@ impl From<crate::delegation_db::DelegationDbError> for ControlWriteError {
 
 /// Current Clowder database schema version stored in SQLite `user_version`.
 ///
-/// Version 11 adds optional Bot memory settings without changing existing sessions.
+/// Version 12 adds internal development requests without granting any authority.
 /// Normal opens never migrate.
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 const BOT_MEMORY_SQL: &str = "CREATE TABLE bot_memory (
     bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
@@ -517,7 +516,7 @@ pub fn invalid_schema_message(path: &Path) -> String {
 
 /// Operator-facing message for databases whose schema version is not supported.
 pub fn unsupported_schema_message(path: &Path, found: i64) -> String {
-    if matches!(found, 8..=10) {
+    if matches!(found, 8..=11) {
         format!(
             "拒绝打开数据库 {}：schema 版本为 {found}，当前支持版本 {SCHEMA_VERSION}。现有数据库文件保持不变。请使用匹配版本，或先停写并核对独立冷备，再用 clowder-server migrate-db --help 查看副本升级步骤。",
             path.display()
@@ -1509,7 +1508,9 @@ impl Store {
             "idx_device_codes_expires",
         ];
         allowed.extend_from_slice(crate::delegation_db::DELEGATION_SCHEMA_OBJECTS);
+        allowed.extend(development::SCHEMA.iter().map(|&(name, _)| name));
         Self::check_objects(conn, &allowed)?;
+        development::validate(conn)?;
         Self::validate_core_schema(conn)?;
         Self::validate_external_token_schema(conn)?;
         let bots = [
@@ -2214,8 +2215,10 @@ impl Store {
         Ok(())
     }
 
-    fn install_bot_memory(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
-        tx.execute_batch(BOT_MEMORY_SQL)?;
+    fn install_development(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+        for &(_, sql) in development::SCHEMA {
+            tx.execute_batch(sql)?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Self::validate_current_schema(tx)
     }
@@ -2253,7 +2256,8 @@ impl Store {
                 Self::create_v8_tables(&tx)?;
                 tx.execute_batch(SESSION_ORGANIZATION_SQL)?;
                 tx.execute_batch(BOT_REMINDERS_SQL)?;
-                Self::install_bot_memory(&tx)?;
+                tx.execute_batch(BOT_MEMORY_SQL)?;
+                Self::install_development(&tx)?;
                 tx.commit()?;
             }
             match std::fs::hard_link(&tmp, path) {
@@ -5827,11 +5831,12 @@ impl Store {
 
     /// Converge stale in-flight `submitting` requests and `claimed` (submitting)
     /// interactions left over from a previous Server process to `uncertain` with
-    /// reason `server_restarted`, atomically in a single IMMEDIATE transaction
-    /// before the Server accepts any external traffic.
+    /// reason `server_restarted`. Mark in-flight development operations unknown
+    /// in the same IMMEDIATE transaction before accepting external traffic.
     pub fn recover_on_startup(&self, now: i64) -> Result<StartupRecoveryReport, StoreError> {
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        development::recover(&tx)?;
         let converged_requests = tx.execute(
             "UPDATE chat_requests
              SET state = 'uncertain', error = 'server_restarted', updated_at = ?1

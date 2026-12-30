@@ -1,19 +1,15 @@
-//! Internal arbitration on an isolated Server snapshot. No product entry point.
-use std::{fs::File, path::Path};
+//! Internal task arbitration in the Server database. No product entry point.
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use super::{Store, StoreError, migration::verify_copy};
+use super::{Store, StoreError};
 
 #[cfg(test)]
 mod tests;
 
-// A rehearsal copy must never pass the ordinary Server's version check.
-const COPY_VERSION: i64 = -548;
-
-const SCHEMA: &str = "
-CREATE TABLE development_requests (
+pub(super) const SCHEMA: &[(&str, &str)] = &[
+    ("development_requests", "CREATE TABLE development_requests (
     account_id INTEGER NOT NULL REFERENCES accounts(id),
     request_id TEXT NOT NULL,
     fingerprint BLOB NOT NULL,
@@ -22,84 +18,56 @@ CREATE TABLE development_requests (
     task_id TEXT AS (snapshot ->> '$.task_id') NOT NULL,
     phase TEXT AS (snapshot ->> '$.phase') NOT NULL,
     PRIMARY KEY (account_id, request_id)
-) STRICT;
-CREATE UNIQUE INDEX current_task ON development_requests(task_id) WHERE current;
-CREATE UNIQUE INDEX current_ticket ON development_requests(
+) STRICT"),
+    ("current_task", "CREATE UNIQUE INDEX current_task ON development_requests(task_id) WHERE current"),
+    ("current_ticket", "CREATE UNIQUE INDEX current_ticket ON development_requests(
     account_id, snapshot ->> '$.target.ticket.host', snapshot ->> '$.target.ticket.repository_id',
     snapshot ->> '$.target.ticket.number'
-) WHERE current;
-CREATE UNIQUE INDEX active_worktree ON development_requests(snapshot ->> '$.target.binding.worktree')
-    WHERE current AND phase != 'Terminated';
-CREATE UNIQUE INDEX active_branch ON development_requests(
+) WHERE current"),
+    ("active_worktree", "CREATE UNIQUE INDEX active_worktree ON development_requests(snapshot ->> '$.target.binding.worktree')
+    WHERE current AND phase != 'Terminated'"),
+    ("active_branch", "CREATE UNIQUE INDEX active_branch ON development_requests(
     snapshot ->> '$.target.binding.common_dir', snapshot ->> '$.target.binding.branch'
-) WHERE current AND phase != 'Terminated';";
+) WHERE current AND phase != 'Terminated'"),
+];
 
-/// Build a new private candidate directory from a stopped, read-only v11 backup.
-pub fn prepare_copy(snapshot: &Path, output: &Path) -> Result<(), &'static str> {
-    publish(
-        clowder_offline::snapshot_file(snapshot, "clowder.db")?,
-        output,
-    )
-}
-
-fn publish(source: File, output: &Path) -> Result<(), &'static str> {
-    clowder_offline::publish_snapshot(source, output, "clowder.db", |path| {
-        upgrade(path).map_err(|_| clowder_offline::STRUCTURE)
-    })
-}
-
-fn reference() -> Result<Connection, StoreError> {
-    let db = Connection::open_in_memory()?;
-    Store::create_v8_tables(&db)?;
-    db.execute_batch(super::SESSION_ORGANIZATION_SQL)?;
-    db.execute_batch(super::BOT_REMINDERS_SQL)?;
-    db.execute_batch(super::BOT_MEMORY_SQL)?;
-    Ok(db)
-}
-
-fn upgrade(path: &Path) -> Result<(), StoreError> {
-    let mut db = Store::connect(path, false)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    Store::check_serve_connection(&tx)?;
-    let expected = reference()?;
-    verify_copy(&tx, &expected)?;
-    tx.execute_batch(SCHEMA)?;
-    tx.pragma_update(None, "user_version", COPY_VERSION)?;
-    expected.execute_batch(SCHEMA)?;
-    verify_copy(&tx, &expected)?;
-    tx.commit()?;
+pub(super) fn validate(conn: &Connection) -> Result<(), StoreError> {
+    let mut statement = conn.prepare(
+        "SELECT 1 FROM sqlite_schema
+         WHERE tbl_name='development_requests' AND name=? AND sql=?",
+    )?;
+    for &(name, sql) in SCHEMA {
+        if !statement.exists([name, sql])? {
+            return Err(StoreError::InvalidSchema);
+        }
+    }
     Ok(())
 }
 
-/// A single arbitration connection to a validated, private candidate copy.
-pub struct DevelopmentTasks(Connection);
-
-impl DevelopmentTasks {
-    /// Run once at service startup, before accepting any new intents.
-    pub fn restart(path: &Path) -> Result<Self, StoreError> {
-        Store::check_regular_file(path, true)?;
-        Store::reject_wal_mode(path)?;
-        if Store::schema_version(&Store::connect_immutable(path)?)? != COPY_VERSION {
-            return Err(StoreError::InvalidSchema);
-        }
-        let mut db = Store::connect(path, false)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let expected = reference()?;
-        expected.execute_batch(SCHEMA)?;
-        if Store::schema_version(&tx)? != COPY_VERSION {
-            return Err(StoreError::InvalidSchema);
-        }
-        verify_copy(&tx, &expected)?;
-        // An in-flight operation may already have taken effect. Keep the
-        // reservation and fence every receipt from the previous process.
-        tx.execute(
-            "UPDATE development_requests SET snapshot = json_set(snapshot,
+pub(super) fn recover(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    // An in-flight operation may already have taken effect. Keep its reservation
+    // and fence every receipt from the previous process.
+    tx.execute(
+        "UPDATE development_requests SET snapshot = json_set(snapshot,
             '$.phase', 'Unknown', '$.revision', (snapshot ->> '$.revision') + 1)
-            WHERE current AND phase='Sent'",
-            [],
-        )?;
-        tx.commit()?;
-        Ok(Self(db))
+         WHERE current AND phase='Sent'",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Borrows the same connection as accounts, sessions and pairing.
+pub struct DevelopmentTasks<'a>(&'a Store);
+
+impl Store {
+    pub fn development_tasks(&self) -> DevelopmentTasks<'_> {
+        DevelopmentTasks(self)
+    }
+}
+
+impl DevelopmentTasks<'_> {
+    fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.0.conn.lock().expect("database mutex poisoned")
     }
 
     pub fn by_request(
@@ -107,11 +75,11 @@ impl DevelopmentTasks {
         owner: i64,
         request: &str,
     ) -> Result<Option<DevelopmentTask>, StoreError> {
-        Ok(by_request(&self.0, owner, request)?.map(|(_, task)| task))
+        Ok(by_request(&self.connection(), owner, request)?.map(|(_, task)| task))
     }
 
     pub fn current(&self, owner: i64, task: &str) -> Result<Option<DevelopmentTask>, StoreError> {
-        current(&self.0, owner, task)
+        current(&self.connection(), owner, task)
     }
 }
 
@@ -308,7 +276,7 @@ fn encode(value: impl Serialize) -> Result<String, StoreError> {
     serde_json::to_string(&value).map_err(|_| StoreError::InvalidSchema)
 }
 
-impl DevelopmentTasks {
+impl DevelopmentTasks<'_> {
     /// The caller supplies the current verified target, never client-provided
     /// authority. A successful replay conveys no new right to execute.
     pub fn record(
@@ -323,9 +291,8 @@ impl DevelopmentTasks {
             return Err(StoreError::RequestConflict);
         }
         let fingerprint = Sha256::digest(encode((target, &change))?);
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some((stored, task)) = by_request(&tx, owner, request)? {
             if stored != fingerprint[..] {
                 return Err(StoreError::IdempotencyConflict);
@@ -383,9 +350,8 @@ impl DevelopmentTasks {
         operation: &DevelopmentTask,
         outcome: Outcome,
     ) -> Result<DevelopmentTask, StoreError> {
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if operation.phase != Phase::Sent
             || current(&tx, owner, &operation.task_id)?.as_ref() != Some(operation)
         {

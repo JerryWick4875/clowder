@@ -4605,19 +4605,19 @@ fn delegation_stale_generation_and_late_events_do_not_regress_terminal() {
 }
 
 // =========================================================================
-// 30. G5: Schema v11 validates 5 delegation tables, unchanged chat_sessions,
+// 30. G5: Schema v12 validates 5 delegation tables, unchanged chat_sessions,
 // and rejects v7/v6 untouched with identical SHA-256 & mode
 // =========================================================================
 #[test]
-fn server_schema_v11_validates_5_delegation_tables_unchanged_chat_sessions_and_rejects_v7_and_v6_sha256()
+fn server_schema_v12_validates_5_delegation_tables_unchanged_chat_sessions_and_rejects_v7_and_v6_sha256()
  {
-    assert_eq!(SCHEMA_VERSION, 11);
+    assert_eq!(SCHEMA_VERSION, 12);
     let fixture = Fixture::new();
     let conn = Connection::open(&fixture.db).unwrap();
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
 
     // Verify chat_sessions still has exact 7 target columns and NO system_account column.
     let cols: Vec<String> = conn
@@ -4677,8 +4677,8 @@ fn server_schema_v11_validates_5_delegation_tables_unchanged_chat_sessions_and_r
     assert_eq!(set_null_count, 0);
     drop(conn);
 
-    // Reject v10, v9, v8, v7, v6, and future v12 untouched with exact SHA-256 and Unix mode preserved!
-    for ver in [6i64, 7i64, 8i64, 9i64, 10i64, 12i64] {
+    // Reject rehearsal, v6 through v11, and future v13 untouched with exact SHA-256 and Unix mode preserved!
+    for ver in [-548i64, 6, 7, 8, 9, 10, 11, 13] {
         let copy = fixture.dir.path().join(format!("schema-v{ver}.db"));
         std::fs::copy(&fixture.db, &copy).unwrap();
         {

@@ -409,7 +409,7 @@ fn file_mode(path: &Path) -> u32 {
 }
 
 #[tokio::test]
-async fn current_v11_schema_is_created_by_init_with_auth_chat_token_tables_indexes_and_no_sidecar()
+async fn current_v12_schema_is_created_by_init_with_auth_chat_token_tables_indexes_and_no_sidecar()
 {
     let fixture = Fixture::new();
     let db = &fixture.db;
@@ -454,7 +454,7 @@ async fn current_v11_schema_is_created_by_init_with_auth_chat_token_tables_index
         assert_eq!(has_claim_token, 2);
         (version, tables, indexes)
     };
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     assert_eq!(
         tables,
         vec![
@@ -472,6 +472,7 @@ async fn current_v11_schema_is_created_by_init_with_auth_chat_token_tables_index
             "chat_sessions",
             "delegation_events",
             "delegations",
+            "development_requests",
             "device_codes",
             "environment_identities",
             "environments",
@@ -485,6 +486,10 @@ async fn current_v11_schema_is_created_by_init_with_auth_chat_token_tables_index
     assert_eq!(
         indexes,
         vec![
+            "active_branch",
+            "active_worktree",
+            "current_task",
+            "current_ticket",
             "idx_bots_account",
             "idx_bots_account_name",
             "idx_cancel_operation_targets_delegation",
@@ -574,7 +579,7 @@ async fn current_v11_schema_is_created_by_init_with_auth_chat_token_tables_index
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
     drop(conn);
     assert!(!fixture.dir.path().join("clowder.db.pairing").exists());
 }
@@ -710,7 +715,7 @@ async fn foreign_malformed_and_unsafe_database_paths_are_rejected_without_writin
         conn.execute_batch(
             "CREATE TABLE accounts (id INTEGER PRIMARY KEY, username TEXT);
              INSERT INTO accounts (id, username) VALUES (1, 'keep');
-             PRAGMA user_version = 11;",
+             PRAGMA user_version = 12;",
         )
         .unwrap();
     }

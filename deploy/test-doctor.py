@@ -33,7 +33,7 @@ class Doctor(unittest.TestCase):
         (self.prefix / "web/index.html").write_text("<html></html>")
         self.manifest = self.prefix / "manifest.json"
         self.manifest.write_text(json.dumps(dict(commit="a" * 40, protocol_version=1,
-                                                server_schema=11, daemon_chat_schema=5)))
+                                                server_schema=12, daemon_chat_schema=5)))
         self.write_sums()
         self.root = base / "cold ?#"
         self.root.mkdir(mode=0o700)
@@ -166,7 +166,7 @@ class Doctor(unittest.TestCase):
         args = self.upgrade("server", self.server_backup())
         report = self.check(0, "本机预检通过", args)
         self.assertEqual(report.count("数据库结构通过"), 2)
-        for label in ("a" * 40, "b" * 40, "协议 1", "Server 库 11", "Daemon 库 5",
+        for label in ("a" * 40, "b" * 40, "协议 1", "Server 库 12", "Daemon 库 5",
                       "两侧", "停机", "原版本", "切换后"):
             self.assertIn(label, report)
 
@@ -199,7 +199,7 @@ class Doctor(unittest.TestCase):
         args = self.server_backup()
         (self.root / "ca.key").touch()
         report = self.check(0, "数据库结构通过", args, cold=False)
-        for label in ("a" * 40, "协议 1", "Server 库 11", "旧身份", "独立目录"):
+        for label in ("a" * 40, "协议 1", "Server 库 12", "旧身份", "独立目录"):
             self.assertIn(label, report)
         cold = self.output / "server"
         self.assertEqual(set(self.output.iterdir()), {cold})
@@ -274,6 +274,7 @@ class Doctor(unittest.TestCase):
         self.server_backup()
         with sqlite3.connect(self.db) as db:
             db.executescript("""
+                DROP TABLE development_requests;
                 DROP TABLE bot_memory;
                 DROP TABLE bot_reminders;
                 DROP TABLE session_organization;
@@ -297,12 +298,12 @@ class Doctor(unittest.TestCase):
         self.check(1, "升级失败", ["/bin/sh", "-c", f"trap '' XFSZ && ulimit -f {limit} && exec \"$@\"", "sh", *args])
         self.assertFalse(output.exists())
         self.assertFalse(list(output.parent.glob(".clowder-migrate-*")))
-        self.check(0, "v11", args)
+        self.check(0, "v12", args)
         target = output / "clowder.db"
         self.assertEqual(set(output.iterdir()), {target})
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
         with sqlite3.connect(target) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (11,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (12,))
             self.assertTrue(db.execute("SELECT * FROM accounts").fetchone() == account)
             self.assertEqual(db.execute("SELECT session_id, payload FROM chat_events").fetchall(),
                              [("root", "history")])
@@ -317,6 +318,7 @@ class Doctor(unittest.TestCase):
         self.server_backup()
         with sqlite3.connect(self.db) as db:
             db.executescript("""
+                DROP TABLE development_requests;
                 DROP TABLE bot_memory;
                 DROP TABLE bot_reminders;
                 PRAGMA user_version=9;
@@ -326,37 +328,49 @@ class Doctor(unittest.TestCase):
             """)
         self.check(1, "版本不兼容")
         output = self.root.parent / "new"
-        self.check(0, "v11", [self.server, "migrate-db", "--snapshot", self.db, "--output", output])
+        self.check(0, "v12", [self.server, "migrate-db", "--snapshot", self.db, "--output", output])
         with sqlite3.connect(output / "clowder.db") as db:
             self.assertEqual(db.execute("SELECT * FROM session_organization").fetchall(),
                              [("root", "history", 1, 0, 7)])
             self.assertEqual(db.execute("SELECT * FROM bot_reminders").fetchall(), [])
 
-    def test_migrate_v10_keeps_bot_reminder_without_choosing_memory(self):
+    def test_migrate_v10_and_v11_keep_bot_settings_without_creating_tasks(self):
         self.server_backup()
         with sqlite3.connect(self.db) as db:
             db.executescript("""
-                DROP TABLE bot_memory;
-                PRAGMA user_version=10;
+                DROP TABLE development_requests;
+                PRAGMA user_version=11;
                 INSERT INTO bots (id,account_id,name,environment_id,instance_id,directory,
                     canonical_directory,connection_generation,provider_id,model_id,variant,created_at,updated_at)
                     VALUES ('bot',1,'test','env','demo','/work','/work',1,'p','m','default',1,1);
                 INSERT INTO bot_reminders VALUES ('bot',45,1,1,1);
             """)
-        output = self.root.parent / "new"
-        self.check(0, "v11", [self.server, "migrate-db", "--snapshot", self.db, "--output", output])
-        with sqlite3.connect(output / "clowder.db") as db:
-            self.assertEqual(db.execute("SELECT * FROM bot_reminders").fetchall(),
-                             [("bot", 45, 1, 1, 1)])
-            self.assertEqual(db.execute("SELECT * FROM bot_memory").fetchall(), [])
+            memory = ("bot", 1, "a" * 64, "b" * 64)
+            db.execute("INSERT INTO bot_memory VALUES (?,?,?,?)", memory)
+            account = db.execute("SELECT * FROM accounts").fetchone()
+        for version in (11, 10):
+            if version == 10:
+                with sqlite3.connect(self.db) as db:
+                    db.executescript("DROP TABLE bot_memory; PRAGMA user_version=10;")
+            output = self.root.parent / f"from-v{version}"
+            self.check(0, "v12", [self.server, "migrate-db", "--snapshot", self.db, "--output", output])
+            with sqlite3.connect(output / "clowder.db") as db:
+                self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+                self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+                self.assertTrue(db.execute("SELECT * FROM accounts").fetchall() == [account])
+                self.assertEqual(db.execute("SELECT * FROM bot_reminders").fetchall(),
+                                 [("bot", 45, 1, 1, 1)])
+                self.assertEqual(db.execute("SELECT * FROM bot_memory").fetchall(),
+                                 [memory] if version == 11 else [])
+                self.assertEqual(db.execute("SELECT * FROM development_requests").fetchall(), [])
 
     def test_migrate_rejects_invalid_or_unsupported_copies_without_publishing(self):
         output = self.root.parent / "new"
         args = [self.server, "migrate-db", "--snapshot", self.db, "--output", output]
         self.check(2, "参数无效", args[:-2])
-        for version in (7, 8, 9, 10, 11, 12):
+        for version in (-548, 7, 8, 9, 10, 11, 12, 13):
             self.database(version)
-            self.check(1, "结构" if version in (8, 9, 10) else "仅支持从 v8", args)
+            self.check(1, "结构" if version in (8, 9, 10, 11) else "仅支持从 v8", args)
             self.assertFalse(output.exists())
             self.db.unlink()
 
@@ -371,7 +385,7 @@ class Doctor(unittest.TestCase):
         self.check(1, "结构不兼容")
 
     def test_same_version_invalid_structure(self):
-        self.database(11)
+        self.database(12)
         self.check(1, "结构不兼容")
         self.db.unlink()
         self.db = self.root / "chat.sqlite"
@@ -380,11 +394,11 @@ class Doctor(unittest.TestCase):
                                     "check-db", "--snapshot", self.db])
 
     def test_active_db_refused(self):
-        self.database(11)
+        self.database(12)
         self.check(1, "未检查", cold=False)
 
     def test_sidecars_untouched(self):
-        self.database(11)
+        self.database(12)
         for suffix in ("-journal", "-wal", "-shm"):
             sidecar = self.db.with_name(self.db.name + suffix)
             sidecar.symlink_to("missing")
@@ -396,7 +410,7 @@ class Doctor(unittest.TestCase):
 
     def test_permissions_and_missing_db(self):
         self.check(1, "缺失")
-        self.database(11)
+        self.database(12)
         self.db.chmod(0)
         self.check(1, "不可读")
 
@@ -435,9 +449,9 @@ class Doctor(unittest.TestCase):
         cmd = self.args[:5]
         self.assertIn("安装产物通过", self.check(1, "未检查", cmd))
         original = self.manifest.read_text()
-        for invalid in ('{"server_schema": 11,' + original[1:],
+        for invalid in ('{"server_schema": 12,' + original[1:],
                         original.replace(": 1,", ": true,"),
-                        original.replace(": 11", ": 10"),
+                        original.replace(": 12", ": 11"),
                         original.replace(": 5", ": 5.0"),
                         original.replace("a" * 40, "A" * 40)):
             self.manifest.write_text(invalid)
@@ -474,7 +488,7 @@ class Doctor(unittest.TestCase):
             self.check(2, "用法", ["deploy/doctor.sh", *args])
 
     def test_server_inputs(self):
-        self.database(11)
+        self.database(12)
         self.cert.write_text("bad")
         self.check(1, "证书格式")
         self.cert.unlink()
@@ -865,7 +879,7 @@ class Doctor(unittest.TestCase):
         self.assertNotIn(str(self.prefix), output)
 
     def test_snapshot_aliases_and_wal_header(self):
-        self.database(11)
+        self.database(12)
         with self.db.open("r+b") as database:
             database.seek(18)
             database.write(bytes([2, 2]))
