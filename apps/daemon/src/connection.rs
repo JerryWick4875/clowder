@@ -53,6 +53,13 @@ enum ConnectOutcome {
     Shutdown,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckRegistration {
+    binding: WorktreePermit,
+    check_recipe: String,
+}
+
 struct ConnectOnceRequest<'a, F> {
     url: &'a str,
     credential: &'a str,
@@ -64,6 +71,7 @@ struct ConnectOnceRequest<'a, F> {
     shutdown: Pin<&'a mut F>,
     definitions: Vec<InstanceDef>,
     binding: Option<Arc<WorktreePermit>>,
+    check_state: Option<PathBuf>,
     bridge_runtime: Option<Arc<BridgeRuntimeInstance>>,
     bridge_binary: Option<PathBuf>,
     bridge_has_residuals: Arc<AtomicBool>,
@@ -140,6 +148,7 @@ where
         mut shutdown,
         definitions,
         binding,
+        check_state,
         bridge_runtime,
         bridge_binary,
         bridge_has_residuals,
@@ -161,6 +170,12 @@ where
         Arc::clone(&chat),
     ));
     let mut request = daemon_upgrade_request(url, credential)?;
+    if check_state.is_some() {
+        request.headers_mut().append(
+            clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+            HeaderValue::from_static(clowder_protocol::PROJECT_CHECK),
+        );
+    }
     if binding.is_some() {
         request.headers_mut().append(
             clowder_protocol::DAEMON_CAPABILITIES_HEADER,
@@ -468,6 +483,27 @@ where
                                     let _ = replies.send(Message::Text(text.into()));
                                 }
                             });
+                        } else if let (Some(permit), Some(state)) = (binding.as_ref(), check_state.as_ref())
+                            && let Ok(WorktreeFrame::RunProjectCheck(check)) = serde_json::from_str(text.as_str())
+                        {
+                            let permit = Arc::clone(permit);
+                            let git = Arc::clone(&git);
+                            let state = state.clone();
+                            let replies = out_tx.clone();
+                            let cancelled = cancel_rx.clone();
+                            git_tasks.spawn_blocking(move || {
+                                #[cfg(target_os="linux")]
+                                let report = git.run_project_check(&permit, &check, server_generation, &state, cancelled);
+                                #[cfg(not(target_os="linux"))]
+                                let report = { drop((permit, git, state, cancelled)); None };
+                                let receipt = clowder_protocol::ProjectReceipt {
+                                    check: *check,
+                                    report: report.unwrap_or_else(clowder_protocol::CheckReport::unknown),
+                                };
+                                if let Ok(text) = serde_json::to_string(&WorktreeFrame::ProjectReceipt(Box::new(receipt))) {
+                                    let _ = replies.send(Message::Text(text.into()));
+                                }
+                            });
                         } else if let Ok(git_request) =
                             serde_json::from_str::<GitRequest>(text.as_str())
                             && git_request.message_type == GIT_REQUEST_TYPE
@@ -620,6 +656,7 @@ async fn run_connect_with_runtime_dir(
             "身份文件绑定的服务器地址与 --server 不一致，拒绝发送凭据。",
         ));
     }
+    let mut check_state = None;
     let binding = if args.binding_trial {
         use std::io::{IsTerminal, Read};
         let invalid = || DaemonError::usage("请从可信本机管道提供独占工作树登记。");
@@ -630,8 +667,23 @@ async fn run_connect_with_runtime_dir(
         {
             return Err(invalid());
         }
-        let StrictJson(permit) =
-            serde_json::from_slice::<StrictJson<WorktreePermit>>(&bytes).map_err(|_| invalid())?;
+        let permit = if let Ok(StrictJson(entry)) =
+            serde_json::from_slice::<StrictJson<CheckRegistration>>(&bytes)
+        {
+            if entry.check_recipe != clowder_protocol::PROJECT_CHECK
+                || !state_dir.is_absolute()
+                || !state_dir.join("check-root/usr/bin/just").is_file()
+                || !Path::new("/usr/bin/bwrap").is_file()
+            {
+                return Err(invalid());
+            }
+            check_state = Some(state_dir.clone());
+            entry.binding
+        } else {
+            serde_json::from_slice::<StrictJson<WorktreePermit>>(&bytes)
+                .map_err(|_| invalid())?
+                .0
+        };
         if !permit.valid()
             || permit.environment_id != identity.environment_id
             || permit.system_account != identity.system_account
@@ -756,6 +808,7 @@ async fn run_connect_with_runtime_dir(
                 shutdown: shutdown.as_mut(),
                 definitions: definitions.clone(),
                 binding: binding.clone(),
+                check_state: check_state.clone(),
                 bridge_runtime: bridge_runtime.clone(),
                 bridge_binary: bridge_binary.clone(),
                 bridge_has_residuals: Arc::clone(&bridge_has_residuals),

@@ -440,6 +440,15 @@ fn claim_keeps_the_original_binding_and_fences_competing_or_partial_requests() {
             .is_err()
     );
     assert!(send(&mut db, &done, &other, AddProgress).is_err());
+    let version = clowder_protocol::WorktreeVersion {
+        head: "a".repeat(40),
+        tree: "b".repeat(40),
+        manifest: "c".repeat(64),
+    };
+    assert!(
+        db.begin_check(1, login, "partial", &done, &version)
+            .is_err()
+    );
     let pending = send(&mut db, &done, &claim, AddProgress).unwrap().task;
     assert_eq!(pending.task_id, original.task_id);
     assert_eq!(pending.attempt_id, original.attempt_id);
@@ -449,4 +458,106 @@ fn claim_keeps_the_original_binding_and_fences_competing_or_partial_requests() {
     assert!(send(&mut db, &current, &claim, RemoveReady).is_err());
     assert_eq!(db.by_request(1, "claim").unwrap(), Some(done));
     assert_eq!(current.claim, Some(claim));
+}
+
+#[test]
+fn project_checks_preserve_the_original_binding_failure_and_uncertain_retry() {
+    use clowder_protocol::{CheckReport, CheckResult, WorktreeVersion};
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let store = Store::open_initialized(&path).unwrap();
+    let login = store
+        .create_login_session(1, &[1; 32], "csrf", 0, i64::MAX)
+        .unwrap();
+    let mut tasks = store.development_tasks();
+    let mut bound = tasks.bind(1, login, "bound", &target()).unwrap().task;
+    let claim = Claim {
+        bound_request: "bound".into(),
+        request_id: "claim".into(),
+        actor: "alice".into(),
+        actor_id: 9,
+        repo: "demo/client".into(),
+        digest: "digest".into(),
+        comment: "agent: one".into(),
+    };
+    use ClaimEffect::*;
+    for effect in [Assign, AddProgress, RemoveReady, Comment] {
+        let sent = tasks.claim(1, login, &bound, &claim, effect).unwrap().task;
+        assert_eq!(tasks.overview_step(1, &sent).unwrap(), Step::Claim(effect));
+        let outcome = if effect == Comment {
+            Outcome::Commented(99)
+        } else {
+            Outcome::Succeeded
+        };
+        bound = tasks.settle(1, &sent, outcome).unwrap();
+    }
+    let version = WorktreeVersion {
+        head: "a".repeat(40),
+        tree: "b".repeat(40),
+        manifest: "c".repeat(64),
+    };
+    let failed = CheckReport {
+        result: CheckResult::Finished,
+        started_ms: Some(7),
+        ended_ms: Some(12),
+        elapsed_ms: Some(5),
+        exit_code: Some(1),
+        summary: Default::default(),
+    };
+    assert!(
+        tasks
+            .begin_check(1, login + 1, "bad", &bound, &version)
+            .is_err()
+    );
+    let first = tasks
+        .begin_check(1, login, "first", &bound, &version)
+        .unwrap();
+    assert!(
+        tasks
+            .begin_check(1, login, "race", &bound, &version)
+            .is_err()
+    );
+    assert_eq!(tasks.overview_step(1, &first).unwrap(), Step::Check);
+    assert_eq!(first.next(), Some(Next::Executor));
+    tasks.finish_check(1, &first, Some(&failed)).unwrap();
+    let current = tasks.current(1, &bound.task_id).unwrap().unwrap();
+    assert_eq!(current.target.binding.base, "base");
+    assert_eq!(current.target.binding.head, version.head);
+    assert_eq!(current.phase, Phase::Confirmed);
+    assert_eq!(
+        tasks.overview_step(1, &current).unwrap(),
+        Step::Claim(Comment)
+    );
+    assert_eq!(current.next(), Some(Next::User));
+    assert_eq!(current.claim_receipt, bound.claim_receipt);
+    assert_eq!(
+        tasks
+            .by_request(1, &claim.operation(Comment))
+            .unwrap()
+            .as_ref(),
+        Some(&bound)
+    );
+    let second = tasks
+        .begin_check(1, login, "retry", &current, &version)
+        .unwrap();
+    assert!(tasks.finish_check(1, &first, None).is_err());
+    drop(store);
+    let store = Store::open_initialized(&path).unwrap();
+    store.recover_on_startup(2).unwrap();
+    let tasks = store.development_tasks();
+    assert!(tasks.finish_check(1, &second, Some(&failed)).is_err());
+    let current = tasks.current(1, &bound.task_id).unwrap().unwrap();
+    assert!(
+        tasks
+            .begin_check(1, login, "again", &current, &version)
+            .is_err()
+    );
+    assert_eq!(tasks.overview_step(1, &current).unwrap(), Step::Check);
+    assert_eq!(current.next(), Some(Next::User));
+    let history = tasks.checks(1, &current).unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].report, Some(failed));
+    assert_eq!(history[1].phase, Phase::Unknown);
+    assert!(tasks.checks(2, &current).unwrap().is_empty());
+    assert_eq!(tasks.bound_request(1, &current).unwrap(), "bound");
 }

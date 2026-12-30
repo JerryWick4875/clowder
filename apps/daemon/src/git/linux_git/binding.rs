@@ -9,6 +9,32 @@ impl GitService {
         probe: WorktreeProbe,
         generation: Option<u64>,
     ) -> Option<WorktreeVersion> {
+        self.verify_probe(local, &probe, generation)?;
+        let permit = self.concurrency.try_acquire(&local.session_id)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _guard = CancelOnDrop(cancelled.clone());
+        let deadline = Instant::now() + self.request_timeout;
+        let job = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            inspect(&probe.permit, deadline, &cancelled, None)
+        });
+        let WorktreeState::Clean(version) = tokio::time::timeout(self.request_timeout, job)
+            .await
+            .ok()?
+            .ok()??
+        else {
+            return None;
+        };
+        self.check_session(local)?;
+        Some(version)
+    }
+
+    pub(crate) fn verify_probe(
+        &self,
+        local: &WorktreePermit,
+        probe: &WorktreeProbe,
+        generation: Option<u64>,
+    ) -> Option<()> {
         if !local.valid()
             || &probe.permit != local
             || !is_valid_chat_request_id(&probe.request_id)
@@ -20,28 +46,35 @@ impl GitService {
         {
             return None;
         }
-        let check_session = || {
-            let row = self.chat.session_file_binding(&local.session_id).ok()??;
-            (row.environment_id == local.environment_id
-                && row.instance_id == local.instance_id
-                && row.directory == local.directory)
-                .then_some(())
-        };
-        check_session()?;
-        let permit = self.concurrency.try_acquire(&local.session_id)?;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let _guard = CancelOnDrop(cancelled.clone());
-        let deadline = Instant::now() + self.request_timeout;
-        let job = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            inspect(&probe.permit, deadline, &cancelled)
-        });
-        let version = tokio::time::timeout(self.request_timeout, job)
-            .await
-            .ok()?
-            .ok()??;
-        check_session()?;
-        Some(version)
+        self.check_session(local)
+    }
+
+    fn check_session(&self, local: &WorktreePermit) -> Option<()> {
+        let row = self.chat.session_file_binding(&local.session_id).ok()??;
+        (row.environment_id == local.environment_id
+            && row.instance_id == local.instance_id
+            && row.directory == local.directory)
+            .then_some(())
+    }
+
+    pub(crate) fn matches_project_input(
+        &self,
+        local: &WorktreePermit,
+        probe: &WorktreeProbe,
+        generation: Option<u64>,
+        expected: &WorktreeVersion,
+        destination: Option<&Path>,
+    ) -> Option<bool> {
+        self.verify_probe(local, probe, generation)?;
+        let _permit = self.concurrency.try_acquire(&local.session_id)?;
+        let version = inspect(
+            local,
+            Instant::now() + self.request_timeout,
+            &AtomicBool::new(false),
+            destination,
+        )?;
+        self.check_session(local)?;
+        Some(matches!(version, WorktreeState::Clean(actual) if actual == *expected))
     }
 }
 
@@ -49,7 +82,8 @@ fn inspect(
     p: &WorktreePermit,
     deadline: Instant,
     cancelled: &AtomicBool,
-) -> Option<WorktreeVersion> {
+    destination: Option<&Path>,
+) -> Option<WorktreeState<WorktreeVersion>> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != p.uid {
         return None;
@@ -94,7 +128,7 @@ fn inspect(
     let (reference, head_snapshot, _, _) =
         read_pointer_line_snapshot(repo.gitdir_fd.as_fd(), "HEAD", git.st_dev).ok()?;
     if reference != format!("ref: refs/heads/{}", p.branch) {
-        return None;
+        return Some(WorktreeState::Changed);
     }
     let ScannedFileSnapshot::Present { sha256, .. } = &repo.commondir_config else {
         return None;
@@ -106,9 +140,13 @@ fn inspect(
     {
         return None;
     }
-    let (branch, head, tree) = clean_head(&repo, deadline, cancelled).ok()?;
+    let WorktreeState::Clean((branch, head, tree)) =
+        worktree_head(&repo, deadline, cancelled).ok()?
+    else {
+        return Some(WorktreeState::Changed);
+    };
     if branch != p.branch {
-        return None;
+        return Some(WorktreeState::Changed);
     }
     let listing = run_git_command(
         Path::new(DEFAULT_GIT_BINARY),
@@ -127,6 +165,7 @@ fn inspect(
     let mut audit = Audit {
         remaining: MAX_SHADOW_TOTAL_BYTES as usize,
         count: 0,
+        destination,
         deadline,
         expected: HashMap::new(),
         digest: Sha256::new(),
@@ -137,7 +176,9 @@ fn inspect(
             return None;
         }
     }
-    audit.walk(repo.workspace_fd.as_fd(), "", 0)?;
+    if let WorktreeState::Changed = audit.walk(repo.workspace_fd.as_fd(), "", 0)? {
+        return Some(WorktreeState::Changed);
+    }
     repo.reverify_before_exec(cancelled).ok()?;
     verify_file_snapshot(
         repo.gitdir_fd.as_fd(),
@@ -149,19 +190,23 @@ fn inspect(
     )
     .ok()?;
     project.verify_unchanged().ok()?;
-    if !audit.expected.is_empty() || Instant::now() >= deadline {
+    if !audit.expected.is_empty() {
+        return Some(WorktreeState::Changed);
+    }
+    if Instant::now() >= deadline {
         return None;
     }
-    Some(WorktreeVersion {
+    Some(WorktreeState::Clean(WorktreeVersion {
         head,
         tree,
         manifest: format!("{:x}", audit.digest.finalize()),
-    })
+    }))
 }
 
 // Status may hide changes behind index flags or conversions. Walk the actual
 // directory, comparing raw blob IDs and modes with HEAD, including ignored paths.
 struct Audit<'a> {
+    destination: Option<&'a Path>,
     remaining: usize,
     count: usize,
     deadline: Instant,
@@ -170,7 +215,12 @@ struct Audit<'a> {
 }
 
 impl Audit<'_> {
-    fn walk(&mut self, dir: BorrowedFd<'_>, prefix: &str, depth: usize) -> Option<()> {
+    fn walk(
+        &mut self,
+        dir: BorrowedFd<'_>,
+        prefix: &str,
+        depth: usize,
+    ) -> Option<WorktreeState<()>> {
         let st = fstat_fd(dir).ok()?;
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()? {
@@ -181,7 +231,7 @@ impl Audit<'_> {
             entries.push(entry.ok()?.file_name().into_string().ok()?);
         }
         if entries.is_empty() {
-            return None;
+            return Some(WorktreeState::Changed);
         }
         entries.sort_unstable();
         for name in entries {
@@ -197,9 +247,15 @@ impl Audit<'_> {
             let invalid = GitOpError::InvalidDirectory;
             if before.st_mode & libc::S_IFMT == libc::S_IFDIR {
                 let (sub, _) = openat_dir_same_dev(dir, &name, st.st_dev, invalid).ok()?;
-                self.walk(sub.as_fd(), &format!("{path}/"), depth + 1)?;
+                if let WorktreeState::Changed =
+                    self.walk(sub.as_fd(), &format!("{path}/"), depth + 1)?
+                {
+                    return Some(WorktreeState::Changed);
+                }
             } else {
-                let info = self.expected.remove(path.as_str())?;
+                let Some(info) = self.expected.remove(path.as_str()) else {
+                    return Some(WorktreeState::Changed);
+                };
                 let (file, bytes, meta) = openat_reg_read_bounded_keep_fd(
                     dir,
                     &name,
@@ -223,7 +279,10 @@ impl Audit<'_> {
                 } else {
                     "100644"
                 };
-                let oid = info.strip_prefix(mode)?.strip_prefix(" blob ")?;
+                let Some(oid) = info.strip_prefix(mode) else {
+                    return Some(WorktreeState::Changed);
+                };
+                let oid = oid.strip_prefix(" blob ")?;
                 let header = format!("blob {}\0", bytes.len());
                 let blob = match oid.len() {
                     40 => format!(
@@ -243,7 +302,18 @@ impl Audit<'_> {
                     _ => return None,
                 };
                 if oid != blob {
-                    return None;
+                    return Some(WorktreeState::Changed);
+                }
+                if let Some(root) = self.destination {
+                    use std::os::unix::fs::PermissionsExt;
+                    let file = root.join(&path);
+                    std::fs::create_dir_all(file.parent()?).ok()?;
+                    std::fs::write(&file, &bytes).ok()?;
+                    std::fs::set_permissions(
+                        file,
+                        std::fs::Permissions::from_mode(meta.st_mode & 0o777),
+                    )
+                    .ok()?;
                 }
                 self.digest.update(path);
                 self.digest.update([0]);
@@ -251,6 +321,6 @@ impl Audit<'_> {
                 self.digest.update(Sha256::digest(bytes));
             }
         }
-        Some(())
+        Some(WorktreeState::Clean(()))
     }
 }

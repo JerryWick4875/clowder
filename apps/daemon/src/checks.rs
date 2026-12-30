@@ -1,6 +1,8 @@
 //! Local Linux check receipts. Only trusted, pre-authorized callers may open a
 //! runner, never the wire, a model or a candidate process. No deployment entry.
 
+mod project;
+mod summary;
 use crate::files::PinnedAllowedRoot;
 use crate::targets::current_system_account;
 use clowder_protocol::FileSessionBinding;
@@ -41,7 +43,9 @@ pub struct Candidate {
     // Device and inode of the worktree, gitdir, and common dir, respectively.
     directories: [(u64, u64); 3],
     uid: u32,
-    justfile: RecipeInput,
+    justfile: Option<RecipeInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest: Option<String>,
 }
 
 // Git may normalize working-tree encodings and ignores most permission bits.
@@ -124,7 +128,8 @@ impl Candidate {
         let justfile = RecipeInput::read(work, &file)?;
         Ok((
             Self {
-                justfile,
+                justfile: Some(justfile),
+                manifest: None,
                 branch,
                 head,
                 tree,
@@ -140,6 +145,7 @@ impl Candidate {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Recipe {
     JustfileV1,
+    ProjectV1,
     #[cfg(test)]
     QuietV1,
 }
@@ -168,6 +174,7 @@ pub enum Outcome {
     Running,
     Exited(i32),
     NeedsVerification,
+    NotRun,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +189,8 @@ pub struct Receipt {
     pub signal: Option<i32>,
     pub exit_code: Option<i32>,
     pub waiter: Option<(u64, Waiter)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<clowder_protocol::CheckReport>,
 }
 
 impl std::fmt::Debug for Check {
@@ -351,7 +360,7 @@ impl LocalChecks {
             "UPDATE checks SET receipt=?1,reserved=?2 WHERE account=?3 AND operation=?4",
             params![
                 serde_json::to_string(receipt).map_err(|_| Error::Storage)?,
-                !matches!(receipt.outcome, Outcome::Exited(_)),
+                !matches!(receipt.outcome, Outcome::Exited(_) | Outcome::NotRun),
                 self.approved.binding.account,
                 self.approved.operation_id
             ],
@@ -368,6 +377,17 @@ impl LocalChecks {
 
     /// Blocking observer. Run on a dedicated thread independent of the waiter.
     pub fn run(&self, check: &Check) -> Result<Receipt, Error> {
+        if check.recipe == Recipe::ProjectV1 {
+            return Err(Error::Unverified);
+        }
+        self.run_with(check, |receipt| self.observe(receipt))
+    }
+
+    fn run_with(
+        &self,
+        check: &Check,
+        observe: impl FnOnce(&mut Receipt) -> Result<(), Error>,
+    ) -> Result<Receipt, Error> {
         if check != &self.approved {
             return Err(Error::Unverified);
         }
@@ -381,6 +401,7 @@ impl LocalChecks {
             signal: None,
             exit_code: None,
             waiter: None,
+            project: None,
             outcome: Outcome::Starting,
         };
         {
@@ -403,7 +424,7 @@ impl LocalChecks {
                 return Err(Error::Reserved);
             }
         }
-        if self.observe(&mut receipt).is_err() {
+        if observe(&mut receipt).is_err() {
             receipt.outcome = Outcome::NeedsVerification;
         }
         self.store(&receipt)?;
@@ -423,6 +444,7 @@ impl LocalChecks {
         let input = verify()?;
         let directory = format!("/proc/self/fd/{}", work.fd().as_raw_fd());
         let mut cmd = match check.recipe {
+            Recipe::ProjectV1 => return Err(Error::Unverified),
             #[cfg(test)]
             Recipe::QuietV1 => {
                 let mut cmd = Command::new("/usr/bin/sleep");
@@ -476,7 +498,9 @@ impl LocalChecks {
         receipt.exit_code = status.code();
         saved?;
         // Check both the original descriptor and the current directory entry.
-        if RecipeInput::read(&work, &input)? != check.candidate.justfile {
+        if RecipeInput::read(&work, &input)?
+            != check.candidate.justfile.clone().ok_or(Error::Unverified)?
+        {
             return Err(Error::Unverified);
         }
         verify()?;

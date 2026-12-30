@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Badge, Button, Input } from '@clowder/ui'
 import { BookOpenCheck, GitBranch } from 'lucide-react'
+import { ProjectChecks } from './ProjectChecks'
 import { newRequestId } from './requestId'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
@@ -183,6 +184,7 @@ interface Binding {
   confirmation?: string
   task_id?: string
   bound_request?: string
+  check_recipe?: string
   needs_review?: boolean
   can_claim?: boolean
   actor?: string
@@ -325,7 +327,7 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
         </fieldset>}
       </>}
     </div>
-    <div>
+    <div className={css.actions}>
       {digest && !submitted && !view && <Button disabled={busy} onClick={() => void run('inspect')}>核对工作树</Button>}
       {view?.can_claim && !view.confirmation && !view.claim_request && !claimRequest && digest &&
         <Button disabled={busy} onClick={() => void run('inspect_claim')}>核对领取内容</Button>}
@@ -334,5 +336,11 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
       {view?.confirmation && !view.actor && <Button variant="primary" disabled={busy} onClick={() => void run('confirm')}>确认基线并独占绑定</Button>}
       <Button disabled={busy || !number || !Number.isSafeInteger(number)} onClick={() => void run('lookup')}>查询绑定</Button>
     </div>
+    {view?.can_claim && view.check_recipe === 'just_check_v1' &&
+      <p className={styles.note}>如需在替身领取，请先领取。先运行检查后，本次绑定只能做本地核对。</p>}
+    {view?.task_id && !view.confirmation && view.check_recipe === 'just_check_v1' &&
+      <ProjectChecks repo={repo} revision={revision} task={view.task_id} number={number}
+        onCheck={() => setView(current => current?.can_claim ? { ...current, can_claim: false } : current)}
+        review={!!view.needs_review} csrfToken={csrfToken} revalidate={revalidate} />}
   </section>
 }

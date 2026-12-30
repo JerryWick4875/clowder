@@ -1,0 +1,297 @@
+//! An independently configured executor. Only the verified file copy and
+//! preinstalled offline runtime cross into the new mount and PID namespaces.
+use super::*;
+use crate::git::GitService;
+use clowder_protocol::{CheckReport, CheckResult, PROJECT_CHECK, ProjectCheck, WorktreePermit};
+use std::io::{Read, pipe};
+use std::os::unix::fs::DirBuilderExt;
+use tokio::sync::watch;
+
+struct InputCopy(PathBuf);
+impl Drop for InputCopy {
+    fn drop(&mut self) {
+        if std::fs::remove_dir_all(&self.0).is_err() {
+            eprintln!("本次检查的私有副本未能清理，请在本机核对。");
+        }
+    }
+}
+
+impl GitService {
+    pub fn run_project_check(
+        &self,
+        local: &WorktreePermit,
+        request: &ProjectCheck,
+        generation: Option<u64>,
+        state: &Path,
+        cancelled: watch::Receiver<bool>,
+    ) -> Option<CheckReport> {
+        let probe = &request.probe;
+        self.verify_probe(local, probe, generation)?;
+        if request.recipe != PROJECT_CHECK
+            || state.starts_with(&local.project)
+            || Path::new(&local.project).starts_with(state)
+            || !clowder_protocol::is_valid_chat_request_id(&request.task_id)
+            || !clowder_protocol::is_valid_chat_request_id(&request.attempt_id)
+        {
+            return None;
+        }
+        let check = Check {
+            operation_id: probe.request_id.clone(),
+            task_id: request.task_id.clone(),
+            attempt_id: request.attempt_id.clone(),
+            revision: request.revision,
+            authorization_revision: request.authority,
+            binding: FileSessionBinding {
+                account: local.username.clone(),
+                session_id: local.session_id.clone(),
+                environment_id: local.environment_id.clone(),
+                instance_id: local.instance_id.clone(),
+                system_account: local.system_account.clone(),
+                connection_generation: probe.generation,
+                root: local.directory.clone(),
+            },
+            candidate: Candidate {
+                branch: local.branch.clone(),
+                head: request.version.head.clone(),
+                tree: request.version.tree.clone(),
+                manifest: Some(request.version.manifest.clone()),
+                common: local.common_dir.clone().into(),
+                directories: local.directories[1..].try_into().ok()?,
+                uid: local.uid,
+                justfile: None,
+            },
+            recipe: Recipe::ProjectV1,
+        };
+        let checks = LocalChecks::open(state, &check).ok()?;
+        let receipt = checks
+            .run_with(&check, |receipt| {
+                let path = state.join(format!("input-{}", check.operation_id));
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&path)
+                    .map_err(|_| Error::Storage)?;
+                let copy = InputCopy(path);
+                let matches = |destination| {
+                    self.matches_project_input(
+                        local,
+                        probe,
+                        generation,
+                        &request.version,
+                        destination,
+                    )
+                };
+                if matches(Some(&copy.0)) != Some(true)
+                    || !recipe(&copy.0)
+                    || *cancelled.borrow()
+                    || cancelled.has_changed().is_err()
+                {
+                    receipt.outcome = Outcome::NotRun;
+                    receipt.project = Some(receipt.report(CheckResult::NotRun));
+                    return Ok(());
+                }
+                checks.observe_project(receipt, &state.join("check-root"), &copy.0, || {
+                    matches(None)
+                })
+            })
+            .ok()?;
+        receipt.project
+    }
+}
+
+impl Receipt {
+    fn report(&self, result: CheckResult) -> CheckReport {
+        CheckReport {
+            result,
+            started_ms: self.started_ms,
+            ended_ms: self.ended_ms,
+            elapsed_ms: self.elapsed_ms,
+            exit_code: self.exit_code,
+            summary: Default::default(),
+        }
+    }
+}
+
+fn recipe(root: &Path) -> bool {
+    [
+        (
+            "justfile",
+            include_bytes!("../../../../justfile").as_slice(),
+        ),
+        (
+            "scripts/check.sh",
+            include_bytes!("../../../../scripts/check.sh").as_slice(),
+        ),
+        (
+            "scripts/cargo-cache.sh",
+            include_bytes!("../../../../scripts/cargo-cache.sh").as_slice(),
+        ),
+    ]
+    .iter()
+    .all(|(path, expected)| std::fs::read(root.join(path)).as_deref().ok() == Some(*expected))
+}
+
+fn sandbox(runtime: &Path, input: &Path, status: i32) -> Command {
+    let mut cmd = Command::new("/usr/bin/bwrap");
+    cmd.env_clear()
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .args([
+            "--unshare-all",
+            "--unshare-user",
+            "--disable-userns",
+            "--new-session",
+            "--die-with-parent",
+            "--clearenv",
+            "--hostname",
+            "check",
+            "--ro-bind",
+        ])
+        .arg(runtime)
+        .args([
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+        ])
+        .arg(input)
+        .args([
+            "/work",
+            "--chdir",
+            "/work",
+            "--setenv",
+            "PATH",
+            "/usr/bin:/bin",
+            "--setenv",
+            "HOME",
+            "/tmp",
+            "--setenv",
+            "CI",
+            "1",
+            "--setenv",
+            "NO_COLOR",
+            "1",
+            "--setenv",
+            "CARGO_NET_OFFLINE",
+            "true",
+            "--setenv",
+            "CARGO_TARGET_DIR",
+            "/tmp/target",
+            "--json-status-fd",
+        ])
+        .arg(status.to_string())
+        .args([
+            "--",
+            "/usr/bin/just",
+            "--justfile",
+            "/work/justfile",
+            "check",
+        ]);
+    // SAFETY: only async-signal-safe calls. bwrap consumes the independent
+    // status channel and closes it before exec of the untrusted process.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) != 0
+                || libc::fcntl(status, libc::F_SETFD, 0) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd
+}
+
+fn inner_code(status: impl Read) -> Option<i32> {
+    let mut text = String::new();
+    status.take(4096).read_to_string(&mut text).ok()?;
+    let mut records = text.lines();
+    let start = serde_json::from_str::<serde_json::Value>(records.next()?).ok()?;
+    start["child-pid"].as_u64().filter(|p| *p > 0)?;
+    let end = serde_json::from_str::<serde_json::Value>(records.next()?).ok()?;
+    let code = end["exit-code"].as_u64()?;
+    (records.next().is_none() && code <= 125).then_some(code as i32)
+}
+
+impl LocalChecks {
+    fn observe_project(
+        &self,
+        receipt: &mut Receipt,
+        runtime: &Path,
+        copy: &Path,
+        verify: impl FnOnce() -> Option<bool>,
+    ) -> Result<(), Error> {
+        let root = pin(runtime)?;
+        let invalid = |_| Error::Unverified;
+        let (events, observer) = pipe().map_err(invalid)?;
+        let (output, writer) = pipe().map_err(invalid)?;
+        root.verify_unchanged().map_err(|_| Error::Unverified)?;
+        let start = Instant::now();
+        let mut child = sandbox(runtime, copy, observer.as_raw_fd())
+            .stdout(writer.try_clone().map_err(invalid)?)
+            .stderr(writer)
+            .spawn()
+            .map_err(invalid)?;
+        drop(observer);
+        receipt.started_ms = Some(now());
+        receipt.pid = Some(child.id());
+        receipt.outcome = Outcome::Running;
+        let saved = self.store(receipt);
+        let summary = summary::read(output);
+        let status = child.wait().map_err(invalid)?;
+        receipt.ended_ms = Some(now());
+        receipt.elapsed_ms = Some(start.elapsed().as_millis() as u64);
+        receipt.signal = status.signal();
+        receipt.exit_code = inner_code(events).filter(|code| Some(*code) == status.code());
+        saved?;
+        let unchanged = verify();
+        let mut report = receipt.report(CheckResult::Incomplete);
+        report.summary = summary.map_err(invalid)?;
+        receipt.outcome = settle(&mut report, unchanged, copy);
+        receipt.project = Some(report);
+        Ok(())
+    }
+}
+
+pub(super) fn settle(report: &mut CheckReport, unchanged: Option<bool>, copy: &Path) -> Outcome {
+    let Some(code) = report.exit_code else {
+        return Outcome::NeedsVerification;
+    };
+    match unchanged {
+        None => {
+            report.result = CheckResult::Unknown;
+            return Outcome::NeedsVerification;
+        }
+        Some(false) => report.result = CheckResult::Changed,
+        Some(true) => {
+            report.result = CheckResult::Finished;
+            for unit in clowder_protocol::RUST_UNITS
+                .iter()
+                .chain(clowder_protocol::NODE_UNITS)
+            {
+                let manifest = if clowder_protocol::RUST_UNITS.contains(unit) {
+                    "Cargo.toml"
+                } else {
+                    "package.json"
+                };
+                if copy.join(unit).join(manifest).exists()
+                    != report.summary.suites.iter().any(|s| s.unit == *unit)
+                {
+                    report.summary.incomplete = true;
+                }
+            }
+            if !report.valid() {
+                report.result = CheckResult::Incomplete;
+            }
+        }
+    }
+    Outcome::Exited(code)
+}

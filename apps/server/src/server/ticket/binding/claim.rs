@@ -102,7 +102,7 @@ impl Trial {
             return None;
         };
         let mut command = self.command(task, plan, effect)?;
-        let receipt = self.get(format!("claims/{}", task.request_id)).await;
+        let receipt = self.get(format!("claims/{}", plan.operation(effect))).await;
         let Preview {
             ticket,
             can_comment,
@@ -168,6 +168,9 @@ impl Trial {
         response["task_id"] = json!(task.task_id);
         response["bound_request"] = json!(plan.bound_request);
         response["needs_review"] = json!(review);
+        if let Some(recipe) = &self.registration.check_recipe {
+            response["check_recipe"] = json!(recipe);
+        }
         response["claim_request"] = json!(plan.request_id);
         response["effect"] = json!(effect);
         response["actor"] = json!(plan.actor);

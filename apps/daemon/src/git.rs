@@ -2827,16 +2827,25 @@ pub(crate) fn check_candidate(
     if !repo.is_worktree || repo.commondir_canonical != common.canonical_path() {
         return Err(GitOpError::InvalidDirectory);
     }
-    let (branch, head, tree) = clean_head(&repo, deadline, &cancelled)?;
+    let WorktreeState::Clean((branch, head, tree)) = worktree_head(&repo, deadline, &cancelled)?
+    else {
+        return Err(GitOpError::InvalidDirectory);
+    };
     Ok((branch, head, tree, repo.gitdir_canonical))
 }
 
 #[cfg(target_os = "linux")]
-fn clean_head(
+enum WorktreeState<T> {
+    Clean(T),
+    Changed,
+}
+
+#[cfg(target_os = "linux")]
+fn worktree_head(
     repo: &linux_git::ValidatedGitRepo,
     deadline: Instant,
     cancelled: &AtomicBool,
-) -> Result<(String, String, String), GitOpError> {
+) -> Result<WorktreeState<(String, String, String)>, GitOpError> {
     let read = |args: &[&str]| {
         let run = linux_git::run_git_command(
             Path::new(DEFAULT_GIT_BINARY),
@@ -2862,7 +2871,7 @@ fn clean_head(
     if index.split(|b| *b == 0).any(|line| {
         !line.is_empty() && !line.starts_with(b"H 100644 ") && !line.starts_with(b"H 100755 ")
     }) {
-        return Err(GitOpError::InvalidDirectory);
+        return Ok(WorktreeState::Changed);
     }
     let status = read(&[
         "status",
@@ -2877,7 +2886,7 @@ fn clean_head(
         .split(|b| *b == 0)
         .any(|line| !line.is_empty() && !line.starts_with(b"# "))
     {
-        return Err(GitOpError::InvalidDirectory);
+        return Ok(WorktreeState::Changed);
     }
     let parsed = parse_porcelain_v2_z(&status, 1, false)?;
     let tree = read(&["rev-parse", "--verify", "HEAD^{tree}"])?;
@@ -2887,11 +2896,11 @@ fn clean_head(
     if !matches!(tree.len(), 40 | 64) || !tree.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(GitOpError::InvalidGitMetadata);
     }
-    Ok((
+    Ok(WorktreeState::Clean((
         parsed.branch.ok_or(GitOpError::InvalidDirectory)?,
         parsed.head_oid.ok_or(GitOpError::InvalidDirectory)?,
         tree.to_owned(),
-    ))
+    )))
 }
 
 fn parse_status_xy_char(byte: u8) -> GitChangeKind {

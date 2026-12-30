@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Store, StoreError};
 
+mod checks;
 #[cfg(test)]
 mod tests;
 
