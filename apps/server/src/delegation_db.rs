@@ -7731,23 +7731,48 @@ impl Store {
         }
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE chat_requests
-             SET state = 'failed', error = ?1, updated_at = ?2
-             WHERE request_id = ?3 AND account_id = ?4 AND attempt_id = ?5
-               AND state = 'submitting'",
-            params![chat_error, now, request_id, account_id, attempt_id],
-        )?;
+        // Only the live attempt can reject the session bound to this queue item.
+        let Some(session_id) = tx
+            .query_row(
+                "UPDATE chat_requests
+                 SET state = 'failed', error = ?1, updated_at = ?2
+                 WHERE request_id = ?3 AND account_id = ?4 AND attempt_id = ?5
+                   AND state = 'submitting'
+                 RETURNING session_id",
+                params![chat_error, now, request_id, account_id, attempt_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
         let changed = tx.execute(
             "UPDATE queued_supplements
              SET state = 'failed', error_code = ?1, updated_at = ?2
              WHERE queue_id = ?3 AND account_id = ?4
-               AND materialized_request_id = ?5
+               AND materialized_request_id = ?5 AND child_session_id = ?6
                AND state = 'dispatching'",
-            params![delegation_error, now, queue_id, account_id, request_id],
+            params![
+                delegation_error,
+                now,
+                queue_id,
+                account_id,
+                request_id,
+                session_id
+            ],
         )?;
+        if changed != 1 {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        if matches!(
+            chat_error,
+            "session_mapping_missing" | "session_binding_changed"
+        ) {
+            Self::mark_session_continuation_unavailable_tx(&tx, &session_id, chat_error, now)?;
+        }
         tx.commit()?;
-        Ok(changed == 1)
+        Ok(true)
     }
 
     /// Settle a `dispatching` supplement to `uncertain` on timeout, disconnect,
@@ -10154,18 +10179,59 @@ mod tests {
             .claim_next_queued_supplement(dlg_id, 1, "att_q14_2_0123456789abcdef", 27)
             .unwrap()
             .expect("q2 claimed");
-        let failed = store
-            .settle_dispatching_supplement_failed(
-                &claimed2.queue_id,
+        let reject = |queue_id: &str, attempt_id: &str, error: &str| {
+            store.settle_dispatching_supplement_failed(
+                queue_id,
                 &claimed2.materialized_request_id,
                 1,
-                &claimed2.attempt_id,
-                "session_mapping_missing",
-                map_chat_ack_error_to_delegation_code("session_mapping_missing"),
+                attempt_id,
+                error,
+                map_chat_ack_error_to_delegation_code(error),
                 28,
             )
+        };
+        let binding_changed = "session_binding_changed";
+        assert!(!reject(&claimed2.queue_id, &claimed.attempt_id, binding_changed).unwrap());
+        assert!(!reject(&claimed.queue_id, &claimed2.attempt_id, binding_changed).unwrap());
+        assert!(
+            store
+                .chat_session_detail(child_sid, 1)
+                .unwrap()
+                .unwrap()
+                .continuation_available
+        );
+
+        // A failed recovery write must leave both sides of the claim open.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_recovery BEFORE INSERT ON chat_session_recovery
+                 WHEN NEW.continuation_unavailable_reason = 'session_binding_changed'
+                 BEGIN SELECT RAISE(ABORT, 'recovery unavailable'); END;",
+            )
             .unwrap();
-        assert!(failed);
+        assert!(reject(&claimed2.queue_id, &claimed2.attempt_id, binding_changed).is_err());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_recovery")
+            .unwrap();
+        assert!(
+            reject(
+                &claimed2.queue_id,
+                &claimed2.attempt_id,
+                "session_mapping_missing"
+            )
+            .unwrap()
+        );
+        let detail = store.chat_session_detail(child_sid, 1).unwrap().unwrap();
+        assert_eq!(
+            detail.continuation_unavailable_reason.as_deref(),
+            Some("session_mapping_missing")
+        );
         // Seed a q3 row directly to verify failed predecessor blocks G6.
         store
             .conn
@@ -10184,6 +10250,28 @@ mod tests {
                 params![dlg_id, child_sid, parent_sid],
             )
             .unwrap();
+        assert!(
+            store
+                .claim_next_queued_supplement(dlg_id, 1, "att_q14_3_blocked_0123456789", 28)
+                .unwrap()
+                .is_none(),
+            "an unavailable child session must block q3"
+        );
+
+        // Clear only the G5 recovery blocker so G6 must still reject q3 after q2 failed.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE chat_session_recovery SET continuation_unavailable_reason = NULL
+                 WHERE session_id = ?1",
+                params![child_sid],
+            )
+            .unwrap();
+        let recovered = store.chat_session_detail(child_sid, 1).unwrap().unwrap();
+        assert!(recovered.continuation_available);
+        assert!(!recovered.needs_verification);
         assert!(
             store
                 .claim_next_queued_supplement(dlg_id, 1, "att_q14_3_0123456789abcdef", 29)

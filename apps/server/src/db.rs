@@ -6260,17 +6260,27 @@ impl Store {
             |row| row.get(0),
         )?;
         if exists == 1 {
-            tx.execute(
-                "INSERT INTO chat_session_recovery
-                    (session_id, needs_verification, verification_reason, continuation_unavailable_reason, updated_at)
-                 VALUES (?1, 0, NULL, ?2, ?3)
-                 ON CONFLICT(session_id) DO UPDATE SET
-                     continuation_unavailable_reason = excluded.continuation_unavailable_reason,
-                     updated_at = excluded.updated_at",
-                params![session_id, reason, now],
-            )?;
+            Self::mark_session_continuation_unavailable_tx(&tx, session_id, reason, now)?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn mark_session_continuation_unavailable_tx(
+        tx: &Connection,
+        session_id: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        tx.execute(
+            "INSERT INTO chat_session_recovery
+                (session_id, needs_verification, verification_reason, continuation_unavailable_reason, updated_at)
+             VALUES (?1, 0, NULL, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET
+                 continuation_unavailable_reason = excluded.continuation_unavailable_reason,
+                 updated_at = excluded.updated_at",
+            params![session_id, reason, now],
+        )?;
         Ok(())
     }
 
