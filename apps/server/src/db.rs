@@ -5318,7 +5318,7 @@ impl Store {
              AND (s.id NOT GLOB 'dev_*' OR NOT EXISTS (
                SELECT 1 FROM development_requests d WHERE d.account_id=s.account_id
                  AND d.snapshot->>'$.target.binding.session_id'=s.id
-                 AND d.snapshot->>'$.authorization' IS NOT NULL))",
+                 AND (d.snapshot->>'$.authorization' IS NOT NULL OR d.snapshot->>'$.creation' IS NOT NULL)))",
             Self::CHAT_SESSION_SELECT,
             Self::CHAT_SESSION_FROM
         );

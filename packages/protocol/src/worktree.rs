@@ -82,6 +82,8 @@ pub struct WorktreeInspection {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorktreeFrame {
+    TaskWorktree(Box<WorktreeRequest>),
+    TaskWorktreeReply(Box<WorktreeReply>),
     RunPatch(Box<crate::PatchRequest>),
     PatchReply(Box<crate::PatchReply>),
     InspectDevelopment(Box<DevelopmentProbe>),
@@ -295,4 +297,92 @@ pub struct DevelopmentProbe {
 pub struct DevelopmentInspection {
     pub request: DevelopmentProbe,
     pub version: Option<WorktreeVersion>,
+}
+
+pub const TASK_WORKTREE: &str = "task_worktree_v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskWorktreePermit {
+    pub base: String,
+    /// Sorted (ticket number, stable issue ID) pairs from local registration.
+    pub tickets: Vec<(i64, i64)>,
+}
+
+impl TaskWorktreePermit {
+    pub fn valid_for(&self, p: &WorktreePermit) -> bool {
+        p.valid()
+            && p.uid != 0
+            && p.session_id == "new"
+            && std::path::Path::new(&p.project).is_absolute()
+            && !p.project.ends_with('/')
+            && crate::is_valid_git_oid(&self.base)
+            && (1..=32).contains(&self.tickets.len())
+            && self.tickets.windows(2).all(|w| w[0].0 < w[1].0)
+            && self.tickets.iter().enumerate().all(|(i, &(n, id))| {
+                n > 0 && id > 0 && !self.tickets[..i].iter().any(|t| t.1 == id)
+            })
+    }
+
+    pub fn target(&self, repo: i64, number: i64) -> Option<(i64, String)> {
+        let id = self.tickets.iter().find(|t| t.0 == number)?.1;
+        Some((id, format!("clowder-{repo}-{id}")))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeIntent {
+    pub operation_id: String,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub generation: u64,
+    pub authority: u64,
+    pub base: WorktreeVersion,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorktreeAction {
+    Inspect,
+    Create,
+    Lookup,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeRequest {
+    pub probe: WorktreeProbe,
+    pub grant: TaskWorktreePermit,
+    pub number: i64,
+    pub action: WorktreeAction,
+    pub intent: Option<WorktreeIntent>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum WorktreeResult {
+    Conflict,
+    Partial,
+    Created {
+        worktree: (u64, u64),
+        git_dir: (u64, u64),
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeReply {
+    pub request: WorktreeRequest,
+    pub preview: Option<WorktreeVersion>,
+    pub result: Option<WorktreeResult>,
+    pub observed: Option<WorktreeObservation>,
+}
+
+/// Presence alone cannot establish ownership or authorize cleanup.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeObservation {
+    pub directory: bool,
+    pub metadata: bool,
+    pub branch: bool,
 }

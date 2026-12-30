@@ -71,3 +71,7 @@
 ## 同一候选的只读审核
 
 协议 1 另行协商 [review_v1](src/review.rs)，只用专用环境，与工作树检查和开发模式互斥。仅 `review_request` 传递目标、代次、仓库、分支和候选版本。没有 `job` 时只探测并核实只读副本。执行时携带主动委派的 `DelegationSubmit` 与最多 128 KiB 的预览文本，委派任务摘要绑定完整输入与目标。只允许新子会话，无引用、补充或审批。仅 `review_reply` 回显原请求，探测回报 `read_only`，执行回报 `completed` 及有界文本。空结果、失联、旧代次或回显不符均不能推进。旧端不声明能力，不回退为普通委派。
+
+## 独立任务工作树
+
+协议 1 另行协商 `task_worktree_v1`，与 `review_v1`、`worktree_inspection_v1` 和 `development_v1` 互斥，仅限[隔离 Linux 试用](../../apps/server/README.md#本人确认创建任务工作树)。旧端或缺登记时无此动作。Server 发 `task_worktree`，含本次连接代次、核对号、专用会话、来源登记、基线与允许的票。仅 `Inspect` 返回预览。一次确认后的 `Create` 与只读 `Lookup` 都绑定原操作、任务、尝试、权限修订、原代次和完整版本。Daemon 以 `task_worktree_reply` 回显本次请求。成功须有匹配的执行记录和实际目录身份，冲突、部分完成或缺失结果均不得自动重试。不接受任意分支、目的路径或 Git 命令。

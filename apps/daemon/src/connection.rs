@@ -59,6 +59,7 @@ enum ConnectOutcome {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckRegistration {
+    task_worktree_v1: Option<clowder_protocol::TaskWorktreePermit>,
     binding: WorktreePermit,
     check_recipe: Option<String>,
     candidate_commit_v1: Option<clowder_protocol::CommitPermit>,
@@ -78,6 +79,7 @@ struct ConnectOnceRequest<'a, F> {
     #[cfg(target_os = "linux")]
     development: Option<Arc<development::Instance>>,
     binding: Option<Arc<WorktreePermit>>,
+    creation: Option<(PathBuf, clowder_protocol::TaskWorktreePermit)>,
     check_state: Option<PathBuf>,
     commit_state: Option<(PathBuf, clowder_protocol::CommitPermit)>,
     push_state: Option<(PathBuf, clowder_protocol::PushPermit)>,
@@ -159,6 +161,7 @@ where
         #[cfg(target_os = "linux")]
         development,
         binding,
+        creation,
         check_state,
         commit_state,
         push_state,
@@ -222,7 +225,13 @@ where
             }),
         );
     }
-    let inspection = binding.as_ref();
+    if creation.is_some() {
+        request.headers_mut().append(
+            clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+            HeaderValue::from_static(clowder_protocol::TASK_WORKTREE),
+        );
+    }
+    let inspection = binding.as_ref().filter(|_| creation.is_none());
     #[cfg(target_os = "linux")]
     let inspection = inspection.filter(|_| development.is_none());
     if inspection.is_some() {
@@ -604,6 +613,20 @@ where
                             }
                             #[cfg(not(target_os="linux"))]
                             let _ = (local,probe);
+                        } else if let (Some(local),Some((state,grant)))=(binding.as_ref(),creation.as_ref())
+                            && let Ok(StrictJson(WorktreeFrame::TaskWorktree(request)))=serde_json::from_str::<StrictJson<WorktreeFrame>>(text.as_str()){
+                            #[cfg(target_os="linux")]
+                            {
+                                let (git,local,grant,state,cancel,replies)=(git.clone(),local.clone(),grant.clone(),state.clone(),cancel_rx.clone(),out_tx.clone());
+                                git_tasks.spawn_blocking(move|| {
+                                    let reply=git.task_worktree(&local,&grant,*request,server_generation,&state,cancel);
+                                    if let Ok(text)=serde_json::to_string(&WorktreeFrame::TaskWorktreeReply(Box::new(reply))) {
+                                        let _=replies.send(Message::Text(text.into()));
+                                    }
+                                });
+                            }
+                            #[cfg(not(target_os="linux"))]
+                            let _=(local,state,grant,request);
                         } else if let Some(permit) = inspection
                             && let Ok(WorktreeFrame::InspectWorktree(probe)) = serde_json::from_str(text.as_str())
                         {
@@ -835,6 +858,7 @@ async fn run_connect_with_runtime_dir(
     }
     #[cfg(target_os = "linux")]
     let mut development = None;
+    let mut creation = None;
     let mut check_state = None;
     let mut commit_state = None;
     let mut push_state = None;
@@ -851,7 +875,16 @@ async fn run_connect_with_runtime_dir(
         let permit = if let Ok(StrictJson(entry)) =
             serde_json::from_slice::<StrictJson<CheckRegistration>>(&bytes)
         {
-            if (entry.check_recipe.is_none() && entry.candidate_commit_v1.is_none())
+            if (entry.check_recipe.is_none()
+                && entry.candidate_commit_v1.is_none()
+                && entry.task_worktree_v1.is_none())
+                || entry.task_worktree_v1.as_ref().is_some_and(|grant| {
+                    !cfg!(target_os = "linux")
+                        || !grant.valid_for(&entry.binding)
+                        || entry.check_recipe.is_some()
+                        || entry.candidate_commit_v1.is_some()
+                        || args.instances.is_some()
+                })
                 || !state_dir.is_absolute()
                 || entry.check_recipe.as_ref().is_some_and(|v| {
                     v != clowder_protocol::PROJECT_CHECK
@@ -865,10 +898,13 @@ async fn run_connect_with_runtime_dir(
                         || !v.valid()
                         || !state_dir.join("check-root/usr/bin/git").is_file()
                 })
-                || !Path::new("/usr/bin/bwrap").is_file()
+                || entry.task_worktree_v1.is_none() && !Path::new("/usr/bin/bwrap").is_file()
             {
                 return Err(invalid());
             }
+            creation = entry
+                .task_worktree_v1
+                .map(|grant| (state_dir.clone(), grant));
             check_state = entry.check_recipe.map(|_| state_dir.clone());
             commit_state = entry.candidate_commit_v1.map(|v| (state_dir.clone(), v));
             push_state = entry.candidate_push_v1.map(|v| (state_dir.clone(), v));
@@ -1021,6 +1057,7 @@ async fn run_connect_with_runtime_dir(
                 #[cfg(target_os = "linux")]
                 development: development.clone(),
                 binding: binding.clone(),
+                creation: creation.clone(),
                 check_state: check_state.clone(),
                 commit_state: commit_state.clone(),
                 push_state: push_state.clone(),
