@@ -197,3 +197,46 @@ test('project checks require a fresh version and never retry a lost confirmation
   expect(screen.queryByText('核对候选版本')).toBeNull()
   expect(actions).toEqual(['inspect', 'confirm', 'history'])
 })
+
+test('a follow-up sends only the reviewed draft once and queries the original operation if disconnected', async () => {
+  const operations: Array<Record<string, unknown>> = []
+  const issue = { title: '[Bug] 草稿丢失', labels: ['type:bug', 'needs-triage'], body: '切换会话后输入丢失，必须重写。来源：demo/client#42' }
+  vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
+    const { report, ...input } = JSON.parse(String(options.body))
+    const source = { ...input, task_id: 'task', claim_request: 'claim', actor: 'tester' }
+    if (!report) return Response.json({ ...source, session_id: 'root', environment_id: 'linux', instance_id: 'tool',
+      system_account: 'test', directory: '/project/work', branch: 'feat/42', base: 'b'.repeat(40), generation: 3,
+      bound_request: 'bind', needs_review: false, effect: 'Comment', verified: true, comment: 'agent: note',
+      comment_id: '11', reports: true })
+    if (report.operation.action === 'lookup' && !operations.length) return Response.json({ ...source, empty: true })
+    operations.push({ ...report.operation, request_id: input.request_id })
+    if (report.operation.action === 'create') throw new Error('disconnected')
+    return Response.json({ ...source, issue, ...(report.operation.action === 'inspect'
+      ? { confirmation: 'once' } : { original: operations[0]?.request_id, created: 73 }) })
+  })
+  render(<TicketPreview binding sandbox repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  fireEvent.change(screen.getByLabelText('票号'), { target: { value: '42' } })
+  fireEvent.click(screen.getByText('查询绑定'))
+  fireEvent.click(await screen.findByText('查询登记结果'))
+  await screen.findByText('暂无登记记录')
+  fireEvent.click(await screen.findByText('登记范围外问题'))
+  for (const [label, value] of Object.entries({ 标题: '草稿丢失', 复现步骤: '切换会话', 实际结果: '输入丢失', 期望结果: '保留草稿', 影响: '必须重写' })) {
+    fireEvent.change(screen.getByLabelText(label), { target: { value } })
+  }
+  fireEvent.click(screen.getByText('核对登记内容'))
+  await screen.findByText(issue.body)
+  const create = screen.getByRole('button', { name: '确认创建' })
+  expect(create.hasAttribute('disabled')).toBe(true)
+  fireEvent.click(screen.getByRole('checkbox'))
+  fireEvent.click(create)
+  fireEvent.click(create)
+  await screen.findByRole('alert')
+  expect(screen.queryByText('确认创建')).toBeNull()
+  fireEvent.click(screen.getByText('查询登记结果'))
+  const link = await screen.findByRole('link', { name: /#73/ })
+  expect(link.getAttribute('href')).toBe('https://github.com/demo/client/issues/73')
+  expect(operations.map(o => o.action)).toEqual(['inspect', 'create', 'lookup'])
+  expect(operations[0]?.draft).toEqual({ kind: 'bug', title: '草稿丢失', steps: '切换会话', actual: '输入丢失', expected: '保留草稿', impact: '必须重写' })
+  expect(operations[1]).toMatchObject({ request_id: operations[0]?.request_id, approval: { issue, actor: 'tester' } })
+  expect(operations[2]?.original).toEqual(operations[0]?.request_id)
+})

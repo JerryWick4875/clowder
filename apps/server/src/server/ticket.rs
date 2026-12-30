@@ -26,6 +26,8 @@ struct Registration {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Sandbox {
+    #[serde(default)]
+    reports: bool,
     socket: String,
     actor: String,
     actor_id: u64,
@@ -207,6 +209,7 @@ pub(super) struct Trial {
     permits: Semaphore,
     checks: Mutex<HashMap<String, check::Pending>>,
     authority: u64,
+    report_previews: Mutex<HashMap<String, binding::report::Preview>>,
     pending: Mutex<HashMap<String, binding::Confirmation>>,
 }
 
@@ -258,6 +261,7 @@ impl Trial {
             permits: Semaphore::new(2),
             checks: Mutex::default(),
             authority: OsRng.next_u64().max(1),
+            report_previews: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
         }))
     }

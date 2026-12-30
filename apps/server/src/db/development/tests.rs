@@ -561,3 +561,67 @@ fn project_checks_preserve_the_original_binding_failure_and_uncertain_retry() {
     assert!(tasks.checks(2, &current).unwrap().is_empty());
     assert_eq!(tasks.bound_request(1, &current).unwrap(), "bound");
 }
+
+#[test]
+fn reports_keep_the_claim_and_fence_duplicate_or_uncertain_writes_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let store = Store::open_initialized(&path).unwrap();
+    let login = store
+        .create_login_session(1, &[1; 32], "login", 0, i64::MAX)
+        .unwrap();
+    let mut db = store.development_tasks();
+    let mut task = db.bind(1, login, "bind", &target()).unwrap().task;
+    let claim = Claim {
+        bound_request: "bind".into(),
+        request_id: "claim".into(),
+        actor: "alice".into(),
+        actor_id: 9,
+        repo: "demo/client".into(),
+        digest: "digest".into(),
+        comment: "agent: one".into(),
+    };
+    let issue = serde_json::json!({"title":"草稿丢失"});
+    assert!(db.begin_report(1, login, &task, "first", &issue).is_err());
+    use ClaimEffect::*;
+    for effect in [Assign, AddProgress, RemoveReady, Comment] {
+        let sent = db.claim(1, login, &task, &claim, effect).unwrap().task;
+        task = db
+            .settle(
+                1,
+                &sent,
+                if effect == Comment {
+                    Outcome::Commented(7)
+                } else {
+                    Outcome::Succeeded
+                },
+            )
+            .unwrap();
+    }
+    assert!(
+        db.begin_report(1, login + 1, &task, "first", &issue)
+            .is_err()
+    );
+    let first = db.begin_report(1, login, &task, "first", &issue).unwrap();
+    assert!(db.begin_report(1, login, &task, "first", &issue).is_err());
+    assert!(db.begin_report(1, login, &task, "peer", &issue).is_err());
+    drop(store);
+    let store = Store::open_initialized(&path).unwrap();
+    store.recover_on_startup(1).unwrap();
+    let db = store.development_tasks();
+    assert!(db.report(2, &task, None).unwrap().is_none());
+    let prior = db.report(1, &task, None).unwrap().unwrap();
+    assert_eq!(prior, first);
+    let other = serde_json::json!({"title":"选票卡住"});
+    assert!(db.begin_report(1, login, &task, "second", &other).is_err());
+    db.confirm_report(1, login, &first, 73, 1073).unwrap();
+    assert!(db.confirm_report(1, login, &prior, 74, 1074).is_err());
+    assert!(db.begin_report(1, login, &task, "again", &issue).is_err());
+    assert!(db.begin_report(1, login, &task, "first", &other).is_err());
+    db.begin_report(1, login, &task, "second", &other).unwrap();
+    assert_eq!(
+        db.report(1, &task, Some("first")).unwrap().unwrap().created,
+        Some((73, 1073))
+    );
+    assert_eq!(db.current(1, &task.task_id).unwrap(), Some(task));
+}

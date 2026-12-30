@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::{Store, StoreError};
 
 mod checks;
+pub(crate) mod reports;
 #[cfg(test)]
 mod tests;
 
