@@ -572,3 +572,12 @@ Web 通过同源 HTTPS 本人登录和 CSRF 使用 `POST /api/github/draft`，�
 - `POST /ready` 接收单次 `operation`、原已核实的完整 `verdict` 命令和上述 `ci`。替身须按号持久记账，原子核对实际发布人、任务与领取、唯一开放草稿及完整正文、审核记录、目标版本、实际报告与附件和 CI 快照，只把 `draft` 改为 `false`。成功时返回 200 和原命令，`GET /ready/{operation}` 只读返回同一命令。建稿回执保持不变，实际 PR 查询返回最新状态。
 
 本人在原 `POST /api/github/review` 上用 `inspect`，除原绑定与检查号外传 `review.original` 原审核号和 `review.ready` 已保存结论的写入号，不传实例或处置。仅全部通过才返回两分钟有效的一次确认。`confirm` 带相同参数、请求号和确认。CI 未通过时返回 `ready.status=blocked` 和可核实的运行，版本或证据无法核实时返回 409。结果不明用 `history` 只传原审核定位，不传 `ready`，按原操作核对账本与实际 PR。仅回读一致才标 `ready`，否则待核对，不重发。转 Ready 后，草稿与发布的 `history` 只在原号、已确认的转换、当前 PR、报告和 CI 仍可核实时返回原回执。历史查询不能确认待核对的转换，也不会重新开放写入。撤下登记前核对在途操作。没有真实外写、数据库迁移或合并授权。见 [ADR-0042](../../docs/adr/0042-development-contract.md#仅在隔离替身确认转为正式-pr567)。
+
+## 回写本票验收
+
+仅在 [Ready 试用](#本人核对后转-ready) 的同一个无凭据替身显式登记 `claim_sandbox.ticket_acceptance: true`。替身须能逐个操作记账，并在每次写入时原子核对实际身份、仓库与票号及其稳定 ID、领取和已完成的步骤、Ready 对应的 PR、候选与主干、完整报告、附件及 CI。不能保证就保持关闭。见 [ADR-0042](../../docs/adr/0042-development-contract.md#仅在隔离替身回写本票验收568)。
+
+- 本人通过原 `POST /api/github/review` 的 `inspect` 传入原绑定、检查、审核号 `review.original` 和 `review.acceptance.ready`（转 Ready 的操作号）。沿用同源校验和两分钟一次性确认。仅限当前报告逐项通过的本票。验收区按报告顺序从 `- [ ] AC01 ` 连续编号，每项一行，含重复小节、已勾选项或无法逐行核实的内容时停止。
+- 核对后用同一请求号、确认和 `confirm` 提交，另传 `review.acceptance.approved`，按预览顺序列出每一项的 `id`。每个标识为绑定本次确认、顺序、原文和证据的 64 位十六进制摘要。完整 `criterion` 留在预览中供本人核对，确认请求仍受 8 KiB 上限约束。缺项、重复、调序或跨预览使用均拒绝。不能代传评论或正文。每次 `POST /acceptance` 只授权一个 `action`，携带本步 `operation`、先前步骤号数组 `previous`、原 `ready` 命令和共同的 `plan`。替身须验证先前步骤的顺序、原号、内容及现场，防止并发与重复操作。
+- `comment` 仅追加尚不存在的 `plan.comment`。`check` 只把验收区 `plan.criteria` 中对应的勾选位改为小写 x。其余字节原样保留。前后正文须分别符合 `plan.before`、`plan.after`（正文字符串按 serde_json 编码后取 SHA-256 小写十六进制）。`release` 只移除 `in-progress`。各步成功返回 200 和 `{"command":原命令,"comment_id":证据评论号}`，`GET /acceptance/{operation}` 只读返回同一对象。
+- 结果不确定或票据变化就停止。`history` 只传原审核定位，核实各步账本、实际评论与当前票面。缺失或不一致时 `acceptance.status` 为 `unknown`。已核实部分为 `partial`，另行确认后可继续尚未发出的步骤。全部核实为 `complete`。查询不重发，未确认的步骤不视为完成。回退前先核对在途写入。没有数据库迁移、真实 GitHub 写入、关票或合并权限。

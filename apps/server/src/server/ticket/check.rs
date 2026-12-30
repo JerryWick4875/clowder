@@ -1,6 +1,7 @@
 //! One short-lived Web confirmation per inspected candidate. HTTP disconnects
 //! cannot cancel the observer or reissue an ambiguous operation.
 use super::*;
+mod acceptance;
 mod commit;
 mod draft;
 mod publication;

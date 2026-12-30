@@ -452,7 +452,7 @@ function WorktreeBinding({ creation, index, number, repo, revision, digest, csrf
           {view.claim_request && view.effect && <>
             <dt>领取请求</dt><dd>{view.claim_request}</dd>
             <dt>{view.verified ? '负责人' : '计划负责人'}</dt><dd>@{view.actor}</dd>
-            {view.verified && <><dt>状态标签</dt><dd>{view.effect === 'Assign' ? 'ready-for-agent' :
+            {view.verified && <><dt>领取时的状态标签</dt><dd>{view.effect === 'Assign' ? 'ready-for-agent' :
               view.effect === 'AddProgress' ? 'ready-for-agent · in-progress' : 'in-progress'}</dd></>}
             <dt>最近一项</dt><dd>{effects[view.effect]} · {view.verified ? '回读一致' : '未核实'}</dd>
             <dt>{view.comment_id ? '领取评论' : '计划评论'}</dt><dd>{view.comment_id && `#${view.comment_id} · `}{view.comment}</dd>

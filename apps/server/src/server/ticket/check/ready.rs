@@ -93,7 +93,8 @@ impl Trial {
             login,
             prior: &prior,
         };
-        round.verified_ready(ready, generation).await?;
+        let steps = db.acceptance(owner, task).ok()?;
+        round.verified_ready(ready, generation, &steps).await?;
         state
             .targets
             .with_generation_current(&permit.environment_id, generation, || {
@@ -181,13 +182,22 @@ impl verdict::Round<'_> {
 
     // The creation receipt remains immutable. Only this readback expects an
     // open non-draft, and only with the exact operation in the sandbox ledger.
-    async fn verified_ready(&self, command: &Value, generation: u64) -> Option<()> {
+    pub(super) async fn verified_ready(
+        &self,
+        command: &Value,
+        generation: u64,
+        steps: &[Value],
+    ) -> Option<(Preview, Option<u64>)> {
         let t = self.trial;
         let owner = t.registration.account_id;
         let db = self.state.store.development_tasks();
         let id = command["operation"].as_str()?;
         let verdict = &command["verdict"];
-        if t.get(format!("ready/{id}")).await? != *command {
+        if steps
+            .first()
+            .is_some_and(|s| s["command"]["ready"] != *command)
+            || t.get(format!("ready/{id}")).await? != *command
+        {
             return None;
         }
         let published = db.publication(owner, self.task, None).ok()??;
@@ -201,13 +211,14 @@ impl verdict::Round<'_> {
         }
         let draft = db.draft(owner, self.task).ok()??;
         let receipt = t.get(format!("drafts/{}", draft.request_id)).await?;
-        let (source, mut now) = t
-            .draft_state(
+        let (source, mut now, preview, accepted) = t
+            .draft_snapshot(
                 self.state,
                 self.task,
                 self.permit,
                 generation,
                 &draft.request_id,
+                steps,
             )
             .await?;
         if source != draft.intent || now["pulls"][0]["draft"] != false {
@@ -218,7 +229,7 @@ impl verdict::Round<'_> {
             return None;
         }
         let (ci, passed) = self.ci(verdict).await?;
-        (passed && ci == command["ci"]).then_some(())
+        (passed && ci == command["ci"]).then_some((preview, accepted))
     }
 
     pub(super) async fn observe_ready(
@@ -234,19 +245,46 @@ impl verdict::Round<'_> {
         let env = &self.permit.environment_id;
         view["status"] = json!("historical");
         view["ready"] = json!({"operation":command["operation"],"status":"unknown"});
+        let steps = db.acceptance(owner, self.task).ok()?;
+        let enabled = t.registration.claim_sandbox.as_ref()?.ticket_acceptance;
+        if enabled && !steps.is_empty() {
+            acceptance::show(&mut view, &steps, "unknown");
+        }
         if lookup
             && let Some(generation) = self.state.presence.current_generation(env)
-            && self.verified_ready(command, generation).await.is_some()
+            && let Some((_, accepted)) = self.verified_ready(command, generation, &steps).await
             && self
                 .state
                 .targets
                 .with_generation_current(env, generation, || {
                     db.confirm_review_write(owner, self.login, self.task, target, command)
                         .is_ok()
+                        && steps.last().is_none_or(|step| {
+                            db.confirm_review_effect(
+                                owner,
+                                self.login,
+                                self.task,
+                                target,
+                                &step["command"],
+                                accepted,
+                            )
+                            .is_ok()
+                        })
                 })
                 == Some(true)
         {
             show(&mut view, command, "ready");
+            if enabled {
+                acceptance::show(
+                    &mut view,
+                    &steps,
+                    match steps.len() {
+                        0 => "available",
+                        3 => "complete",
+                        _ => "partial",
+                    },
+                );
+            }
         }
         db.review(
             owner,
@@ -260,7 +298,7 @@ impl verdict::Round<'_> {
     }
 }
 
-fn show(view: &mut Value, command: &Value, status: &str) {
+pub(super) fn show(view: &mut Value, command: &Value, status: &str) {
     let verdict = &command["verdict"];
     view["status"] = json!("saved");
     view["passed"] = json!(true);

@@ -292,6 +292,15 @@ impl Round<'_> {
                 }
                 return self.promote(input, view, stored, preview, current).await;
             }
+            if let Some(accept) = &input.review.as_ref()?.acceptance {
+                let command = pending?;
+                if command["operation"] != accept.ready
+                    || Some(&command["verdict"]) != stored.as_ref()
+                {
+                    return None;
+                }
+                return self.accept(input, view, &command, accept, current).await;
+            }
             if history
                 && let Some(command) = pending
                 && Some(&command["verdict"]) == stored.as_ref()

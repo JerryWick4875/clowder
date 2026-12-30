@@ -117,7 +117,7 @@ fn current_review(
     Ok(())
 }
 
-// Both effects reserve the task before leaving the transaction. A Ready
+// All effects reserve the task before leaving the transaction. A Ready
 // request carries the entire confirmed edit, never a caller's pass flag.
 fn write_path(
     tx: &Connection,
@@ -126,7 +126,8 @@ fn write_path(
     target: &ReviewTarget,
     command: &Value,
 ) -> Result<&'static str, StoreError> {
-    let Some(verdict) = command.get("verdict") else {
+    let ready = command.get("ready").unwrap_or(command);
+    let Some(verdict) = ready.get("verdict") else {
         current_review(tx, owner, task, target, command)?;
         return Ok("$.verdict");
     };
@@ -138,6 +139,16 @@ fn write_path(
              AND snapshot->>'$.verdict'=json(?)"
         )?.exists(params![owner,task.task_id,verdict["operation"].as_str(),task.attempt_id, task.revision as i64,encode(verdict)?])? {
         return Err(StoreError::RequestConflict);
+    }
+    if command.get("ready").is_some() {
+        if !tx.prepare(
+            "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=? AND request_id=?
+             AND NOT current AND phase='Confirmed' AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=?
+             AND snapshot->>'$.ready'=json(?)"
+        )?.exists(params![owner,task.task_id,ready["operation"].as_str(),task.attempt_id,task.revision as i64,encode(ready)?])? {
+            return Err(StoreError::RequestConflict);
+        }
+        return Ok("$.acceptance");
     }
     Ok("$.ready")
 }
@@ -324,6 +335,29 @@ impl DevelopmentTasks<'_> {
             .transpose()
     }
 
+    pub(crate) fn acceptance(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+    ) -> Result<Vec<Value>, StoreError> {
+        let conn = self.connection();
+        let mut stmt=conn.prepare(
+            "SELECT snapshot->>'$.acceptance', snapshot->>'$.accepted_comment' FROM development_requests
+             WHERE account_id=? AND task_id=? AND snapshot->>'$.attempt_id'=? AND NOT current
+             AND snapshot->>'$.acceptance' IS NOT NULL ORDER BY rowid"
+        )?;
+        stmt.query_map(params![owner, task.task_id, task.attempt_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+        })?
+        .map(|row| {
+            let (text, id) = row?;
+            let command: Value =
+                serde_json::from_str(&text).map_err(|_| StoreError::InvalidSchema)?;
+            Ok(serde_json::json!({"command":command,"comment_id":id}))
+        })
+        .collect()
+    }
+
     pub(crate) fn reserve_review_write(
         &self,
         owner: i64,
@@ -337,6 +371,16 @@ impl DevelopmentTasks<'_> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         authorize(&tx, owner, login, task, target)?;
         let path = write_path(&tx, owner, task, target, command)?;
+        if path == "$.acceptance" {
+            let previous=tx.prepare(
+                "SELECT request_id FROM development_requests WHERE account_id=? AND task_id=?
+                 AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.acceptance' IS NOT NULL ORDER BY rowid"
+            )?.query_map(params![owner,task.task_id,task.attempt_id], |row|row.get::<_,String>(0))?
+              .collect::<Result<Vec<_>,_>>()?;
+            if command["previous"] != serde_json::json!(previous) {
+                return Err(StoreError::RequestConflict);
+            }
+        }
         let mut record = task.clone();
         record.phase = Phase::Unknown;
         let request = command["operation"]
@@ -350,10 +394,10 @@ impl DevelopmentTasks<'_> {
              SELECT ?,?,?,0,json_set(?,?,json(?),'$.login',?,'$.started',?)
              WHERE NOT EXISTS (SELECT 1 FROM development_requests WHERE account_id=? AND task_id=?
                AND snapshot->>? IS NOT NULL AND snapshot->>'$.attempt_id'=?
-               AND (?='$.ready' OR snapshot->>'$.verdict.review'=?))
+               AND (?='$.ready' OR snapshot->>'$.verdict.review'=? OR snapshot->>'$.acceptance.action'=?))
              ON CONFLICT DO NOTHING",
             params![owner,request,&hash[..],encode(record)?,path,body,login,crate::auth::now_unix_secs(),
-                owner,task.task_id,path,task.attempt_id,path,command["review"].as_str()]
+                owner,task.task_id,path,task.attempt_id,path,command["review"].as_str(),command["action"].as_str()]
         )? != 1 {
             return Err(StoreError::RequestConflict);
         }
@@ -369,10 +413,29 @@ impl DevelopmentTasks<'_> {
         target: &ReviewTarget,
         command: &Value,
     ) -> Result<(), StoreError> {
+        self.confirm_review_effect(owner, login, task, target, command, None)
+    }
+
+    pub(crate) fn confirm_review_effect(
+        &self,
+        owner: i64,
+        login: i64,
+        task: &DevelopmentTask,
+        target: &ReviewTarget,
+        command: &Value,
+        comment_id: Option<u64>,
+    ) -> Result<(), StoreError> {
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         authorize(&tx, owner, login, task, target)?;
         let path = write_path(&tx, owner, task, target, command)?;
+        let comment_id = comment_id
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| StoreError::InvalidSchema)?;
+        if (path == "$.acceptance") != comment_id.is_some() {
+            return Err(StoreError::RequestConflict);
+        }
         let id = command["operation"]
             .as_str()
             .ok_or(StoreError::RequestConflict)?;
@@ -380,18 +443,19 @@ impl DevelopmentTasks<'_> {
         if tx.prepare(
             "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=? AND request_id=?
              AND NOT current AND phase='Confirmed' AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=?
-             AND snapshot->>?=json(?)"
-        )?.exists(params![owner,task.task_id,id,task.attempt_id,task.revision as i64,path,body])? {
+             AND snapshot->>?=json(?) AND snapshot->>'$.accepted_comment' IS ?"
+        )?.exists(params![owner,task.task_id,id,task.attempt_id,task.revision as i64,path,body,comment_id])? {
             return Ok(());
         }
         if tx.execute(
             "UPDATE development_requests SET snapshot=json_set(snapshot,'$.phase','Confirmed',
-               '$.ended',?)
+               '$.ended',?, '$.accepted_comment',?)
              WHERE account_id=? AND task_id=? AND request_id=? AND NOT current
              AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=? AND snapshot->>?=json(?)
              AND phase='Unknown'",
             params![
                 crate::auth::now_unix_secs(),
+                comment_id,
                 owner,
                 task.task_id,
                 id,
