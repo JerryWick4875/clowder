@@ -184,10 +184,10 @@ export function ProjectChecks({ bound, task, number, repo, revision, review, onC
       repo={repo} revision={revision} task={task} bound={bound} number={number}
       onSaved={() => setSaved(n => n + 1)} csrfToken={csrfToken} revalidate={revalidate} history={history.filter(e => e.report?.result === 'finished')}
       current={canRun && proofs.current === latest.request_id && latest.report?.result === 'finished' ? latest : undefined} />}
-    {proofs?.publish && !busy && !preview && !error && latest && <ProofPublication key={saved}
+    {proofs?.publish && !busy && !preview && !error && latest && <ProofPublication key={`publication-${saved}`}
       repo={repo} revision={revision} task={task} bound={bound} number={number} check={latest}
       canPublish={canRun && latest.report?.result === 'finished'} csrfToken={csrfToken} revalidate={revalidate} />}
-    {proofs?.review && !busy && !preview && !error && latest && <ReviewRequest key={saved}
+    {proofs?.review && !busy && !preview && !error && latest && <ReviewRequest key={`review-${saved}`}
       repo={repo} revision={revision} task={task} bound={bound} number={number} check={latest}
       canReview={canRun && proofs.available && latest.report?.result === 'finished' && latest.report.exit_code === 0}
       csrfToken={csrfToken} revalidate={revalidate} />}
