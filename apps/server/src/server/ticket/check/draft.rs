@@ -103,7 +103,7 @@ impl Trial {
         }
         let target = json!({"repo":claim.repo,"repo_id":t.repository_id,"number":t.number,"issue_id":t.ticket_id,
             "branch":b.branch,"base":"main","base_sha":b.base,"head":b.head,"tree":b.tree,"parents":[b.base]});
-        let current = self
+        let mut current = self
             .get(format!("repos/{}/draft-target/{}", claim.repo, t.number))
             .await?;
         if current["target"] != target {
@@ -117,6 +117,22 @@ impl Trial {
             "task_id":task.task_id,"attempt_id":task.attempt_id,"claim_request":claim.request_id,
             "push_request":push.request_id,"target":target,"ticket_digest":preview.proof_digest(),
             "parent":parent["number"],"parent_id":parent["issue_id"],"draft":true,"title":title,"body":body});
+        // Keep the creation receipt immutable. Only normalize an exact,
+        // attributed review edit before the original full-object comparison.
+        if let Some(edit) = tasks.verdict(owner, task).ok()? {
+            let id = edit["operation"].as_str()?;
+            if !self.registration.claim_sandbox.as_ref()?.review_verdict
+                || edit["draft_request"] != operation
+                || edit["before"] != command["body"]
+                || edit["target"] != target
+                || edit["pull"] != current["pulls"][0]["created"]
+                || edit["body"] != current["pulls"][0]["body"]
+                || self.get(format!("verdicts/{id}")).await? != edit
+            {
+                return None;
+            }
+            current["pulls"][0]["body"] = command["body"].clone();
+        }
         Some((command, current))
     }
 

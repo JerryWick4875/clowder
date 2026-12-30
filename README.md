@@ -50,7 +50,7 @@ flock -n "$slot" env CARGO_BUILD_BUILD_DIR="$slot/target" cargo clean --target-d
 
 双方另行登记[候选检查](apps/server/README.md#本人运行候选检查)后，本人可在 Web 核对已绑定工作树的干净提交，确认在独立离线环境执行一次完整的 `just check`，按请求查看检查结果和重跑记录。
 
-在单仓草稿 PR 和证据发布的隔离试用中，本人可另行登记[独立只读审核](apps/server/README.md#本人请求独立审核)。核对候选、票据、差异和证据后，可选用已探测的离线实例，在同版本副本上开启一次全新审核。
+在单仓草稿 PR 和证据发布的隔离试用中，本人可另行登记[独立只读审核](apps/server/README.md#本人请求独立审核)。核对候选、票据、差异和证据后，可选用已探测的离线实例，在同版本副本上开启一次全新审核。替身另行启用[结论保存](apps/web/README.md#保存独立审核结论)后，本人可逐项核对双维评审结果和未解决阻塞项，确认后写入草稿 PR 正文。
 
 [Server](apps/server/README.md) 和 [Daemon](apps/daemon/README.md) 分开构建，共用[协议版本](packages/protocol/README.md)。Server 支持本机初始化账号、HTTPS 服务、配对邀请与运行环境目录；Daemon 通过一次性邀请完成配对后，用独立可撤销凭据主动连接 WSS。在线后可选择已配置的工具实例发起会话、处理审批，在会话中只读查看文件和 Git 差异。命令、环境变量和 HTTPS 证书配置见 [Server 说明](apps/server/README.md) 与 [Daemon 说明](apps/daemon/README.md)。
 

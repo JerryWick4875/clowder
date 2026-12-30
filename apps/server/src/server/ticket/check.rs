@@ -6,6 +6,7 @@ mod draft;
 mod publication;
 mod push;
 mod review;
+mod verdict;
 use crate::db::development::DevelopmentTask;
 use clowder_protocol::{
     PROJECT_CHECK, ProjectCheck, WorktreePermit, WorktreeProbe, WorktreeVersion,

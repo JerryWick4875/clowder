@@ -43,6 +43,8 @@ struct Sandbox {
     draft_pr: bool,
     #[serde(default)]
     proof_publication: bool,
+    #[serde(default)]
+    review_verdict: bool,
     socket: String,
     actor: String,
     actor_id: u64,
@@ -147,6 +149,7 @@ impl Registration {
             && if let Some(mock) = &record.claim_sandbox {
                 cfg!(target_os = "linux")
                     && record.binding.is_some()
+                    && (!mock.review_verdict || record.review_v1.is_some())
                     && (!mock.draft_pr || record.candidate_push_v1.is_some())
                     && (!mock.proof_publication || (mock.draft_pr && record.proof_drafts))
                     && record.token.is_empty()

@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, test, vi } from 'vitest'
 import { ProofPublication } from '../src/ProofPublication'
+import { ReviewRequest } from '../src/ReviewRequest'
 import { TicketPreview } from '../src/TicketPreview'
 
 afterEach(() => {
@@ -746,4 +747,89 @@ test('creating a task worktree needs a separate approval and never resends after
   await screen.findByText('目录存在，元数据目录存在，未见指向基线的新分支')
   expect(screen.queryByText('查看候选差异')).toBeNull()
   expect(requests).toEqual(['inspect_creation', 'create_worktree', 'lookup_creation'])
+})
+
+test('review verdict previews every disposition and never submits an approval or retries a lost write', async () => {
+  const check = { request_id: 'check', head: 'candidate', tree: 'source', manifest: 'manifest' }
+  const actions: { action: string; request_id: string }[] = []
+  const finding = { axis: 'quality', severity: 'BLOCKER', position: 'lib.rs:1', problem: '写入重复', basis: 'AC02', suggestion: '查原号' }
+  vi.stubGlobal('fetch', async (_path: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    actions.push(input)
+    if (input.action === 'confirm') throw new Error('lost')
+    const preview = input.action === 'inspect'
+    return Response.json({ ...input, ...check, request_id: input.request_id,
+      bound_request: 'bound', operation: 'review', check_request: 'check', current_check: 'check',
+      target: { environment_id: 'remote', instance_id: 'codex-audit', system_account: 'tester' },
+      completed: true, round: 2, proof_request: 'proof', publication: 'published',
+      assessment: { spec: 'PASS', quality: 'FAIL', findings: [finding] },
+      status: preview ? 'preview' : actions.length === 1 ? 'draft' : 'unknown',
+      ...(preview && { confirmation: 'once', verdict: { operation: input.request_id, rows: input.review.dispositions,
+        open: [1], body: '示例正文', pull: { number: 73 } } }) })
+  })
+  render(<ReviewRequest repo={repo} number={42} task="task" revision="trial" bound="bound" check={check}
+    canReview={false} csrfToken="session" revalidate={async () => true} />)
+  fireEvent.click(screen.getByText('查询审核请求'))
+  await screen.findByText(/第 2 轮 · 复审/)
+  expect(screen.getByText(/写入重复/)).toBeTruthy()
+  const preview = screen.getByText('预览评审正文') as HTMLButtonElement
+  expect(preview.disabled).toBe(true)
+  fireEvent.change(screen.getByLabelText('处理 1'), { target: { value: '暂不修改' } })
+  fireEvent.change(screen.getByLabelText('理由 1'), { target: { value: '交回修订' } })
+  fireEvent.click(preview)
+  await screen.findByText('示例正文')
+  const save = screen.getByText('确认保存本轮结论') as HTMLButtonElement
+  expect(save.disabled).toBe(true)
+  fireEvent.click(screen.getByRole('checkbox'))
+  fireEvent.click(save)
+  fireEvent.click(save)
+  await screen.findByRole('alert')
+  expect(screen.queryByText('确认保存本轮结论')).toBeNull()
+  fireEvent.click(screen.getByText('查询审核请求'))
+  await screen.findByText(/正文写入待核对/)
+  expect(actions.map(a => a.action)).toEqual(['history', 'inspect', 'confirm', 'history'])
+  expect(actions[2]).toMatchObject({ request_id: actions[1]?.request_id, confirmation: 'once',
+    review: { original: 'review', dispositions: [{ action: '暂不修改', reason: '交回修订' }] } })
+})
+
+test('review dispositions survive a refused preview only for the same round and evidence', async () => {
+  const check = { request_id: 'check', head: 'candidate', tree: 'source', manifest: 'manifest' }
+  const issue = { axis: 'quality', severity: 'NITPICK', position: 'app:1', basis: 'AC01', suggestion: '精简' }
+  let proof = 'first'
+  let round = 1
+  vi.stubGlobal('fetch', async (_path: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    if (input.action === 'inspect') return Response.json({ error: 'unverified' }, { status: 409 })
+    return Response.json({ ...check, ...input, bound_request: 'bound', operation: 'review',
+      check_request: 'check', current_check: 'check', completed: true, round, proof_request: proof,
+      publication: 'published', status: 'draft',
+      target: { environment_id: 'remote', instance_id: 'codex-audit', system_account: 'tester' },
+      assessment: { spec: 'PASS', quality: 'PASS', findings: ['措辞', '格式'].map(problem => ({ ...issue, problem })) } })
+  })
+  render(<ReviewRequest repo={repo} number={42} task="task" revision="trial" bound="bound" check={check}
+    canReview={false} csrfToken="session" revalidate={async () => true} />)
+  const lookup = () => fireEvent.click(screen.getByText('查询审核请求'))
+  const edit = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } })
+  await act(async () => { lookup() })
+  await screen.findByText('证据修订 first')
+  edit('处理 1', '暂不修改')
+  edit('理由 1', '保留原措辞')
+  edit('处理 2', '拒绝')
+  edit('理由 2', '无'.repeat(257))
+  fireEvent.click(screen.getByText('预览评审正文'))
+  await screen.findByRole('alert')
+  expect(screen.getByDisplayValue('保留原措辞')).toBeTruthy()
+  expect(screen.getByDisplayValue('无'.repeat(257))).toBeTruthy()
+  edit('理由 2', '原格式便于阅读')
+  await act(async () => { lookup() })
+  await screen.findByDisplayValue('原格式便于阅读')
+  proof = 'second'
+  await act(async () => { lookup() })
+  await screen.findByText('证据修订 second')
+  expect(screen.queryByDisplayValue('保留原措辞')).toBeNull()
+  edit('理由 1', '新的处理')
+  round++
+  await act(async () => { lookup() })
+  await screen.findByText(/第 2 轮 · 复审/)
+  expect(screen.queryByDisplayValue('新的处理')).toBeNull()
 })
