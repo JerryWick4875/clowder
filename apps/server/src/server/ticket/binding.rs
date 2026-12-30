@@ -1,5 +1,6 @@
 //! A preview is one short-lived, browser-local confirmation of a fixed target.
 //! Claims require separate approval and only run against the local sandbox.
+pub(super) mod batch;
 mod claim;
 mod creation;
 mod development;
@@ -13,6 +14,9 @@ use std::time::Instant;
 #[derive(serde::Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Action {
+    InspectBatch,
+    StartBatch,
+    BatchStatus,
     InspectCreation,
     CreateWorktree,
     LookupCreation,
@@ -125,6 +129,18 @@ pub(in crate::server) async fn handle(
         return denied();
     };
     if input.revision != trial.revision || input.repo != registration.repo {
+        return denied();
+    }
+    if registration.batch_v1.is_some() {
+        return trial
+            .batch_request(&state, browser.session_id, &input)
+            .await
+            .unwrap_or_else(|| error_response(StatusCode::CONFLICT, "unverified"));
+    }
+    if matches!(
+        input.action,
+        Action::InspectBatch | Action::StartBatch | Action::BatchStatus
+    ) {
         return denied();
     }
     let developing = matches!(
@@ -301,6 +317,81 @@ fn comment_limit(state: &AppState, login: i64) -> Option<Response> {
 }
 
 impl Trial {
+    async fn inspect_target(
+        &self,
+        state: &AppState,
+        p: &WorktreePermit,
+        generation: u64,
+        number: i64,
+        ticket: &Value,
+        prior_session: Option<&str>,
+    ) -> Option<Target> {
+        let scope = self.registration.development_v1.as_ref();
+        let grant = self.registration.task_worktree_v1.as_ref();
+        let mut probe = WorktreeProbe {
+            request_id: auth::generate_token(),
+            generation,
+            permit: p.clone(),
+        };
+        let (version, session_id) = if scope.is_some() || grant.is_some() {
+            if ticket["parent"]["state"] != "open" {
+                return None;
+            }
+            let session_id = prior_session
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("dev_{:032x}", rand::random::<u128>()));
+            probe.permit.session_id.clone_from(&session_id);
+            let version = if let Some(scope) = scope {
+                self.inspect_scope(state, probe, scope).await?
+            } else {
+                self.inspect_creation(state, probe, number).await?
+            };
+            (version, session_id)
+        } else {
+            (
+                state.targets.inspect_worktree(probe).await.ok()?,
+                p.session_id.clone(),
+            )
+        };
+        let mut target = Target {
+            ticket: Ticket {
+                host: "github.com".into(),
+                repository_id: p.repo_id,
+                number,
+                ticket_id: ticket["issue_id"].as_str()?.parse().ok()?,
+            },
+            binding: Binding {
+                session_id,
+                environment_id: p.environment_id.clone(),
+                instance_id: p.instance_id.clone(),
+                system_account: p.system_account.clone(),
+                directory: p.directory.clone(),
+                worktree: p.directories[1],
+                git_dir: p.directories[2],
+                common_dir: p.directories[3],
+                branch: p.branch.clone(),
+                base: version.head.clone(),
+                head: version.head,
+                tree: version.tree,
+                manifest: version.manifest,
+                generation,
+                authority_revision: self.authority,
+            },
+        };
+        if let Some(grant) = grant {
+            let (id, name) = grant.target(p.repo_id, number)?;
+            if target.ticket.ticket_id != id {
+                return None;
+            }
+            let b = &mut target.binding;
+            b.directory = format!("{}/{name}", p.project);
+            b.branch = name;
+            b.worktree = (0, id as u64);
+            b.git_dir = (0, id as u64);
+        }
+        Some(target)
+    }
+
     async fn reserve(
         &self,
         state: &AppState,
@@ -356,73 +447,23 @@ impl Trial {
         if matches!(input.action, Action::InspectClaim | Action::Claim) && !can_comment {
             return comment_limit(state, login);
         }
-        let mut probe = WorktreeProbe {
-            request_id: auth::generate_token(),
-            generation,
-            permit: p.clone(),
-        };
-        let (version, session_id) = if scope.is_some() || grant.is_some() {
-            if ticket["parent"]["state"] != "open" {
-                return None;
-            }
-            let session_id = prior
-                .as_ref()
-                .map(|c| c.target.binding.session_id.clone())
-                .unwrap_or_else(|| format!("dev_{:032x}", rand::random::<u128>()));
-            probe.permit.session_id.clone_from(&session_id);
-            let version = if let Some(scope) = scope {
-                self.inspect_scope(state, probe, scope).await?
-            } else {
-                self.inspect_creation(state, probe, input.number).await?
-            };
-            (version, session_id)
-        } else {
-            (
-                state.targets.inspect_worktree(probe).await.ok()?,
-                p.session_id.clone(),
-            )
-        };
-        let mut target = Target {
-            ticket: Ticket {
-                host: "github.com".into(),
-                repository_id: p.repo_id,
-                number: input.number,
-                ticket_id: ticket["issue_id"].as_str()?.parse().ok()?,
-            },
-            binding: Binding {
-                session_id,
-                environment_id: p.environment_id.clone(),
-                instance_id: p.instance_id.clone(),
-                system_account: p.system_account.clone(),
-                directory: p.directory.clone(),
-                worktree: p.directories[1],
-                git_dir: p.directories[2],
-                common_dir: p.directories[3],
-                branch: p.branch.clone(),
-                base: version.head.clone(),
-                head: version.head,
-                tree: version.tree,
-                manifest: version.manifest,
+        let target = self
+            .inspect_target(
+                state,
+                p,
                 generation,
-                authority_revision: self.authority,
-            },
-        };
-        if let Some(grant) = grant {
-            let (id, name) = grant.target(p.repo_id, input.number)?;
-            if target.ticket.ticket_id != id {
+                input.number,
+                &ticket,
+                prior.as_ref().map(|c| c.target.binding.session_id.as_str()),
+            )
+            .await?;
+        if grant.is_some()
+            && let Some(c) = prior.as_ref()
+        {
+            if c.target != target {
                 return None;
             }
-            let b = &mut target.binding;
-            b.directory = format!("{}/{name}", p.project);
-            b.branch = name;
-            b.worktree = (0, id as u64);
-            b.git_dir = (0, id as u64);
-            if let Some(c) = prior.as_ref() {
-                if c.target != target {
-                    return None;
-                }
-                return self.create_worktree(state, login, input, c).await;
-            }
+            return self.create_worktree(state, login, input, c).await;
         }
         if input.action == Action::Claim {
             let c = prior?;

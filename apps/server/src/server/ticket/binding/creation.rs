@@ -7,7 +7,7 @@ use clowder_protocol::{
 };
 
 impl Trial {
-    fn creation_registration(&self) -> Option<String> {
+    pub(super) fn creation_registration(&self) -> Option<String> {
         let m = self.registration.claim_sandbox.as_ref()?;
         Some(digest(&json!([
             self.registration.binding.as_ref()?,
@@ -59,6 +59,7 @@ impl Trial {
     ) -> Option<Response> {
         let owner = self.registration.account_id;
         let approval = Creation {
+            batch: None,
             login,
             registration: self.creation_registration()?,
             digest: prior.digest.clone(),
@@ -96,7 +97,8 @@ impl Trial {
         task: DevelopmentTask,
     ) -> Option<Response> {
         let c = task.creation.as_ref()?;
-        if task.target.ticket.number != input.number
+        if c.batch.is_some()
+            || task.target.ticket.number != input.number
             || c.registration != self.creation_registration()?
             || input.action == Action::CreateWorktree
                 && (login != c.login
@@ -114,9 +116,40 @@ impl Trial {
         state: &AppState,
         login: i64,
         input: &Input,
-        mut task: DevelopmentTask,
+        task: DevelopmentTask,
         action: WorktreeAction,
     ) -> Option<Response> {
+        let (task, verified, observed) = self.worktree_result(state, login, task, action).await?;
+        let p = self.registration.binding.as_ref()?;
+        let mut response = input.view(&task.target.binding);
+        response["source"] = json!({"directory":p.directory,"branch":p.branch});
+        response["task_id"] = json!(task.task_id);
+        response["attempt_id"] = json!(task.attempt_id);
+        response["bound_request"] = json!(task.request_id);
+        response["needs_review"] = json!(!verified);
+        if let Some(observed) = observed {
+            response["observed"] = json!(observed);
+        }
+        response["creation"] = json!(match task.creation.as_ref()?.result {
+            Some(WorktreeResult::Created { .. }) if verified => "created",
+            Some(WorktreeResult::Conflict) => "conflict",
+            Some(WorktreeResult::Partial) => "partial",
+            _ => "unknown",
+        });
+        Some(Json(response).into_response())
+    }
+
+    pub(super) async fn worktree_result(
+        &self,
+        state: &AppState,
+        login: i64,
+        mut task: DevelopmentTask,
+        action: WorktreeAction,
+    ) -> Option<(
+        DevelopmentTask,
+        bool,
+        Option<clowder_protocol::WorktreeObservation>,
+    )> {
         let owner = self.registration.account_id;
         let tasks = state.store.development_tasks();
         let p = self.registration.binding.as_ref()?;
@@ -155,7 +188,7 @@ impl Trial {
                 .task_worktree(WorktreeRequest {
                     probe,
                     grant: self.registration.task_worktree_v1.clone()?,
-                    number: input.number,
+                    number: task.target.ticket.number,
                     action,
                     intent: Some(intent),
                 })
@@ -192,21 +225,6 @@ impl Trial {
         {
             return None;
         }
-        let mut response = input.view(&task.target.binding);
-        response["source"] = json!({"directory":p.directory,"branch":p.branch});
-        response["task_id"] = json!(task.task_id);
-        response["attempt_id"] = json!(task.attempt_id);
-        response["bound_request"] = json!(task.request_id);
-        response["needs_review"] = json!(!verified);
-        if let Some(observed) = observed {
-            response["observed"] = json!(observed);
-        }
-        response["creation"] = json!(match task.creation.as_ref()?.result {
-            Some(WorktreeResult::Created { .. }) if verified => "created",
-            Some(WorktreeResult::Conflict) => "conflict",
-            Some(WorktreeResult::Partial) => "partial",
-            _ => "unknown",
-        });
-        Some(Json(response).into_response())
+        Some((task, verified, observed))
     }
 }

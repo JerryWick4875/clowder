@@ -1,0 +1,623 @@
+//! The browser authorizes a fixed set of effects. A Server worker owns the
+//! loop after confirmation. Only the database awards dispatch rights.
+use super::*;
+use crate::db::development::{
+    ClaimEffect::*,
+    Creation, Step,
+    batch::{
+        Entry,
+        Status::{self, *},
+    },
+};
+use clowder_protocol::WorktreeAction;
+use tokio::time::timeout;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Choice {
+    numbers: Vec<i64>,
+    slots: usize,
+}
+
+pub(in crate::server::ticket) struct Pending {
+    queue: Vec<(Target, Creation)>,
+    approvals: Value,
+    expires: Instant,
+}
+
+impl Trial {
+    pub(super) async fn batch_request(
+        self: &Arc<Self>,
+        state: &AppState,
+        login: i64,
+        input: &Input,
+    ) -> Option<Response> {
+        let _slot = self.permits.try_acquire().ok()?;
+        if input.number != 0
+            || input.patch.is_some()
+            || input.development_v1.is_some()
+            || input.report.is_some()
+            || input.ticket_digest.is_some()
+            || !clowder_protocol::is_valid_chat_request_id(&input.request_id)
+            || clowder_github::contains_secret(&input.request_id)
+        {
+            return None;
+        }
+        let owner = self.registration.account_id;
+        let p = self.registration.binding.as_ref()?;
+        let body = match input.action {
+            Action::InspectBatch if input.confirmation.is_none() => {
+                let choice: Choice = serde_json::from_value(input.approvals.clone()?).ok()?;
+                let _lock = self.inspection.lock().await;
+                timeout(
+                    Duration::from_secs(60),
+                    self.inspect_batch(state, login, input, p, choice),
+                )
+                .await
+                .ok()??
+            }
+            Action::StartBatch => {
+                let key = input.confirmation.as_ref()?;
+                let mut pending = self.batches.lock().ok()?;
+                if let Some(plan) = pending.remove(key) {
+                    let (target, creation) = plan.queue.first()?;
+                    if creation.login != login
+                        || creation.batch.as_ref()?.id != input.request_id
+                        || input.approvals.as_ref() != Some(&plan.approvals)
+                    {
+                        return None;
+                    }
+                    let generation = target.binding.generation;
+                    state.targets.with_generation_current(
+                        &p.environment_id,
+                        generation,
+                        || {
+                            if Instant::now() >= plan.expires {
+                                return None;
+                            }
+                            state
+                                .store
+                                .development_tasks()
+                                .start_batch(owner, &plan.queue)
+                                .ok()
+                        },
+                    )??;
+                    tokio::spawn(self.clone().schedule(state.clone(), login, generation));
+                } else {
+                    let prior = state
+                        .store
+                        .development_tasks()
+                        .by_request(owner, &input.request_id)
+                        .ok()??;
+                    let c = prior.creation.as_ref()?;
+                    if c.login != login
+                        || prior.entry()?.id != input.request_id
+                        || prior.target.binding.authority_revision != self.authority
+                        || c.confirmation_hash != digest(&json!([key, input.approvals.as_ref()?]))
+                    {
+                        return None;
+                    }
+                }
+                self.batch_view(state, p)?
+            }
+            Action::BatchStatus if input.approvals.is_none() && input.confirmation.is_none() => {
+                self.batch_view(state, p)?
+            }
+            _ => return None,
+        };
+        state.store.is_login_session_valid(login,auth::now_unix_secs()).ok()?.then(||
+            Json(json!({"repo":input.repo,"revision":input.revision,"request_id":input.request_id,"batch":body})).into_response())
+    }
+
+    fn batch_registration(&self) -> Option<String> {
+        Some(digest(&json!([
+            self.creation_registration()?,
+            self.registration.batch_v1.as_ref()?,
+            self.registration.claim_sandbox.as_ref()?.socket
+        ])))
+    }
+
+    async fn inspect_batch(
+        &self,
+        state: &AppState,
+        login: i64,
+        input: &Input,
+        p: &WorktreePermit,
+        choice: Choice,
+    ) -> Option<Value> {
+        let mock = self.registration.claim_sandbox.as_ref()?;
+        let permits = self.registration.batch_v1.as_ref()?;
+        let generation = state.presence.current_generation(&p.environment_id)?;
+        let tasks = state.store.development_tasks();
+        let owner = self.registration.account_id;
+        if choice.numbers.len() > 16
+            || !(1..=choice.numbers.len()).contains(&choice.slots)
+            || !choice.numbers.windows(2).all(|w| w[0] < w[1])
+            || !tasks.batch(owner, p.repo_id).ok()?.is_empty()
+            || tasks.for_worktree(owner, p.directories[1]).ok()?.is_some()
+        {
+            return None;
+        }
+        let key = auth::generate_token();
+        let mut queue = vec![];
+        let mut items = vec![];
+        let mut actions = vec![];
+        for number in choice.numbers {
+            let item = permits.iter().find(|i| i.number == number)?;
+            let preview = self
+                .registration
+                .preview(number as u64, |path| self.get(path))
+                .await?;
+            let ticket = &preview.ticket;
+            if ticket["candidate"] != true
+                || !preview.can_comment
+                || tasks.for_ticket(owner, p.repo_id, number).ok()?.is_some()
+            {
+                return None;
+            }
+            let target = self
+                .inspect_target(state, p, generation, number, ticket, None)
+                .await?;
+            let b = &target.binding;
+            let request_id = auth::generate_token();
+            let claim = Claim {
+                bound_request: if queue.is_empty() {
+                    input.request_id.clone()
+                } else {
+                    auth::generate_token()
+                },
+                repo: p.repo.clone(),
+                actor: mock.actor.clone(),
+                actor_id: mock.actor_id,
+                digest: digest(ticket),
+                comment: format!(
+                    "agent: Clowder/{request_id} | branch: {} | started: {}",
+                    b.branch,
+                    auth::now_unix_secs()
+                ),
+                request_id,
+            };
+            let approval = json!({"number":number,"create":b.branch,"assign":claim.actor,
+                "add":"in-progress","remove":"ready-for-agent","comment":claim.comment});
+            actions.push(approval.clone());
+            items.push(json!({"number":number,"title":ticket["title"],"issue_id":ticket["issue_id"],
+                "acceptance":ticket["acceptance"],"constraints":ticket["parent"]["constraints"],
+                "files":item.files,"dependencies":item.dependencies,"session":b.session_id,"directory":b.directory,"actions":approval}));
+            let entry = Entry {
+                id: input.request_id.clone(),
+                slots: choice.slots,
+                files: item.files.clone(),
+                dependencies: item.dependencies.clone(),
+                claim,
+                status: Queued,
+            };
+            queue.push((
+                target,
+                Creation {
+                    login,
+                    registration: self.batch_registration()?,
+                    digest: preview.proof_digest(),
+                    confirmation_hash: String::new(),
+                    result: None,
+                    batch: Some(entry),
+                },
+            ));
+        }
+        let approvals = json!({"slots":choice.slots,"actions":actions});
+        let hash = digest(&json!([key, approvals]));
+        for (_, creation) in &mut queue {
+            creation.confirmation_hash.clone_from(&hash)
+        }
+        let mut pending = self.batches.lock().ok()?;
+        pending.retain(|_, p| p.expires > Instant::now());
+        if pending.len() >= 8
+            || pending.values().any(|p| {
+                p.queue[0]
+                    .1
+                    .batch
+                    .as_ref()
+                    .is_some_and(|e| e.id == input.request_id)
+            })
+        {
+            return None;
+        }
+        let preview = json!({"confirmation":key,"items":items,"slots":choice.slots,
+            "actor_id":mock.actor_id.to_string(),"environment":p.environment_id,"account":p.system_account,
+            "instance":p.instance_id,"source":p.directory,"base":queue.first()?.0.binding.base});
+        pending.insert(
+            key,
+            Pending {
+                queue,
+                approvals,
+                expires: Instant::now() + Duration::from_secs(120),
+            },
+        );
+        Some(preview)
+    }
+
+    fn batch_view(&self, state: &AppState, p: &WorktreePermit) -> Option<Value> {
+        let rows = state
+            .store
+            .development_tasks()
+            .batch(self.registration.account_id, p.repo_id)
+            .ok()?;
+        let Some(first) = rows.first() else {
+            return Some(Value::Null);
+        };
+        let registration = self.batch_registration()?;
+        let mut used = 0;
+        let mut items = vec![];
+        for task in &rows {
+            let e = task.entry()?;
+            if task.creation.as_ref()?.registration != registration {
+                return None;
+            }
+            let b = &task.target.binding;
+            let stale = b.authority_revision != self.authority
+                || !state
+                    .targets
+                    .is_generation_current(&b.environment_id, b.generation)
+                || !state
+                    .store
+                    .is_login_session_valid(task.creation.as_ref()?.login, auth::now_unix_secs())
+                    .ok()?;
+            if e.status.occupies() {
+                used += 1
+            }
+            let reason = match &e.status {
+                Merged { commit, .. } => format!("已验收并合入主干 · {}", commit),
+                BaseChanged => "主干已变化，未派发。请重新核对并批准新基线".into(),
+                Released => "已正式释放，尚未核实合入".into(),
+                Blocked => "候选、前置或工作树已变化，未派发，请本人核对".into(),
+                _ if stale => "授权失效，待核对".into(),
+                Queued => task.wait_reason(&rows).unwrap_or_else(|| "等待派发".into()),
+                Unverified => "结果待核对，保留名额".into(),
+                Review => "已领取，等待评审".into(),
+                Rework => "返修中，保留原绑定".into(),
+                Active if task.phase == Phase::Unknown => "结果待核对，保留名额".into(),
+                Active if task.step == Step::Claim(Comment) && task.phase == Phase::Confirmed => {
+                    "已领取，下一步请本人确认".into()
+                }
+                Active if task.creation.as_ref()?.result.is_some() => {
+                    "工作树已创建，正在核对领取".into()
+                }
+                Active => "正在创建工作树".into(),
+            };
+            items.push(json!({"number":task.target.ticket.number,"task":task.task_id,"attempt":task.attempt_id,
+                "branch":b.branch,"request":task.request_id,"revision":task.revision,"reason":reason,"occupied":e.status.occupies()}));
+        }
+        Some(json!({"id":first.entry()?.id,"slots":first.entry()?.slots,"used":used,"items":items}))
+    }
+
+    async fn schedule(self: Arc<Self>, state: AppState, login: i64, generation: u64) -> Option<()> {
+        let p = self.registration.binding.as_ref()?;
+        let owner = self.registration.account_id;
+        let tasks = state.store.development_tasks();
+        let change = |task: &DevelopmentTask, status| {
+            state
+                .targets
+                .with_generation_current(&p.environment_id, generation, || {
+                    tasks.batch_transition(owner, task, status).ok()
+                })
+                .flatten()
+        };
+        while state
+            .targets
+            .is_generation_current(&p.environment_id, generation)
+            && state
+                .store
+                .is_login_session_valid(login, auth::now_unix_secs())
+                .ok()?
+        {
+            let rows = tasks.batch(owner, p.repo_id).ok()?;
+            if let Some(task) = rows.iter().find(|t| {
+                t.entry().is_some_and(|e| e.status == Queued) && t.wait_reason(&rows).is_none()
+            }) {
+                let ready = timeout(
+                    Duration::from_secs(60),
+                    self.preflight(&state, p, task, &rows),
+                )
+                .await;
+                let next = ready.ok().flatten().unwrap_or(Blocked);
+                if next != Active {
+                    change(task, next)?;
+                    continue;
+                }
+                let active = change(task, Active)?;
+                let result = timeout(
+                    Duration::from_secs(90),
+                    self.dispatch_batch(&state, login, active),
+                )
+                .await;
+                if !matches!(result, Ok(Some(()))) {
+                    let current = tasks.current(owner, &task.task_id).ok()??;
+                    change(&current, Unverified)?;
+                }
+                continue;
+            }
+            let mut waiting = false;
+            for task in &rows {
+                let e = task.entry()?;
+                if !e.status.occupies()
+                    || task.phase != Phase::Confirmed
+                    || task.step != Step::Claim(Comment)
+                {
+                    continue;
+                }
+                waiting = true;
+                let status = timeout(Duration::from_secs(20), self.completion(task))
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(Unverified);
+                if status != e.status {
+                    change(task, status)?;
+                }
+            }
+            if !waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        Some(())
+    }
+
+    async fn preflight(
+        &self,
+        state: &AppState,
+        p: &WorktreePermit,
+        task: &DevelopmentTask,
+        rows: &[DevelopmentTask],
+    ) -> Option<Status> {
+        let b = &task.target.binding;
+        for dep in &task.entry()?.dependencies {
+            let predecessor = rows.iter().find(|t| t.target.ticket.number == *dep)?;
+            let base = &predecessor.target.binding;
+            if base.base != b.base
+                || base.tree != b.tree
+                || self.completion(predecessor).await? != predecessor.entry()?.status
+            {
+                return None;
+            }
+        }
+        let n = task.target.ticket.number;
+        let preview = self
+            .registration
+            .preview(n as u64, |path| self.get(path))
+            .await?;
+        if !preview.can_comment
+            || preview.ticket["candidate"] != true
+            || task.creation.as_ref()?.digest != preview.proof_digest()
+        {
+            return None;
+        }
+        let target = self
+            .inspect_target(
+                state,
+                p,
+                b.generation,
+                n,
+                &preview.ticket,
+                Some(&b.session_id),
+            )
+            .await?;
+        if target != task.target {
+            return None;
+        }
+        Some(if self.main_matches(b).await? {
+            Active
+        } else {
+            BaseChanged
+        })
+    }
+
+    async fn main_matches(&self, b: &Binding) -> Option<bool> {
+        let p = self.registration.binding.as_ref()?;
+        let head = history(
+            &p.repo,
+            p.repo_id,
+            "main",
+            self.get("history/main".into()).await?,
+        )?;
+        Some(head.oid == b.base && head.tree == b.tree)
+    }
+
+    pub(super) async fn verify_batch_claim(
+        &self,
+        state: &AppState,
+        login: i64,
+        task: &DevelopmentTask,
+    ) -> Option<()> {
+        let Some(entry) = task.entry() else {
+            return Some(());
+        };
+        let owner = self.registration.account_id;
+        let origin = state
+            .store
+            .development_tasks()
+            .by_request(owner, &entry.claim.bound_request)
+            .ok()??;
+        if origin.attempt_id != task.attempt_id
+            || origin.task_id != task.task_id
+            || origin.target != task.target
+            || origin.phase != Phase::Waiting
+            || origin.entry() != Some(entry)
+        {
+            return None;
+        }
+        let (_, verified, _) = self
+            .worktree_result(state, login, origin, WorktreeAction::Lookup)
+            .await?;
+        (verified && self.main_matches(&task.target.binding).await?).then_some(())
+    }
+
+    async fn dispatch_batch(
+        &self,
+        state: &AppState,
+        login: i64,
+        task: DevelopmentTask,
+    ) -> Option<()> {
+        let (task, verified, _) = self
+            .worktree_result(state, login, task, WorktreeAction::Create)
+            .await?;
+        if !verified {
+            return None;
+        }
+        let plan = task.entry()?.claim.clone();
+        let claimed = self
+            .publish_claim(
+                state,
+                login,
+                task,
+                &plan,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .await?
+            .ok()?;
+        (claimed.step == Step::Claim(Comment) && claimed.phase == Phase::Confirmed).then_some(())
+    }
+
+    async fn completion(&self, task: &DevelopmentTask) -> Option<Status> {
+        let plan = task.claim.as_ref()?;
+        let b = &task.target.binding;
+        let receipt = self
+            .get(format!("claims/{}/completion", plan.operation(Comment)))
+            .await?;
+        let status = match receipt["state"].as_str()? {
+            "review" => Review,
+            "rework" => Rework,
+            "released" => Released,
+            "merged" => {
+                verify_merge(
+                    &plan.repo,
+                    task.target.ticket.repository_id,
+                    &b.base,
+                    receipt["merge_commit"].as_str()?,
+                    receipt["merge_tree"].as_str()?,
+                    |path| self.get(path),
+                )
+                .await?
+            }
+            _ => return None,
+        };
+        let mut expected = json!({"state":receipt["state"],"base":b.base,"tree":b.tree,"branch":b.branch,
+            "claim":self.readback(task).await?});
+        if let Merged { commit, tree } = &status {
+            expected["accepted"] = json!(true);
+            expected["merge_commit"] = json!(commit);
+            expected["merge_tree"] = json!(tree);
+        }
+        if receipt != expected {
+            return None;
+        }
+        for effect in [Assign, AddProgress, RemoveReady] {
+            if self
+                .get(format!("claims/{}", plan.operation(effect)))
+                .await?
+                != self.command(task, plan, effect)?
+            {
+                return None;
+            }
+        }
+        Some(status)
+    }
+}
+
+#[derive(serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Commit {
+    repo: String,
+    repo_id: i64,
+    oid: String,
+    tree: String,
+    parent: Option<String>,
+}
+
+fn history(repo: &str, id: i64, key: &str, value: Value) -> Option<Commit> {
+    let commit: Commit = serde_json::from_value(value).ok()?;
+    let valid = |oid: &str| {
+        matches!(oid.len(), 40 | 64)
+            && oid.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+            && !oid.bytes().all(|b| b == b'0')
+    };
+    (commit.repo == repo
+        && commit.repo_id == id
+        && (key == "main" || key == commit.oid)
+        && valid(&commit.oid)
+        && valid(&commit.tree)
+        && commit.tree.len() == commit.oid.len()
+        && commit
+            .parent
+            .as_ref()
+            .is_none_or(|p| valid(p) && p.len() == commit.oid.len()))
+    .then_some(commit)
+}
+
+// Follow a bounded first-parent chain from a separately read branch tip.
+// A completion flag, a closed ticket or the approved input alone proves nothing.
+async fn verify_merge<F: Future<Output = Option<Value>>>(
+    repo: &str,
+    id: i64,
+    base: &str,
+    commit: &str,
+    tree: &str,
+    get: impl Fn(String) -> F,
+) -> Option<Status> {
+    if commit == base || commit.len() != base.len() {
+        return None;
+    }
+    let main = || async { history(repo, id, "main", get("history/main".into()).await?) };
+    let tip = main().await?;
+    let mut current = &tip;
+    let mut ancestor;
+    for _ in 0..16 {
+        if current.oid == commit {
+            return (current.tree == tree && main().await? == tip).then(|| Merged {
+                commit: commit.into(),
+                tree: tree.into(),
+            });
+        }
+        let key = current.parent.as_ref()?;
+        ancestor = history(repo, id, key, get(format!("history/{key}")).await?)?;
+        current = &ancestor;
+    }
+    None
+}
+
+#[tokio::test]
+async fn batch_needs_the_accepted_commit_and_tree_in_current_main_history() {
+    let base = "a".repeat(40);
+    let commit = "b".repeat(40);
+    let tree = "c".repeat(40);
+    let tip = "d".repeat(40);
+    let get = |path: String| {
+        let data = match path.as_str() {
+            "history/main" => {
+                json!({"repo":"a/b","repo_id":7,"oid":tip,"tree":tree,"parent":commit})
+            }
+            s if s == format!("history/{commit}") => {
+                json!({"repo":"a/b","repo_id":7,"oid":commit,"tree":tree,"parent":null})
+            }
+            _ => Value::Null,
+        };
+        async move { Some(data) }
+    };
+    for (sha, version, valid) in [
+        (&commit, &tree, true),
+        (&base, &tree, false),
+        (&commit, &base, false),
+    ] {
+        let proof = verify_merge("a/b", 7, &base, sha, version, get).await;
+        assert_eq!(proof.is_some(), valid);
+    }
+    assert!(
+        verify_merge("a/b", 7, &commit, &commit, &tree, get)
+            .await
+            .is_none()
+    );
+    assert!(
+        verify_merge("a/b", 8, &base, &commit, &tree, get)
+            .await
+            .is_none()
+    );
+}
