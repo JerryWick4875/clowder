@@ -1,6 +1,7 @@
 //! Owner-only GitHub reads. A separate credential-free local sandbox can simulate claims.
 use super::*;
 pub(super) mod binding;
+pub(super) mod check;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Read};
@@ -9,6 +10,7 @@ use std::io::{IsTerminal, Read};
 #[serde(deny_unknown_fields)]
 struct Registration {
     isolated_https: bool,
+    check_recipe: Option<String>,
     account_id: i64,
     username: String,
     repo: String,
@@ -43,6 +45,10 @@ impl Registration {
         // GitHub's installation repository list does not name the installation.
         let identity = Sha256::digest(format!("{}:{}", record.installation_id, record.token));
         (record.isolated_https
+            && record
+                .check_recipe
+                .as_ref()
+                .is_none_or(|r| r == clowder_protocol::PROJECT_CHECK && record.binding.is_some())
             && record.binding.as_ref().is_none_or(|p| {
                 p.valid()
                     && p.repo == record.repo
@@ -199,6 +205,7 @@ pub(super) struct Trial {
     client: reqwest::Client,
     revision: String,
     permits: Semaphore,
+    checks: Mutex<HashMap<String, check::Pending>>,
     authority: u64,
     pending: Mutex<HashMap<String, binding::Confirmation>>,
 }
@@ -249,6 +256,7 @@ impl Trial {
             client,
             revision: auth::generate_token(),
             permits: Semaphore::new(2),
+            checks: Mutex::default(),
             authority: OsRng.next_u64().max(1),
             pending: Mutex::new(HashMap::new()),
         }))

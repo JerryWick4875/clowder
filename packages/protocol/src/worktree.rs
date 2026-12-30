@@ -84,4 +84,155 @@ pub struct WorktreeInspection {
 pub enum WorktreeFrame {
     InspectWorktree(WorktreeProbe),
     WorktreeInspection(WorktreeInspection),
+    RunProjectCheck(Box<ProjectCheck>),
+    ProjectReceipt(Box<ProjectReceipt>),
+}
+
+pub const PROJECT_CHECK: &str = "just_check_v1";
+
+/// Never contains a command line, environment, runtime path or credentials.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectCheck {
+    pub probe: WorktreeProbe,
+    pub version: WorktreeVersion,
+    pub recipe: String,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub revision: u64,
+    pub authority: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum CheckResult {
+    NotRun,
+    Changed,
+    Incomplete,
+    Finished,
+    Unknown,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Suite {
+    pub unit: String,
+    pub passed: u32,
+    pub failed: u32,
+    pub ignored: u32,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckSummary {
+    pub suites: Vec<Suite>,
+    pub first_failure: Option<String>,
+    pub incomplete: bool,
+}
+
+// Only fixed unit names and steps from the project recipe can leave the Daemon.
+pub const RUST_UNITS: &[&str] = &[
+    "apps/cli",
+    "apps/daemon",
+    "apps/server",
+    "packages/protocol",
+    "packages/github",
+    "packages/offline",
+];
+pub const NODE_UNITS: &[&str] = &["apps/web", "packages/ui"];
+
+pub fn check_steps(unit: &str) -> &'static [&'static str] {
+    if RUST_UNITS.contains(&unit) {
+        &[
+            "cargo clippy --all-targets -- -D warnings",
+            "cargo fmt --check",
+            "cargo test",
+        ]
+    } else if NODE_UNITS.contains(&unit) {
+        &["npm run lint", "npm run typecheck", "npm run test"]
+    } else {
+        &[]
+    }
+}
+
+pub fn check_step(text: &str) -> Option<(&str, &str)> {
+    let (unit, step) = text.split_once(": ")?;
+    check_steps(unit).contains(&step).then_some((unit, step))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckReport {
+    pub result: CheckResult,
+    pub started_ms: Option<u64>,
+    pub ended_ms: Option<u64>,
+    pub elapsed_ms: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub summary: CheckSummary,
+}
+
+impl CheckReport {
+    pub fn unknown() -> Self {
+        Self {
+            result: CheckResult::Unknown,
+            started_ms: None,
+            ended_ms: None,
+            elapsed_ms: None,
+            exit_code: None,
+            summary: CheckSummary::default(),
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        let summary = &self.summary;
+        if summary.suites.len() > NODE_UNITS.len() + RUST_UNITS.len()
+            || summary.suites.iter().enumerate().any(|(i, s)| {
+                check_steps(&s.unit).is_empty()
+                    || summary.suites[..i].iter().any(|other| other.unit == s.unit)
+            })
+            || summary
+                .first_failure
+                .as_deref()
+                .is_some_and(|s| check_step(s).is_none())
+            || self.exit_code.is_some_and(|c| !(0..=125).contains(&c))
+        {
+            return false;
+        }
+        let timed = self.started_ms.is_some()
+            && self.ended_ms >= self.started_ms
+            && self.elapsed_ms.is_some();
+        match self.result {
+            CheckResult::Finished => {
+                timed
+                    && match self.exit_code {
+                        Some(0) => {
+                            !summary.incomplete
+                                && summary.first_failure.is_none()
+                                && !summary.suites.is_empty()
+                                && summary.suites.iter().all(|s| s.failed == 0 && s.passed > 0)
+                        }
+                        Some(1..=125) => true,
+                        _ => false,
+                    }
+            }
+            CheckResult::NotRun => {
+                self.started_ms.is_none()
+                    && self.exit_code.is_none()
+                    && self.elapsed_ms.is_none()
+                    && self.ended_ms.is_none()
+                    && summary == &CheckSummary::default()
+            }
+            CheckResult::Changed => timed && self.exit_code.is_some(),
+            CheckResult::Incomplete => timed,
+            // A real exit can outlive our ability to verify the input.
+            CheckResult::Unknown => self == &Self::unknown() || (timed && self.exit_code.is_some()),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectReceipt {
+    pub check: ProjectCheck,
+    pub report: CheckReport,
 }

@@ -410,7 +410,15 @@ pub struct FilePendingRequest {
 pub type FilePendingResponses = Arc<Mutex<HashMap<String, FilePendingRequest>>>;
 type FilePendingMap = FilePendingResponses;
 
+#[derive(PartialEq)]
+enum RepositoryAction {
+    Git,
+    Inspect,
+    Check,
+}
+
 enum RepositoryReply {
+    Check(Box<clowder_protocol::ProjectReceipt>),
     Git(GitResponse),
     Inspection(WorktreeInspection),
 }
@@ -965,6 +973,7 @@ fn validated_projection(
 #[derive(Default, Clone, Copy)]
 pub struct DaemonCapabilities {
     pub worktree_inspection: bool,
+    pub project_check: bool,
     pub windows_direct_chat: bool,
     pub delegation_supplement: bool,
     pub chat_references: bool,
@@ -5107,8 +5116,17 @@ impl TargetBroker {
         self.complete_read(pending, RepositoryReply::Inspection(response))
     }
 
+    pub(crate) fn complete_project_check(
+        &self,
+        pending: &GitPendingMap,
+        receipt: Box<clowder_protocol::ProjectReceipt>,
+    ) -> bool {
+        self.complete_read(pending, RepositoryReply::Check(receipt))
+    }
+
     fn complete_read(&self, pending: &GitPendingMap, response: RepositoryReply) -> bool {
         let id = match &response {
+            RepositoryReply::Check(r) => &r.check.probe.request_id,
             RepositoryReply::Git(git) => &git.request_id,
             RepositoryReply::Inspection(reply) => &reply.probe.request_id,
         };
@@ -5164,13 +5182,13 @@ impl TargetBroker {
         let request_id = request.request_id.clone();
         let generation = request.expected_generation;
         let RepositoryReply::Git(response) = self
-            .exchange_read(
+            .exchange_repository(
                 request_id.clone(),
                 environment_id.clone(),
                 request.session_id.clone(),
                 generation,
                 serialized,
-                false,
+                RepositoryAction::Git,
             )
             .await?
         else {
@@ -5210,13 +5228,13 @@ impl TargetBroker {
             .map_err(|_| TargetError::InvalidResponse)?;
         let environment_id = &probe.permit.environment_id;
         let RepositoryReply::Inspection(reply) = self
-            .exchange_read(
+            .exchange_repository(
                 probe.request_id.clone(),
                 environment_id.clone(),
                 probe.permit.session_id.clone(),
                 probe.generation,
                 serialized,
-                true,
+                RepositoryAction::Inspect,
             )
             .await?
         else {
@@ -5242,14 +5260,41 @@ impl TargetBroker {
         Ok(version)
     }
 
-    async fn exchange_read(
+    pub(crate) async fn project_check(
+        &self,
+        check: clowder_protocol::ProjectCheck,
+    ) -> Result<clowder_protocol::CheckReport, TargetError> {
+        let probe = &check.probe;
+        let payload =
+            serde_json::to_string(&WorktreeFrame::RunProjectCheck(Box::new(check.clone())))
+                .map_err(|_| TargetError::InvalidResponse)?;
+        let response = self
+            .exchange_repository(
+                probe.request_id.clone(),
+                probe.permit.environment_id.clone(),
+                probe.permit.session_id.clone(),
+                probe.generation,
+                payload,
+                RepositoryAction::Check,
+            )
+            .await?;
+        let RepositoryReply::Check(receipt) = response else {
+            return Err(TargetError::Mismatch);
+        };
+        if receipt.check != check || !receipt.report.valid() {
+            return Err(TargetError::Mismatch);
+        }
+        Ok(receipt.report)
+    }
+
+    async fn exchange_repository(
         &self,
         request_id: String,
         environment_id: String,
         session_id: String,
         expected_generation: u64,
         serialized: String,
-        inspection: bool,
+        action: RepositoryAction,
     ) -> Result<RepositoryReply, TargetError> {
         struct SessionGitSlotGuard {
             in_flight: Arc<Mutex<HashMap<String, usize>>>,
@@ -5308,7 +5353,8 @@ impl TargetBroker {
                 return Err(TargetError::GenerationMismatch);
             }
             if entry.daemon_capabilities.windows_direct_chat
-                || inspection && !entry.daemon_capabilities.worktree_inspection
+                || action != RepositoryAction::Git && !entry.daemon_capabilities.worktree_inspection
+                || action == RepositoryAction::Check && !entry.daemon_capabilities.project_check
             {
                 return Err(TargetError::Mismatch);
             }
@@ -5389,7 +5435,12 @@ impl TargetBroker {
             registration_id,
         };
         tracing::info!(request_id=%request_id,session_id=%session_id,environment_id=%environment_id,"git request dispatched");
-        let response = match tokio::time::timeout(self.git_timeout, &mut receiver).await {
+        let timeout = if action == RepositoryAction::Check {
+            Duration::from_secs(6 * 3600)
+        } else {
+            self.git_timeout
+        };
+        let response = match tokio::time::timeout(timeout, &mut receiver).await {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => return Err(TargetError::Unavailable),
             Err(_) => return Err(TargetError::Timeout),

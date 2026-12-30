@@ -38,10 +38,15 @@ impl Trial {
             return unverified();
         }
 
+        let Ok(step) = tasks.overview_step(owner, &task) else {
+            return unverified();
+        };
         // Intermediate receipts never prove a completed claim. Do not contact
         // a real repository when querying a saved sandbox reservation.
         let claim_ok = match task.step {
-            Step::Claim(ClaimEffect::Comment) if task.phase == Phase::Confirmed => {
+            Step::Claim(ClaimEffect::Comment)
+                if task.phase == Phase::Confirmed || step == Step::Check =>
+            {
                 matches!(
                     tokio::time::timeout(Duration::from_secs(20), self.readback(&task)).await,
                     Ok(Some(_))
@@ -73,7 +78,7 @@ impl Trial {
             Some(Next::Server) => "server",
             None => return unverified(),
         };
-        let step = match task.step {
+        let step = match step {
             Step::Claim(_) => "claim",
             Step::Implement => "implement",
             Step::Check => "check",

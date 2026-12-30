@@ -158,3 +158,42 @@ test('claim requires the displayed assignee, labels and comment and only queries
   expect(requests[4]).toMatchObject({ request_id: requests[3]?.request_id, confirmation: 'preview',
     approvals: { actor: 'tester', add: 'in-progress', remove: 'ready-for-agent', comment: 'agent: example' } })
 })
+
+test('project checks require a fresh version and never retry a lost confirmation', async () => {
+  const actions: string[] = []
+  let operation = ''
+  const version = { head: 'a'.repeat(40), tree: 'b'.repeat(40), manifest: 'c'.repeat(64) }
+  vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+    if (url === '/api/github/ticket') return Response.json({ ...result(options), ticket_digest: 'a'.repeat(64) })
+    const input = JSON.parse(String(options.body))
+    const body = { ...input, task_id: 'task', recipe: 'just_check_v1' }
+    if (url === '/api/github/binding') return Response.json({
+      ...body, session_id: 'root', environment_id: 'linux', instance_id: 'tool', generation: 1,
+      system_account: 'trial', directory: '/work', branch: 'demo', base: 'd'.repeat(40),
+      bound_request: 'bound', can_claim: true, needs_review: false, check_recipe: 'just_check_v1',
+    })
+    actions.push(input.action)
+    if (input.action === 'inspect') {
+      operation = input.request_id
+      return Response.json({ ...body, history: [], can_run: true, version, confirmation: 'short-lived' })
+    }
+    if (input.action === 'confirm') throw new Error('offline')
+    return Response.json({ ...body, history: [{ ...version, request_id: operation, phase: 'Unknown', report: null }], can_run: false })
+  })
+  render(<TicketPreview binding repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  lookup('42')
+  fireEvent.click(await screen.findByText('进入确认页'))
+  fireEvent.click(await screen.findByText('查询绑定'))
+  fireEvent.click(await screen.findByText('核对候选版本'))
+  await screen.findByText(version.tree)
+  expect(screen.getByText('核对领取内容')).toBeTruthy()
+  expect(actions).toEqual(['inspect'])
+  fireEvent.click(screen.getByText('确认运行 just check'))
+  await screen.findByRole('alert')
+  expect(screen.queryByText('确认运行 just check')).toBeNull()
+  expect(screen.queryByText('核对领取内容')).toBeNull()
+  fireEvent.click(screen.getByText('查询检查记录'))
+  await screen.findByText('结果未知，待核对')
+  expect(screen.queryByText('核对候选版本')).toBeNull()
+  expect(actions).toEqual(['inspect', 'confirm', 'history'])
+})

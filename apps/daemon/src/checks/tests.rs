@@ -255,3 +255,98 @@ fn a_lost_terminal_write_keeps_the_slot_and_never_reports_a_live_child() {
         Err(Error::Reserved)
     );
 }
+
+#[test]
+fn project_summary_keeps_counts_and_first_failed_step_without_raw_output() {
+    let log = b"==> apps/daemon: cargo test\n\
+    test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\
+    test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s\n\
+    FAIL: apps/daemon: cargo test\n==> apps/web: npm run test\n Tests  3 passed | 1 skipped (4)\n\
+    FAIL: private message\n";
+    let report = summary::read(&log[..]).unwrap();
+    assert_eq!(report.suites.len(), 2);
+    let first = &report.suites[0];
+    assert_eq!(
+        (&*first.unit, first.passed, first.failed, first.ignored),
+        ("apps/daemon", 5, 1, 1)
+    );
+    assert_eq!(report.suites[1].ignored, 1);
+    assert_eq!(
+        report.first_failure.as_deref(),
+        Some("apps/daemon: cargo test")
+    );
+    assert!(!serde_json::to_string(&report).unwrap().contains("private"));
+}
+
+#[test]
+fn unavailable_final_inspection_keeps_the_slot_and_observed_exit() {
+    use clowder_protocol::{CheckReport, CheckResult};
+    let mut report = CheckReport {
+        result: CheckResult::Incomplete,
+        started_ms: Some(1),
+        ended_ms: Some(2),
+        elapsed_ms: Some(1),
+        exit_code: Some(0),
+        summary: summary::read(&b"==> apps/web: npm run test\n Tests  3 passed (3)\n"[..]).unwrap(),
+    };
+    let mut expected = report.clone();
+    expected.result = CheckResult::Unknown;
+    assert_eq!(
+        project::settle(&mut report, None, Path::new(".")),
+        Outcome::NeedsVerification
+    );
+    assert_eq!(report, expected);
+    assert!(report.valid());
+    assert_eq!(
+        project::settle(&mut report, Some(false), Path::new(".")),
+        Outcome::Exited(0)
+    );
+    assert_eq!(report.result, CheckResult::Changed);
+}
+
+#[test]
+fn successful_exit_with_missing_conflicting_or_truncated_counts_needs_review() {
+    use clowder_protocol::{CheckReport, CheckResult};
+    let mut report = CheckReport {
+        result: CheckResult::Finished,
+        started_ms: Some(1),
+        ended_ms: Some(2),
+        elapsed_ms: Some(1),
+        exit_code: Some(0),
+        summary: Default::default(),
+    };
+    for raw in [
+        "all checks passed",
+        "==> apps/web: npm run test\n Tests  2 passed (3)",
+        "==> apps/web: npm run test\n Tests  1 failed | 1 passed (2)",
+        "==> apps/secret: npm run test\n Tests  8 passed (8)",
+        "==> apps/web: npm run test\n Tests  3 passed (3)\nSKIP: lint",
+    ] {
+        report.summary = summary::read(raw.as_bytes()).unwrap();
+        assert!(!report.valid(), "{raw}");
+    }
+    let good = b"==> apps/web: npm run test\n Tests  3 passed (3)\n";
+    report.summary = summary::read(&good[..]).unwrap();
+    assert!(report.valid());
+    report.result = CheckResult::Unknown;
+    assert!(report.valid());
+    report.elapsed_ms = None;
+    assert!(!report.valid());
+    report.elapsed_ms = Some(1);
+    report.result = CheckResult::Finished;
+    report.summary = summary::read(std::io::Read::chain(
+        &good[..],
+        std::io::Read::take(std::io::repeat(0), 2 * 1024 * 1024),
+    ))
+    .unwrap();
+    assert!(!report.valid());
+    for state in [
+        CheckResult::Changed,
+        CheckResult::Incomplete,
+        CheckResult::Unknown,
+    ] {
+        report.result = state;
+        report.exit_code = Some(143);
+        assert!(!report.valid());
+    }
+}

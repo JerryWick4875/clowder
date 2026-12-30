@@ -131,7 +131,10 @@ pub(in crate::server) async fn handle(
                 .targets
                 .is_generation_current(&b.environment_id, b.generation)
             || task.phase != Phase::Waiting;
-        return input.recorded(&task, review, registration.claim_sandbox.is_some());
+        let Ok(bound) = state.store.development_tasks().bound_request(owner, &task) else {
+            return denied();
+        };
+        return input.recorded(&task, review, registration, &bound);
     }
     let check = trial.reserve(&state, p, browser.session_id, &input);
     match tokio::time::timeout(Duration::from_secs(if claiming { 60 } else { 21 }), check).await {
@@ -248,7 +251,8 @@ impl Trial {
                     return Some(input.recorded(
                         &saved.task,
                         false,
-                        self.registration.claim_sandbox.is_some(),
+                        &self.registration,
+                        &saved.task.request_id,
                     ));
                 }
                 if !state
@@ -335,12 +339,21 @@ impl Input {
         })
     }
 
-    fn recorded(&self, task: &DevelopmentTask, review: bool, sandbox: bool) -> Response {
+    fn recorded(
+        &self,
+        task: &DevelopmentTask,
+        review: bool,
+        registration: &Registration,
+        bound: &str,
+    ) -> Response {
         let mut value = self.view(&task.target.binding);
         value["task_id"] = json!(task.task_id);
-        value["bound_request"] = json!(task.request_id);
+        value["bound_request"] = json!(bound);
+        if let Some(recipe) = &registration.check_recipe {
+            value["check_recipe"] = json!(recipe);
+        }
         value["needs_review"] = json!(review);
-        if sandbox && !review && task.revision == 1 {
+        if registration.claim_sandbox.is_some() && !review && task.revision == 1 {
             value["can_claim"] = json!(true);
         }
         Json(value).into_response()
