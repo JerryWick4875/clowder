@@ -747,3 +747,94 @@ fn candidate_commit_requires_its_own_receipt_and_preserves_an_uncertain_revision
             .is_err()
     );
 }
+
+#[test]
+fn development_authorization_reserves_only_a_fresh_root_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let store = Store::open_initialized(&path).unwrap();
+    let login = store
+        .create_login_session(1, &[1; 32], "alice", 0, i64::MAX)
+        .unwrap();
+    let mut tasks = store.development_tasks();
+    let approval = DevelopmentAuthorization {
+        login,
+        scope: clowder_protocol::DevelopmentScope {
+            codex_version: "0.179.0".into(),
+            files: vec!["src/main.rs".into()],
+        },
+        digest: "ticket".into(),
+        confirmation_hash: "once".into(),
+    };
+    let mut t = target();
+    assert!(tasks.authorize(1, "old", &t, &approval).is_err());
+    t.binding.session_id = format!("dev_{}", "a".repeat(32));
+    assert!(tasks.authorize(1, "used-instance", &t, &approval).is_err());
+    t.binding.instance_id = "codex-development".into();
+    let saved = tasks.authorize(1, "first", &t, &approval).unwrap();
+    assert_eq!(saved.task.authorization.as_ref(), Some(&approval));
+    assert_eq!(
+        tasks.by_request(1, "first").unwrap(),
+        Some(saved.task.clone())
+    );
+    assert!(tasks.authorize(1, "first", &t, &approval).unwrap().replayed);
+    assert!(tasks.authorize(1, "duplicate", &t, &approval).is_err());
+    assert!(
+        tasks
+            .record(1, "dispatch", &t, Change::Intent(&saved.task))
+            .is_err()
+    );
+    assert!(
+        store
+            .find_chat_session_for_account(&t.binding.session_id, 1)
+            .unwrap()
+            .is_none()
+    );
+    t.binding.session_id = format!("dev_{}", "b".repeat(32));
+    t.ticket.number += 1;
+    assert!(tasks.authorize(1, "other", &t, &approval).is_err());
+    let peer = store
+        .create_login_session(1, &[2; 32], "alice", 0, i64::MAX)
+        .unwrap();
+    tasks
+        .require_authorization_review(1, peer, &saved.task)
+        .unwrap();
+    assert_eq!(
+        tasks.for_worktree(1, (1, 2)).unwrap(),
+        Some(saved.task.clone())
+    );
+
+    tasks
+        .require_authorization_review(1, login, &saved.task)
+        .unwrap();
+    tasks
+        .require_authorization_review(1, login, &saved.task)
+        .unwrap();
+    drop(store);
+    let store = Store::open_initialized(&path).unwrap();
+    let mut tasks = store.development_tasks();
+    let mut expected = saved.task;
+    expected.phase = Phase::Unknown;
+    expected.revision += 1;
+    assert_eq!(
+        tasks.for_worktree(1, (1, 2)).unwrap(),
+        Some(expected.clone())
+    );
+    assert!(tasks.authorize(1, "other", &t, &approval).is_err());
+    let replay = tasks
+        .authorize(1, "first", &expected.target, &approval)
+        .unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.task, expected);
+    assert_eq!(
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM chat_sessions WHERE id GLOB 'dev_*'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+}

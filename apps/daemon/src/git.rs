@@ -4671,6 +4671,7 @@ mod unit_tests {
             let main = project.join("main");
             clean_git(project, &["init", "-b", "main", "main"]);
             std::fs::write(main.join("file"), "base").unwrap();
+            std::fs::write(main.join("main.rs"), "fn main() {}").unwrap();
             std::fs::write(main.join(".gitignore"), "*.tmp").unwrap();
             clean_git(&main, &["add", "."]);
             clean_git(&main, &["commit", "-m", "base"]);
@@ -4710,6 +4711,39 @@ mod unit_tests {
             let original = inspect(probe.clone()).await.unwrap();
             assert_eq!(original.head.len(), 40);
             assert_eq!(original.manifest.len(), 64);
+            let mut local = permit.clone();
+            local.session_id = "new".into();
+            let scope = clowder_protocol::DevelopmentScope {
+                codex_version: "0.179.0".into(),
+                files: vec!["main.rs".into()],
+            };
+            let mut requested = clowder_protocol::DevelopmentProbe {
+                probe: probe.clone(),
+                scope: scope.clone(),
+                authority: 2,
+            };
+            let authorize = |r| service.inspect_development(&local, &scope, r, Some(1));
+            assert!(authorize(requested.clone()).await.is_none());
+            requested.probe.permit.session_id = format!("dev_{}", "a".repeat(32));
+            assert!(authorize(requested.clone()).await.is_none());
+            local.instance_id = "codex-development".into();
+            requested
+                .probe
+                .permit
+                .instance_id
+                .clone_from(&local.instance_id);
+            let authorize = |r| service.inspect_development(&local, &scope, r, Some(1));
+            assert!(authorize(requested.clone()).await == Some(original.clone()));
+            let mut changed = requested.clone();
+            changed.scope.files.push("other.rs".into());
+            assert!(authorize(changed).await.is_none());
+            requested.scope.files[0] = "missing.rs".into();
+            assert!(
+                service
+                    .inspect_development(&local, &requested.scope, requested.clone(), Some(1))
+                    .await
+                    .is_none()
+            );
             let mut stale = probe.clone();
             stale.generation = 2;
             assert!(inspect(stale).await.is_none());

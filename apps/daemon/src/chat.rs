@@ -2416,6 +2416,19 @@ impl ChatService {
         self.instance_capabilities.clone()
     }
 
+    /// Neither the proposed root nor the dedicated instance may reuse ordinary chat state.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn development_available(&self, session: &str, instance: &str) -> bool {
+        let conn = self.store.conn.lock().unwrap_or_else(|p| p.into_inner());
+        conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM chat_sessions WHERE clowder_session_id=?
+             OR (environment_id=? AND instance_id=?))",
+            params![session, self.environment_id, instance],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    }
+
     /// Read-only projection of a persisted session's workspace binding for
     /// `FileService`. Intentionally excludes `native_session_id` and never
     /// touches or starts any Agent adapter.

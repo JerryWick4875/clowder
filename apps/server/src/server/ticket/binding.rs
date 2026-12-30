@@ -1,6 +1,7 @@
 //! A preview is one short-lived, browser-local confirmation of a fixed target.
 //! Claims require separate approval and only run against the local sandbox.
 mod claim;
+mod development;
 mod overview;
 pub(super) mod report;
 use super::*;
@@ -11,6 +12,9 @@ use std::time::Instant;
 #[derive(serde::Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Action {
+    InspectDevelopment,
+    AuthorizeDevelopment,
+    LookupDevelopment,
     Inspect,
     Confirm,
     Lookup,
@@ -32,6 +36,7 @@ pub(in crate::server) struct Input {
     ticket_digest: Option<String>,
     confirmation: Option<String>,
     approvals: Option<Value>,
+    development_v1: Option<clowder_protocol::DevelopmentScope>,
     report: Option<report::Request>,
 }
 
@@ -79,6 +84,16 @@ pub(in crate::server) async fn handle(
     if input.revision != trial.revision || input.repo != registration.repo {
         return denied();
     }
+    let developing = matches!(
+        input.action,
+        Action::InspectDevelopment | Action::AuthorizeDevelopment | Action::LookupDevelopment
+    );
+    if developing != registration.development_v1.is_some()
+        || (input.action == Action::AuthorizeDevelopment) != input.development_v1.is_some()
+        || input.development_v1.is_some() && input.development_v1 != registration.development_v1
+    {
+        return denied();
+    }
     let valid_number = match input.action {
         Action::Overview => input.number == 0,
         _ => (1..=9_007_199_254_740_991).contains(&input.number),
@@ -86,12 +101,15 @@ pub(in crate::server) async fn handle(
     if !valid_number
         || !clowder_protocol::is_valid_chat_request_id(&input.request_id)
         || clowder_github::contains_secret(&input.request_id)
-        || matches!(input.action, Action::Confirm | Action::Claim) != input.confirmation.is_some()
+        || matches!(
+            input.action,
+            Action::Confirm | Action::Claim | Action::AuthorizeDevelopment
+        ) != input.confirmation.is_some()
         || (input.action == Action::Claim) != input.approvals.is_some()
         || (input.action == Action::Report) != input.report.is_some()
         || (!matches!(
             input.action,
-            Action::Lookup | Action::Overview | Action::Report
+            Action::Lookup | Action::LookupDevelopment | Action::Overview | Action::Report
         )) != input.ticket_digest.is_some()
     {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
@@ -104,6 +122,22 @@ pub(in crate::server) async fn handle(
         return rate_limited(1);
     };
     let owner = context.account_id;
+    if developing {
+        match state
+            .store
+            .development_tasks()
+            .by_request(owner, &input.request_id)
+        {
+            Ok(Some(task)) if input.action != Action::InspectDevelopment => {
+                return trial
+                    .lookup_development(&state, browser.session_id, &input, &task)
+                    .await
+                    .unwrap_or_else(|| error_response(StatusCode::NOT_FOUND, "not_found"));
+            }
+            Ok(None) if input.action != Action::LookupDevelopment => {}
+            _ => return error_response(StatusCode::NOT_FOUND, "not_found"),
+        }
+    }
     if input.action == Action::Overview {
         return trial.overview(&state, p, browser.session_id, &input).await;
     }
@@ -199,7 +233,17 @@ impl Trial {
         };
         let owner = self.registration.account_id;
         let tasks = state.store.development_tasks();
-        tasks.check_root(owner, p).ok()?;
+        let scope = self.registration.development_v1.as_ref();
+        if scope.is_none() {
+            tasks.check_root(owner, p).ok()?;
+        } else if tasks
+            .for_ticket(owner, p.repo_id, input.number)
+            .ok()?
+            .is_some()
+            || tasks.for_worktree(owner, p.directories[1]).ok()?.is_some()
+        {
+            return None;
+        }
         let read = self
             .registration
             .preview(input.number as u64, |path| self.get(path));
@@ -216,15 +260,27 @@ impl Trial {
         if matches!(input.action, Action::InspectClaim | Action::Claim) && !can_comment {
             return comment_limit(state, login);
         }
-        let version = state
-            .targets
-            .inspect_worktree(WorktreeProbe {
-                request_id: auth::generate_token(),
-                generation,
-                permit: p.clone(),
-            })
-            .await
-            .ok()?;
+        let mut probe = WorktreeProbe {
+            request_id: auth::generate_token(),
+            generation,
+            permit: p.clone(),
+        };
+        let (version, session_id) = if let Some(scope) = scope {
+            if ticket["parent"]["state"] != "open" {
+                return None;
+            }
+            let session_id = prior
+                .as_ref()
+                .map(|c| c.target.binding.session_id.clone())
+                .unwrap_or_else(|| format!("dev_{:032x}", rand::random::<u128>()));
+            probe.permit.session_id.clone_from(&session_id);
+            (self.inspect_scope(state, probe, scope).await?, session_id)
+        } else {
+            (
+                state.targets.inspect_worktree(probe).await.ok()?,
+                p.session_id.clone(),
+            )
+        };
         let target = Target {
             ticket: Ticket {
                 host: "github.com".into(),
@@ -233,7 +289,7 @@ impl Trial {
                 ticket_id: ticket["issue_id"].as_str()?.parse().ok()?,
             },
             binding: Binding {
-                session_id: p.session_id.clone(),
+                session_id,
                 environment_id: p.environment_id.clone(),
                 instance_id: p.instance_id.clone(),
                 system_account: p.system_account.clone(),
@@ -264,6 +320,20 @@ impl Trial {
                     if c.target != target || Instant::now() >= c.expires {
                         return None;
                     }
+                    if let Some(scope) = scope {
+                        let authorization = crate::db::development::DevelopmentAuthorization {
+                            login,
+                            scope: scope.clone(),
+                            digest: expected.clone(),
+                            confirmation_hash: digest(&json!(input.confirmation.as_ref()?)),
+                        };
+                        let saved = state
+                            .store
+                            .development_tasks()
+                            .authorize(owner, &input.request_id, &target, &authorization)
+                            .ok()?;
+                        return Some(input.authorized(&saved.task, scope, false));
+                    }
                     let saved = state
                         .store
                         .development_tasks()
@@ -293,6 +363,9 @@ impl Trial {
                 let key = auth::generate_token();
                 let mut response = input.view(&target.binding);
                 response["confirmation"] = json!(key);
+                if let Some(scope) = scope {
+                    response["development_v1"] = json!(scope);
+                }
                 let claim = if input.action == Action::InspectClaim {
                     let mock = self.registration.claim_sandbox.as_ref()?;
                     let task = tasks.for_ticket(owner, p.repo_id, input.number).ok()??;

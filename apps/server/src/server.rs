@@ -7493,6 +7493,9 @@ async fn daemon_websocket(
     } else {
         crate::targets::DaemonCapabilities {
             windows_direct_chat: false,
+            development: https_only.is_some()
+                && daemon_supports(&headers, clowder_protocol::DEVELOPMENT_CAPABILITY)
+                && !daemon_supports(&headers, clowder_protocol::WORKTREE_CAPABILITY),
             candidate_commit: https_only.is_some()
                 && daemon_supports(&headers, clowder_protocol::CANDIDATE_COMMIT),
             candidate_push: https_only.is_some()
@@ -8890,6 +8893,10 @@ async fn run_daemon_reader<St>(
                             && let Ok(clowder_protocol::WorktreeFrame::ProjectReceipt(receipt))=serde_json::from_str(text.as_str())
                         {
                             state.targets.complete_project_check(&git_pending,receipt);
+                        } else if frame_type==Some("development_inspection")
+                            && let Ok(clowder_protocol::WorktreeFrame::DevelopmentInspection(response))=serde_json::from_str(text.as_str())
+                        {
+                            state.targets.complete_development(&git_pending,response);
                         } else if frame_type==Some("worktree_inspection")
                             && let Ok(clowder_protocol::WorktreeFrame::WorktreeInspection(response))=serde_json::from_str(text.as_str())
                         {

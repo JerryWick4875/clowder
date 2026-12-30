@@ -5313,7 +5313,12 @@ impl Store {
         account_id: i64,
     ) -> Result<Option<ChatSessionRecord>, StoreError> {
         let sql = format!(
-            "{} {} WHERE s.id = ?1 AND s.account_id = ?2",
+            // Reserved development roots have no ordinary model or chat entry point.
+            "{} {} WHERE s.id = ?1 AND s.account_id = ?2
+             AND (s.id NOT GLOB 'dev_*' OR NOT EXISTS (
+               SELECT 1 FROM development_requests d WHERE d.account_id=s.account_id
+                 AND d.snapshot->>'$.target.binding.session_id'=s.id
+                 AND d.snapshot->>'$.authorization' IS NOT NULL))",
             Self::CHAT_SESSION_SELECT,
             Self::CHAT_SESSION_FROM
         );

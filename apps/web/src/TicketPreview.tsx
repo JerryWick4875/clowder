@@ -52,6 +52,7 @@ const reasons: Record<string, string> = {
 const unavailable = '待核对。请检查登录身份、仓库和票据内容，再重新读取。'
 
 type Trial = {
+  development?: boolean
   binding?: boolean
   sandbox?: boolean
   repo: string
@@ -164,7 +165,7 @@ export function TicketPreview(props: Trial) {
           ? <Button variant="primary" onClick={() => void read(ticket)}>进入确认页</Button>
           : <div role="status">暂不能确认。{ticket.reasons.map(key => Object.hasOwn(reasons, key) ? reasons[key] : '信息待核对').join('。')}</div>}
     </article>}
-    {props.binding && !busy && <WorktreeBinding key={JSON.stringify([repo, revision, input, confirming])}
+    {(props.binding || props.development) && !busy && <WorktreeBinding key={JSON.stringify([repo, revision, input, confirming])}
       {...props} number={/^[1-9]\d*$/.test(input) ? Number(input) : 0}
       digest={confirming ? ticket?.ticket_digest : undefined} />}
   </main>
@@ -187,6 +188,8 @@ export interface Binding {
   generation: number
   confirmation?: string
   task_id?: string
+  attempt_id?: string
+  development_v1?: { codex_version: string; files: string[] }
   bound_request?: string
   check_recipe?: string
   candidate_commit_v1?: boolean
@@ -206,13 +209,14 @@ const effects = {
   Assign: '添加负责人', AddProgress: '添加 in-progress', RemoveReady: '移除 ready-for-agent', Comment: '追加领取评论',
 }
 
-function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate, sandbox }: Trial & {
+function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate, sandbox, development }: Trial & {
   number: number
   digest?: string
 }) {
   const [view, setView] = useState<Binding>()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [original, setOriginal] = useState('')
   const [submitted, setSubmitted] = useState('')
   const [commit, setCommit] = useState(0)
   const [push, setPush] = useState(0)
@@ -229,7 +233,11 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
     const confirming = action === 'confirm' || action === 'claim'
     const claiming = action === 'inspect_claim' || action === 'claim'
     if (action === 'claim' && (!approved || !view?.actor || !view?.comment)) return
-    const request = confirming && view?.confirmation ? view.request_id : newRequestId()
+    const operation = development ? { inspect: 'inspect_development', confirm: 'authorize_development',
+      lookup: 'lookup_development', inspect_claim: '', claim: '' }[action] : action
+    const request = development && action === 'lookup' ? original :
+      confirming && view?.confirmation ? view.request_id : newRequestId()
+    if (!operation || !request) return
     if (action === 'claim') setClaimRequest(request)
     setChecked([])
     if (action === 'confirm') setSubmitted(request)
@@ -243,7 +251,8 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
       const response = await fetch('/api/github/binding', {
         method: 'POST', credentials: 'same-origin', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
-        body: JSON.stringify({ repo, revision, number, request_id: request, action,
+        body: JSON.stringify({ repo, revision, number, request_id: request, action: operation,
+          development_v1: development && confirming ? view?.development_v1 : undefined,
           ticket_digest: action === 'lookup' ? undefined : digest,
           confirmation: confirming ? view?.confirmation : undefined,
           approvals: action === 'claim' ? {
@@ -269,6 +278,17 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
         !text(data.task_id) || !text(data.bound_request) || typeof data.needs_review !== 'boolean' ||
         (action === 'inspect_claim' ? !text(data.confirmation) || !text(data.actor) || !text(data.comment) :
           !!data.confirmation) || (action === 'confirm' && data.bound_request !== request)) throw new Error()
+      const scope = data.development_v1
+      if (development) {
+        if (!scope || scope.codex_version !== '0.179.0' || !strings(scope.files) ||
+            !scope.files.length || scope.files.length > 16 || !/^dev_[a-f0-9]{32}$/.test(data.session_id) ||
+            (action !== 'inspect' && (!text(data.attempt_id) || data.bound_request !== request)) ||
+            (confirming && (!view || data.session_id !== view.session_id || data.base !== view.base ||
+              data.branch !== view.branch || data.directory !== view.directory || data.generation !== view.generation ||
+              data.environment_id !== view.environment_id || data.system_account !== view.system_account ||
+              data.instance_id !== view.instance_id ||
+              JSON.stringify(scope) !== JSON.stringify(view.development_v1)))) throw new Error()
+      } else if (scope) throw new Error()
       if (claiming && (!view || view.task_id !== data.task_id || view.bound_request !== data.bound_request ||
           view.session_id !== data.session_id || view.base !== data.base || view.branch !== data.branch ||
           view.directory !== data.directory || view.generation !== data.generation ||
@@ -278,9 +298,12 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
       if (data.claim_request && (!data.effect || !Object.hasOwn(effects, data.effect) ||
           !text(data.actor) || !text(data.comment) || typeof data.verified !== 'boolean' ||
           (!data.needs_review && (!data.verified || data.effect !== 'Comment' || !text(data.comment_id))))) throw new Error()
+      if (development) setOriginal(request)
       setView(data)
     } catch {
-      if (!controller.signal.aborted) setError(claiming ? '领取待核对。请查询绑定，核对原请求号，不要重复领取。' : action === 'inspect'
+      if (!controller.signal.aborted) setError(development ? action === 'inspect'
+        ? '未能核对新会话。请检查专用连接、工作树、工具版本和文件清单。'
+        : '开发授权待核对。请按原请求号查询，不要重复提交。' : claiming ? '领取待核对。请查询绑定，核对原请求号，不要重复领取。' : action === 'inspect'
         ? '工作树待核对。请检查配对、目录、分支和未提交的文件。'
         : '绑定待核对。请按原票号查询占用，核对请求号，不要重复提交。')
     } finally {
@@ -292,10 +315,11 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
   }
 
   return <section className={css.binding}>
-    <h2>专用工作树</h2>
-    {digest && <p className={styles.note}>{sandbox ? '绑定只保留工作树和分支，领取需另行确认。' :
+    <h2>{development ? '新开发会话' : '专用工作树'}</h2>
+    {development && <p className={styles.note}>只允许就清单内的文件申请修改。不会启动工具会话或写入文件，每次补丁仍需本人确认。</p>}
+    {!development && digest && <p className={styles.note}>{sandbox ? '绑定只保留工作树和分支，领取需另行确认。' :
       '仅保留已有工作树和分支，不修改文件，也不领取票据。'}</p>}
-    {submitted && <p>本次绑定请求 {submitted}</p>}
+    {!development && submitted && <p>本次绑定请求 {submitted}</p>}
     {claimRequest && <p>本次领取请求 {claimRequest}</p>}
     <div ref={result} tabIndex={-1}>
       {busy && <p role="status">正在核对…</p>}
@@ -303,16 +327,28 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
       {claimRequest && view?.claim_request && claimRequest !== view.claim_request &&
         <p role="alert">已记录另一笔领取请求，请核对请求号。</p>}
       {view && <>
-        <p className={styles.notice} role="status">{view.claim_request
+        <p className={styles.notice} role="status">{development
+          ? !view.task_id ? '请核对新会话和申请范围' : view.needs_review ? '保留原授权记录和占用，现场待核对' : '已核准申请范围，尚未批准任何补丁'
+          : view.claim_request
           ? view.needs_review ? '领取待核对，保留占用' : '已在隔离替身领取，未派发实现'
           : view.task_id
           ? view.needs_review ? '保留占用，现场待核对' : '已独占绑定'
           : '请核对以下目标和基线'}</p>
         <dl>
-          {view.task_id && <><dt>开发任务</dt><dd>{view.task_id}</dd><dt>绑定请求</dt><dd>{view.bound_request}</dd></>}
+          {view.task_id && <><dt>开发任务</dt><dd>{view.task_id}</dd><dt>{development ? '授权请求' : '绑定请求'}</dt><dd>{view.bound_request}</dd></>}
+          {view.attempt_id && <><dt>尝试</dt><dd>{view.attempt_id}</dd></>}
+          {view.development_v1 && <>
+            {view.confirmation && <><dt>授权请求</dt><dd>{view.request_id}</dd></>}
+            <dt>工具版本</dt><dd>Codex {view.development_v1.codex_version}</dd>
+            <dt>可申请修改</dt><dd>{view.development_v1.files.map(file => <div key={file}>{file}</div>)}</dd>
+          </>}
           <dt>票据</dt><dd>{repo} #{number}</dd>
           <dt>根会话</dt><dd>{view.session_id}</dd>
-          <dt>环境与实例</dt><dd>{view.environment_id} · {view.system_account} · {view.instance_id} · 第 {view.generation} 代</dd>
+          {development ? <>
+            <dt>运行环境</dt><dd>{view.environment_id} · 第 {view.generation} 代</dd>
+            <dt>系统账号</dt><dd>{view.system_account}</dd>
+            <dt>专用实例</dt><dd>{view.instance_id}</dd>
+          </> : <><dt>环境与实例</dt><dd>{view.environment_id} · {view.system_account} · {view.instance_id} · 第 {view.generation} 代</dd></>}
           <dt>工作树</dt><dd>{view.directory}</dd>
           <dt>分支</dt><dd>{view.branch}</dd>
           <dt>基线</dt><dd>{view.base}</dd>
@@ -325,7 +361,7 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
             <dt>{view.comment_id ? '领取评论' : '计划评论'}</dt><dd>{view.comment_id && `#${view.comment_id} · `}{view.comment}</dd>
           </>}
         </dl>
-        {view.task_id && view.bound_request && !view.needs_review && !view.confirmation &&
+        {!development && view.task_id && view.bound_request && !view.needs_review && !view.confirmation &&
           <CandidateDiff key={`push-${commit}`} binding={view} csrfToken={csrfToken} revalidate={revalidate} />}
         {view.confirmation && view.actor && <fieldset className={css.approvals}>
           <legend>逐项确认领取 · 仅隔离替身</legend>
@@ -338,14 +374,22 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
         </fieldset>}
       </>}
     </div>
+    {development && !view?.confirmation && <Input label="开发授权请求号" placeholder="查询时填写原请求号" value={original}
+      disabled={busy} autoComplete="off" onChange={event => {
+        setOriginal(event.target.value)
+        setView(undefined)
+        setError('')
+      }} />}
     <div className={css.actions}>
-      {digest && !submitted && !view && <Button disabled={busy} onClick={() => void run('inspect')}>核对工作树</Button>}
+      {digest && !submitted && !view && <Button disabled={busy} onClick={() => void run('inspect')}>{development ? '核对新开发会话' : '核对工作树'}</Button>}
       {view?.can_claim && !view.confirmation && !view.claim_request && !claimRequest && digest &&
         <Button disabled={busy} onClick={() => void run('inspect_claim')}>核对领取内容</Button>}
       {view?.confirmation && view.actor &&
         <Button variant="primary" disabled={busy || !approved} onClick={() => void run('claim')}>确认领取</Button>}
-      {view?.confirmation && !view.actor && <Button variant="primary" disabled={busy} onClick={() => void run('confirm')}>确认基线并独占绑定</Button>}
-      <Button disabled={busy || !number || !Number.isSafeInteger(number)} onClick={() => void run('lookup')}>查询绑定</Button>
+      {view?.confirmation && !view.actor && <Button variant="primary" disabled={busy} onClick={() => void run('confirm')}>{development ? '确认新会话和申请范围' : '确认基线并独占绑定'}</Button>}
+      {(!development || !view?.confirmation) && <Button disabled={busy || !number || !Number.isSafeInteger(number) ||
+        (development && !/^[a-zA-Z0-9_-]{16,128}$/.test(original))} onClick={() => void run('lookup')}>
+        {development ? '查询开发授权' : '查询绑定'}</Button>}
     </div>
     {view?.task_id && !view.confirmation && view.candidate_commit_v1 && <CandidateCommit
       binding={view} csrfToken={csrfToken} revalidate={revalidate} onSubmit={() => {
