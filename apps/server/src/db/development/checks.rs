@@ -27,6 +27,9 @@ enum Intent<'a> {
 
 impl DevelopmentTask {
     pub(crate) fn check_ready(&self) -> bool {
+        if self.authorization.is_some() {
+            return false;
+        }
         match self.step {
             Step::Implement => self.phase == Phase::Waiting && self.claim.is_none(),
             Step::Claim(ClaimEffect::Comment) => {

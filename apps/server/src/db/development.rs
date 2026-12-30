@@ -132,7 +132,43 @@ impl DevelopmentTasks<'_> {
         request: &str,
         target: &Target,
     ) -> Result<Recorded, StoreError> {
-        self.record_checked(owner, request, target, Change::Start, Some(login))
+        self.record_checked(owner, request, target, Change::Start, Some(login), None)
+    }
+
+    pub(crate) fn authorize(
+        &mut self,
+        owner: i64,
+        request: &str,
+        target: &Target,
+        approval: &DevelopmentAuthorization,
+    ) -> Result<Recorded, StoreError> {
+        self.record_checked(
+            owner,
+            request,
+            target,
+            Change::Start,
+            Some(approval.login),
+            Some(approval),
+        )
+    }
+
+    /// A failed probe consumes the initial grant, not its reservation. A late
+    /// failure must never overwrite a newer revision or another login's grant.
+    pub(crate) fn require_authorization_review(
+        &self,
+        owner: i64,
+        login: i64,
+        task: &DevelopmentTask,
+    ) -> Result<(), StoreError> {
+        self.connection().execute(
+            "UPDATE development_requests SET snapshot=json_set(snapshot,
+                 '$.phase','Unknown','$.revision',(snapshot->>'$.revision') + 1)
+             WHERE current AND account_id=? AND request_id=? AND task_id=?
+               AND phase='Waiting' AND snapshot->>'$.revision'=1
+               AND snapshot->>'$.authorization.login'=?",
+            params![owner, task.request_id, task.task_id, login],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn claim(
@@ -149,6 +185,7 @@ impl DevelopmentTasks<'_> {
             &task.target,
             Change::Claim(task, plan, effect),
             Some(login),
+            None,
         )
     }
 
@@ -269,6 +306,16 @@ pub struct DevelopmentTask {
     pub claim: Option<Claim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_receipt: Option<ClaimReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) authorization: Option<DevelopmentAuthorization>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DevelopmentAuthorization {
+    pub login: i64,
+    pub scope: clowder_protocol::DevelopmentScope,
+    pub digest: String,
+    pub confirmation_hash: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,7 +469,7 @@ impl DevelopmentTasks<'_> {
         target: &Target,
         change: Change<'_>,
     ) -> Result<Recorded, StoreError> {
-        self.record_checked(owner, request, target, change, None)
+        self.record_checked(owner, request, target, change, None, None)
     }
 
     fn record_checked(
@@ -432,6 +479,7 @@ impl DevelopmentTasks<'_> {
         target: &Target,
         change: Change<'_>,
         login: Option<i64>,
+        authorization: Option<&DevelopmentAuthorization>,
     ) -> Result<Recorded, StoreError> {
         use sha2::{Digest, Sha256};
         if request.trim().is_empty() || request.contains('\0') {
@@ -440,7 +488,10 @@ impl DevelopmentTasks<'_> {
         if matches!(change, Change::Claim(..)) && login.is_none() {
             return Err(StoreError::RequestConflict);
         }
-        let fingerprint = Sha256::digest(encode((target, &change))?);
+        let fingerprint = Sha256::digest(match authorization {
+            Some(approval) => encode((target, &change, approval))?,
+            None => encode((target, &change))?,
+        });
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(login) = login
@@ -460,6 +511,34 @@ impl DevelopmentTasks<'_> {
                 task,
                 replayed: true,
             });
+        }
+        if let Some(approval) = authorization {
+            let b = &target.binding;
+            let now = crate::auth::now_unix_secs();
+            if !approval.scope.valid()
+                || !clowder_protocol::development_root(&b.session_id)
+                || tx
+                    .prepare(
+                        "SELECT 1 FROM chat_sessions WHERE environment_id=? AND instance_id=?",
+                    )?
+                    .exists(params![b.environment_id, b.instance_id])?
+                || tx.execute(
+                    "INSERT INTO chat_sessions
+                    (id,account_id,environment_id,instance_id,directory,canonical_directory,
+                     provider_id,model_id,variant,created_at,updated_at)
+                     VALUES(?1,?2,?3,?4,?5,?5,'codex','','',?6,?6) ON CONFLICT DO NOTHING",
+                    params![
+                        b.session_id,
+                        owner,
+                        b.environment_id,
+                        b.instance_id,
+                        b.directory,
+                        now
+                    ],
+                )? != 1
+            {
+                return Err(StoreError::RequestConflict);
+            }
         }
         verify_target(&tx, owner, target)?;
         // Replacing a reserved directory must not silently free its path
@@ -481,6 +560,7 @@ impl DevelopmentTasks<'_> {
                 step: Step::Implement,
                 claim: None,
                 claim_receipt: None,
+                authorization: authorization.cloned(),
             },
             Change::Claim(old, _, _)
             | Change::Intent(old)
@@ -567,7 +647,8 @@ impl DevelopmentTasks<'_> {
 
 impl DevelopmentTask {
     fn advance(&self, target: &Target, change: Change<'_>) -> Result<Self, StoreError> {
-        if self.target.ticket != target.ticket
+        if self.authorization.is_some()
+            || self.target.ticket != target.ticket
             || (!matches!(change, Change::Retry(_)) && self.target != *target)
         {
             return Err(StoreError::RequestConflict);

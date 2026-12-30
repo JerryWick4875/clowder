@@ -82,6 +82,8 @@ pub struct WorktreeInspection {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorktreeFrame {
+    InspectDevelopment(Box<DevelopmentProbe>),
+    DevelopmentInspection(Box<DevelopmentInspection>),
     InspectWorktree(WorktreeProbe),
     WorktreeInspection(WorktreeInspection),
     RunProjectCheck(Box<ProjectCheck>),
@@ -235,4 +237,60 @@ impl CheckReport {
 pub struct ProjectReceipt {
     pub check: ProjectCheck,
     pub report: CheckReport,
+}
+
+/// The only tested tool version. This scope lets a fresh session ask about
+/// named source files. It carries no patch, command or launch authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevelopmentScope {
+    pub codex_version: String,
+    pub files: Vec<String>,
+}
+
+impl DevelopmentScope {
+    pub fn valid(&self) -> bool {
+        self.codex_version == "0.179.0"
+            && (1..=16).contains(&self.files.len())
+            && self.files.windows(2).all(|pair| pair[0] < pair[1])
+            && self.files.iter().all(|file| {
+                file.len() <= 240
+                    && crate::validate_relative_file_path(file, false).is_ok()
+                    && file.split('/').all(|part| {
+                        !part.starts_with('.')
+                            && part
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+                    })
+                    && matches!(
+                        file.rsplit_once('.'),
+                        Some((
+                            _,
+                            "rs" | "ts" | "tsx" | "js" | "mjs" | "py" | "go" | "c" | "cpp" | "h"
+                        ))
+                    )
+            })
+    }
+}
+
+pub const DEVELOPMENT_CAPABILITY: &str = "development_v1";
+
+pub fn development_root(id: &str) -> bool {
+    id.strip_prefix("dev_")
+        .is_some_and(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevelopmentProbe {
+    pub probe: WorktreeProbe,
+    pub scope: DevelopmentScope,
+    pub authority: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DevelopmentInspection {
+    pub request: DevelopmentProbe,
+    pub version: Option<WorktreeVersion>,
 }

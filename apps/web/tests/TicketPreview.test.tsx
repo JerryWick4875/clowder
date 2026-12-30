@@ -412,3 +412,37 @@ test('candidate push approves only the displayed target once and reads the same 
   expect(requests[1]?.request_id).toBe(requests[0]?.request_id)
   expect(requests[2]).toMatchObject({ push: { original: requests[0]?.request_id } })
 })
+
+test('development approval names the new root and file scope and recovers only by request', async () => {
+  const requests: { action: string; request_id: string }[] = []
+  const scope = { codex_version: '0.179.0', files: ['src/main.rs'] }
+  const session = 'dev_' + 'b'.repeat(32)
+  vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+    if (url === '/api/github/ticket') return Response.json({ ...result(options), ticket_digest: 'a'.repeat(64) })
+    const input = JSON.parse(String(options.body))
+    requests.push(input)
+    if (input.action === 'authorize_development') throw new Error('disconnected')
+    return Response.json({ ...input, development_v1: scope, session_id: session, branch: 'feat/demo',
+      environment_id: 'env', instance_id: 'codex-work', system_account: 'alice', generation: 2,
+      directory: '/work/demo', base: 'c'.repeat(40), ...(input.action === 'inspect_development'
+        ? { confirmation: 'confirm' }
+        : { task_id: 'task', attempt_id: 'attempt', bound_request: input.request_id, needs_review: true }) })
+  })
+  render(<TicketPreview repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} development />)
+  lookup('42')
+  fireEvent.click(await screen.findByText('进入确认页'))
+  fireEvent.click(await screen.findByText('核对新开发会话'))
+  await screen.findByText(session)
+  expect(screen.getByText(requests[0]!.request_id)).toBeTruthy()
+  expect(screen.getByText('src/main.rs')).toBeTruthy()
+  expect(screen.getByText('Codex 0.179.0')).toBeTruthy()
+  fireEvent.click(screen.getByText('确认新会话和申请范围'))
+  await screen.findByRole('alert')
+  expect(screen.queryByText('确认新会话和申请范围')).toBeNull()
+  fireEvent.click(screen.getByText('查询开发授权'))
+  await screen.findByText('attempt')
+  expect(screen.queryByText('查看候选差异')).toBeNull()
+  expect(requests.map(r => r.action)).toEqual(['inspect_development', 'authorize_development', 'lookup_development'])
+  expect(requests[1]).toMatchObject({ development_v1: scope, confirmation: 'confirm' })
+  expect(new Set(requests.map(r => r.request_id)).size).toBe(1)
+})

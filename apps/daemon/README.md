@@ -380,6 +380,8 @@ clowder-daemon mcp-bridge --help
 
 ## 仅核对专用工作树
 
+`--binding-trial` 可用于已有会话，也可单独[核对新开发会话的申请范围](#新开发会话的专用实例)。以下步骤用于已有会话。
+
 Linux 上按[隔离试用要求](../server/README.md#专用工作树绑定)准备工作树和已有会话，停止原进程、隔离其他写者后，使用配对时的私有状态目录运行 `clowder-daemon connect --server https://trial.example --ca-cert /private/ca.pem --state-dir /private/trial --binding-trial`。从可信本机管道只输入自己核实过的 `binding` 对象并关闭管道，最多 8192 字节。不要传入 Server 登记全文。不能同时使用 `--instances` 或 `CLOWDER_DAEMON_INSTANCES`。此连接不加载可执行的工具实例，不能用于普通工具工作。
 
 此连接另行声明 [candidate_diff_v1](../../packages/protocol/README.md#专用工作树只读核对)。Server 可请求比较原绑定基线和此刻的干净 HEAD。Daemon 在同一私有快照核对提交、树和祖先关系，再读取清单与补丁。每次请求仍需通过以下检查。
@@ -416,3 +418,9 @@ Linux 上按[隔离试用要求](../server/README.md#专用工作树绑定)准�
 两端按[本人确认离线推送](../server/README.md#本人确认离线推送)另加登记。只允许原始、可执行、大小不超过 64 KiB 的 `pre-push` 和已核实的离线依赖，禁止候选改动。运行根另备空目录 `/remote`、`/gate` 与 `cat`、`sleep`、完整 Git 收发工具。仅支持普通松散直接分支引用、空模板默认配置。拒绝额外分支、标签、打包引用、符号引用目标和自定义配置。
 
 实际 Git 推送只使用核对过的私有 Git 快照、固定入口和裸仓的对象库及分支目录句柄。原钩子接收此次推送的两个参数和引用更新，在另一隔离环境只读访问工作副本和 Git 快照，不能接触发布环境及裸仓。钩子退出 0 并复核通过才放行，按预期旧值更新唯一分支。核对接收端回执、父提交、树和实际引用。两侧退出码及回读写入 `checks.sqlite` 的 `receipt.push`，不记录钩子原文输出。失联时用原号核对，不手动释放占用或清理未确认结束的 `push-` 副本。
+
+## 新开发会话的专用实例
+
+按[本人核准新开发会话](../server/README.md#本人核准新开发会话)准备独立配对、私有工作树和源文件。Linux 普通账号沿用 `connect --binding-trial` 的本机管道，传入只含三个字段的对象。分别核实 `binding`（`session_id` 固定为 `new`）、`development_v1`，再将 `codex_binary` 指向本机可信的 Codex 0.179.0 原生 ELF 文件，例如 `/opt/trial/bin/codex`。不能与普通实例清单、检查、提交或推送混用。
+
+部署者须核实二进制来源和版本，路径须为项目外的规范绝对路径，文件名为 `codex`，由本人或 root 拥有，不能有 setuid、setgid、组写或其他人写权限。隔离二进制及上级目录，禁止其他写者。无法证明来源或隔离条件时保持关闭。此模式在登记时固定文件句柄，只在收到单独的核对请求后用清空的环境、关闭的输入执行固定的 `--version`，复核实际版本和文件身份。拒绝复用本地旧会话和普通实例，继续逐项核对已登记的干净工作树。不传递二进制路径、不启动工具会话、不接受命令或补丁。

@@ -37,6 +37,9 @@ use clowder_daemon::mcp_bridge::{
 };
 use clowder_daemon::targets::{self, InstanceDef, TargetRegistry};
 
+#[cfg(target_os = "linux")]
+mod development;
+
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(35);
 
 fn probe_timeout() -> Duration {
@@ -72,6 +75,8 @@ struct ConnectOnceRequest<'a, F> {
     registry: Arc<TargetRegistry>,
     shutdown: Pin<&'a mut F>,
     definitions: Vec<InstanceDef>,
+    #[cfg(target_os = "linux")]
+    development: Option<Arc<development::Instance>>,
     binding: Option<Arc<WorktreePermit>>,
     check_state: Option<PathBuf>,
     commit_state: Option<(PathBuf, clowder_protocol::CommitPermit)>,
@@ -151,6 +156,8 @@ where
         registry,
         mut shutdown,
         definitions,
+        #[cfg(target_os = "linux")]
+        development,
         binding,
         check_state,
         commit_state,
@@ -194,7 +201,17 @@ where
             HeaderValue::from_static(clowder_protocol::PROJECT_CHECK),
         );
     }
-    if binding.is_some() {
+    #[cfg(target_os = "linux")]
+    if development.is_some() {
+        request.headers_mut().append(
+            clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+            HeaderValue::from_static(clowder_protocol::DEVELOPMENT_CAPABILITY),
+        );
+    }
+    let inspection = binding.as_ref();
+    #[cfg(target_os = "linux")]
+    let inspection = inspection.filter(|_| development.is_none());
+    if inspection.is_some() {
         request.headers_mut().append(
             clowder_protocol::DAEMON_CAPABILITIES_HEADER,
             HeaderValue::from_static(clowder_protocol::CANDIDATE_DIFF_CAPABILITY),
@@ -489,7 +506,7 @@ where
                                     let _ = replies.send(Message::Text(serialized.into()));
                                 }
                             });
-                        } else if let Some(permit) = binding.as_ref()
+                        } else if let Some(permit) = inspection
                             && let Ok(clowder_protocol::CandidateFrame::CompareCandidate(request)) = serde_json::from_str(text.as_str())
                         {
                             let git = Arc::clone(&git);
@@ -513,7 +530,27 @@ where
                                     let _ = replies.send(Message::Text(text.into()));
                                 }
                             });
-                        } else if let Some(permit) = binding.as_ref()
+                        } else if let Some(local) = binding.as_ref()
+                            && let Ok(WorktreeFrame::InspectDevelopment(probe)) = serde_json::from_str(text.as_str())
+                        {
+                            #[cfg(target_os="linux")]
+                            if let Some(instance) = development.clone() {
+                                let git = git.clone();
+                                let replies = out_tx.clone();
+                                let local = local.clone();
+                                git_tasks.spawn(async move {
+                                    let job = instance.inspect(&git, &local, *probe.clone(), server_generation);
+                                    let version = tokio::time::timeout(Duration::from_secs(5), job).await.ok().flatten();
+                                    let reply = WorktreeFrame::DevelopmentInspection(Box::new(
+                                        clowder_protocol::DevelopmentInspection { request: *probe, version }));
+                                    if let Ok(text) = serde_json::to_string(&reply) {
+                                        let _ = replies.send(Message::Text(text.into()));
+                                    }
+                                });
+                            }
+                            #[cfg(not(target_os="linux"))]
+                            let _ = (local,probe);
+                        } else if let Some(permit) = inspection
                             && let Ok(WorktreeFrame::InspectWorktree(probe)) = serde_json::from_str(text.as_str())
                         {
                             let git = Arc::clone(&git);
@@ -742,6 +779,8 @@ async fn run_connect_with_runtime_dir(
             "身份文件绑定的服务器地址与 --server 不一致，拒绝发送凭据。",
         ));
     }
+    #[cfg(target_os = "linux")]
+    let mut development = None;
     let mut check_state = None;
     let mut commit_state = None;
     let mut push_state = None;
@@ -781,9 +820,26 @@ async fn run_connect_with_runtime_dir(
             push_state = entry.candidate_push_v1.map(|v| (state_dir.clone(), v));
             entry.binding
         } else {
-            serde_json::from_slice::<StrictJson<WorktreePermit>>(&bytes)
-                .map_err(|_| invalid())?
-                .0
+            #[cfg(target_os = "linux")]
+            let registration =
+                serde_json::from_slice::<StrictJson<development::Registration>>(&bytes);
+            #[cfg(target_os = "linux")]
+            let new = if let Ok(StrictJson(entry)) = registration {
+                development = Some(Arc::new(
+                    development::Instance::register(&entry).ok_or_else(invalid)?,
+                ));
+                Some(entry.binding)
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let new: Option<WorktreePermit> = None;
+            new.or_else(|| {
+                serde_json::from_slice::<StrictJson<WorktreePermit>>(&bytes)
+                    .ok()
+                    .map(|v| v.0)
+            })
+            .ok_or_else(invalid)?
         };
         if !permit.valid()
             || permit.environment_id != identity.environment_id
@@ -908,6 +964,8 @@ async fn run_connect_with_runtime_dir(
                 registry: Arc::clone(&registry),
                 shutdown: shutdown.as_mut(),
                 definitions: definitions.clone(),
+                #[cfg(target_os = "linux")]
+                development: development.clone(),
                 binding: binding.clone(),
                 check_state: check_state.clone(),
                 commit_state: commit_state.clone(),

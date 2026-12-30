@@ -412,6 +412,7 @@ type FilePendingMap = FilePendingResponses;
 
 #[derive(PartialEq)]
 enum RepositoryAction {
+    Development,
     Push,
     Commit,
     Git,
@@ -421,6 +422,7 @@ enum RepositoryAction {
 }
 
 enum RepositoryReply {
+    Development(Box<clowder_protocol::DevelopmentInspection>),
     Push(Box<clowder_protocol::PushReply>),
     Commit(Box<clowder_protocol::CommitReply>),
     Check(Box<clowder_protocol::ProjectReceipt>),
@@ -978,6 +980,7 @@ fn validated_projection(
 
 #[derive(Default, Clone, Copy)]
 pub struct DaemonCapabilities {
+    pub development: bool,
     pub candidate_diff: bool,
     pub worktree_inspection: bool,
     pub project_check: bool,
@@ -5125,6 +5128,14 @@ impl TargetBroker {
         self.complete_read(pending, RepositoryReply::Candidate(Box::new(reply)))
     }
 
+    pub(crate) fn complete_development(
+        &self,
+        pending: &GitPendingMap,
+        response: Box<clowder_protocol::DevelopmentInspection>,
+    ) -> bool {
+        self.complete_read(pending, RepositoryReply::Development(response))
+    }
+
     pub(crate) fn complete_inspection(
         &self,
         pending: &GitPendingMap,
@@ -5163,6 +5174,7 @@ impl TargetBroker {
             RepositoryReply::Commit(r) => &r.request.target.probe.request_id,
             RepositoryReply::Check(r) => &r.check.probe.request_id,
             RepositoryReply::Git(git) => &git.request_id,
+            RepositoryReply::Development(reply) => &reply.request.probe.request_id,
             RepositoryReply::Inspection(reply) => &reply.probe.request_id,
             RepositoryReply::Candidate(reply) => &reply.request.probe.request_id,
         };
@@ -5289,6 +5301,39 @@ impl TargetBroker {
         reply
             .diff
             .filter(|diff| diff.valid_for(&request.base))
+            .ok_or(TargetError::InvalidResponse)
+    }
+
+    pub(crate) async fn inspect_development(
+        &self,
+        request: clowder_protocol::DevelopmentProbe,
+    ) -> Result<WorktreeVersion, TargetError> {
+        let probe = &request.probe;
+        let payload = serde_json::to_string(&WorktreeFrame::InspectDevelopment(Box::new(
+            request.clone(),
+        )))
+        .map_err(|_| TargetError::InvalidResponse)?;
+        let RepositoryReply::Development(reply) = self
+            .exchange_repository(
+                probe.request_id.clone(),
+                probe.permit.environment_id.clone(),
+                probe.permit.session_id.clone(),
+                probe.generation,
+                payload,
+                RepositoryAction::Development,
+            )
+            .await?
+        else {
+            return Err(TargetError::Mismatch);
+        };
+        if reply.request != request
+            || !self.is_generation_current(&probe.permit.environment_id, probe.generation)
+        {
+            return Err(TargetError::Mismatch);
+        }
+        reply
+            .version
+            .filter(WorktreeVersion::valid)
             .ok_or(TargetError::InvalidResponse)
     }
 
@@ -5485,7 +5530,12 @@ impl TargetBroker {
                 return Err(TargetError::GenerationMismatch);
             }
             if entry.daemon_capabilities.windows_direct_chat
-                || action != RepositoryAction::Git && !entry.daemon_capabilities.worktree_inspection
+                || (action == RepositoryAction::Development)
+                    != entry.daemon_capabilities.development
+                || !matches!(
+                    action,
+                    RepositoryAction::Git | RepositoryAction::Development
+                ) && !entry.daemon_capabilities.worktree_inspection
                 || action == RepositoryAction::Push && !entry.daemon_capabilities.candidate_push
                 || action == RepositoryAction::Commit && !entry.daemon_capabilities.candidate_commit
                 || action == RepositoryAction::Check && !entry.daemon_capabilities.project_check
@@ -6475,6 +6525,77 @@ mod file_broker_tests {
             renamed: false,
             error: None,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn development_requires_a_dedicated_connection_and_fences_late_replies() {
+        let broker = Arc::new(TargetBroker::new(Arc::new(Presence::new())));
+        let mut old = broker
+            .connect_with_capabilities(
+                "env_git",
+                DaemonCapabilities {
+                    worktree_inspection: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut request = clowder_protocol::DevelopmentProbe {
+            probe: WorktreeProbe {
+                request_id: "development_request_001".into(),
+                generation: old.generation,
+                permit: clowder_protocol::WorktreePermit {
+                    isolated_linux: true,
+                    username: "alice".into(),
+                    repo: "demo/client".into(),
+                    repo_id: 1,
+                    session_id: format!("dev_{}", "a".repeat(32)),
+                    environment_id: "env_git".into(),
+                    instance_id: "codex-work".into(),
+                    system_account: "trial".into(),
+                    uid: 1000,
+                    project: "/trial".into(),
+                    directory: "/trial/work".into(),
+                    common_dir: "/trial/work/.git".into(),
+                    directories: [(1, 1), (1, 2), (1, 3), (1, 3)],
+                    config_sha256: "a".repeat(64),
+                    branch: "feat/demo".into(),
+                },
+            },
+            scope: clowder_protocol::DevelopmentScope {
+                codex_version: "0.179.0".into(),
+                files: vec!["main.rs".into()],
+            },
+            authority: 1,
+        };
+        assert!(broker.inspect_development(request.clone()).await.is_err());
+        assert!(old.git_outbound.try_recv().is_err());
+        let mut active = broker
+            .connect_with_capabilities(
+                "env_git",
+                DaemonCapabilities {
+                    development: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        request.probe.generation = active.generation;
+        let work = tokio::spawn({
+            let broker = broker.clone();
+            let request = request.clone();
+            async move { broker.inspect_development(request).await }
+        });
+        active.git_outbound.recv().await.unwrap();
+        let _next = broker.connect("env_git").unwrap();
+        let reply = clowder_protocol::DevelopmentInspection {
+            request,
+            version: Some(WorktreeVersion {
+                head: "a".repeat(40),
+                tree: "b".repeat(40),
+                manifest: "c".repeat(64),
+            }),
+        };
+        assert!(!broker.complete_development(&active.git_pending, Box::new(reply)));
+        assert!(work.await.unwrap().is_err());
     }
 
     #[tokio::test]

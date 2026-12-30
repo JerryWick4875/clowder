@@ -12,6 +12,7 @@ use std::io::{IsTerminal, Read};
 #[serde(deny_unknown_fields)]
 struct Registration {
     isolated_https: bool,
+    development_v1: Option<clowder_protocol::DevelopmentScope>,
     check_recipe: Option<String>,
     candidate_commit_v1: Option<clowder_protocol::CommitPermit>,
     candidate_push_v1: Option<clowder_protocol::PushPermit>,
@@ -85,6 +86,20 @@ impl Registration {
                 .check_recipe
                 .as_ref()
                 .is_none_or(|r| r == clowder_protocol::PROJECT_CHECK && record.binding.is_some())
+            && record.development_v1.as_ref().is_none_or(|scope| {
+                scope.valid()
+                    && record.check_recipe.is_none()
+                    && record.candidate_commit_v1.is_none()
+                    && record.claim_sandbox.as_ref().is_some_and(|m| !m.reports)
+                    && record
+                        .binding
+                        .as_ref()
+                        .is_some_and(|p| p.uid != 0 && p.session_id == "new")
+                    && scope
+                        .files
+                        .iter()
+                        .all(|s| !clowder_github::contains_secret(s))
+            })
             && record.binding.as_ref().is_none_or(|p| {
                 p.valid()
                     && p.repo == record.repo
@@ -348,7 +363,9 @@ pub(super) fn account(id: i64, username: &str, trial: Option<Extension<Arc<Trial
         if trial.registration.claim_sandbox.is_some() {
             account["ticket_trial"]["sandbox"] = json!(true);
         }
-        if trial.registration.binding.is_some() {
+        if trial.registration.development_v1.is_some() {
+            account["ticket_trial"]["development_v1"] = json!(true);
+        } else if trial.registration.binding.is_some() {
             account["ticket_trial"]["binding"] = json!(true);
         }
     }

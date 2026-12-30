@@ -35,6 +35,16 @@ impl GitService {
         probe: &WorktreeProbe,
         generation: Option<u64>,
     ) -> Option<()> {
+        self.verify_identity(local, probe, generation)?;
+        self.check_session(local)
+    }
+
+    fn verify_identity(
+        &self,
+        local: &WorktreePermit,
+        probe: &WorktreeProbe,
+        generation: Option<u64>,
+    ) -> Option<()> {
         if !local.valid()
             || &probe.permit != local
             || !is_valid_chat_request_id(&probe.request_id)
@@ -46,7 +56,7 @@ impl GitService {
         {
             return None;
         }
-        self.check_session(local)
+        Some(())
     }
 
     fn check_session(&self, local: &WorktreePermit) -> Option<()> {
@@ -380,4 +390,71 @@ impl Audit<'_> {
         }
         Some(WorktreeState::Clean(()))
     }
+}
+
+impl GitService {
+    pub async fn inspect_development(
+        &self,
+        local: &WorktreePermit,
+        scope: &clowder_protocol::DevelopmentScope,
+        request: clowder_protocol::DevelopmentProbe,
+        generation: Option<u64>,
+    ) -> Option<WorktreeVersion> {
+        let probe = request.probe;
+        let session = &probe.permit.session_id;
+        let mut expected = local.clone();
+        expected.session_id.clone_from(session);
+        if local.session_id != "new"
+            || !scope.valid()
+            || request.scope != *scope
+            || request.authority == 0
+            || !clowder_protocol::development_root(session)
+            || !self.chat.development_available(session, &local.instance_id)
+        {
+            return None;
+        }
+        self.verify_identity(&expected, &probe, generation)?;
+        let slot = self.concurrency.try_acquire(&local.session_id)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _guard = CancelOnDrop(cancelled.clone());
+        let deadline = Instant::now() + self.request_timeout;
+        let job = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let WorktreeState::Clean((version, repo)) =
+                inspect_snapshot(&expected, deadline, &cancelled, None)?
+            else {
+                return None;
+            };
+            for file in request.scope.files {
+                verify_source(repo.workspace_fd.as_fd(), &file, expected.uid)?;
+            }
+            repo.reverify_before_exec(&cancelled).ok()?;
+            Some(version)
+        });
+        let version = tokio::time::timeout(self.request_timeout, job)
+            .await
+            .ok()?
+            .ok()??;
+        self.chat
+            .development_available(session, &local.instance_id)
+            .then_some(version)
+    }
+}
+
+// The clean-tree audit has already matched the full checkout to tracked blobs.
+// The approved subset must also exist and contain only unshared source files.
+fn verify_source(dir: BorrowedFd<'_>, file: &str, uid: u32) -> Option<()> {
+    let dev = fstat_fd(dir).ok()?.st_dev;
+    if let Some((first, rest)) = file.split_once('/') {
+        let name = CString::new(first).ok()?;
+        let (child, _) = openat_dir_same_dev(dir, &name, dev, GitOpError::InvalidDirectory).ok()?;
+        return verify_source(child.as_fd(), rest, uid);
+    }
+    let st = fstatat_nofollow(dir, &CString::new(file).ok()?).ok()?;
+    (st.st_dev == dev
+        && st.st_uid == uid
+        && st.st_nlink == 1
+        && st.st_mode & libc::S_IFMT == libc::S_IFREG
+        && st.st_mode & 0o7111 == 0)
+        .then_some(())
 }

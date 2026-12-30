@@ -17,13 +17,14 @@ import styles from './App.module.css'
 
 interface Account {
   username: string
-  trial?: { repo: string; revision: string; binding: boolean; sandbox: boolean }
+  trial?: { repo: string; revision: string; binding: boolean; sandbox: boolean; development: boolean }
 }
 
 function ticketTrial(value: unknown) {
   if (isRecord(value) && typeof value.repo === 'string' && value.repo &&
       typeof value.revision === 'string' && value.revision) {
-    return { repo: value.repo, revision: value.revision, binding: value.binding === true, sandbox: value.sandbox === true }
+    return { repo: value.repo, revision: value.revision, development: value.development_v1 === true,
+      binding: value.binding === true, sandbox: value.sandbox === true }
   }
 }
 
@@ -604,7 +605,7 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
     }
     const current = ticketTrial(session.account.ticket_trial)
     return !expected || (current?.repo === expected.repo && current.revision === expected.revision &&
-      current.binding === expected.binding && current.sandbox === expected.sandbox)
+      current.binding === expected.binding && current.sandbox === expected.sandbox && current.development === expected.development)
   }, [account, csrfToken, expireSession])
 
   const verifyTrial = useCallback((signal: AbortSignal) => verifyLogin(signal, trial), [verifyLogin, trial])

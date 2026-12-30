@@ -121,7 +121,7 @@ fn connect_help() -> String {
   --ca-cert <路径>   信任的 PEM CA 证书（默认取 CLOWDER_DAEMON_CA_CERT）\n\
   --state-dir <目录> 身份存储目录（默认取 CLOWDER_DAEMON_STATE_DIR，\
 否则 $XDG_STATE_HOME/clowder/daemon 或 ~/.local/state/clowder/daemon）\n\
-  --binding-trial    从本机管道登记专用 Linux 工作树，只核对已有会话，不能设置实例配置\n\
+  --binding-trial    从本机管道登记专用 Linux 工作树，核对已有会话或新开发会话的申请范围，不能与 --instances 同用\n\
   --instances <路径> 可选的 Agent 实例目录配置（JSON，默认取 CLOWDER_DAEMON_INSTANCES）\n\
   --help             显示本帮助\n\
 \n\
