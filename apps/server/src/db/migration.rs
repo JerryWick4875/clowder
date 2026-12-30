@@ -33,8 +33,11 @@ pub fn migrate_snapshot(snapshot: &Path, output: &Path) -> ExitCode {
 }
 
 #[cfg(target_os = "linux")]
-fn upgrade_copy(path: &Path) -> Result<(), super::StoreError> {
-    use super::{Connection, Store, StoreError, TransactionBehavior};
+pub(super) fn verify_copy(
+    tx: &super::Connection,
+    reference: &super::Connection,
+) -> Result<(), super::StoreError> {
+    use super::{Connection, StoreError};
 
     // Compare the complete source catalog before running any DDL on the copy.
     fn catalog(conn: &Connection) -> rusqlite::Result<Vec<String>> {
@@ -44,6 +47,19 @@ fn upgrade_copy(path: &Path) -> Result<(), super::StoreError> {
         .query_map([], |row| row.get(0))?
         .collect()
     }
+
+    if catalog(tx)? != catalog(reference)?
+        || tx.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
+        || tx.prepare("PRAGMA foreign_key_check")?.exists([])?
+    {
+        return Err(StoreError::InvalidSchema);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn upgrade_copy(path: &Path) -> Result<(), super::StoreError> {
+    use super::{Connection, Store, StoreError, TransactionBehavior};
 
     let mut conn = Store::connect(path, false)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -59,12 +75,7 @@ fn upgrade_copy(path: &Path) -> Result<(), super::StoreError> {
     if version == 10 {
         reference.execute_batch(super::BOT_REMINDERS_SQL)?;
     }
-    if catalog(&tx)? != catalog(&reference)?
-        || tx.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
-        || tx.prepare("PRAGMA foreign_key_check")?.exists([])?
-    {
-        return Err(StoreError::InvalidSchema);
-    }
+    verify_copy(&tx, &reference)?;
     if version == 8 {
         tx.execute_batch(super::SESSION_ORGANIZATION_SQL)?;
     }

@@ -3,6 +3,8 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+#[cfg(target_os = "linux")]
+pub mod development;
 mod migration;
 mod organization;
 pub use migration::migrate_snapshot;

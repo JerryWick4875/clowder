@@ -14,6 +14,8 @@ Linux 上显式执行 `clowder-server migrate-db --snapshot /mnt/cold/clowder.db
 
 v11 新增 `bot_memory` 并保留 v10 的 `bot_reminders` 和 v9 的 `session_organization`。Server 的 `Store` 按账号和根会话读写，缺省无标题、未置顶、未归档、修订 0。每次按预期修订仅设置一个字段，成功返回新修订，冲突需先重读。现有会话、历史、任务和待办保持原样。见 [ADR-0035](../../docs/adr/0035-session-organization.md)。
 
+Linux 上的 [开发任务存储](src/db/development.rs) 只供 Server 内部在隔离副本上验证，详见 [ADR-0042](../../docs/adr/0042-development-contract.md)。普通命令不会生成或启用这种副本，Web、CLI 和 Daemon 沿用现有协议。可用 `cargo test --locked -p clowder-server --lib db::development` 在临时库复验并发、重启和回执处理。
+
 ## 本机首次初始化
 
 `init` 只在本机写入 SQLite 数据库，不监听网络，也没有远程初始化接口。密码从标准输入读取：在终端里无回显输入两次，通过管道时读取第一行；密码不能作为命令行参数，也不会写入日志。数据库已有账号时不会覆盖，默认账号名为 `admin`，数据库文件权限在 Unix 上设为仅当前用户可读写（`0600`）。
