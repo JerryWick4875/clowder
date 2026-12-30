@@ -520,3 +520,11 @@ Web 通过同源 HTTPS 本人登录和 CSRF 使用 `POST /api/github/draft`，�
 - Server 的 `--ticket-trial` 管道另加 `"task_worktree_v1":{"base":"<来源 HEAD 的完整小写提交号>","tickets":[[42,582],[43,583]]}`。票号与稳定 ID 均为正整数，各自唯一，按票号升序登记 1 至 32 对，第一对与 `claim_sandbox.number`、`claim_sandbox.issue_id` 一致。两端分别核准相同清单。[Daemon](../daemon/README.md#隔离创建任务工作树) 不加载可执行实例。
 - 本人的 HTTPS 浏览器在 `POST /api/github/binding` 用 `inspect_creation` 和 `create_worktree` 预览及确认，沿用原请求号、票据摘要、两分钟一次性确认和同源校验。来源与基线必须干净且保持不变。分支和项目根下的新目录均为 `clowder-<仓库 ID>-<票 ID>`。每张票保留独立的根会话、任务、尝试、分支和工作树。确认只授权本次创建。
 - 按原票号用 `lookup_creation` 核对原请求，结果为 `created`、`conflict`、`partial` 或 `unknown`。成功须核对本机记录及现场。未核实或部分完成时保留现场与占用，禁止换号重发、重置和清理。停用时两端退出试用，保留项目、数据库和原执行记录供核对。旧登记默认关闭。
+
+## 保存独立审核结论
+
+仅当上述隔离试用的同一个 `claim_sandbox` 显式登记 `review_verdict: true` 时开启。替身必须实现下述条件写入和按原号核对。原审核仍使用独立实例和新线程，要求它只返回一个 JSON 对象，`spec` 和 `quality` 各为 `PASS`、`FAIL` 或 `BLOCKED`，`findings` 是数组。顶层和每一条发现都必须是具名 JSON 对象，不能以字段顺序代替字段名，重复键也会拒绝。每项含 `axis`（`spec` 或 `quality`）、`severity`（`BLOCKER`、`SUGGESTION` 或 `NITPICK`）、`position`、`problem`、`basis`、`suggestion`。最多 32 项，文本限定为单行纯文本，每项每字段最多 768 字节，整体仍受原回复 16 KiB 限制。缺失或越界时无法判定。
+
+在原 `POST /api/github/review` 通过 `history` 查看审核号、轮次、证据修订、两维结果与发现。本人用 `inspect` 预览草稿全文，`review.original` 指向原审核号，`review.dispositions` 逐项传入 `action` 和 `reason`，无发现传空数组。处置限已修改、拒绝或暂不修改。BLOCKER 不能直接拒绝。逐项核对后以相同参数、写入请求号和一次性确认调用 `confirm`。审核实例和结论均不能由调用方指定。仅双维均通过、无阻塞且无已修改待复审项的轮次才可在核实写入后显示通过。
+
+替身在同一私有套接字接收一次 `POST /verdicts`。按 `operation` 记账，原子核对本次归属、发布人、唯一未关闭草稿、`draft_request`、`pull`、`target`、原文 `before`、证据发布号 `publication`、`proof_request` 和完整实际评论 `comment`（含附件），仅把草稿正文替换为 `body`，成功时原样返回命令。按 `GET /verdicts/{operation}` 返回原命令。建稿回执保持原文，实际草稿查询返回更新后的全文。只有账本、草稿、提交与证据回读一致才能确认。失联、回读不符时查原审核号，不重试写入。旧检查和证据的结论不能沿用。撤下试用前核实在途动作。见 [ADR-0042](../../docs/adr/0042-development-contract.md#本人核对独立审核结论564)。

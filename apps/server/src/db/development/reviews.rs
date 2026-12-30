@@ -50,6 +50,73 @@ fn find(
         .transpose()
 }
 
+fn published(
+    tx: &Connection,
+    owner: i64,
+    task: &DevelopmentTask,
+    publication: &str,
+) -> Result<(String, String), StoreError> {
+    // The current row may be a later push or draft. Resolve the latest
+    // check of this attempt independently inside the reservation transaction.
+    let checked = tx
+        .query_row(
+            "SELECT snapshot FROM development_requests WHERE account_id=? AND task_id=?
+             AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.check.recipe'=?
+             ORDER BY snapshot->>'$.revision' DESC LIMIT 1",
+            params![
+                owner,
+                task.task_id,
+                task.attempt_id,
+                clowder_protocol::PROJECT_CHECK
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .ok_or(StoreError::RequestConflict)?;
+    let checked = decode(&checked)?;
+    let (saved, _) = proof::latest(tx, owner, &checked)?.ok_or(StoreError::RequestConflict)?;
+    let published=tx.prepare(
+            "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=? AND request_id=?
+            AND phase='Confirmed' AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.receipt' IS NOT NULL
+            AND snapshot->>'$.publication.check_request'=? AND snapshot->>'$.publication.proof_request'=?",
+        )?.exists(params![owner,task.task_id,publication,task.attempt_id,checked.request_id,saved])?;
+
+    if !published || !task.check_ready() || !checked.check_ready() || checked.target != task.target
+    {
+        return Err(StoreError::RequestConflict);
+    }
+    Ok((checked.request_id, saved))
+}
+
+fn current_review(
+    tx: &Connection,
+    owner: i64,
+    task: &DevelopmentTask,
+    target: &ReviewTarget,
+    command: &Value,
+) -> Result<(), StoreError> {
+    let review = find(tx, owner, task, None)?.ok_or(StoreError::RequestConflict)?;
+    let publication = review["publication"]
+        .as_str()
+        .ok_or(StoreError::RequestConflict)?;
+    let (check, saved) = published(tx, owner, task, publication)?;
+    if review["operation"] != command["review"]
+        || review["request"]["probe"]["target"] != serde_json::json!(target)
+        || !review["answer"].is_string()
+        || !review["ended"].is_number()
+        || !review["round"].is_number()
+        || review["round"] != command["round"]
+        || review["check"] != check
+        || command["check_request"] != check
+        || review["proof"] != saved
+        || command["proof_request"] != saved
+        || command["publication"] != publication
+    {
+        return Err(StoreError::RequestConflict);
+    }
+    Ok(())
+}
+
 impl DevelopmentTasks<'_> {
     pub(crate) fn review(
         &self,
@@ -80,36 +147,9 @@ impl DevelopmentTasks<'_> {
         authorize(&tx, owner, login, task, &probe.target)?;
         let job = request.job.as_ref().ok_or(StoreError::RequestConflict)?;
         let fingerprint = job.fingerprint().ok_or(StoreError::RequestConflict)?;
-        // The current row may be a later push or draft. Resolve the latest
-        // check of this attempt independently inside the reservation transaction.
-        let checked = tx
-            .query_row(
-                "SELECT snapshot FROM development_requests WHERE account_id=? AND task_id=?
-             AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.check.recipe'=?
-             ORDER BY snapshot->>'$.revision' DESC LIMIT 1",
-                params![
-                    owner,
-                    task.task_id,
-                    task.attempt_id,
-                    clowder_protocol::PROJECT_CHECK
-                ],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .ok_or(StoreError::RequestConflict)?;
-        let checked = decode(&checked)?;
-        let (saved, _) = proof::latest(&tx, owner, &checked)?.ok_or(StoreError::RequestConflict)?;
-        let published=tx.prepare(
-            "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=? AND request_id=?
-            AND phase='Confirmed' AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.receipt' IS NOT NULL
-            AND snapshot->>'$.publication.check_request'=? AND snapshot->>'$.publication.proof_request'=?",
-        )?.exists(params![owner,task.task_id,publication,task.attempt_id,checked.request_id,saved])?;
+        let (check, saved) = published(&tx, owner, task, publication)?;
         let b = &task.target.binding;
-        if !published
-            || !task.check_ready()
-            || !checked.check_ready()
-            || checked.target != task.target
-            || !job.valid_for(probe)
+        if !job.valid_for(probe)
             || task.claim.as_ref().is_none_or(|c| c.repo != probe.repo)
             || probe.version.head != b.head
             || probe.version.tree != b.tree
@@ -128,8 +168,14 @@ impl DevelopmentTasks<'_> {
         let mut record = task.clone();
         record.phase = Phase::Unknown;
         record.request_id = operation.into();
+        let round = tx.query_row(
+            "SELECT count(*)+1 FROM development_requests WHERE account_id=? AND task_id=?
+             AND snapshot->>'$.review' IS NOT NULL",
+            params![owner, task.task_id],
+            |r| r.get::<_, i64>(0),
+        )?;
         let review = serde_json::json!({"operation":operation,"login":login,"started":crate::auth::now_unix_secs(),
-            "request":request,"check":checked.request_id,"publication":publication});
+            "request":request,"check":check,"proof":saved,"round":round,"publication":publication});
         if tx.execute(
             "INSERT INTO development_requests(account_id,request_id,fingerprint,current,snapshot)
             VALUES (?,?,?,0,json_set(?,'$.review',json(?))) ON CONFLICT DO NOTHING",
@@ -168,10 +214,99 @@ impl DevelopmentTasks<'_> {
         let updated=tx.execute(
             "UPDATE development_requests SET snapshot=json_set(snapshot,'$.phase','Confirmed',
             '$.review.answer',?,'$.review.ended',?) WHERE account_id=? AND task_id=? AND request_id=? AND NOT current
-            AND phase='Unknown' AND snapshot->>'$.review.login'=? AND snapshot->>'$.review.request'=json(?)",
-            params![answer,crate::auth::now_unix_secs(),owner,task.task_id,operation,login,encode(serde_json::json!(request))?]
+            AND phase='Unknown' AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=?
+            AND snapshot->>'$.review.login'=? AND snapshot->>'$.review.request'=json(?)",
+            params![answer,crate::auth::now_unix_secs(),owner,task.task_id,operation,task.attempt_id,task.revision as i64,login,encode(serde_json::json!(request))?]
         )?;
         if updated != 1 {
+            return Err(StoreError::RequestConflict);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn verdict(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+    ) -> Result<Option<Value>, StoreError> {
+        let text=self.connection().query_row(
+            "SELECT snapshot->>'$.verdict' FROM development_requests WHERE account_id=? AND task_id=?
+             AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.target.binding.head'=?
+             AND snapshot->>'$.verdict' IS NOT NULL",
+            params![owner,task.task_id,task.attempt_id,task.target.binding.head],|r|r.get::<_,String>(0)
+        ).optional()?;
+        text.map(|s| serde_json::from_str(&s).map_err(|_| StoreError::InvalidSchema))
+            .transpose()
+    }
+
+    pub(crate) fn reserve_verdict(
+        &self,
+        owner: i64,
+        login: i64,
+        task: &DevelopmentTask,
+        target: &ReviewTarget,
+        command: &Value,
+    ) -> Result<(), StoreError> {
+        use sha2::{Digest, Sha256};
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        authorize(&tx, owner, login, task, target)?;
+        current_review(&tx, owner, task, target, command)?;
+        let mut record = task.clone();
+        record.phase = Phase::Unknown;
+        let request = command["operation"]
+            .as_str()
+            .ok_or(StoreError::RequestConflict)?;
+        record.request_id = request.into();
+        let body = encode(command)?;
+        let hash = Sha256::digest(&body);
+        if proof::pending(&tx,owner,task)? || tx.execute(
+            "INSERT INTO development_requests(account_id,request_id,fingerprint,current,snapshot)
+             SELECT ?,?,?,0,json_set(?,'$.verdict',json(?),'$.login',?,'$.started',?)
+             WHERE NOT EXISTS (SELECT 1 FROM development_requests WHERE account_id=? AND task_id=?
+               AND snapshot->>'$.verdict.review'=?)
+             ON CONFLICT DO NOTHING",
+            params![owner,request,&hash[..],encode(record)?,body,login,crate::auth::now_unix_secs(),
+                owner,task.task_id,command["review"].as_str()]
+        )? != 1 {
+            return Err(StoreError::RequestConflict);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn confirm_verdict(
+        &self,
+        owner: i64,
+        login: i64,
+        task: &DevelopmentTask,
+        target: &ReviewTarget,
+        command: &Value,
+    ) -> Result<(), StoreError> {
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        authorize(&tx, owner, login, task, target)?;
+        current_review(&tx, owner, task, target, command)?;
+        let id = command["operation"]
+            .as_str()
+            .ok_or(StoreError::RequestConflict)?;
+        let body = encode(command)?;
+        if tx.prepare(
+            "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=? AND request_id=?
+             AND NOT current AND phase='Confirmed' AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=?
+             AND snapshot->>'$.verdict'=json(?)"
+        )?.exists(params![owner,task.task_id,id,task.attempt_id,task.revision as i64,body])? {
+            return Ok(());
+        }
+        if tx.execute(
+            "UPDATE development_requests SET snapshot=json_set(snapshot,'$.phase','Confirmed',
+               '$.ended',?)
+             WHERE account_id=? AND task_id=? AND request_id=? AND NOT current
+             AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=? AND snapshot->>'$.verdict'=json(?)
+             AND phase='Unknown'",
+            params![crate::auth::now_unix_secs(),owner,task.task_id,id,task.attempt_id, task.revision as i64, body]
+        )? != 1 {
             return Err(StoreError::RequestConflict);
         }
         tx.commit()?;

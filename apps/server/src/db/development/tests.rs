@@ -1008,11 +1008,59 @@ fn proof_publication_reserves_one_revision_until_readback() {
             .is_none()
     );
     assert!(lookup()["answer"].is_null());
+    let verdict = |id: &str| {
+        json!({"operation":id, "review":"review","check_request":"check",
+        "proof_request":"saved","publication":"first","round":1})
+    };
+    let reserve =
+        |id: &str| db.reserve_verdict(1, login, &current, &request.probe.target, &verdict(id));
+    assert!(reserve("early").is_err());
     db.finish_review(1, login, &current, "review", &request, "reply")
         .unwrap();
     assert_eq!(lookup()["answer"], "reply");
     assert!(review("repeat").is_err());
+    assert_eq!(lookup()["round"], 1);
+    for field in [
+        "review",
+        "check_request",
+        "proof_request",
+        "publication",
+        "round",
+    ] {
+        let mut mismatch = verdict("mismatch");
+        mismatch[field] = json!("other");
+        assert!(
+            db.reserve_verdict(1, login, &current, &request.probe.target, &mismatch)
+                .is_err(),
+            "{field}"
+        );
+    }
+    assert!(
+        db.reserve_verdict(
+            1,
+            login + 1,
+            &current,
+            &request.probe.target,
+            &verdict("bad")
+        )
+        .is_err()
+    );
+    reserve("once").unwrap();
+    assert!(reserve("race").is_err());
+    assert!(save("during", Some("saved"), proof.clone()).is_err());
+    let confirm =
+        |id: &str| db.confirm_verdict(1, login, &current, &request.probe.target, &verdict(id));
+    assert!(confirm("race").is_err());
+    confirm("once").unwrap();
+    confirm("once").unwrap();
+    assert!(reserve("replay").is_err());
     save("copy", Some("saved"), proof).unwrap();
+    assert!(confirm("once").is_err());
+    assert!(
+        db.finish_review(1, login, &current, "review", &request, "late PASS")
+            .is_err()
+    );
+    assert_eq!(lookup()["answer"], "reply");
     assert!(send(login, "same", "copy").is_err());
     assert!(review("after_save").is_err());
     save(
