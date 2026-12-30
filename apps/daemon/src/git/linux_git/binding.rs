@@ -1,0 +1,256 @@
+//! Read only the independently registered Linux checkout. No tool launch.
+use super::*;
+use clowder_protocol::{WorktreePermit, WorktreeProbe, WorktreeVersion};
+
+impl GitService {
+    pub async fn inspect_worktree(
+        &self,
+        local: &WorktreePermit,
+        probe: WorktreeProbe,
+        generation: Option<u64>,
+    ) -> Option<WorktreeVersion> {
+        if !local.valid()
+            || &probe.permit != local
+            || !is_valid_chat_request_id(&probe.request_id)
+            || probe.generation == 0
+            || generation != Some(probe.generation)
+            || self.environment_id != local.environment_id
+            || self.paired_system_account != local.system_account
+            || current_system_account().ok()? != local.system_account
+        {
+            return None;
+        }
+        let check_session = || {
+            let row = self.chat.session_file_binding(&local.session_id).ok()??;
+            (row.environment_id == local.environment_id
+                && row.instance_id == local.instance_id
+                && row.directory == local.directory)
+                .then_some(())
+        };
+        check_session()?;
+        let permit = self.concurrency.try_acquire(&local.session_id)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _guard = CancelOnDrop(cancelled.clone());
+        let deadline = Instant::now() + self.request_timeout;
+        let job = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            inspect(&probe.permit, deadline, &cancelled)
+        });
+        let version = tokio::time::timeout(self.request_timeout, job)
+            .await
+            .ok()?
+            .ok()??;
+        check_session()?;
+        Some(version)
+    }
+}
+
+fn inspect(
+    p: &WorktreePermit,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Option<WorktreeVersion> {
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != p.uid {
+        return None;
+    }
+    let pin = |path: &str| PinnedAllowedRoot::open(Path::new(path)).ok();
+    let project = pin(&p.project)?;
+    let work = pin(&p.directory)?;
+    let common = pin(&p.common_dir)?;
+    let root = project.canonical_path();
+    if root == Path::new("/")
+        || !work.canonical_path().starts_with(root)
+        || work.canonical_path() == root
+        || !common.canonical_path().starts_with(root)
+        || common.canonical_path() == root
+        || fstat_fd(project.fd()).ok()?.st_mode & 0o077 != 0
+    {
+        return None;
+    }
+    for (dir, index) in [(&project, 0), (&work, 1), (&common, 3)] {
+        let st = fstat_fd(dir.fd()).ok()?;
+        if (st.st_dev, st.st_ino) != p.directories[index] || st.st_uid != p.uid {
+            return None;
+        }
+    }
+    let repo = resolve_and_validate_repo(
+        work.canonical_path(),
+        std::slice::from_ref(&work),
+        std::slice::from_ref(&common),
+        deadline,
+        cancelled,
+    )
+    .ok()?;
+    if repo.commondir_canonical != common.canonical_path()
+        || (!repo.is_worktree && repo.gitdir_canonical != work.canonical_path().join(".git"))
+    {
+        return None;
+    }
+    let git = fstat_fd(repo.gitdir_fd.as_fd()).ok()?;
+    if (git.st_dev, git.st_ino) != p.directories[2] || git.st_uid != p.uid {
+        return None;
+    }
+    let (reference, head_snapshot, _, _) =
+        read_pointer_line_snapshot(repo.gitdir_fd.as_fd(), "HEAD", git.st_dev).ok()?;
+    if reference != format!("ref: refs/heads/{}", p.branch) {
+        return None;
+    }
+    let ScannedFileSnapshot::Present { sha256, .. } = &repo.commondir_config else {
+        return None;
+    };
+    if p.config_sha256 != format!("{:x}", sha2::digest::Output::<Sha256>::from(*sha256))
+        || repo.is_worktree && !matches!(repo.gitdir_config, ScannedFileSnapshot::Absent)
+        || !matches!(repo.gitdir_worktree_config, ScannedFileSnapshot::Absent)
+        || !matches!(repo.commondir_worktree_config, ScannedFileSnapshot::Absent)
+    {
+        return None;
+    }
+    let (branch, head, tree) = clean_head(&repo, deadline, cancelled).ok()?;
+    if branch != p.branch {
+        return None;
+    }
+    let listing = run_git_command(
+        Path::new(DEFAULT_GIT_BINARY),
+        &repo,
+        &["ls-tree", "-rz", "HEAD"].map(OsString::from),
+        MAX_STATUS_STDOUT_BYTES,
+        deadline,
+        cancelled,
+        #[cfg(test)]
+        None,
+    )
+    .ok()?;
+    if listing.truncated_output || listing.exit_code != Some(0) {
+        return None;
+    }
+    let mut audit = Audit {
+        remaining: MAX_SHADOW_TOTAL_BYTES as usize,
+        count: 0,
+        deadline,
+        expected: HashMap::new(),
+        digest: Sha256::new(),
+    };
+    for entry in listing.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        let (info, path) = std::str::from_utf8(entry).ok()?.split_once('\t')?;
+        if audit.expected.insert(path, info).is_some() {
+            return None;
+        }
+    }
+    audit.walk(repo.workspace_fd.as_fd(), "", 0)?;
+    repo.reverify_before_exec(cancelled).ok()?;
+    verify_file_snapshot(
+        repo.gitdir_fd.as_fd(),
+        "HEAD",
+        git.st_dev,
+        MAX_POINTER_FILE_BYTES,
+        &head_snapshot,
+        GitOpError::InvalidGitMetadata,
+    )
+    .ok()?;
+    project.verify_unchanged().ok()?;
+    if !audit.expected.is_empty() || Instant::now() >= deadline {
+        return None;
+    }
+    Some(WorktreeVersion {
+        head,
+        tree,
+        manifest: format!("{:x}", audit.digest.finalize()),
+    })
+}
+
+// Status may hide changes behind index flags or conversions. Walk the actual
+// directory, comparing raw blob IDs and modes with HEAD, including ignored paths.
+struct Audit<'a> {
+    remaining: usize,
+    count: usize,
+    deadline: Instant,
+    expected: HashMap<&'a str, &'a str>,
+    digest: Sha256,
+}
+
+impl Audit<'_> {
+    fn walk(&mut self, dir: BorrowedFd<'_>, prefix: &str, depth: usize) -> Option<()> {
+        let st = fstat_fd(dir).ok()?;
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).ok()? {
+            self.count += 1;
+            if self.count > MAX_SHADOW_FILES || depth > 32 || Instant::now() >= self.deadline {
+                return None;
+            }
+            entries.push(entry.ok()?.file_name().into_string().ok()?);
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        entries.sort_unstable();
+        for name in entries {
+            if depth == 0 && name == ".git" {
+                continue;
+            }
+            if Instant::now() >= self.deadline {
+                return None;
+            }
+            let path = format!("{prefix}{name}");
+            let name = CString::new(name).ok()?;
+            let before = fstatat_nofollow(dir, &name).ok()?;
+            let invalid = GitOpError::InvalidDirectory;
+            if before.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                let (sub, _) = openat_dir_same_dev(dir, &name, st.st_dev, invalid).ok()?;
+                self.walk(sub.as_fd(), &format!("{path}/"), depth + 1)?;
+            } else {
+                let info = self.expected.remove(path.as_str())?;
+                let (file, bytes, meta) = openat_reg_read_bounded_keep_fd(
+                    dir,
+                    &name,
+                    st.st_dev,
+                    self.remaining,
+                    invalid,
+                    invalid,
+                )
+                .ok()?;
+                let after = fstat_fd(file.as_fd()).ok()?;
+                if before.st_ino != meta.st_ino
+                    || before.st_ctime != after.st_ctime
+                    || before.st_ctime_nsec != after.st_ctime_nsec
+                    || after.st_size != bytes.len() as i64
+                {
+                    return None;
+                }
+                self.remaining = self.remaining.checked_sub(bytes.len())?;
+                let mode = if meta.st_mode & 0o100 != 0 {
+                    "100755"
+                } else {
+                    "100644"
+                };
+                let oid = info.strip_prefix(mode)?.strip_prefix(" blob ")?;
+                let header = format!("blob {}\0", bytes.len());
+                let blob = match oid.len() {
+                    40 => format!(
+                        "{:x}",
+                        sha1::Sha1::new()
+                            .chain_update(header)
+                            .chain_update(&bytes)
+                            .finalize()
+                    ),
+                    64 => format!(
+                        "{:x}",
+                        Sha256::new()
+                            .chain_update(header)
+                            .chain_update(&bytes)
+                            .finalize()
+                    ),
+                    _ => return None,
+                };
+                if oid != blob {
+                    return None;
+                }
+                self.digest.update(path);
+                self.digest.update([0]);
+                self.digest.update(meta.st_mode.to_le_bytes());
+                self.digest.update(Sha256::digest(bytes));
+            }
+        }
+        Some(())
+    }
+}

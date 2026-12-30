@@ -241,6 +241,7 @@ fn router_for(state: AppState, transport: Transport) -> Router {
         .route("/api/auth/session", get(current_session))
         .route("/api/auth/logout", post(logout))
         .route("/api/github/ticket", post(ticket::preview))
+        .route("/api/github/binding", post(ticket::binding::handle))
         .route(
             "/api/tokens",
             get(list_external_tokens).post(create_external_token),
@@ -7472,6 +7473,7 @@ async fn daemon_websocket(
     } else {
         crate::targets::DaemonCapabilities {
             windows_direct_chat: false,
+            worktree_inspection: daemon_supports(&headers, clowder_protocol::WORKTREE_CAPABILITY),
             delegation_supplement: daemon_supports(
                 &headers,
                 clowder_protocol::DAEMON_CAPABILITY_DELEGATION_SUPPLEMENT,
@@ -8844,6 +8846,10 @@ async fn run_daemon_reader<St>(
                             && response.message_type == GIT_RESPONSE_TYPE
                         {
                             state.targets.complete_git(&git_pending, response);
+                        } else if frame_type==Some("worktree_inspection")
+                            && let Ok(clowder_protocol::WorktreeFrame::WorktreeInspection(response))=serde_json::from_str(text.as_str())
+                        {
+                            state.targets.complete_inspection(&git_pending,response);
                         } else if let Ok(frame) = serde_json::from_str::<ChatEventFrame>(text.as_str())
                             && frame.message_type == CHAT_EVENT_TYPE
                         {

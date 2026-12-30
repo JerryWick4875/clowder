@@ -43,6 +43,7 @@ pub struct ConnectArgs {
     pub ca_cert: PathBuf,
     pub state_dir: Option<PathBuf>,
     pub instances: Option<PathBuf>,
+    pub binding_trial: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -120,6 +121,7 @@ fn connect_help() -> String {
   --ca-cert <路径>   信任的 PEM CA 证书（默认取 CLOWDER_DAEMON_CA_CERT）\n\
   --state-dir <目录> 身份存储目录（默认取 CLOWDER_DAEMON_STATE_DIR，\
 否则 $XDG_STATE_HOME/clowder/daemon 或 ~/.local/state/clowder/daemon）\n\
+  --binding-trial    从本机管道登记专用 Linux 工作树，只核对已有会话，不能设置实例配置\n\
   --instances <路径> 可选的 Agent 实例目录配置（JSON，默认取 CLOWDER_DAEMON_INSTANCES）\n\
   --help             显示本帮助\n\
 \n\
@@ -310,6 +312,7 @@ where
     let mut ca_cert = None;
     let mut state_dir = None;
     let mut instances = None;
+    let mut binding_trial = false;
     while let Some(arg) = args.next() {
         let arg = to_str(arg)?;
         if arg == "--help" {
@@ -317,6 +320,10 @@ where
                 return Err(ParseError);
             }
             return Ok(Command::Help(HelpTopic::Connect));
+        }
+        if arg == "--binding-trial" && !binding_trial && cfg!(target_os = "linux") {
+            binding_trial = true;
+            continue;
         }
         let (name, inline) = split_option(&arg);
         let value = match inline {
@@ -336,7 +343,11 @@ where
         .ok_or(ParseError)?;
     let state_dir = state_dir.or_else(|| env_path("CLOWDER_DAEMON_STATE_DIR"));
     let instances = instances.or_else(|| env_path("CLOWDER_DAEMON_INSTANCES"));
+    if binding_trial && instances.is_some() {
+        return Err(ParseError);
+    }
     Ok(Command::Connect(ConnectArgs {
+        binding_trial,
         server: server.ok_or(ParseError)?,
         ca_cert,
         state_dir,

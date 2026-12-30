@@ -7,7 +7,9 @@
 use serde::{Deserialize, Serialize};
 
 mod strict_json;
+pub mod worktree;
 pub use strict_json::{StrictJson, StrictValue};
+pub use worktree::*;
 
 pub mod delegation;
 pub use delegation::*;

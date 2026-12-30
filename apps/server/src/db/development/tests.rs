@@ -352,3 +352,50 @@ fn only_the_current_verified_receipt_advances_the_attempt() {
     assert_eq!(uncertain.phase, Phase::Unknown);
     assert_eq!(db.current(1, &retry.task_id).unwrap(), Some(uncertain));
 }
+
+#[test]
+fn binding_requires_the_current_login_and_only_one_ticket_can_reserve_a_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let store = Store::open_initialized(&path).unwrap();
+    let expired = store.create_login_session(1, &[1; 32], "a", 0, 1).unwrap();
+    let login = store
+        .create_login_session(1, &[2; 32], "b", 0, i64::MAX)
+        .unwrap();
+    let mut tasks = store.development_tasks();
+    assert!(tasks.bind(1, expired, "old", &target()).is_err());
+    let barrier = std::sync::Barrier::new(2);
+    let winner = std::thread::scope(|scope| {
+        let results = [41, 42]
+            .map(|number| {
+                let barrier = &barrier;
+                let store = Store::open_initialized(&path).unwrap();
+                scope.spawn(move || {
+                    let mut t = target();
+                    t.ticket.number = number;
+                    t.ticket.ticket_id = 100 + number;
+                    barrier.wait();
+                    store
+                        .development_tasks()
+                        .bind(1, login, &format!("try-{number}"), &t)
+                })
+            })
+            .map(|handle| handle.join().unwrap());
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| matches!(r, Err(StoreError::RequestConflict)))
+                .count(),
+            1
+        );
+        results.into_iter().find_map(Result::ok).unwrap().task
+    });
+    let number = winner.target.ticket.number;
+    assert_eq!(tasks.for_ticket(1, 7, number).unwrap(), Some(winner));
+    assert_eq!(tasks.for_ticket(2, 7, number).unwrap(), None);
+    assert_eq!(tasks.for_ticket(1, 8, number).unwrap(), None);
+    let mut replaced = target();
+    replaced.binding.worktree.1 += 10;
+    replaced.binding.branch.push('2');
+    assert!(tasks.bind(1, login, "replaced", &replaced).is_err());
+}

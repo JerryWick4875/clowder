@@ -17,13 +17,13 @@ import styles from './App.module.css'
 
 interface Account {
   username: string
-  trial?: { repo: string; revision: string }
+  trial?: { repo: string; revision: string; binding: boolean }
 }
 
 function ticketTrial(value: unknown) {
   if (isRecord(value) && typeof value.repo === 'string' && value.repo &&
       typeof value.revision === 'string' && value.revision) {
-    return { repo: value.repo, revision: value.revision }
+    return { repo: value.repo, revision: value.revision, binding: value.binding === true }
   }
 }
 

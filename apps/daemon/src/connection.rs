@@ -13,7 +13,8 @@ use clowder_protocol::{
     CHAT_EVENT_ACK_TYPE, CHAT_INTERACTION_REPLY_TYPE, CHAT_STOP_TYPE, CHAT_SUBMIT_TYPE,
     CHAT_SYNC_REQUEST_TYPE, ChatEventAck, ChatInteractionReply, ChatStop, ChatSubmit,
     ChatSyncRequest, DAEMON_WS_PATH, FILE_REQUEST_TYPE, FileRequest, GIT_REQUEST_TYPE, GitRequest,
-    StrictValue, TARGET_CANCEL_TYPE, TARGET_REQUEST_TYPE, TargetCancel, TargetRequest,
+    StrictJson, StrictValue, TARGET_CANCEL_TYPE, TARGET_REQUEST_TYPE, TargetCancel, TargetRequest,
+    WorktreeFrame, WorktreeInspection, WorktreePermit,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, watch};
@@ -62,6 +63,7 @@ struct ConnectOnceRequest<'a, F> {
     registry: Arc<TargetRegistry>,
     shutdown: Pin<&'a mut F>,
     definitions: Vec<InstanceDef>,
+    binding: Option<Arc<WorktreePermit>>,
     bridge_runtime: Option<Arc<BridgeRuntimeInstance>>,
     bridge_binary: Option<PathBuf>,
     bridge_has_residuals: Arc<AtomicBool>,
@@ -136,6 +138,7 @@ where
         registry,
         mut shutdown,
         definitions,
+        binding,
         bridge_runtime,
         bridge_binary,
         bridge_has_residuals,
@@ -156,7 +159,13 @@ where
         definitions,
         Arc::clone(&chat),
     ));
-    let request = daemon_upgrade_request(url, credential)?;
+    let mut request = daemon_upgrade_request(url, credential)?;
+    if binding.is_some() {
+        request.headers_mut().append(
+            clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+            HeaderValue::from_static(clowder_protocol::WORKTREE_CAPABILITY),
+        );
+    }
     let (socket, ready) = tokio::select! {
         _ = shutdown.as_mut() => return Ok(ConnectOutcome::Shutdown),
         result = wire::handshake(request, tls_config) => result?,
@@ -442,6 +451,22 @@ where
                                     let _ = replies.send(Message::Text(serialized.into()));
                                 }
                             });
+                        } else if let Some(permit) = binding.as_ref()
+                            && let Ok(WorktreeFrame::InspectWorktree(probe)) = serde_json::from_str(text.as_str())
+                        {
+                            let git = Arc::clone(&git);
+                            let replies = out_tx.clone();
+                            let permit = Arc::clone(permit);
+                            git_tasks.spawn(async move {
+                                #[cfg(target_os="linux")]
+                                let version = git.inspect_worktree(&permit, probe.clone(), server_generation).await;
+                                #[cfg(not(target_os="linux"))]
+                                let version = { drop((permit, git)); None };
+                                let reply = WorktreeFrame::WorktreeInspection(WorktreeInspection { probe, version });
+                                if let Ok(text) = serde_json::to_string(&reply) {
+                                    let _ = replies.send(Message::Text(text.into()));
+                                }
+                            });
                         } else if let Ok(git_request) =
                             serde_json::from_str::<GitRequest>(text.as_str())
                             && git_request.message_type == GIT_REQUEST_TYPE
@@ -594,6 +619,28 @@ async fn run_connect_with_runtime_dir(
             "身份文件绑定的服务器地址与 --server 不一致，拒绝发送凭据。",
         ));
     }
+    let binding = if args.binding_trial {
+        use std::io::{IsTerminal, Read};
+        let invalid = || DaemonError::usage("请从可信本机管道提供独占工作树登记。");
+        let mut bytes = Vec::new();
+        if std::io::stdin().is_terminal()
+            || std::io::stdin().take(8193).read_to_end(&mut bytes).is_err()
+            || bytes.len() > 8192
+        {
+            return Err(invalid());
+        }
+        let StrictJson(permit) =
+            serde_json::from_slice::<StrictJson<WorktreePermit>>(&bytes).map_err(|_| invalid())?;
+        if !permit.valid()
+            || permit.environment_id != identity.environment_id
+            || permit.system_account != identity.system_account
+        {
+            return Err(invalid());
+        }
+        Some(Arc::new(permit))
+    } else {
+        None
+    };
     let definitions = match &args.instances {
         Some(path) => targets::load_instances(path).map_err(DaemonError::runtime)?,
         None => Vec::new(),
@@ -707,6 +754,7 @@ async fn run_connect_with_runtime_dir(
                 registry: Arc::clone(&registry),
                 shutdown: shutdown.as_mut(),
                 definitions: definitions.clone(),
+                binding: binding.clone(),
                 bridge_runtime: bridge_runtime.clone(),
                 bridge_binary: bridge_binary.clone(),
                 bridge_has_residuals: Arc::clone(&bridge_has_residuals),
@@ -858,6 +906,7 @@ mod bridge_runtime_cleanup_guard_tests {
             ca_cert: ca_path,
             state_dir: Some(state_dir.clone()),
             instances: None,
+            binding_trial: false,
         };
 
         let rt_for_task = runtime_dir.clone();

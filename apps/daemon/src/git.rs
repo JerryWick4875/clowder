@@ -524,6 +524,7 @@ fn is_forbidden_config_entry(section: &str, key: &str, value: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 mod linux_git {
+    mod binding;
     use super::*;
     use std::ffi::{CStr, CString, OsString};
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -2826,17 +2827,27 @@ pub(crate) fn check_candidate(
     if !repo.is_worktree || repo.commondir_canonical != common.canonical_path() {
         return Err(GitOpError::InvalidDirectory);
     }
+    let (branch, head, tree) = clean_head(&repo, deadline, &cancelled)?;
+    Ok((branch, head, tree, repo.gitdir_canonical))
+}
+
+#[cfg(target_os = "linux")]
+fn clean_head(
+    repo: &linux_git::ValidatedGitRepo,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<(String, String, String), GitOpError> {
     let read = |args: &[&str]| {
         let run = linux_git::run_git_command(
             Path::new(DEFAULT_GIT_BINARY),
-            &repo,
+            repo,
             &args
                 .iter()
                 .map(std::ffi::OsString::from)
                 .collect::<Vec<_>>(),
             MAX_STATUS_STDOUT_BYTES,
             deadline,
-            &cancelled,
+            cancelled,
             #[cfg(test)]
             None,
         )?;
@@ -2880,7 +2891,6 @@ pub(crate) fn check_candidate(
         parsed.branch.ok_or(GitOpError::InvalidDirectory)?,
         parsed.head_oid.ok_or(GitOpError::InvalidDirectory)?,
         tree.to_owned(),
-        repo.gitdir_canonical,
     ))
 }
 
@@ -4631,6 +4641,92 @@ mod unit_tests {
                     scope: Some(scope),
                 }
             }
+        }
+
+        #[tokio::test]
+        async fn binding_checks_the_registered_clean_tree_and_local_session_without_writing() {
+            use clowder_protocol::{WorktreePermit, WorktreeProbe};
+            use std::os::unix::fs::MetadataExt;
+            let _guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK
+                .lock()
+                .await;
+            let fx = UnitGitFixture::new("work");
+            let project = &fx.allowed_dir;
+            std::fs::set_permissions(project, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let main = project.join("main");
+            clean_git(project, &["init", "-b", "main", "main"]);
+            std::fs::write(main.join("file"), "base").unwrap();
+            std::fs::write(main.join(".gitignore"), "*.tmp").unwrap();
+            clean_git(&main, &["add", "."]);
+            clean_git(&main, &["commit", "-m", "base"]);
+            clean_git(&main, &["worktree", "add", "-b", "feat/demo", "../work"]);
+            let common = main.join(".git");
+            let git = common.join("worktrees/work");
+            let directories = [project, &fx.workspace, &git, &common].map(|p| {
+                let s = p.metadata().unwrap();
+                (s.dev(), s.ino())
+            });
+            let permit = WorktreePermit {
+                username: "alice".into(),
+                repo: "demo/client".into(),
+                repo_id: 99,
+                isolated_linux: true,
+                uid: project.metadata().unwrap().uid(),
+                session_id: fx.session_id.clone(),
+                system_account: fx.account.clone(),
+                environment_id: fx.environment_id.clone(),
+                instance_id: fx.instance_id.clone(),
+                directory: fx.workspace.display().to_string(),
+                project: project.display().to_string(),
+                common_dir: common.display().to_string(),
+                directories,
+                config_sha256: sha256_hex(&std::fs::read(common.join("config")).unwrap()),
+                branch: "feat/demo".into(),
+            };
+            let probe = WorktreeProbe {
+                request_id: "binding_request_0001".into(),
+                generation: 1,
+                permit: permit.clone(),
+            };
+            let service = fx.service();
+            let inspect =
+                |request: WorktreeProbe| service.inspect_worktree(&permit, request, Some(1));
+            let index = std::fs::read(git.join("index")).unwrap();
+            let original = inspect(probe.clone()).await.unwrap();
+            assert_eq!(original.head.len(), 40);
+            assert_eq!(original.manifest.len(), 64);
+            let mut stale = probe.clone();
+            stale.generation = 2;
+            assert!(inspect(stale).await.is_none());
+            let mut wrong = probe.clone();
+            wrong.permit.repo_id += 1;
+            assert!(inspect(wrong).await.is_none());
+            let mut missing = probe.clone();
+            missing.permit.session_id.push('x');
+            assert!(
+                service
+                    .inspect_worktree(&missing.permit, missing.clone(), Some(1))
+                    .await
+                    .is_none()
+            );
+            for index in 0..4 {
+                let mut moved = probe.clone();
+                moved.permit.directories[index].1 += 1;
+                assert!(
+                    service
+                        .inspect_worktree(&moved.permit, moved.clone(), Some(1))
+                        .await
+                        .is_none()
+                );
+            }
+            let extra = fx.workspace.join("personal.tmp");
+            std::fs::write(&extra, "keep").unwrap();
+            assert!(inspect(probe.clone()).await.is_none());
+            assert_eq!(std::fs::read_to_string(&extra).unwrap(), "keep");
+            std::fs::remove_file(extra).unwrap();
+            assert_eq!(std::fs::read(git.join("index")).unwrap(), index);
+            clean_git(&fx.workspace, &["switch", "-c", "feat/moved"]);
+            assert!(inspect(probe).await.is_none());
         }
 
         #[tokio::test]
