@@ -10,6 +10,8 @@ pub mod client;
 pub mod fake_transport;
 mod interaction;
 mod interrupt;
+#[cfg(target_os = "linux")]
+pub mod patch;
 pub mod recovery;
 pub mod types;
 

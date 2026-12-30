@@ -484,3 +484,35 @@ test('draft PR shows the approved version and recovers a lost creation by the or
   expect(requests[1]?.request_id).toBe(requests[0]?.request_id)
   expect(requests[2]).toMatchObject({ draft: { original: requests[0]?.request_id } })
 })
+
+test('only the displayed patch is answered once and loss offers lookup without replay', async () => {
+  const patch = { item: 'a'.repeat(32), path: 'src/main.rs', diff: '@@ -1 +1 @@\n-old\n+new\n', before: 'b'.repeat(64), after: 'd'.repeat(64) }
+  const original = 'original_session_42'
+  const answer = vi.fn()
+  vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    if (input.action === 'run_patch') {
+      answer(input)
+      throw new Error('disconnected')
+    }
+    return Response.json({ ...input, development_v1: { codex_version: '0.179.0', files: [patch.path] },
+      session_id: 'dev_' + 'b'.repeat(32), branch: 'feat/demo', environment_id: 'env', instance_id: 'codex-work',
+      system_account: 'alice', generation: 2, directory: '/work/demo', base: 'c'.repeat(40),
+      task_id: 'task', attempt_id: 'attempt', bound_request: original, needs_review: false,
+      patches: { revision: 3, phase: 'Waiting', pending: patch, receipts: [] } })
+  })
+  render(<TicketPreview repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} development />)
+  fireEvent.change(screen.getByLabelText('票号'), { target: { value: '42' } })
+  fireEvent.change(screen.getByLabelText('开发授权请求号'), { target: { value: original } })
+  fireEvent.click(screen.getByText('查询开发授权'))
+  const submit = await screen.findByText('仅批准这次补丁')
+  expect(screen.getByText(/-old/).textContent).toBe(patch.diff)
+  expect(screen.getByText('拒绝这次补丁')).toBeTruthy()
+  fireEvent.click(submit)
+  await screen.findByRole('alert')
+  expect(answer).toHaveBeenCalledTimes(1)
+  expect(answer).toHaveBeenCalledWith(expect.objectContaining({ request_id: original, patch: {
+    revision: 3, task_id: 'task', attempt_id: 'attempt', answer: { patch, decision: 'once' },
+  } }))
+  expect(screen.queryByText('仅批准这次补丁')).toBeNull()
+})

@@ -5112,7 +5112,7 @@ impl Store {
              {}
              LEFT JOIN delegations d ON d.reserved_child_session_id = s.id
              LEFT JOIN session_organization o ON o.session_id = s.id
-             WHERE s.account_id = ?1 AND (?2 IS NULL OR s.bot_id = ?2)
+             WHERE s.account_id = ?1 AND (?2 IS NULL OR s.bot_id = ?2) AND NOT (s.id GLOB 'dev_*' AND s.provider_id='codex' AND s.model_id='')
                AND EXISTS (SELECT 1 FROM chat_requests r
                            WHERE r.session_id = s.id AND r.state != 'failed')
              ORDER BY s.updated_at DESC, s.rowid DESC",
@@ -5710,13 +5710,27 @@ impl Store {
         outcome: &str,
         now: i64,
     ) -> Result<Option<(ChatInteractionRecord, ChatEventRecord)>, StoreError> {
+        let mut conn = self.conn.lock().expect("database mutex poisoned");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result =
+            Self::settle_chat_interaction_tx(&tx, expected, account_id, state, outcome, now)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn settle_chat_interaction_tx(
+        tx: &rusqlite::Transaction<'_>,
+        expected: &ChatInteractionRecord,
+        account_id: i64,
+        state: &str,
+        outcome: &str,
+        now: i64,
+    ) -> Result<Option<(ChatInteractionRecord, ChatEventRecord)>, StoreError> {
         let session_id = expected.session_id.as_str();
         let interaction_id = expected.interaction_id.as_str();
         let generation = expected.connection_generation;
-        let mut conn = self.conn.lock().expect("database mutex poisoned");
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some(interaction) =
-            Self::read_interaction_for_account(&tx, session_id, interaction_id, account_id)?
+            Self::read_interaction_for_account(tx, session_id, interaction_id, account_id)?
         else {
             return Ok(None);
         };
@@ -5759,7 +5773,7 @@ impl Store {
             payload["answer_summary"] = serde_json::Value::String(summary.to_owned());
         }
         let event = Self::append_event_tx(
-            &tx,
+            tx,
             session_id,
             &interaction.request_id,
             "interaction_resolved",
@@ -5779,7 +5793,6 @@ impl Store {
         settled.state = state.to_owned();
         settled.outcome = Some(outcome.to_owned());
         settled.updated_at = now;
-        tx.commit()?;
         Ok(Some((settled, event)))
     }
 
@@ -5797,6 +5810,7 @@ impl Store {
                  FROM chat_sessions s
                  JOIN chat_requests r ON r.session_id = s.id
                  WHERE s.id = ?1 AND r.request_id = ?2
+                   AND NOT (s.id GLOB 'dev_*' AND s.provider_id='codex' AND s.model_id='')
                    AND NOT EXISTS(SELECT 1 FROM delegations d
                        WHERE d.child_session_id = s.id AND d.child_request_id = r.request_id AND r.attempt_id = d.id)
                    AND r.account_id = s.account_id
@@ -5880,7 +5894,7 @@ impl Store {
     pub fn recover_on_startup(&self, now: i64) -> Result<StartupRecoveryReport, StoreError> {
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        development::recover(&tx)?;
+        development::recover(&tx, now)?;
         let converged_requests = tx.execute(
             "UPDATE chat_requests
              SET state = 'uncertain', error = 'server_restarted', updated_at = ?1
@@ -5977,7 +5991,7 @@ impl Store {
                         WHERE r.session_id = s.id AND r.state = 'accepted'
                     )
              FROM chat_sessions s
-             WHERE s.environment_id = ?1
+             WHERE s.environment_id = ?1 AND NOT (s.id GLOB 'dev_*' AND s.provider_id='codex' AND s.model_id='')
              ORDER BY
                  CASE WHEN EXISTS (
                      SELECT 1 FROM chat_requests r

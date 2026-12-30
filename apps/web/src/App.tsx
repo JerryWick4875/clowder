@@ -5,6 +5,7 @@ import { Chat, type BotChatEntry, type BotChatSelection, type ChatEventMessage }
 import { useFileDraftGuard } from './FileDraft'
 import { useNarrowLayout } from './ChatNavigation'
 import { TargetSelection, type ChatTarget } from './TargetSelection'
+import type { PatchIndex } from './DevelopmentPatch'
 import { TicketPreview } from './TicketPreview'
 import { TokenManagement } from './TokenManagement'
 import { BotManagement } from './BotManagement'
@@ -17,13 +18,14 @@ import styles from './App.module.css'
 
 interface Account {
   username: string
-  trial?: { repo: string; revision: string; binding: boolean; sandbox: boolean; development: boolean }
+  trial?: { repo: string; revision: string; binding: boolean; sandbox: boolean; development: boolean; patch: boolean }
 }
 
 function ticketTrial(value: unknown) {
   if (isRecord(value) && typeof value.repo === 'string' && value.repo &&
       typeof value.revision === 'string' && value.revision) {
     return { repo: value.repo, revision: value.revision, development: value.development_v1 === true,
+      patch: value.development_patch_v1 === true && value.development_v1 === true,
       binding: value.binding === true, sandbox: value.sandbox === true }
   }
 }
@@ -378,6 +380,7 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
     initialNotice ? 'chat' : parseRoute(location.pathname ?? window.location.pathname),
   )
   const [account, setAccount] = useState<Account | null>(null)
+  const [patchIndex, setPatchIndex] = useState<(PatchIndex & { revision: string }) | null>(null)
   const trial = http ? undefined : account?.trial
   const route = (http && (requestedRoute === 'tokens' || requestedRoute === 'device')) ||
     (!trial && requestedRoute === 'ticket') ? 'chat' : requestedRoute
@@ -605,7 +608,7 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
     }
     const current = ticketTrial(session.account.ticket_trial)
     return !expected || (current?.repo === expected.repo && current.revision === expected.revision &&
-      current.binding === expected.binding && current.sandbox === expected.sandbox && current.development === expected.development)
+      current.binding === expected.binding && current.sandbox === expected.sandbox && current.development === expected.development && current.patch === expected.patch)
   }, [account, csrfToken, expireSession])
 
   const verifyTrial = useCallback((signal: AbortSignal) => verifyLogin(signal, trial), [verifyLogin, trial])
@@ -1050,6 +1053,7 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
             variant="quiet"
             aria-current={route === 'ticket' ? 'page' : undefined}
             onClick={event => {
+              setPatchIndex(null)
               if (route === 'ticket') rememberReturn(event.currentTarget)
               navigate(route === 'ticket' ? 'chat' : 'ticket')
             }}
@@ -1107,6 +1111,11 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
           draftGuard={guard}
           remind={loggingOut ? undefined : remind}
           revalidate={revalidate}
+          patchTrial={route === 'chat' && !managing && !loggingOut && trial?.patch
+            ? { ...trial, verify: verifyTrial, open: index => {
+              setPatchIndex({ ...index, revision: trial.revision })
+              navigate('ticket')
+            } } : undefined}
           taskTrial={route === 'chat' && !managing && !loggingOut && trial?.binding
             ? { ...trial, verify: verifyTrial } : undefined}
           handshakeFailures={handshakeFailures}
@@ -1312,7 +1321,7 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
         </p>
       </main>
       {route === 'ticket' && trial && !loggingOut && (
-        <TicketPreview {...trial} csrfToken={csrfToken} revalidate={verifyTrial} />
+        <TicketPreview {...trial} index={patchIndex?.revision === trial.revision ? patchIndex : undefined} csrfToken={csrfToken} revalidate={verifyTrial} />
       )}
       {route === 'tokens' && (
         <main className={styles.content}>

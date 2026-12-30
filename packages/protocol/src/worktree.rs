@@ -82,6 +82,8 @@ pub struct WorktreeInspection {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorktreeFrame {
+    RunPatch(Box<crate::PatchRequest>),
+    PatchReply(Box<crate::PatchReply>),
     InspectDevelopment(Box<DevelopmentProbe>),
     DevelopmentInspection(Box<DevelopmentInspection>),
     InspectWorktree(WorktreeProbe),

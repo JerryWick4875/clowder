@@ -905,3 +905,169 @@ fn draft_pr_keeps_the_claim_and_prevents_recreation_even_after_recovery() {
             .is_err()
     );
 }
+
+fn pending_patch(path: &Path) -> (Store, i64, DevelopmentTask, clowder_protocol::FilePatch) {
+    use clowder_protocol::{FilePatch, PatchProgress};
+    let store = Store::open_initialized(path).unwrap();
+    let login = store
+        .create_login_session(1, &[1; 32], "alice", 0, i64::MAX)
+        .unwrap();
+    let mut tasks = store.development_tasks();
+    let scope = clowder_protocol::DevelopmentScope {
+        codex_version: "0.179.0".into(),
+        files: vec!["src/main.rs".into()],
+    };
+    let approval = DevelopmentAuthorization {
+        login,
+        scope,
+        digest: "ticket".into(),
+        confirmation_hash: "once".into(),
+    };
+    let mut t = target();
+    t.binding.session_id = format!("dev_{}", "a".repeat(32));
+    t.binding.instance_id = "codex-development".into();
+    let start = tasks.authorize(1, "first", &t, &approval).unwrap().task;
+    let item = FilePatch {
+        item: "a".repeat(32),
+        path: "src/main.rs".into(),
+        diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
+        before: "b".repeat(64),
+        after: "c".repeat(64),
+    };
+    let sent = tasks.begin_patch(1, login, &start, None).unwrap();
+    assert!(tasks.begin_patch(1, login, &start, None).is_err());
+    let pending = tasks
+        .finish_patch(
+            1,
+            &sent,
+            Some(PatchProgress {
+                pending: Some(item.clone()),
+                receipt: None,
+                test_exit: None,
+            }),
+        )
+        .unwrap();
+    (store, login, pending, item)
+}
+
+#[test]
+fn invalidated_login_cannot_answer_and_a_restart_expires_the_pending_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let (store, login, pending, patch) = pending_patch(&path);
+    let id = format!("permission:{}", patch.item);
+    let session = &pending.target.binding.session_id;
+    let answer = clowder_protocol::PatchAnswer {
+        patch,
+        decision: clowder_protocol::InteractionDecision::Once,
+    };
+    store.revoke_login_session(login).unwrap();
+    assert!(
+        store
+            .development_tasks()
+            .begin_patch(1, login, &pending, Some(&answer))
+            .is_err()
+    );
+    assert!(
+        store
+            .find_chat_session_for_account(session, 1)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .sync_cursors_for_environment("env")
+            .unwrap()
+            .iter()
+            .all(|r| r.session_id != *session)
+    );
+    store.recover_on_startup(20).unwrap();
+    assert_eq!(
+        store
+            .find_chat_interaction_for_account(session, &id, 1)
+            .unwrap()
+            .unwrap()
+            .state,
+        "expired"
+    );
+    assert_eq!(
+        store
+            .development_tasks()
+            .by_request(1, "first")
+            .unwrap()
+            .unwrap()
+            .phase,
+        Phase::Unknown
+    );
+}
+
+#[test]
+fn patch_claim_is_single_use_and_late_completion_after_restart_is_unknown() {
+    use clowder_protocol::{InteractionDecision, PatchAnswer, PatchProgress, PatchReceipt};
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let (store, login, pending, item) = pending_patch(&path);
+    let tasks = store.development_tasks();
+    let mut answer = PatchAnswer {
+        patch: item,
+        decision: InteractionDecision::Once,
+    };
+    assert!(
+        tasks
+            .begin_patch(1, login + 1, &pending, Some(&answer))
+            .is_err()
+    );
+    answer.patch.path = "src/other.rs".into();
+    assert!(
+        tasks
+            .begin_patch(1, login, &pending, Some(&answer))
+            .is_err()
+    );
+    answer.patch.path = "src/main.rs".into();
+    let claimed = tasks
+        .begin_patch(1, login, &pending, Some(&answer))
+        .unwrap();
+    assert!(
+        tasks
+            .begin_patch(1, login, &pending, Some(&answer))
+            .is_err()
+    );
+    let mut again = answer.patch.clone();
+    again.item = "d".repeat(32);
+    again.before = answer.patch.after.clone();
+    again.after = "e".repeat(64);
+    let receipt = PatchReceipt {
+        native_status: "completed".into(),
+        answer: answer.clone(),
+        started: 1,
+        ended: 2,
+        readback: answer.patch.after.clone(),
+    };
+    let second = tasks
+        .finish_patch(
+            1,
+            &claimed,
+            Some(PatchProgress {
+                receipt: Some(receipt.clone()),
+                pending: Some(again.clone()),
+                test_exit: None,
+            }),
+        )
+        .unwrap();
+    assert_eq!(second.patches.as_ref().unwrap().receipts, vec![receipt]);
+    assert!(tasks.begin_patch(1, login, &second, Some(&answer)).is_err());
+    answer.patch = again;
+    answer.decision = InteractionDecision::Reject;
+    let sent = tasks.begin_patch(1, login, &second, Some(&answer)).unwrap();
+    drop(store);
+    let store = Store::open_initialized(&path).unwrap();
+    let tasks = store.development_tasks();
+    assert_eq!(
+        store.recover_on_startup(20).unwrap().converged_interactions,
+        1
+    );
+    assert!(tasks.finish_patch(1, &sent, None).is_err());
+    let task = tasks.by_request(1, "first").unwrap().unwrap();
+    assert_eq!(task.phase, Phase::Unknown);
+    assert!(tasks.begin_patch(1, login, &task, Some(&answer)).is_err());
+}

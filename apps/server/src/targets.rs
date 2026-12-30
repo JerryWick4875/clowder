@@ -412,6 +412,7 @@ type FilePendingMap = FilePendingResponses;
 
 #[derive(PartialEq)]
 enum RepositoryAction {
+    Patch,
     Development,
     Push,
     Commit,
@@ -422,6 +423,7 @@ enum RepositoryAction {
 }
 
 enum RepositoryReply {
+    Patch(Box<clowder_protocol::PatchReply>),
     Development(Box<clowder_protocol::DevelopmentInspection>),
     Push(Box<clowder_protocol::PushReply>),
     Commit(Box<clowder_protocol::CommitReply>),
@@ -981,6 +983,7 @@ fn validated_projection(
 #[derive(Default, Clone, Copy)]
 pub struct DaemonCapabilities {
     pub development: bool,
+    pub patch: bool,
     pub candidate_diff: bool,
     pub worktree_inspection: bool,
     pub project_check: bool,
@@ -5128,6 +5131,14 @@ impl TargetBroker {
         self.complete_read(pending, RepositoryReply::Candidate(Box::new(reply)))
     }
 
+    pub(crate) fn complete_patch(
+        &self,
+        pending: &GitPendingMap,
+        response: Box<clowder_protocol::PatchReply>,
+    ) -> bool {
+        self.complete_read(pending, RepositoryReply::Patch(response))
+    }
+
     pub(crate) fn complete_development(
         &self,
         pending: &GitPendingMap,
@@ -5174,6 +5185,7 @@ impl TargetBroker {
             RepositoryReply::Commit(r) => &r.request.target.probe.request_id,
             RepositoryReply::Check(r) => &r.check.probe.request_id,
             RepositoryReply::Git(git) => &git.request_id,
+            RepositoryReply::Patch(reply) => &reply.request.target.probe.request_id,
             RepositoryReply::Development(reply) => &reply.request.probe.request_id,
             RepositoryReply::Inspection(reply) => &reply.probe.request_id,
             RepositoryReply::Candidate(reply) => &reply.request.probe.request_id,
@@ -5302,6 +5314,35 @@ impl TargetBroker {
             .diff
             .filter(|diff| diff.valid_for(&request.base))
             .ok_or(TargetError::InvalidResponse)
+    }
+
+    pub(crate) async fn run_patch(
+        &self,
+        request: clowder_protocol::PatchRequest,
+    ) -> Option<clowder_protocol::PatchProgress> {
+        let probe = &request.target.probe;
+        let payload =
+            serde_json::to_string(&WorktreeFrame::RunPatch(Box::new(request.clone()))).ok()?;
+        let RepositoryReply::Patch(reply) = self
+            .exchange_repository(
+                probe.request_id.clone(),
+                probe.permit.environment_id.clone(),
+                probe.permit.session_id.clone(),
+                probe.generation,
+                payload,
+                RepositoryAction::Patch,
+            )
+            .await
+            .ok()?
+        else {
+            return None;
+        };
+        if reply.request != request
+            || !self.is_generation_current(&probe.permit.environment_id, probe.generation)
+        {
+            return None;
+        }
+        reply.progress
     }
 
     pub(crate) async fn inspect_development(
@@ -5530,11 +5571,14 @@ impl TargetBroker {
                 return Err(TargetError::GenerationMismatch);
             }
             if entry.daemon_capabilities.windows_direct_chat
-                || (action == RepositoryAction::Development)
-                    != entry.daemon_capabilities.development
+                || action == RepositoryAction::Patch && !entry.daemon_capabilities.patch
+                || matches!(
+                    action,
+                    RepositoryAction::Development | RepositoryAction::Patch
+                ) != entry.daemon_capabilities.development
                 || !matches!(
                     action,
-                    RepositoryAction::Git | RepositoryAction::Development
+                    RepositoryAction::Git | RepositoryAction::Development | RepositoryAction::Patch
                 ) && !entry.daemon_capabilities.worktree_inspection
                 || action == RepositoryAction::Push && !entry.daemon_capabilities.candidate_push
                 || action == RepositoryAction::Commit && !entry.daemon_capabilities.candidate_commit
@@ -5626,6 +5670,8 @@ impl TargetBroker {
             RepositoryAction::Check | RepositoryAction::Commit | RepositoryAction::Push
         ) {
             Duration::from_secs(6 * 3600)
+        } else if action == RepositoryAction::Patch {
+            Duration::from_secs(100)
         } else {
             self.git_timeout
         };
@@ -6579,13 +6625,54 @@ mod file_broker_tests {
             )
             .unwrap();
         request.probe.generation = active.generation;
+        let mut patch = clowder_protocol::PatchRequest {
+            target: request.clone(),
+            base: WorktreeVersion {
+                head: "a".repeat(40),
+                tree: "b".repeat(40),
+                manifest: "c".repeat(64),
+            },
+            task_id: "task".into(),
+            attempt_id: "attempt".into(),
+            revision: 2,
+            answer: None,
+        };
+        assert!(broker.run_patch(patch.clone()).await.is_none());
+        assert!(active.git_outbound.try_recv().is_err());
         let work = tokio::spawn({
             let broker = broker.clone();
             let request = request.clone();
             async move { broker.inspect_development(request).await }
         });
         active.git_outbound.recv().await.unwrap();
-        let _next = broker.connect("env_git").unwrap();
+        let mut next = broker
+            .connect_with_capabilities(
+                "env_git",
+                DaemonCapabilities {
+                    development: true,
+                    patch: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        patch.target.probe.generation = next.generation;
+        let dispatch = tokio::spawn({
+            let broker = broker.clone();
+            let patch = patch.clone();
+            async move { broker.run_patch(patch).await }
+        });
+        next.git_outbound.recv().await.unwrap();
+        let _replaced = broker.connect("env_git").unwrap();
+        let late = clowder_protocol::PatchReply {
+            request: patch,
+            progress: Some(clowder_protocol::PatchProgress {
+                receipt: None,
+                pending: None,
+                test_exit: None,
+            }),
+        };
+        assert!(!broker.complete_patch(&next.git_pending, Box::new(late)));
+        assert!(dispatch.await.unwrap().is_none());
         let reply = clowder_protocol::DevelopmentInspection {
             request,
             version: Some(WorktreeVersion {

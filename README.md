@@ -46,7 +46,7 @@ flock -n "$slot" env CARGO_BUILD_BUILD_DIR="$slot/target" cargo clean --target-d
 
 [单仓选票试用](apps/server/README.md#单仓选票试用)默认关闭。独立 HTTPS 试用实例的本人可从 Web 按号查看 GitHub 票据、父规格约束和依赖。Server 与 CLI 共用 [packages/github](packages/github) 的解析规则，读取身份各自独立。
 
-独立 HTTPS 试用中，本人可为[新开发会话](apps/server/README.md#本人核准新开发会话)核准专用 Linux 工作树、Codex 版本和可申请修改的源文件清单。已有会话的权限不变，确认不会启动工具会话或修改文件。
+独立 HTTPS 试用中，本人可为[新开发会话](apps/server/README.md#本人核准新开发会话)核准专用 Linux 工作树、Codex 版本和可申请修改的源文件清单。已有会话的权限不变，确认不会启动工具会话或修改文件。双方另行登记后，原登录可启动一轮离线 Codex，从[待办逐次核对文件补丁](apps/web/README.md#逐次审批补丁)并查询回执。
 
 双方另行登记[候选检查](apps/server/README.md#本人运行候选检查)后，本人可在 Web 核对已绑定工作树的干净提交，确认在独立离线环境执行一次完整的 `just check`，按请求查看检查结果和重跑记录。
 

@@ -221,7 +221,7 @@ fn prepare(
         &tree,
         deadline,
         &cancel,
-        copy.map(|c| c.join("work")).as_deref(),
+        binding::AuditMode::Base(copy.map(|c| c.join("work")).as_deref()),
     )?
     else {
         return None;

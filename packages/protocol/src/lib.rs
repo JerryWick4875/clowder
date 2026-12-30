@@ -13,7 +13,9 @@ pub use commit::*;
 pub use push::*;
 mod strict_json;
 pub use candidate::*;
+pub mod patch;
 pub mod worktree;
+pub use patch::*;
 pub use strict_json::{StrictJson, StrictValue};
 pub use worktree::*;
 

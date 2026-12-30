@@ -1,4 +1,4 @@
-//! Read only the independently registered Linux checkout. No tool launch.
+//! Verify a registered checkout. Only the isolated patch turn may install a verified update.
 use super::*;
 use clowder_protocol::{WorktreePermit, WorktreeProbe, WorktreeVersion};
 
@@ -128,7 +128,7 @@ pub(super) fn inspect_snapshot(
         "HEAD",
         deadline,
         cancelled,
-        destination,
+        AuditMode::Base(destination),
     )?
     else {
         return Some(WorktreeState::Changed);
@@ -207,6 +207,11 @@ pub(super) fn pin_checkout(
     Some(WorktreeState::Clean((repo, project, head_snapshot)))
 }
 
+pub(super) enum AuditMode<'a> {
+    Base(Option<&'a Path>),
+    Patched(&'a HashMap<String, (String, String)>),
+}
+
 pub(super) fn audit_tree(
     repo: &ValidatedGitRepo,
     project: &PinnedAllowedRoot,
@@ -214,7 +219,7 @@ pub(super) fn audit_tree(
     tree: &str,
     deadline: Instant,
     cancelled: &AtomicBool,
-    destination: Option<&Path>,
+    mode: AuditMode<'_>,
 ) -> Option<WorktreeState<String>> {
     let listing = run_git_command(
         Path::new(DEFAULT_GIT_BINARY),
@@ -233,7 +238,7 @@ pub(super) fn audit_tree(
     let mut audit = Audit {
         remaining: MAX_SHADOW_TOTAL_BYTES as usize,
         count: 0,
-        destination,
+        mode,
         deadline,
         expected: HashMap::new(),
         digest: Sha256::new(),
@@ -273,7 +278,7 @@ pub(super) fn audit_tree(
 // Status may hide changes behind index flags or conversions. Walk the actual
 // directory, comparing raw blob IDs and modes with HEAD, including ignored paths.
 struct Audit<'a> {
-    destination: Option<&'a Path>,
+    mode: AuditMode<'a>,
     remaining: usize,
     count: usize,
     deadline: Instant,
@@ -350,20 +355,32 @@ impl Audit<'_> {
                     return Some(WorktreeState::Changed);
                 };
                 let oid = oid.strip_prefix(" blob ")?;
+                // Only a previously installed byte-for-byte result can stand
+                // in for its original blob when checking the baseline manifest.
+                let bytes = if let AuditMode::Patched(changes) = self.mode
+                    && let Some((base, expected)) = changes.get(&path)
+                {
+                    if bytes != expected.as_bytes() {
+                        return Some(WorktreeState::Changed);
+                    }
+                    base.as_bytes()
+                } else {
+                    bytes.as_slice()
+                };
                 let header = format!("blob {}\0", bytes.len());
                 let blob = match oid.len() {
                     40 => format!(
                         "{:x}",
                         sha1::Sha1::new()
                             .chain_update(header)
-                            .chain_update(&bytes)
+                            .chain_update(bytes)
                             .finalize()
                     ),
                     64 => format!(
                         "{:x}",
                         Sha256::new()
                             .chain_update(header)
-                            .chain_update(&bytes)
+                            .chain_update(bytes)
                             .finalize()
                     ),
                     _ => return None,
@@ -371,11 +388,11 @@ impl Audit<'_> {
                 if oid != blob {
                     return Some(WorktreeState::Changed);
                 }
-                if let Some(root) = self.destination {
+                if let AuditMode::Base(Some(root)) = self.mode {
                     use std::os::unix::fs::PermissionsExt;
                     let file = root.join(&path);
                     std::fs::create_dir_all(file.parent()?).ok()?;
-                    std::fs::write(&file, &bytes).ok()?;
+                    std::fs::write(&file, bytes).ok()?;
                     std::fs::set_permissions(
                         file,
                         std::fs::Permissions::from_mode(meta.st_mode & 0o777),
@@ -457,4 +474,156 @@ fn verify_source(dir: BorrowedFd<'_>, file: &str, uid: u32) -> Option<()> {
         && st.st_mode & libc::S_IFMT == libc::S_IFREG
         && st.st_mode & 0o7111 == 0)
         .then_some(())
+}
+
+/// The model sees only a disposable copy. Keep the original Git bytes for
+/// re-auditing HEAD and the last installed bytes for subsequent approvals.
+pub(crate) struct PatchWorkspace {
+    permit: WorktreePermit,
+    files: Vec<String>,
+    version: WorktreeVersion,
+    index: String,
+    changes: HashMap<String, (String, String)>,
+    timeout: Duration,
+}
+
+impl GitService {
+    pub(crate) fn patch_workspace(
+        &self,
+        target: &clowder_protocol::DevelopmentProbe,
+        base: &WorktreeVersion,
+        copy: &Path,
+    ) -> Option<PatchWorkspace> {
+        let p = &target.probe.permit;
+        let deadline = Instant::now() + self.request_timeout;
+        let WorktreeState::Clean((version, repo)) =
+            inspect_snapshot(p, deadline, &AtomicBool::new(false), Some(copy))?
+        else {
+            return None;
+        };
+        let index = super::commit::git(&repo, &["ls-files", "--stage", "-v", "-z"], deadline)?;
+        (version == *base).then(|| PatchWorkspace {
+            permit: p.clone(),
+            files: target.scope.files.clone(),
+            version,
+            index,
+            changes: HashMap::new(),
+            timeout: self.request_timeout,
+        })
+    }
+}
+
+impl PatchWorkspace {
+    pub(crate) fn verify(&self) -> Option<()> {
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + self.timeout;
+        let WorktreeState::Clean((repo, project, head)) =
+            pin_checkout(&self.permit, deadline, &cancel)?
+        else {
+            return None;
+        };
+        let run = |args: &[&str]| super::commit::git(&repo, args, deadline);
+        if run(&["symbolic-ref", "HEAD"])?.trim_end()
+            != format!("refs/heads/{}", self.permit.branch)
+            || run(&["rev-parse", "--verify", "HEAD"])?.trim_end() != self.version.head
+            || run(&["rev-parse", "HEAD^{tree}"])?.trim_end() != self.version.tree
+            || run(&["ls-files", "--stage", "-v", "-z"])? != self.index
+            || !self.files.iter().all(|path| {
+                verify_source(repo.workspace_fd.as_fd(), path, self.permit.uid).is_some()
+            })
+        {
+            return None;
+        }
+        let WorktreeState::Clean(manifest) = audit_tree(
+            &repo,
+            &project,
+            &head,
+            "HEAD",
+            deadline,
+            &cancel,
+            AuditMode::Patched(&self.changes),
+        )?
+        else {
+            return None;
+        };
+        (manifest == self.version.manifest).then_some(())
+    }
+
+    pub(crate) fn source(&self, path: &str) -> Option<(OwnedFd, String)> {
+        if !self.files.iter().any(|f| f == path) {
+            return None;
+        }
+        let root = PinnedAllowedRoot::open(Path::new(&self.permit.directory)).ok()?;
+        let st = fstat_fd(root.fd()).ok()?;
+        if (st.st_dev, st.st_ino) != self.permit.directories[1] {
+            return None;
+        }
+        let mut dir = root.fd().try_clone_to_owned().ok()?;
+        let mut parts = path.split('/').peekable();
+        let invalid = GitOpError::InvalidDirectory;
+        while let Some(part) = parts.next() {
+            let name = CString::new(part).ok()?;
+            if parts.peek().is_some() {
+                dir = openat_dir_same_dev(dir.as_fd(), &name, st.st_dev, invalid)
+                    .ok()?
+                    .0;
+            } else {
+                let (file, data, meta) = openat_reg_read_bounded_keep_fd(
+                    dir.as_fd(),
+                    &name,
+                    st.st_dev,
+                    65536,
+                    invalid,
+                    invalid,
+                )
+                .ok()?;
+                if meta.st_uid != self.permit.uid || meta.st_mode & 0o7111 != 0 {
+                    return None;
+                }
+                return Some((file, String::from_utf8(data).ok()?));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn checked_source(
+        &self,
+        path: &str,
+        expected: &OwnedFd,
+        content: &str,
+    ) -> Option<String> {
+        let (fd, bytes) = self.source(path)?;
+        let id = |f: &OwnedFd| fstat_fd(f.as_fd()).ok().map(|s| (s.st_dev, s.st_ino));
+        (id(&fd)? == id(expected)? && bytes == content).then_some(bytes)
+    }
+
+    pub(crate) fn install(
+        &mut self,
+        path: &str,
+        expected: &OwnedFd,
+        before: &str,
+        after: &str,
+        live: &impl Fn() -> bool,
+    ) -> Option<String> {
+        use std::io::Write;
+        self.verify()?;
+        self.checked_source(path, expected, before)?;
+        // Reopen the validated handle, never the path supplied by the tool.
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/self/fd/{}", expected.as_raw_fd()))
+            .ok()?;
+        if !live() {
+            return None;
+        }
+        writer.write_all(after.as_bytes()).ok()?;
+        writer.set_len(after.len() as u64).ok()?;
+        writer.sync_all().ok()?;
+        self.changes
+            .entry(path.into())
+            .or_insert_with(|| (before.into(), String::new()))
+            .1 = after.into();
+        self.verify()?;
+        self.checked_source(path, expected, after)
+    }
 }

@@ -63,3 +63,7 @@
 ## 新开发会话核对
 
 协议 1 仅在专用 Linux 连接上单独声明 `development_v1`，与旧的 `worktree_inspection_v1` 互斥。独立 HTTPS 试用的 Server 发 `inspect_development`，含本次工作树 `probe`（新根会话号、内部核对号和当前代次）、`authority` 和 `scope`（固定 Codex 版本与源文件清单）。Daemon 比对独立登记并复核实际能力和目录，`development_inspection` 的 `request` 回显完整原请求，`version` 返回核实的工作树版本或 null。未知字段、旧代次、缺能力、回显不符或超时均不确认。此帧只核对，不包含命令、可执行文件路径或补丁。见 [worktree.rs](src/worktree.rs) 和 [ADR-0042](../../docs/adr/0042-development-contract.md#仅为新开发会话核准申请范围593)。
+
+## 单次文件补丁
+
+仅在专用 `development_v1` 连接上额外协商 `development_patch_v1`。协议 1 增加 [run_patch / patch_reply](src/patch.rs)。请求包含核对目标、基线、任务、尝试和修订，首次无答复，后续带原始待办快照和一次决定。目标包含本次内部核对号和当前连接代次。答复只接受 `once` 或 `reject`。回执回显完整请求，`progress` 包含已执行答复、起止时间与回读摘要、下一条独立待办及已识别的检查退出码。空结果、旧代次或回显不符时不得推进。原生线程、轮次、条目、请求 ID 留在本机，旧交互帧不处理补丁。见 [ADR-0042](../../docs/adr/0042-development-contract.md#单次文件补丁594)。

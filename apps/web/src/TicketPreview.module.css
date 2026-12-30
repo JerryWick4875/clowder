@@ -68,3 +68,17 @@
 .proof legend {
   max-width: 100%;
 }
+
+.patch {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.patch pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: var(--space-3);
+  border: 1px solid var(--divider);
+  border-radius: var(--radius);
+}

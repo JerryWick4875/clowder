@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Badge, Button, Input } from '@clowder/ui'
 import { BookOpenCheck, GitBranch } from 'lucide-react'
+import { DevelopmentPatch, validPatches, type Patches, type PatchIndex } from './DevelopmentPatch'
 import { ProjectChecks } from './ProjectChecks'
 import { newRequestId } from './requestId'
 import { CandidateCommit } from './CandidateCommit'
@@ -53,6 +54,7 @@ const reasons: Record<string, string> = {
 const unavailable = '待核对。请检查登录身份、仓库和票据内容，再重新读取。'
 
 type Trial = {
+  index?: PatchIndex
   development?: boolean
   binding?: boolean
   sandbox?: boolean
@@ -64,7 +66,7 @@ type Trial = {
 
 export function TicketPreview(props: Trial) {
   const { repo, revision, csrfToken, revalidate } = props
-  const [input, setInput] = useState('')
+  const [input, setInput] = useState(props.index ? String(props.index.number) : '')
   const [ticket, setTicket] = useState<Ticket | null>(null)
   const [confirming, setConfirming] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -172,9 +174,10 @@ export function TicketPreview(props: Trial) {
   </main>
 }
 
-type Action = 'inspect' | 'confirm' | 'lookup' | 'inspect_claim' | 'claim'
+type Action = 'run_patch' | 'inspect' | 'confirm' | 'lookup' | 'inspect_claim' | 'claim'
 
 export interface Binding {
+  patches?: Patches
   request_id: string
   number: number
   revision: string
@@ -211,14 +214,14 @@ const effects = {
   Assign: '添加负责人', AddProgress: '添加 in-progress', RemoveReady: '移除 ready-for-agent', Comment: '追加领取评论',
 }
 
-function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate, sandbox, development }: Trial & {
+function WorktreeBinding({ index, number, repo, revision, digest, csrfToken, revalidate, sandbox, development }: Trial & {
   number: number
   digest?: string
 }) {
   const [view, setView] = useState<Binding>()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const [original, setOriginal] = useState('')
+  const [original, setOriginal] = useState(index?.number === number ? index.original : '')
   const [submitted, setSubmitted] = useState('')
   const [commit, setCommit] = useState(0)
   const [push, setPush] = useState(0)
@@ -230,14 +233,17 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
   useLayoutEffect(() => () => pending.current?.abort(), [])
   useLayoutEffect(() => { if (view || error) result.current?.focus() }, [view, error])
 
-  async function run(action: Action) {
+  async function run(action: Action, answer?: Patches['receipts'][number]['answer']) {
+    const patching = action === 'run_patch'
+    if (patching && (!development || !view?.patches || view.needs_review || view.patches.phase !== 'Waiting' ||
+        (answer ? view.patches.pending !== answer.patch : view.patches.revision !== 1))) return
     if (pending.current || !Number.isSafeInteger(number) || number < 1) return
     const confirming = action === 'confirm' || action === 'claim'
     const claiming = action === 'inspect_claim' || action === 'claim'
     if (action === 'claim' && (!approved || !view?.actor || !view?.comment)) return
     const operation = development ? { inspect: 'inspect_development', confirm: 'authorize_development',
-      lookup: 'lookup_development', inspect_claim: '', claim: '' }[action] : action
-    const request = development && action === 'lookup' ? original :
+      lookup: 'lookup_development', run_patch: 'run_patch', inspect_claim: '', claim: '' }[action] : action
+    const request = development && (action === 'lookup' || patching) ? original :
       confirming && view?.confirmation ? view.request_id : newRequestId()
     if (!operation || !request) return
     if (action === 'claim') setClaimRequest(request)
@@ -245,7 +251,7 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
     if (action === 'confirm') setSubmitted(request)
     const controller = new AbortController()
     pending.current = controller
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(action === 'claim' ? 65_000 : 25_000)])
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(patching ? 110_000 : action === 'claim' ? 65_000 : 25_000)])
     setBusy(true)
     setError('')
     setView(undefined)
@@ -255,7 +261,8 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
         body: JSON.stringify({ repo, revision, number, request_id: request, action: operation,
           development_v1: development && confirming ? view?.development_v1 : undefined,
-          ticket_digest: action === 'lookup' ? undefined : digest,
+          patch: patching ? { task_id: view?.task_id, attempt_id: view?.attempt_id, revision: view?.patches?.revision, answer } : undefined,
+          ticket_digest: action === 'lookup' || patching ? undefined : digest,
           confirmation: confirming ? view?.confirmation : undefined,
           approvals: action === 'claim' ? {
             actor: view?.actor, add: 'in-progress', remove: 'ready-for-agent', comment: view?.comment,
@@ -285,7 +292,9 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
         if (!scope || scope.codex_version !== '0.179.0' || !strings(scope.files) ||
             !scope.files.length || scope.files.length > 16 || !/^dev_[a-f0-9]{32}$/.test(data.session_id) ||
             (action !== 'inspect' && (!text(data.attempt_id) || data.bound_request !== request)) ||
-            (confirming && (!view || data.session_id !== view.session_id || data.base !== view.base ||
+            (data.patches && !validPatches(data.patches, scope.files)) ||
+            (patching && (!data.patches || view?.task_id !== data.task_id || view?.attempt_id !== data.attempt_id)) ||
+            ((confirming || patching) && (!view || data.session_id !== view.session_id || data.base !== view.base ||
               data.branch !== view.branch || data.directory !== view.directory || data.generation !== view.generation ||
               data.environment_id !== view.environment_id || data.system_account !== view.system_account ||
               data.instance_id !== view.instance_id ||
@@ -318,7 +327,9 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
 
   return <section className={css.binding}>
     <h2>{development ? '新开发会话' : '专用工作树'}</h2>
-    {development && <p className={styles.note}>只允许就清单内的文件申请修改。不会启动工具会话或写入文件，每次补丁仍需本人确认。</p>}
+    {development && <p className={styles.note}>{view?.patches && view.patches.revision > 1
+      ? 'Codex 使用只读沙箱。只允许就清单内的文件申请修改，每次补丁都需本人确认。'
+      : '核准申请范围不会启动工具会话或写入文件，每次补丁仍需本人确认。'}</p>}
     {!development && digest && <p className={styles.note}>{sandbox ? '绑定只保留工作树和分支，领取需另行确认。' :
       '仅保留已有工作树和分支，不修改文件，也不领取票据。'}</p>}
     {!development && submitted && <p>本次绑定请求 {submitted}</p>}
@@ -330,7 +341,8 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
         <p role="alert">已记录另一笔领取请求，请核对请求号。</p>}
       {view && <>
         <p className={styles.notice} role="status">{development
-          ? !view.task_id ? '请核对新会话和申请范围' : view.needs_review ? '保留原授权记录和占用，现场待核对' : '已核准申请范围，尚未批准任何补丁'
+          ? !view.task_id ? '请核对新会话和申请范围' : view.needs_review ? '保留原授权记录和占用，现场待核对'
+            : view.patches && view.patches.revision > 1 ? '开发会话 · 逐次确认文件补丁' : '已核准申请范围，尚未批准任何补丁'
           : view.claim_request
           ? view.needs_review ? '领取待核对，保留占用' : '已在隔离替身领取，未派发实现'
           : view.task_id
@@ -363,6 +375,8 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
             <dt>{view.comment_id ? '领取评论' : '计划评论'}</dt><dd>{view.comment_id && `#${view.comment_id} · `}{view.comment}</dd>
           </>}
         </dl>
+        {development && view.patches && <DevelopmentPatch run={view.patches} review={!!view.needs_review}
+          submit={answer => void run('run_patch', answer)} />}
         {!development && view.task_id && view.bound_request && !view.needs_review && !view.confirmation &&
           <CandidateDiff key={`push-${commit}`} binding={view} csrfToken={csrfToken} revalidate={revalidate} />}
         {view.confirmation && view.actor && <fieldset className={css.approvals}>
