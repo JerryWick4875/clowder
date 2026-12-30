@@ -3,6 +3,7 @@ use super::*;
 pub(super) mod binding;
 pub(super) mod candidate;
 pub(super) mod check;
+pub(super) mod proof;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Read};
@@ -13,6 +14,8 @@ struct Registration {
     isolated_https: bool,
     check_recipe: Option<String>,
     candidate_commit_v1: Option<clowder_protocol::CommitPermit>,
+    #[serde(default)]
+    proof_drafts: bool,
     account_id: i64,
     username: String,
     repo: String,
@@ -40,6 +43,14 @@ struct Sandbox {
 struct Preview {
     ticket: Value,
     can_comment: bool,
+    body_digest: String,
+}
+
+impl Preview {
+    fn proof_digest(&self) -> String {
+        // Mandatory test instructions need not be part of the public ticket projection.
+        binding::digest(&json!([self.ticket, self.body_digest]))
+    }
 }
 
 impl Registration {
@@ -57,6 +68,7 @@ impl Registration {
                         .iter()
                         .all(|s| !clowder_github::contains_secret(s))
             })
+            && (!record.proof_drafts || record.check_recipe.is_some())
             && record
                 .check_recipe
                 .as_ref()
@@ -181,6 +193,7 @@ impl Registration {
         // github::read requires a short page even after we append the claim.
         Some(Preview {
             ticket,
+            body_digest: binding::digest(&root["body"]),
             can_comment: root["comments"].as_u64()? < 99,
         })
     }
@@ -218,6 +231,7 @@ pub(super) struct Trial {
     revision: String,
     permits: Semaphore,
     checks: Mutex<HashMap<String, check::Pending>>,
+    proofs: Mutex<HashMap<String, proof::Pending>>,
     authority: u64,
     commits: Mutex<HashMap<String, check::CommitPending>>,
     report_previews: Mutex<HashMap<String, binding::report::Preview>>,
@@ -272,6 +286,7 @@ impl Trial {
             permits: Semaphore::new(2),
             checks: Mutex::default(),
             commits: Mutex::default(),
+            proofs: Mutex::default(),
             authority: OsRng.next_u64().max(1),
             report_previews: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
@@ -460,6 +475,7 @@ mod tests {
             json!({"total_count":1,"repositories":[{"id":99,"full_name":"demo/client"}]});
         let cases = [
             ("ok", true),
+            ("new_requirement", true),
             ("98_comments", true),
             ("99_comments", true),
             ("100_comments", false),
@@ -471,8 +487,15 @@ mod tests {
             ("credential", false),
             ("wrong_ticket", false),
         ];
+        let mut original = None;
         for (scenario, valid) in cases {
             let mut root = issue(42);
+            if scenario == "new_requirement" {
+                root["body"] = json!(format!(
+                    "## 实现指引\n3. 必测重启\n{}",
+                    root["body"].as_str().unwrap()
+                ));
+            }
             if scenario == "credential" {
                 root["title"] = record["token"].clone();
             }
@@ -530,6 +553,13 @@ mod tests {
             assert_eq!(result.is_some(), valid, "{scenario}");
             if let Some(preview) = result {
                 assert_eq!(preview.can_comment, count <= 98, "{scenario}");
+                if scenario == "ok" {
+                    original = Some((preview.ticket.clone(), preview.proof_digest()));
+                } else if scenario == "new_requirement" {
+                    let (ticket, digest) = original.as_ref().unwrap();
+                    assert_eq!(&preview.ticket, ticket);
+                    assert_ne!(&preview.proof_digest(), digest);
+                }
                 let ticket = preview.ticket;
                 assert_eq!(ticket["candidate"], true);
                 assert_eq!(ticket["issue_id"], "1042");

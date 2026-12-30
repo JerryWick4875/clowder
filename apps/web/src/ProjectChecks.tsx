@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Button } from '@clowder/ui'
+import { ProofDraft } from './ProofDraft'
 import { newRequestId } from './requestId'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
@@ -19,6 +20,7 @@ interface Report {
 }
 type Entry = Version & { request_id: string; phase: string; report: Report | null }
 interface Props {
+  bound: string
   repo: string
   number: number
   task: string
@@ -90,8 +92,9 @@ function Receipt({ entry, first }: { entry: Entry; first: boolean }) {
   </article>
 }
 
-export function ProjectChecks({ task, number, repo, revision, review, onCheck, csrfToken, revalidate }: Props) {
+export function ProjectChecks({ bound, task, number, repo, revision, review, onCheck, csrfToken, revalidate }: Props) {
   const [history, setHistory] = useState<Entry[]>()
+  const [proofs, setProofs] = useState<{ current?: string }>()
   const [preview, setPreview] = useState<Preview>()
   const [canRun, setCanRun] = useState(!review)
   const [error, setError] = useState(false)
@@ -132,6 +135,7 @@ export function ProjectChecks({ task, number, repo, revision, review, onCheck, c
       }
       if (data.history.length) onCheck()
       setCanRun(data.can_run === true)
+      setProofs(data.proof_drafts === true ? { current: data.proof_check } : undefined)
       setHistory(data.history)
     } catch {
       if (!controller.signal.aborted) {
@@ -146,6 +150,7 @@ export function ProjectChecks({ task, number, repo, revision, review, onCheck, c
     }
   }
 
+  const latest = history?.at(-1)
   const first = history?.find(item => (item.report?.exit_code ?? 0) > 0)
   return <section className={css.binding}>
     <h2>候选检查 · just check v1</h2>
@@ -167,6 +172,10 @@ export function ProjectChecks({ task, number, repo, revision, review, onCheck, c
         : <Button disabled={busy} onClick={() => void send('inspect')}>核对候选版本</Button>)}
       <Button disabled={busy} onClick={() => void send('history')}>查询检查记录</Button>
     </div>
+    {proofs && !busy && !preview && !error && history && latest && <ProofDraft
+      repo={repo} revision={revision} task={task} bound={bound} number={number}
+      csrfToken={csrfToken} revalidate={revalidate} history={history.filter(e => e.report?.result === 'finished')}
+      current={canRun && proofs.current === latest.request_id && latest.report?.result === 'finished' ? latest : undefined} />}
     {history?.slice().reverse().map(entry => <Receipt key={entry.request_id} entry={entry} first={entry === first} />)}
   </section>
 }

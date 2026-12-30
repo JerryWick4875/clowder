@@ -6,12 +6,12 @@ use clowder_protocol::{CandidateRequest, WorktreePermit, WorktreeProbe, Worktree
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct Input {
-    request_id: String,
-    revision: String,
-    repo: String,
-    number: i64,
-    task_id: String,
-    bound_request: String,
+    pub(super) request_id: String,
+    pub(super) revision: String,
+    pub(super) repo: String,
+    pub(super) number: i64,
+    pub(super) task_id: String,
+    pub(super) bound_request: String,
 }
 
 pub(in crate::server) async fn handle(
@@ -64,7 +64,7 @@ pub(in crate::server) async fn handle(
 }
 
 impl Trial {
-    fn candidate_binding(
+    pub(super) fn candidate_binding(
         &self,
         state: &AppState,
         p: &WorktreePermit,
