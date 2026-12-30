@@ -1,4 +1,4 @@
-//! Owner-only, read-only GitHub ticket trial.
+//! Owner-only GitHub reads. A separate credential-free local sandbox can simulate claims.
 use super::*;
 pub(super) mod binding;
 use serde_json::Value;
@@ -18,6 +18,22 @@ struct Registration {
     permissions: Value,
     token: String,
     binding: Option<clowder_protocol::WorktreePermit>,
+    claim_sandbox: Option<Sandbox>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sandbox {
+    socket: String,
+    actor: String,
+    actor_id: u64,
+    number: i64,
+    issue_id: i64,
+}
+
+struct Preview {
+    ticket: Value,
+    can_comment: bool,
 }
 
 impl Registration {
@@ -39,10 +55,23 @@ impl Registration {
             && clowder_github::valid_repo(&record.repo)
             && record.repo_id > 0
             && record.installation_id > 0
-            && record.token.starts_with("ghs_")
-            && record.token.len() >= 32
-            && record.token.bytes().all(|b| b.is_ascii_graphic())
-            && record.identity_sha256 == format!("{identity:x}")
+            && if let Some(mock) = &record.claim_sandbox {
+                cfg!(target_os = "linux")
+                    && record.binding.is_some()
+                    && record.token.is_empty()
+                    && record.identity_sha256.is_empty()
+                    && Path::new(&mock.socket).is_absolute()
+                    && !mock.socket.contains(char::is_control)
+                    && clowder_github::valid_repo(&format!("{}/test", mock.actor))
+                    && mock.actor_id > 0
+                    && mock.issue_id > 0
+                    && mock.number > 0
+            } else {
+                record.token.starts_with("ghs_")
+                    && record.token.len() >= 32
+                    && record.token.bytes().all(|b| b.is_ascii_graphic())
+                    && record.identity_sha256 == format!("{identity:x}")
+            }
             && record.permissions == json!({"issues":"read","metadata":"read"}))
         .then_some(record)
     }
@@ -57,13 +86,34 @@ impl Registration {
             .then_some(())
     }
 
+    async fn check_identity<F: Future<Output = Option<Value>>>(
+        &self,
+        get: &impl Fn(String) -> F,
+    ) -> Option<()> {
+        const INSTALLATION: &str = "installation/repositories?per_page=1";
+        self.checked_repo(get(INSTALLATION.into()).await?)?;
+        if let Some(mock) = &self.claim_sandbox {
+            let user = get("user".into()).await?;
+            if user["id"] != mock.actor_id || user["login"] != mock.actor {
+                return None;
+            }
+        }
+        Some(())
+    }
+
     async fn preview<F: Future<Output = Option<Value>>>(
         &self,
         number: u64,
         get: impl Fn(String) -> F,
-    ) -> Option<Value> {
-        const INSTALLATION: &str = "installation/repositories?per_page=1";
-        self.checked_repo(get(INSTALLATION.into()).await?)?;
+    ) -> Option<Preview> {
+        if self
+            .claim_sandbox
+            .as_ref()
+            .is_some_and(|m| number != m.number as u64)
+        {
+            return None;
+        }
+        self.check_identity(&get).await?;
         let repo = &self.repo;
         let issue =
             |id: u64, suffix: &'static str| get(format!("repos/{repo}/issues/{id}{suffix}"));
@@ -92,11 +142,29 @@ impl Registration {
         ticket["parent"]["issue_id"] = json!(parent_id.to_string());
         ticket["parent"]["constraints"] = json!(constraints(parent["body"].as_str()?)?);
         ticket["issue_id"] = json!(id.to_string());
-        if ticket.to_string().contains(&self.token) {
+        if let Some(mock) = &self.claim_sandbox {
+            if id != mock.issue_id as u64 {
+                return None;
+            }
+            ticket["assignee_ids"] = json!(
+                root["assignees"]
+                    .as_array()?
+                    .iter()
+                    .map(|a| a["id"].as_u64())
+                    .collect::<Option<Vec<_>>>()?
+            );
+            ticket["labels"]
+                .as_array_mut()?
+                .sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        } else if ticket.to_string().contains(&self.token) {
             return None;
         }
-        self.checked_repo(get(INSTALLATION.into()).await?)?;
-        Some(ticket)
+        self.check_identity(&get).await?;
+        // github::read requires a short page even after we append the claim.
+        Some(Preview {
+            ticket,
+            can_comment: root["comments"].as_u64()? < 99,
+        })
     }
 }
 
@@ -156,14 +224,26 @@ impl Trial {
             return Err(invalid());
         }
         let client = reqwest::Client::builder()
-            .https_only(true)
             .no_proxy()
             .user_agent("clowder-server")
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| invalid())?;
+            .timeout(Duration::from_secs(5));
+        let client = if let Some(mock) = &registration.claim_sandbox {
+            #[cfg(unix)]
+            {
+                client.unix_socket(mock.socket.clone())
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = mock;
+                return Err(invalid());
+            }
+        } else {
+            client.https_only(true)
+        }
+        .build()
+        .map_err(|_| invalid())?;
         Ok(Arc::new(Self {
             registration,
             client,
@@ -175,13 +255,18 @@ impl Trial {
     }
 
     async fn get(&self, path: String) -> Option<Value> {
-        let mut response = self
-            .client
-            .get(format!("https://api.github.com/{path}"))
-            .bearer_auth(&self.registration.token)
-            .send()
-            .await
-            .ok()?;
+        let request = if self.registration.claim_sandbox.is_some() {
+            self.client.get(format!("http://trial.invalid/{path}"))
+        } else {
+            self.client
+                .get(format!("https://api.github.com/{path}"))
+                .bearer_auth(&self.registration.token)
+        };
+        Self::read_json(request).await
+    }
+
+    async fn read_json(request: reqwest::RequestBuilder) -> Option<Value> {
+        let mut response = request.send().await.ok()?;
         if response.status() != StatusCode::OK || response.headers().contains_key(header::LINK) {
             return None;
         }
@@ -207,6 +292,9 @@ pub(super) fn account(id: i64, username: &str, trial: Option<Extension<Arc<Trial
         && trial.registration.username == username
     {
         account["ticket_trial"] = json!({"repo":trial.registration.repo,"revision":trial.revision});
+        if trial.registration.claim_sandbox.is_some() {
+            account["ticket_trial"]["sandbox"] = json!(true);
+        }
         if trial.registration.binding.is_some() {
             account["ticket_trial"]["binding"] = json!(true);
         }
@@ -259,7 +347,9 @@ pub(super) async fn preview(
         return rate_limited(1);
     };
     let read = registration.preview(selection.number, |path| trial.get(path));
-    let Ok(Some(mut ticket)) = tokio::time::timeout(Duration::from_secs(15), read).await else {
+    let Ok(Some(Preview { mut ticket, .. })) =
+        tokio::time::timeout(Duration::from_secs(15), read).await
+    else {
         return error_response(StatusCode::BAD_GATEWAY, "unverified");
     };
     let Ok(Some(current)) = session_from_headers(&state, &headers, Transport::Https) else {
@@ -346,6 +436,9 @@ mod tests {
             json!({"total_count":1,"repositories":[{"id":99,"full_name":"demo/client"}]});
         let cases = [
             ("ok", true),
+            ("98_comments", true),
+            ("99_comments", true),
+            ("100_comments", false),
             ("wrong_repo", false),
             ("second_repo", false),
             ("changed", false),
@@ -362,6 +455,13 @@ mod tests {
             if scenario == "wrong_ticket" {
                 root["number"] = json!(45);
             }
+            let count = match scenario {
+                "98_comments" => 98,
+                "99_comments" => 99,
+                "100_comments" => 100,
+                _ => 0,
+            };
+            root["comments"] = json!(count);
             let checks = &std::cell::Cell::new(0);
             let (installation, root, parent) = (&installation, &root, &parent);
             let result = registration
@@ -386,7 +486,15 @@ mod tests {
                         "repos/demo/client/issues/42/comments?per_page=100"
                             if scenario != "missing_comments" =>
                         {
-                            json!([])
+                            Value::Array(
+                                (1..=count)
+                                    .map(|id| {
+                                        json!({
+                                            "id":id,"issue_url":root["url"],"body":"ordinary"
+                                        })
+                                    })
+                                    .collect(),
+                            )
                         }
                         "repos/demo/client/issues/42/dependencies/blocked_by?per_page=100" => {
                             json!([])
@@ -396,7 +504,9 @@ mod tests {
                 })
                 .await;
             assert_eq!(result.is_some(), valid, "{scenario}");
-            if let Some(ticket) = result {
+            if let Some(preview) = result {
+                assert_eq!(preview.can_comment, count <= 98, "{scenario}");
+                let ticket = preview.ticket;
                 assert_eq!(ticket["candidate"], true);
                 assert_eq!(ticket["issue_id"], "1042");
                 assert!(

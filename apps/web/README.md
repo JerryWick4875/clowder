@@ -4,6 +4,8 @@
 
 另行开启[专用工作树绑定](../server/README.md#专用工作树绑定)后，在确认页选择「核对工作树」，检查本人根会话、环境、实例、系统账号、目录、分支和基线，再点「确认基线并独占绑定」。不会领取票据。响应丢失时在选票页输入原票号，点「查询绑定」，对照请求号。待核对时保留现场。
 
+仅额外登记[单票领取替身](../server/README.md#单票领取替身)的隔离环境可演练领取。完成绑定后核对负责人、标签和领取评论，逐项勾选后确认。若已有 99 条评论，页面提示无法完整核对新增评论，本次不会写入。响应丢失时用「查询绑定」核对领取请求号和实际结果。只影响隔离替身，不写真实 GitHub，不启动实现。
+
 HTTPS 入口的 CLI 设备确认使用独立的 `/device/confirm` 路由和 `DeviceConfirmation.tsx` 组件。owner 输入 CLI 显示的独立 `user_code` 后，页面先展示 client name、requested scopes 和有效期，再复用登录会话与 CSRF 确认或拒绝，保持与 `/tokens` TokenManagement 页面分离。页面不读取或提交 URL 中的 device code，确认请求不会把 Bearer secret 写入 URL 或浏览器存储，终态操作会被禁用。
 
 [入口](src/main.tsx)加载 React 和共享主题。[正式入口](src/App.tsx)通过同源 API 完成登录、退出、创建配对邀请、核对候选设备与系统账号后批准/拒绝、展示实时运行环境目录和连接状态；未登录时显示登录表单，错误凭据使用统一提示，会话过期或服务端撤销后自动回到登录页。HTTPS 登录状态保存在 `Secure; HttpOnly; SameSite=Strict` 的 cookie 中，页面刷新后通过 `/api/auth/session` 恢复。

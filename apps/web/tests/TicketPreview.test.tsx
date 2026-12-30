@@ -117,3 +117,44 @@ test('binding requires a reviewed baseline, a lost reply can only be queried', a
   await screen.findByText('abc')
   expect(requests).toEqual(['inspect', 'confirm', 'lookup'])
 })
+
+test('claim requires the displayed assignee, labels and comment and only queries after a lost response', async () => {
+  const requests: Array<Record<string, unknown>> = []
+  let full = true
+  vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+    if (url === '/api/github/ticket') return Response.json({ ...result(options), ticket_digest: 'a'.repeat(64) })
+    const input = JSON.parse(String(options.body))
+    requests.push(input)
+    if (input.action === 'inspect_claim' && full) return Response.json({ error: 'claim_comment_limit' }, { status: 409 })
+    if (input.action === 'claim') throw new Error('disconnected')
+    return Response.json({ ...input, session_id: 'root', environment_id: 'linux', instance_id: 'tool',
+      system_account: 'test', directory: '/project/work', branch: 'feat/42', base: 'b'.repeat(40), generation: 3,
+      task_id: 'abc', bound_request: 'bind', needs_review: false, can_claim: true,
+      ...(input.action === 'inspect_claim' && { confirmation: 'preview', actor: 'tester', comment: 'agent: example' }) })
+  })
+  render(<TicketPreview binding repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  lookup('42')
+  fireEvent.click(await screen.findByText('进入确认页'))
+  fireEvent.click(await screen.findByText('查询绑定'))
+  fireEvent.click(await screen.findByText('核对领取内容'))
+  expect((await screen.findByRole('alert')).textContent).toContain('已有 99 条评论')
+  expect(screen.queryByText('确认领取')).toBeNull()
+  full = false
+  fireEvent.click(screen.getByText('查询绑定'))
+  fireEvent.click(await screen.findByText('核对领取内容'))
+  const submit = await screen.findByRole('button', { name: '确认领取' })
+  const items = screen.getAllByRole('checkbox')
+  expect(items).toHaveLength(3)
+  for (const item of items) {
+    expect(submit.hasAttribute('disabled')).toBe(true)
+    fireEvent.click(item)
+  }
+  fireEvent.click(submit)
+  await screen.findByRole('alert')
+  expect(screen.queryByText('确认领取')).toBeNull()
+  fireEvent.click(screen.getByText('查询绑定'))
+  await screen.findByText('abc')
+  expect(requests.map(data => data.action)).toEqual(['lookup', 'inspect_claim', 'lookup', 'inspect_claim', 'claim', 'lookup'])
+  expect(requests[4]).toMatchObject({ request_id: requests[3]?.request_id, confirmation: 'preview',
+    approvals: { actor: 'tester', add: 'in-progress', remove: 'ready-for-agent', comment: 'agent: example' } })
+})

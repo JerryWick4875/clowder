@@ -399,3 +399,50 @@ fn binding_requires_the_current_login_and_only_one_ticket_can_reserve_a_path() {
     replaced.binding.branch.push('2');
     assert!(tasks.bind(1, login, "replaced", &replaced).is_err());
 }
+
+#[test]
+fn claim_keeps_the_original_binding_and_fences_competing_or_partial_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let store = Store::open_initialized(&path).unwrap();
+    let login = store
+        .create_login_session(1, &[1; 32], "login", 0, i64::MAX)
+        .unwrap();
+    let mut db = store.development_tasks();
+    let original = db.bind(1, login, "bind", &target()).unwrap().task;
+    let claim = Claim {
+        bound_request: "bind".into(),
+        request_id: "claim".into(),
+        actor: "alice".into(),
+        actor_id: 9,
+        repo: "demo/client".into(),
+        digest: "digest".into(),
+        comment: "agent: one".into(),
+    };
+    let send =
+        |db: &mut DevelopmentTasks<'_>, task, plan, effect| db.claim(1, login, task, plan, effect);
+    use ClaimEffect::*;
+    assert!(send(&mut db, &original, &claim, Comment).is_err());
+    let first = send(&mut db, &original, &claim, Assign).unwrap().task;
+    assert!(send(&mut db, &original, &claim, Assign).unwrap().replayed);
+    let other = Claim {
+        request_id: "peer".into(),
+        ..claim.clone()
+    };
+    assert!(send(&mut db, &original, &other, Assign).is_err());
+    let done = db.settle(1, &first, Outcome::Succeeded).unwrap();
+    assert!(
+        db.record(1, "implement", &target(), Change::Intent(&done))
+            .is_err()
+    );
+    assert!(send(&mut db, &done, &other, AddProgress).is_err());
+    let pending = send(&mut db, &done, &claim, AddProgress).unwrap().task;
+    assert_eq!(pending.task_id, original.task_id);
+    assert_eq!(pending.attempt_id, original.attempt_id);
+    store.recover_on_startup(1).unwrap();
+    let current = db.for_ticket(1, 7, 548).unwrap().unwrap();
+    assert_eq!(current.phase, Phase::Unknown);
+    assert!(send(&mut db, &current, &claim, RemoveReady).is_err());
+    assert_eq!(db.by_request(1, "claim").unwrap(), Some(done));
+    assert_eq!(current.claim, Some(claim));
+}
