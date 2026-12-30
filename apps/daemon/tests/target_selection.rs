@@ -6359,8 +6359,17 @@ for line in sys.stdin:
             wait_process_gone(pid_b_value, "init-error b adapter").await;
         }
 
-        #[tokio::test]
-        async fn production_codex_model_list_cancel_clears_pending_and_retry_succeeds() {
+        #[test]
+        fn production_codex_model_list_cancel_clears_pending_and_retry_succeeds() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(cancel_pending_model_lists());
+        }
+
+        async fn cancel_pending_model_lists() {
             let work = TempDir::new().unwrap();
             let directory = std::fs::canonicalize(work.path()).unwrap();
             let serv_pid_file = work.path().join("codex-app-server.pid");
@@ -6445,11 +6454,19 @@ for line in sys.stdin:
                     let directory = directory.clone();
                     tokio::spawn(async move { adapter.probe_directory(&directory).await })
                 };
+                let deadline = Instant::now() + Duration::from_secs(5);
                 let count_text = wait_for_file(&count_file, "model/list hang marker").await;
                 assert_eq!(count_text.trim(), round.to_string());
+                // The child can read the frame before the sender finishes. Queue a
+                // barrier on the sole blocking worker to cancel only the response
+                // wait. Cancelling an in-flight write must close the connection.
+                tokio::time::timeout_at(deadline, tokio::task::spawn_blocking(|| ()))
+                    .await
+                    .expect("model/list send stalled")
+                    .expect("send barrier failed");
                 assert_eq!(adapter.client().pending_len(), 1, "round {round}");
                 task.abort();
-                let _ = task.await;
+                assert!(task.await.unwrap_err().is_cancelled(), "round {round}");
                 assert_eq!(
                     adapter.client().pending_len(),
                     0,
@@ -6469,6 +6486,7 @@ for line in sys.stdin:
                     .any(|model| model.id == "gpt-5" && model.enabled),
                 "retry must return model catalog: {probe:?}"
             );
+            assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "3");
             assert_eq!(adapter.client().pending_len(), 0);
             assert!(process_alive(pid));
             adapter.shutdown().await;
