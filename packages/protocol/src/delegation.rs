@@ -1223,10 +1223,14 @@ pub struct DelegationResultSummary {
     pub error_code: Option<String>,
 }
 
-/// Nested DTO 6: Daemon-side delegation event payload (only 4 Daemon variants).
+/// Nested DTO 6: Daemon-side delegation event payload (Daemon variants only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DelegationEventData {
+    Interaction {
+        #[serde(deserialize_with = "deserialize_prompt")]
+        interaction: Box<crate::ChatEventData>,
+    },
     Status {
         state: DelegationDaemonStatus,
     },
@@ -1245,10 +1249,26 @@ pub enum DelegationEventData {
     },
 }
 
+// Ordinary chat events tolerate legacy extra fields. A negotiated delegation
+// prompt only accepts the bounded canonical wire object emitted by this peer.
+fn deserialize_prompt<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Box<crate::ChatEventData>, D::Error> {
+    use serde::de::Error;
+    let value = crate::StrictValue::deserialize(de)?.into_inner();
+    let prompt: crate::ChatEventData =
+        serde_json::from_value(value.clone()).map_err(D::Error::custom)?;
+    if serde_json::to_value(&prompt).map_err(D::Error::custom)? != value {
+        return Err(D::Error::custom("unexpected delegation prompt fields"));
+    }
+    Ok(Box::new(prompt))
+}
+
 impl DelegationEventData {
     pub fn kind_str(&self) -> &'static str {
         match self {
             Self::Status { .. } => "status",
+            Self::Interaction { .. } => "interaction",
             Self::Progress { .. } => "progress",
             Self::ResultSummary { .. } => "result_summary",
             Self::Terminal { .. } => "terminal",
@@ -1393,6 +1413,8 @@ pub struct DelegationResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DelegationSubmit {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_interactions: bool,
     #[serde(rename = "type")]
     pub message_type: String,
     pub delegation_id: String,
@@ -1800,6 +1822,20 @@ pub fn validate_delegation_result_summary(
 pub fn validate_delegation_event_data(data: &DelegationEventData) -> Result<(), &'static str> {
     match data {
         DelegationEventData::Status { .. } => Ok(()),
+        DelegationEventData::Interaction { interaction } => {
+            let id = match interaction.as_ref() {
+                crate::ChatEventData::Permission { permission_id, .. } => {
+                    format!("permission:{permission_id}")
+                }
+                crate::ChatEventData::Question { form_id, .. } => format!("question:{form_id}"),
+                _ => return Err("invalid_request"),
+            };
+            if crate::valid_interaction_id(&id) && crate::validate_interaction_event(interaction) {
+                Ok(())
+            } else {
+                Err("invalid_request")
+            }
+        }
         DelegationEventData::Progress { summary } => {
             if summary.len() > MAX_DELEGATION_PROGRESS_SUMMARY_BYTES {
                 return Err("limit_exceeded");
@@ -2353,6 +2389,29 @@ mod tests {
     }
 
     #[test]
+    fn manual_delegation_prompt_only_accepts_bounded_canonical_interactions() {
+        let mut wire = serde_json::json!({
+            "kind":"interaction",
+            "interaction":{"kind":"permission","permission_id":"p1","action":"write","resources":[],
+                "working_directory":"/work","options":["once","reject"]}
+        });
+        let parse = |v| serde_json::from_value::<DelegationEventData>(v);
+        validate_delegation_event_data(&parse(wire.clone()).unwrap()).unwrap();
+        wire["interaction"]["native_session"] = serde_json::json!("hidden");
+        assert!(parse(wire.clone()).is_err());
+        wire["interaction"]
+            .as_object_mut()
+            .unwrap()
+            .remove("native_session");
+        wire["interaction"]["permission_id"] =
+            serde_json::json!("p".repeat(crate::MAX_INTERACTION_ID_CHARS));
+        assert!(validate_delegation_event_data(&parse(wire.clone()).unwrap()).is_err());
+        wire["interaction"] =
+            serde_json::json!({"kind":"terminal","status":"succeeded","error":null});
+        assert!(validate_delegation_event_data(&parse(wire).unwrap()).is_err());
+    }
+
+    #[test]
     fn delegation_fingerprint_golden_vector_strips_generations_and_is_order_invariant() {
         const EXPECTED_SHA: &str =
             "1faf4613fb6ea79951a4ecde9cd081503f341bfa1e2de3dc35e5e507bbbfd406";
@@ -2531,6 +2590,7 @@ mod tests {
 
         // 3. delegation_submit
         let submit = DelegationSubmit {
+            manual_interactions: false,
             message_type: DELEGATION_SUBMIT_TYPE.into(),
             delegation_id: "dlg_0123456789abcdef01234567".into(),
             child_request_id: "creq_0123456789abcdef0123456".into(),
@@ -2549,6 +2609,12 @@ mod tests {
             references: vec![wire_ref],
         };
         validate_delegation_submit(&submit).unwrap();
+        assert!(
+            serde_json::to_value(&submit)
+                .unwrap()
+                .get("manual_interactions")
+                .is_none()
+        );
         let rt: DelegationSubmit =
             serde_json::from_str(&serde_json::to_string(&submit).unwrap()).unwrap();
         assert_eq!(rt, submit);

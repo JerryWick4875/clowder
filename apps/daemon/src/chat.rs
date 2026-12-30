@@ -35,7 +35,7 @@ use clowder_protocol::{BotMemory, CapabilitySource};
 
 use crate::adapter::{
     AdapterCapabilities, AdapterLaunchOptions, AdapterLaunchRequest, AdapterPurpose,
-    AdapterRegistry, AgentAdapter, CapabilitiesCache, ConfigOptionOverride,
+    AdapterRegistry, AgentAdapter, CapabilitiesCache, ConfigOptionOverride, DelegatedInteraction,
     DelegationSessionRequest, McpInjection, NativeTurnHandle, ProcessLifecyclePolicy,
     SessionAdoptRequest, SessionCreateRequest, TurnRequest, project_capabilities,
 };
@@ -2242,6 +2242,7 @@ struct PendingInteraction {
     adapter: std::sync::Arc<dyn AgentAdapter>,
     data: PendingInteractionData,
     claimed: bool,
+    delegation_cancel: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 #[derive(Clone)]
@@ -3106,10 +3107,73 @@ impl ChatService {
         }
     }
 
+    async fn delegated_prompt(
+        &self,
+        child: &DelegationChildTurn,
+        adapter: &std::sync::Arc<dyn AgentAdapter>,
+        event: AdapterEvent,
+        seen: &mut HashSet<String>,
+    ) -> Option<ChatEventData> {
+        let (kind, item_id, data, interaction) = match event {
+            AdapterEvent::PermissionAsked(request)
+                if request.session_id == child.native_session_id =>
+            {
+                let spec = permission_chat_event(Path::new(&child.directory), &request, None);
+                (
+                    InteractionKind::Permission,
+                    request.id.clone(),
+                    PendingInteractionData::Permission(request),
+                    spec,
+                )
+            }
+            AdapterEvent::FormCreated(form) if form.session_id == child.native_session_id => {
+                let spec = question_chat_event(&form);
+                (
+                    InteractionKind::Question,
+                    form.id.clone(),
+                    PendingInteractionData::Form(form),
+                    spec,
+                )
+            }
+            _ => return None,
+        };
+        let caps = self.effective_capabilities(&child.instance_id, Some(&child.child_session_id));
+        let interaction_id = format!("{}:{item_id}", kind.as_str());
+        // Never re-arm a consumed native ID, even after a late prompt or an
+        // upstream resolution removed it from the pending table.
+        if !caps.supports_delegation
+            || !caps.interactions.iter().any(|value| value == kind.as_str())
+            || !validate_interaction_event(&interaction)
+            || *child.cancel.borrow()
+            || !valid_opaque(&interaction_id, clowder_protocol::MAX_INTERACTION_ID_CHARS)
+            || seen.len() >= clowder_protocol::MAX_CHAT_SYNC_ACTIVE_INTERACTIONS
+            || !seen.insert(interaction_id.clone())
+        {
+            return None;
+        }
+        self.register_pending_interaction(
+            PendingInteractionKey {
+                session_id: child.child_session_id.clone(),
+                request_id: child.child_request_id.clone(),
+                kind,
+                item_id,
+            },
+            PendingInteraction {
+                interaction_id,
+                native_session_id: child.native_session_id.clone(),
+                adapter: adapter.clone(),
+                data,
+                claimed: false,
+                delegation_cancel: Some(child.cancel.clone()),
+            },
+        )
+        .await;
+        Some(interaction)
+    }
+
     /// Run one child turn through the existing adapter seam, mapping adapter
     /// events into the caller sink without emitting any chat_ack/chat_event.
-    /// Permission/Question are never auto-answered and never enter the ordinary
-    /// interaction wait path; they immediately abort and teardown per policy.
+    /// Without a negotiated interaction sink, prompts still abort the turn.
     pub async fn run_delegation_child_turn<F>(
         &self,
         child: DelegationChildTurn,
@@ -3125,8 +3189,13 @@ impl ChatService {
             child.child_session_id.clone(),
             child.child_request_id.clone(),
         );
-        self.run_delegation_child_turn_with_guard(child, active_guard, event_sink)
-            .await
+        self.run_delegation_child_turn_with_guard(
+            child,
+            active_guard,
+            event_sink,
+            None::<fn(ChatEventData) -> DelegationEventCallback>,
+        )
+        .await
     }
 
     pub(crate) async fn run_delegation_child_turn_with_guard<F>(
@@ -3134,6 +3203,7 @@ impl ChatService {
         child: DelegationChildTurn,
         mut active_guard: ActiveRequestCleanupGuard,
         mut event_sink: F,
+        mut interaction_sink: Option<impl FnMut(ChatEventData) -> DelegationEventCallback>,
     ) -> Result<crate::opencode::TurnResult, ChatError>
     where
         F: FnMut(AdapterEvent) -> DelegationEventCallback,
@@ -3285,6 +3355,7 @@ impl ChatService {
         let _ = self
             .store
             .record_request_inbox(&child.child_request_id, turn_handle.as_str());
+        let mut seen_prompts = HashSet::new();
         let mut failure: Option<ChatError> = None;
         loop {
             if *cancel_rx.borrow() {
@@ -3302,8 +3373,37 @@ impl ChatService {
                     Ok(Ok(Some(event))) => {
                         match event {
                             AdapterEvent::PermissionAsked(_) | AdapterEvent::FormCreated(_) => {
-                                failure = Some(ChatError::QueryFailed);
-                                break;
+                                let Some(send) = interaction_sink.as_mut() else {
+                                    failure = Some(ChatError::QueryFailed);
+                                    break;
+                                };
+                                let Some(interaction) = self.delegated_prompt(
+                                    &child, &adapter, event, &mut seen_prompts,
+                                ).await else {
+                                    failure = Some(ChatError::QueryFailed);
+                                    break;
+                                };
+                                if let Err(error) = send(interaction).await {
+                                    failure = Some(error);
+                                    break;
+                                }
+                            }
+                            AdapterEvent::FormReplied { form_id, .. }
+                            | AdapterEvent::FormCancelled { form_id, .. } => {
+                                self.remove_pending_interaction(&PendingInteractionKey {
+                                    session_id: active_key.session_id.clone(),
+                                    request_id: active_key.request_id.clone(),
+                                    kind: InteractionKind::Question,
+                                    item_id: form_id,
+                                }).await;
+                            }
+                            AdapterEvent::PermissionReplied { request_id, .. } => {
+                                self.remove_pending_interaction(&PendingInteractionKey {
+                                    session_id: active_key.session_id.clone(),
+                                    request_id: active_key.request_id.clone(),
+                                    kind: InteractionKind::Permission,
+                                    item_id: request_id,
+                                }).await;
                             }
                             AdapterEvent::ExecutionSucceeded { .. }
                             | AdapterEvent::ExecutionFailed { .. }
@@ -3343,11 +3443,8 @@ impl ChatService {
                 }
             }
         }
+        interrupt_gate.close_external();
         if let Some(error) = failure {
-            // Seal external stop/cancel initiation immediately as soon as
-            // delegation failure/disconnect cleanup begins so stale stop tasks
-            // holding a cloned ActiveRequest can never start a new interrupt.
-            interrupt_gate.close_external();
             let stop_failure = matches!(
                 error,
                 ChatError::QueryFailed | ChatError::LimitExceeded | ChatError::Cancelled
@@ -5763,6 +5860,43 @@ impl ChatService {
         Ok(())
     }
 
+    async fn can_apply_interaction(
+        &self,
+        key: &PendingInteractionKey,
+        active: &ActiveRequest,
+        pending: &PendingInteraction,
+    ) -> bool {
+        let Some(cancel) = &pending.delegation_cancel else {
+            return true;
+        };
+        let entries = self.pending_interactions.lock().await;
+        #[cfg(unix)]
+        if active.cancel_requested.load(Ordering::SeqCst) {
+            return false;
+        }
+        let caps = self
+            .instance_capabilities
+            .effective_for_session_current(&active.instance_id, &key.session_id);
+        let gate = active
+            .interrupt_gate
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        !gate.external_closed
+            && matches!(
+                gate.state,
+                TurnInterruptGateState::Idle(IdleInterruptState::NotStarted)
+            )
+            && !*cancel.borrow()
+            && !self.shutting_down.load(Ordering::SeqCst)
+            && entries.get(key).is_some_and(|entry| entry.claimed)
+            && caps.supports_delegation
+            && caps
+                .interactions
+                .iter()
+                .any(|kind| kind == key.kind.as_str())
+    }
+
     pub async fn handle_interaction(
         self: &std::sync::Arc<Self>,
         reply: ChatInteractionReply,
@@ -5859,6 +5993,10 @@ impl ChatService {
                 self.send_interaction_ack(&replies, &reply, InteractionOutcome::Unauthorized);
                 return;
             }
+            if entry.delegation_cancel.is_some() && reply.decision == InteractionDecision::Once {
+                self.send_interaction_ack(&replies, &reply, InteractionOutcome::Unsupported);
+                return;
+            }
             if entry.claimed {
                 self.send_interaction_ack(&replies, &reply, InteractionOutcome::Conflict);
                 return;
@@ -5877,7 +6015,8 @@ impl ChatService {
                     Ok(upstream)
                         if upstream.id == key.item_id
                             && upstream.session_id == pending.native_session_id
-                            && upstream.id == local.id =>
+                            && upstream.id == local.id
+                            && (pending.delegation_cancel.is_none() || upstream == *local) =>
                     {
                         let decision = match decision {
                             InteractionDecision::Once => PermissionDecision::Once,
@@ -5891,16 +6030,20 @@ impl ChatService {
                                 return;
                             }
                         };
-                        match pending
-                            .adapter
-                            .reply_permission(
+                        let operation = if pending.delegation_cancel.is_some() {
+                            pending.adapter.apply_delegated_interaction(
+                                DelegatedInteraction::Reject(local, reply.message.as_deref()),
+                                Box::pin(self.can_apply_interaction(&key, &active, &pending)),
+                            )
+                        } else {
+                            pending.adapter.reply_permission(
                                 &pending.native_session_id,
                                 &key.item_id,
                                 decision,
                                 reply.message.as_deref(),
                             )
-                            .await
-                        {
+                        };
+                        match operation.await {
                             Ok(()) => InteractionOutcome::Applied,
                             Err(error) => Self::map_interaction_error(&error),
                         }
@@ -5931,17 +6074,23 @@ impl ChatService {
                         if detail.info.id == key.item_id
                             && detail.info.session_id == pending.native_session_id
                             && detail.info.id == local.id
-                            && matches!(detail.state, FormState::Pending) =>
+                            && matches!(detail.state, FormState::Pending)
+                            && (pending.delegation_cancel.is_none() || detail.info == *local) =>
                     {
-                        match pending
-                            .adapter
-                            .reply_form(
+                        let answer = Self::native_answer(answer);
+                        let operation = if pending.delegation_cancel.is_some() {
+                            pending.adapter.apply_delegated_interaction(
+                                DelegatedInteraction::Answer(local, answer),
+                                Box::pin(self.can_apply_interaction(&key, &active, &pending)),
+                            )
+                        } else {
+                            pending.adapter.reply_form(
                                 &pending.native_session_id,
                                 &key.item_id,
-                                Self::native_answer(answer),
+                                answer,
                             )
-                            .await
-                        {
+                        };
+                        match operation.await {
                             Ok(()) => InteractionOutcome::Applied,
                             Err(error) => Self::map_interaction_error(&error),
                         }
@@ -5964,17 +6113,22 @@ impl ChatService {
                         if detail.info.id == key.item_id
                             && detail.info.session_id == pending.native_session_id
                             && detail.info.id == local.id
-                            && matches!(detail.state, FormState::Pending) =>
+                            && matches!(detail.state, FormState::Pending)
+                            && (pending.delegation_cancel.is_none() || detail.info == *local) =>
                     {
-                        match pending
-                            .adapter
-                            .cancel_form(
+                        let operation = if pending.delegation_cancel.is_some() {
+                            pending.adapter.apply_delegated_interaction(
+                                DelegatedInteraction::Cancel(local, reply.message.as_deref()),
+                                Box::pin(self.can_apply_interaction(&key, &active, &pending)),
+                            )
+                        } else {
+                            pending.adapter.cancel_form(
                                 &pending.native_session_id,
                                 &key.item_id,
                                 reply.message.as_deref(),
                             )
-                            .await
-                        {
+                        };
+                        match operation.await {
                             Ok(()) => InteractionOutcome::Applied,
                             Err(error) => Self::map_interaction_error(&error),
                         }
@@ -7139,6 +7293,7 @@ impl ChatService {
                                 adapter: std::sync::Arc::clone(&adapter),
                                 data: PendingInteractionData::Permission(request),
                                 claimed: false,
+                                delegation_cancel: None,
                             },
                         )
                         .await;
@@ -7161,6 +7316,7 @@ impl ChatService {
                                 adapter: std::sync::Arc::clone(&adapter),
                                 data: PendingInteractionData::Form(form),
                                 claimed: false,
+                                delegation_cancel: None,
                             },
                         )
                         .await;

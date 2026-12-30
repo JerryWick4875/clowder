@@ -15,6 +15,7 @@ type Activity = {
   updated_at: number
   phase: 'waiting' | 'running' | 'completed' | 'failed' | 'interrupted' | 'idle' | 'unknown'
   pending: Pending[]
+  takeover_checks?: (Pending & { delegation_id: string })[]
   capability_checks?: CapabilityCheck[]
   processing_count: number
   needs_verification: boolean
@@ -43,6 +44,8 @@ function validActivity(item: unknown): item is Activity {
     typeof item.processing_count === 'number' && Number.isSafeInteger(item.processing_count) &&
     item.processing_count >= 0 && typeof item.needs_verification === 'boolean' &&
     Array.isArray(item.pending) && item.pending.every(validPending) &&
+    (item.takeover_checks === undefined || (Array.isArray(item.takeover_checks) &&
+      item.takeover_checks.every((check) => validPending(check) && !!check.delegation_id))) &&
     (item.capability_checks === undefined || (Array.isArray(item.capability_checks) &&
       item.capability_checks.every((check) => validPending(check) && 'connection_generation' in check &&
         typeof check.connection_generation === 'number' && Number.isSafeInteger(check.connection_generation) &&

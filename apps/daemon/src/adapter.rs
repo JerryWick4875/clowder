@@ -45,6 +45,14 @@ use crate::opencode::{
 use crate::targets::InstanceDef;
 pub use crate::targets::launch::*;
 
+/// A delegated write always carries the original native snapshot. There is no
+/// approval variant: the caller cannot expand the child's authority.
+pub enum DelegatedInteraction<'a> {
+    Reject(&'a PermissionRequest, Option<&'a str>),
+    Answer(&'a crate::opencode::FormInfo, Map<String, Value>),
+    Cancel(&'a crate::opencode::FormInfo, Option<&'a str>),
+}
+
 /// Object-safe boxed future returned by `AdapterFactory`, `AgentAdapter`, and
 /// `AdapterTurn` methods without adding external proc-macro dependencies.
 pub type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -1292,6 +1300,16 @@ pub trait AgentAdapter: Send + Sync {
         native_session_id: &'a str,
         turn_handle: &'a NativeTurnHandle,
     ) -> AdapterFuture<'a, Result<bool, AdapterError>>;
+
+    /// Revalidate the snapshot after all asynchronous binding checks, then
+    /// poll the local turn fence immediately before starting the native write.
+    fn apply_delegated_interaction<'a>(
+        &'a self,
+        _action: DelegatedInteraction<'a>,
+        _still_active: AdapterFuture<'a, bool>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async { Err(AdapterError::Unsupported("delegated interaction".into())) })
+    }
 
     /// Verify a pending permission request upstream before forwarding a reply.
     fn get_permission<'a>(

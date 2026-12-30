@@ -270,7 +270,15 @@ interface ChatHistoryEvent {
 
 type InterruptCapability = 'supported' | 'unsupported' | 'unknown'
 
+interface InitialDelegation {
+  delegation_id: string
+  parent_session_id: string
+  request_id: string
+  can_reply: boolean
+}
+
 interface ChatDetail {
+  initialDelegation?: InitialDelegation | undefined
   isRootSession: boolean
   delegationDispatchAllowed: boolean
   session: ChatSession
@@ -874,7 +882,15 @@ function parseDetail(value: unknown, recovering: boolean): ChatDetail | null {
     typeof value.verification_reason === 'string' && value.verification_reason.length > 0
       ? value.verification_reason
       : session.verification_reason
+  const source = value.initial_delegation
+  const initialDelegation = value.is_delegation_child === true && isRecord(source) &&
+    typeof source.delegation_id === 'string' && typeof source.parent_session_id === 'string' &&
+    typeof source.request_id === 'string' ? {
+      delegation_id: source.delegation_id, parent_session_id: source.parent_session_id,
+      request_id: source.request_id, can_reply: source.can_reply === true,
+    } : undefined
   return {
+    initialDelegation,
     session,
     requests,
     events,
@@ -1022,6 +1038,7 @@ function mergeDetailSnapshot(
     ...current,
     session: fresh.session,
     isRootSession: fresh.isRootSession,
+    initialDelegation: fresh.initialDelegation,
     delegationDispatchAllowed: fresh.delegationDispatchAllowed,
     requests: mergeRequests(current.requests, fresh.requests),
     events: mergedEvents,
@@ -2948,6 +2965,7 @@ function InteractionLocation({
 }
 
 function InteractionCard({
+  source,
   interaction,
   destination,
   session,
@@ -2961,6 +2979,7 @@ function InteractionCard({
   onSubmit,
   onRefresh,
 }: {
+  source: InitialDelegation | undefined
   interaction: ChatInteraction
   destination: boolean
   session: ChatSession
@@ -2998,6 +3017,7 @@ function InteractionCard({
   const actionsAvailable =
     view.state === 'pending' &&
     !view.blocked &&
+    (!source || source.can_reply) &&
     capabilityAllowed &&
     environmentOnline &&
     !archived
@@ -3113,7 +3133,10 @@ function InteractionCard({
     badgeTone = 'danger'
     statusText = `处理失败：${interactionOutcomeReason(view.outcome)}`
   } else if (view.state === 'pending') {
-    if (!capabilityAllowed) {
+    if (source && !source.can_reply) {
+      badgeLabel = '待核对'
+      statusText = '委派已中断或控制权已变化，不能答复此待办。'
+    } else if (!capabilityAllowed) {
       statusText =
         capabilities === null
           ? '未获取到运行环境能力，暂不能提交。'
@@ -3299,6 +3322,14 @@ function InteractionCard({
           </time>
         )}
       </div>
+      {source && (
+        <p className={styles.interactionMessage}>
+          委派首轮 · {source.delegation_id} · 父会话 {source.parent_session_id}
+        </p>
+      )}
+      {source && permissionSpec && view.state === 'pending' && (
+        <p className={styles.note}>无法核实这项操作是否在授权范围内，首轮仅可拒绝。</p>
+      )}
       <p role="status" aria-live="polite" className={styles.interactionStatus}>
         {view.state === 'applied' && view.decision ? (
           <>
@@ -3599,7 +3630,7 @@ function InteractionCard({
                 拒绝
               </Button>
             )}
-            {permissionOptions.includes('once') && (
+            {!source && permissionOptions.includes('once') && (
               <Button
                 variant="primary"
                 busy={busy && view.action === 'once'}
@@ -4599,7 +4630,10 @@ export function Chat({
             return next
           })
         }
+        const source = snapshot.initialDelegation
         const verified = child && isRecord(data) && data.is_delegation_child === true &&
+          (!source || (source.delegation_id === child.delegation_id &&
+            source.request_id === child.child_request_id && source.parent_session_id === child.parent_session_id)) &&
           Object.entries(child.target_snapshot).every(([key, value]) =>
             snapshot.session[key as keyof ChatSession] === value)
         // A refreshed snapshot is authoritative: transient blocks (for example
@@ -5167,7 +5201,7 @@ export function Chat({
     void loadSessionDetail(activeSessionId, incremental ? 'incremental' : 'snapshot')
   }, [activeSessionId, detailReload, loadSessionDetail])
 
-  const selectSession = (session: ChatSession, item?: Pending | CapabilityCheck) => {
+  const selectSession = (session: ChatSession, item?: Pending | CapabilityCheck, locateId?: string) => {
     const sessionId = session.id
     if (sessionId !== activeSessionId && !canLeave()) return
     selectionEpoch.current += 1
@@ -5184,7 +5218,12 @@ export function Chat({
     if (item?.delegation_id) invalidateControllerSnapshot(sessionId, 'stale_controller_epoch')
     setNotice('')
     setSyncError('')
-    setShowDelegations(false)
+    if (locateId) {
+      setLocate({ parent: sessionId, id: locateId })
+      setShowFiles(false)
+      setShowDiff(false)
+    }
+    setShowDelegations(!!locateId)
     focusHistoryAfterLoad.current = false
     setActiveSessionId(sessionId)
     setDetailReload((value) => value + 1)
@@ -6164,6 +6203,11 @@ export function Chat({
   const toCheck = (sessions ?? []).flatMap((session) =>
     (byId.get(session.id)?.capability_checks ?? []).map((item) => ({ session, item })),
   )
+  const toTakeOver = (sessions ?? []).flatMap((session) =>
+    (byId.get(session.id)?.takeover_checks ?? []).map((item) => ({
+      session, item, parent: sessions?.find((candidate) => candidate.id === item.parent_session_id),
+    })),
+  )
   const incomplete = activity.missing || sessions?.some((session) => !byId.has(session.id))
   const sessionList = (
       <aside ref={listRef} tabIndex={-1} className={styles.sessionList} aria-label="会话导航">
@@ -6209,6 +6253,28 @@ export function Chat({
               {phase !== 'ready' ? '待办 · 待核对'
                 : incomplete ? '已核对待办 ' + pending.length + ' · 部分会话未核对' : '待办 ' + pending.length}
             </strong>
+            {!!toTakeOver.length && <small> · 需接管 {toTakeOver.length}</small>}
+            {toTakeOver.map(({ session, item, parent }) => (
+              <button
+                key={interactionUiKey(session.id, item.interaction_id)}
+                type="button"
+                disabled={!parent || checking || connection !== 'connected' || phase !== 'ready' ||
+                  !environments?.some((env) => env.id === session.environment_id && env.status === 'online')}
+                className={styles.sessionButton}
+                onClick={() => {
+                  if (!parent) return
+                  nav.close()
+                  selectSession(parent, undefined, item.delegation_id)
+                }}
+              >
+                <ShieldAlert aria-hidden />
+                <span className={styles.sessionText}>
+                  <strong>需接管 · {item.kind === 'permission' ? '审批' : '提问'} · {sessionTitle(session, session.id)}</strong>
+                  <small>委派首轮 · {item.delegation_id}</small>
+                  <small>在调用树接管后，回到待办答复</small>
+                </span>
+              </button>
+            ))}
             {[...pending, ...toCheck].map(({ session, item }) => (
               <button
                 key={interactionUiKey(session.id, item.interaction_id)}
@@ -6873,6 +6939,8 @@ export function Chat({
                             return (
                               <InteractionCard
                                 key={interaction.interaction_id}
+                                source={visibleDetail.initialDelegation?.request_id === interaction.request_id
+                                  ? visibleDetail.initialDelegation : undefined}
                                 interaction={interaction}
                                 destination={jump?.interaction_id === interaction.interaction_id}
                                 session={visibleDetail.session}
@@ -7177,7 +7245,7 @@ export function Chat({
           onSnapshotUpdate={handleDelegationSnapshot}
           controllerSnapshots={Object.fromEntries(epochStore.current.snapshots)}
           tombstonedChildSessionIds={Array.from(epochStore.current.tombstones.keys())}
-          onTakeoverRefresh={() => setDetailReload((value) => value + 1)}
+          onTakeoverRefresh={() => { activity.refresh(); setDetailReload((value) => value + 1) }}
           onSessionExpired={expireSession}
         />
       )}

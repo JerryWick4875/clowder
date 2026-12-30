@@ -106,7 +106,8 @@ fn daemon_upgrade_request(
 ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, ConnectFailure> {
     let mut request = wire::upgrade(url, credential)?;
     let capabilities = HeaderValue::from_str(&format!(
-        "{}, {}, {}, {}",
+        "{}, {}, {}, {}, {}",
+        clowder_protocol::DAEMON_CAPABILITY_DELEGATION_INTERACTIONS,
         clowder_protocol::DAEMON_CAPABILITY_CHAT_REFERENCES,
         clowder_protocol::DAEMON_CAPABILITY_BOT_PROMPT,
         clowder_protocol::DAEMON_CAPABILITY_DELEGATION_SUPPLEMENT,
@@ -834,7 +835,9 @@ mod chat_reference_tests {
                 .headers()
                 .get(clowder_protocol::DAEMON_CAPABILITIES_HEADER)
                 .and_then(|value| value.to_str().ok()),
-            Some("chat_references, bot_prompt, delegation_supplement, bot_memory")
+            Some(
+                "delegation_interactions, chat_references, bot_prompt, delegation_supplement, bot_memory"
+            )
         );
         assert!(request.headers().contains_key("authorization"));
     }

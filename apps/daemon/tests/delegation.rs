@@ -91,6 +91,7 @@ struct FakeState {
     open_count: usize,
     interrupt_count: usize,
     permission_reply_count: usize,
+    pending_form: Option<FormDetail>,
     form_reply_count: usize,
     form_cancel_count: usize,
     created_sessions: Vec<SessionCreateRequest>,
@@ -137,6 +138,7 @@ impl Default for FakeState {
             open_count: 0,
             interrupt_count: 0,
             permission_reply_count: 0,
+            pending_form: None,
             form_reply_count: 0,
             form_cancel_count: 0,
             created_sessions: Vec::new(),
@@ -345,6 +347,22 @@ impl AgentAdapter for FakeAdapter {
         })
     }
 
+    fn apply_delegated_interaction<'a>(
+        &'a self,
+        action: clowder_daemon::adapter::DelegatedInteraction<'a>,
+        still_active: AdapterFuture<'a, bool>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async move {
+            let clowder_daemon::adapter::DelegatedInteraction::Answer(form, answer) = action else {
+                return Err(AdapterError::Unsupported("unexpected test decision".into()));
+            };
+            if !still_active.await {
+                return Err(AdapterError::InteractionNotPending);
+            }
+            self.reply_form(&form.session_id, &form.id, answer).await
+        })
+    }
+
     fn get_permission<'a>(
         &'a self,
         _native_session_id: &'a str,
@@ -371,7 +389,14 @@ impl AgentAdapter for FakeAdapter {
         _native_session_id: &'a str,
         _form_id: &'a str,
     ) -> AdapterFuture<'a, Result<FormDetail, AdapterError>> {
-        Box::pin(async move { Err(AdapterError::InteractionNotPending) })
+        Box::pin(async move {
+            self.state
+                .lock()
+                .unwrap()
+                .pending_form
+                .clone()
+                .ok_or(AdapterError::InteractionNotPending)
+        })
     }
 
     fn reply_form<'a>(
@@ -638,6 +663,7 @@ fn make_submit(
     references: Vec<DelegationChatReferenceWire>,
 ) -> DelegationSubmit {
     DelegationSubmit {
+        manual_interactions: false,
         message_type: "delegation_submit".into(),
         delegation_id: delegation_id.into(),
         child_request_id: child_request_id.into(),
@@ -816,6 +842,92 @@ async fn delegation_duplicate_child_submit_is_idempotent_and_conflict_is_rejecte
         assert_eq!(st.adopt_count, 0);
         assert_eq!(st.open_count, 1);
     }
+    h.service.disconnect().await;
+}
+
+#[tokio::test]
+async fn delegated_question_waits_for_one_verified_manual_reply() {
+    use clowder_daemon::opencode::{FormField, FormState};
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    let mut wire =
+        serde_json::to_value(make_submit(&h, DLG_A, CREQ_A, CSES_A, "question", vec![])).unwrap();
+    wire["manual_interactions"] = json!(true);
+    let DelegationInbound::Submit(submit) = parse_delegation_inbound_text(&wire.to_string()) else {
+        panic!("manual interactions were not negotiated")
+    };
+    let sender = accept_child(&mut h, submit).await;
+    let form = FormInfo {
+        id: "form_1".into(),
+        session_id: "native-fake-session-1".into(),
+        title: "Scope".into(),
+        metadata: Some(json!({"hidden": "private"})),
+        fields: vec![FormField {
+            key: "scope".into(),
+            kind: "string".into(),
+            title: None,
+            description: None,
+            required: true,
+            custom: true,
+            options: vec![],
+        }],
+    };
+    h.fake.lock().unwrap().pending_form = Some(FormDetail {
+        info: form.clone(),
+        state: FormState::Pending,
+    });
+    sender
+        .send(Ok(AdapterEvent::FormCreated(form.clone())))
+        .unwrap();
+    let frame = recv_value(&mut h.delegation_rx).await;
+    assert_eq!(frame["event"]["interaction"]["form_id"], "form_1");
+    assert!(!frame.to_string().contains("private"));
+    assert!(!frame.to_string().contains("native-fake"));
+    assert_eq!(h.fake.lock().unwrap().form_reply_count, 0);
+    let reply: clowder_protocol::ChatInteractionReply = serde_json::from_value(json!({
+        "type":"chat_interaction_reply", "session_id":CSES_A, "request_id":CREQ_A,
+        "environment_id":ENVIRONMENT, "expected_system_account":h.account, "kind":"question",
+        "interaction_id":"question:form_1", "decision":"reply", "answer":{"scope":"tests"}
+    }))
+    .unwrap();
+    for expected in ["applied", "not_pending"] {
+        h.chat
+            .handle_interaction(reply.clone(), h.chat_tx.clone())
+            .await;
+        let ack: Value =
+            serde_json::from_str(h.chat_rx.recv().await.unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(ack["outcome"], expected);
+    }
+    // An upstream form can change before a browser submits its snapshot.
+    let mut changed = form;
+    changed.id = "form_2".into();
+    sender
+        .send(Ok(AdapterEvent::FormCreated(changed.clone())))
+        .unwrap();
+    let frame = recv_value(&mut h.delegation_rx).await;
+    assert_eq!(frame["event"]["interaction"]["form_id"], "form_2");
+    changed.fields[0].title = Some("different meaning".into());
+    h.fake.lock().unwrap().pending_form = Some(FormDetail {
+        info: changed,
+        state: FormState::Pending,
+    });
+    h.chat
+        .handle_interaction(
+            clowder_protocol::ChatInteractionReply {
+                interaction_id: "question:form_2".into(),
+                ..reply
+            },
+            h.chat_tx.clone(),
+        )
+        .await;
+    let ack: Value =
+        serde_json::from_str(h.chat_rx.recv().await.unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(ack["outcome"], "not_pending");
+    assert_eq!(h.fake.lock().unwrap().form_reply_count, 1);
+    assert_eq!(
+        finish_child_success(&mut h, &sender).await["event"]["state"],
+        "succeeded"
+    );
     h.service.disconnect().await;
 }
 
@@ -2419,6 +2531,7 @@ async fn delegation_child_creation_capability_failure_marks_row_failed_and_clean
         tx,
     ));
     let submit = DelegationSubmit {
+        manual_interactions: false,
         message_type: "delegation_submit".into(),
         delegation_id: DLG_A.into(),
         child_request_id: CREQ_A.into(),
@@ -2584,6 +2697,7 @@ impl CleanupHarness {
         task_text: &str,
     ) -> DelegationSubmit {
         DelegationSubmit {
+            manual_interactions: false,
             message_type: "delegation_submit".into(),
             delegation_id: delegation_id.into(),
             child_request_id: child_request_id.into(),

@@ -1851,6 +1851,44 @@ test.each([
   expect(reads).toBe(2)
 })
 
+test('first-turn takeover hints open the parent tree without sending any decision', async () => {
+  const writes: string[] = []
+  const item = { ...childApproval, controller_epoch: 1 }
+  pendingChat(() => [{ ...activity(sessionA.id, []), takeover_checks: [item] }], (url, init) => {
+    if (init?.method === 'POST') writes.push(url)
+    return url.includes('delegations')
+      ? tree({ caller_kind: 'http_browser', state: 'waiting', controller_epoch: 1,
+          controller_kind: 'parent_session', controller_id: sessionB.id })
+      : json(200, { ...pendingDetail([]), session: sessionB, requests: [], events: [], active_request_id: null })
+  })
+  await userEvent.click(await screen.findByRole('button', { name: /需接管.*审批/ }))
+  await screen.findByRole('button', { name: '接管控制权' })
+  expect(screen.queryByRole('button', { name: '仅允许这一次' })).toBeNull()
+  expect(writes).toEqual([])
+})
+
+test('a first-turn permission names its delegation and never offers an upgrade', async () => {
+  const item = { ...childApproval, controller_epoch: 2 }
+  pendingChat(
+    () => [activity(sessionA.id, [item])],
+    (url) => url.includes('delegations')
+      ? tree({ caller_kind: 'http_browser', state: 'waiting', controller_epoch: 2 })
+      : json(200, {
+          ...childDetail,
+          initial_delegation: {
+            delegation_id: 'dlg_child', parent_session_id: sessionB.id, request_id: requestA.request_id,
+            can_reply: true,
+          },
+        }),
+  )
+  await userEvent.click(await screen.findByRole('button', { name: /^审批/ }))
+  const card = within(await screen.findByRole('article', { name: '权限审批' }))
+  expect(card.getByText(/委派首轮/).textContent).toContain(sessionB.id)
+  expect(card.getByText(/仅可拒绝/)).toBeTruthy()
+  expect(card.getByRole('button', { name: '拒绝' })).toBeTruthy()
+  expect(card.queryByRole('button', { name: '仅允许这一次' })).toBeNull()
+})
+
 test('cold_child_jump_rechecks_tree_epoch', async () => {
   const user = userEvent.setup()
   const reads: string[] = []

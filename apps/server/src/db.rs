@@ -999,6 +999,7 @@ pub struct ChatEventPage {
 
 pub struct ChatSessionDetail {
     pub is_delegation_child: bool,
+    pub initial_delegation: Option<serde_json::Value>,
     pub session: ChatSessionRecord,
     pub requests: Vec<ChatRequestRecord>,
     pub events: Vec<ChatEventRecord>,
@@ -1262,13 +1263,25 @@ impl Store {
         self.run_control_authorization_hook();
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        crate::delegation_db::ensure_session_controller_tx(
+        if let Some(delegation) = crate::delegation_db::ensure_session_controller_tx(
             &tx,
             &expected.session_id,
             account_id,
             expectation,
             now,
-        )?;
+        )? && delegation.child_request_id == expected.request_id
+            && tx.query_row(
+                "SELECT attempt_id=?2 FROM chat_requests WHERE request_id=?1",
+                params![expected.request_id, delegation.id],
+                |r| r.get::<_, bool>(0),
+            )?
+            && (authorization.is_some()
+                || decision == "once"
+                || expected.connection_generation != delegation.target_connection_generation
+                || !delegation.may_answer_first_turn(&tx)?)
+        {
+            return Err(crate::delegation_db::DelegationDbError::InvalidStateTransition.into());
+        }
         let result = Self::claim_chat_interaction_tx(
             &tx,
             expected,
@@ -5187,12 +5200,20 @@ impl Store {
         let Some(session) = Self::read_chat_session(&tx, session_id, account_id)? else {
             return Ok(None);
         };
-        let is_delegation_child = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM delegations WHERE child_session_id = ?1)",
-            [session_id],
-            |row| row.get(0),
-        )?;
+        let delegation = Self::child_delegation_tx(&tx, session_id)?;
+        let is_delegation_child = delegation.is_some();
         let requests = Self::read_session_requests(&tx, session_id)?;
+        let initial_delegation = if let Some(source) = delegation
+            && requests.iter().any(|request| {
+                request.request_id == source.child_request_id && request.attempt_id == source.id
+            }) {
+            Some(serde_json::json!({
+                "request_id": source.child_request_id, "delegation_id":source.id,
+                "parent_session_id":source.parent_session_id, "can_reply":source.may_answer_first_turn(&tx)?,
+            }))
+        } else {
+            None
+        };
         let page = Self::read_event_page(
             &tx,
             session_id,
@@ -5247,6 +5268,7 @@ impl Store {
         let continuation_available = continuation_unavailable_reason.is_none();
         Ok(Some(ChatSessionDetail {
             is_delegation_child,
+            initial_delegation,
             session,
             requests,
             events: page.events,
@@ -5696,6 +5718,12 @@ impl Store {
         if interaction.state != "claimed" || interaction.connection_generation != generation {
             return Ok(None);
         }
+        let state = if state == "failed" && outcome == "failed"
+            && tx.query_row("SELECT EXISTS(SELECT 1 FROM delegations WHERE child_request_id=?1 AND child_session_id=?2)",params![interaction.request_id,session_id],|r|r.get::<_,bool>(0))?
+        {
+            // An upstream write may already have happened. Never re-open the prompt.
+            "uncertain"
+        } else { state };
         let changed = tx.execute(
             "UPDATE chat_interactions SET state = ?1, outcome = ?2, updated_at = ?3
              WHERE session_id = ?4 AND interaction_id = ?5 AND state = 'claimed'
@@ -5733,6 +5761,15 @@ impl Store {
             &payload.to_string(),
             now,
         )?;
+        if state == "applied" {
+            tx.execute(
+                "UPDATE delegations SET state='running',updated_at=?1
+                 WHERE child_session_id=?2 AND child_request_id=?3 AND state='waiting'
+                   AND id=(SELECT attempt_id FROM chat_requests WHERE request_id=?3)
+                   AND NOT EXISTS(SELECT 1 FROM chat_interactions WHERE session_id=?2 AND request_id=?3
+                      AND state IN ('pending','claimed','uncertain'))",
+                params![now,session_id,interaction.request_id])?;
+        }
         let mut settled = interaction;
         settled.state = state.to_owned();
         settled.outcome = Some(outcome.to_owned());
@@ -5755,6 +5792,8 @@ impl Store {
                  FROM chat_sessions s
                  JOIN chat_requests r ON r.session_id = s.id
                  WHERE s.id = ?1 AND r.request_id = ?2
+                   AND NOT EXISTS(SELECT 1 FROM delegations d
+                       WHERE d.child_session_id = s.id AND d.child_request_id = r.request_id AND r.attempt_id = d.id)
                    AND r.account_id = s.account_id
                    AND r.environment_id = s.environment_id",
                 params![session_id, request_id],
@@ -5967,7 +6006,7 @@ impl Store {
         Ok(cursors)
     }
 
-    fn expire_open_interactions_tx(
+    pub(crate) fn expire_open_interactions_tx(
         tx: &Connection,
         session_id: &str,
         request_id: &str,
