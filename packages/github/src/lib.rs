@@ -1,12 +1,94 @@
 //! Read-only candidate assessment. Issue text is data, never authorization.
-use super::{contains_secret, get, project};
-use crate::EXIT_DEVICE;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-pub(super) async fn read(repo: &str, number: u64) -> Result<Value, (i32, &'static str)> {
-    let root = get(repo, number, "", ".").await?;
-    let mut result = project(&root, repo, number).map_err(|e| (EXIT_DEVICE, e))?;
+// Reject recognizable secrets in public fields without reading either account's credentials.
+pub fn contains_secret(value: &str) -> bool {
+    [
+        "clw_token_",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+    ]
+    .iter()
+    .any(|prefix| {
+        value.match_indices(prefix).any(|(start, _)| {
+            value.as_bytes()[start..].get(..16).is_some_and(|bytes| {
+                bytes
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            })
+        })
+    })
+}
+
+fn text(value: &Value) -> Result<&str, &'static str> {
+    value
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && !contains_secret(s))
+        .ok_or("invalid_response")
+}
+
+fn names<'a>(list: &'a Value, key: &str) -> Result<Vec<&'a str>, &'static str> {
+    list.as_array()
+        .ok_or("invalid_response")?
+        .iter()
+        .map(|item| text(&item[key]))
+        .collect()
+}
+
+pub fn project(body: &Value, repo: &str, number: u64) -> Result<Value, &'static str> {
+    if body.get("pull_request").is_some() {
+        return Err("not_an_issue");
+    }
+    // A moved repository or transferred issue may resolve at a different target.
+    let api = format!("https://api.github.com/repos/{repo}");
+    if body["number"].as_u64() != Some(number)
+        || !text(&body["repository_url"])?.eq_ignore_ascii_case(&api)
+        || !text(&body["url"])?.eq_ignore_ascii_case(&format!("{api}/issues/{number}"))
+        || !text(&body["html_url"])?
+            .eq_ignore_ascii_case(&format!("https://github.com/{repo}/issues/{number}"))
+        || !matches!(body["state"].as_str(), Some("open" | "closed"))
+    {
+        return Err("invalid_response");
+    }
+    Ok(json!({
+        "repo": repo, "number": number, "title": text(&body["title"])?, "state": body["state"],
+        "labels": names(&body["labels"], "name")?, "assignees": names(&body["assignees"], "login")?,
+    }))
+}
+
+pub fn valid_repo(repo: &str) -> bool {
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    (1..=39).contains(&owner.len())
+        && !owner.starts_with('-')
+        && !owner.ends_with('-')
+        && !owner.contains("--")
+        && owner
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        && (1..=100).contains(&name.len())
+        && !matches!(name, "." | "..")
+        && !contains_secret(name)
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+
+/// A caller supplies its own authenticated, repository-bound read transport.
+/// Return the raw parent separately for consumers that need its constraints.
+pub async fn read<F: Future<Output = Option<Value>>>(
+    repo: &str,
+    number: u64,
+    root: &Value,
+    get: impl Fn(u64, &'static str) -> F,
+) -> Result<(Value, Option<Value>), &'static str> {
+    let mut result = project(root, repo, number)?;
     let mut reasons = Vec::new();
     let body = root["body"].as_str().unwrap_or_default();
     let acceptance: Vec<_> = body
@@ -18,14 +100,14 @@ pub(super) async fn read(repo: &str, number: u64) -> Result<Value, (i32, &'stati
         .filter(|s| s.starts_with("- [ ] ") || s.starts_with("- [x] ") || s.starts_with("- [X] "))
         .collect();
     if acceptance.iter().any(|s| contains_secret(s)) {
-        return Err((EXIT_DEVICE, "invalid_response"));
+        return Err("invalid_response");
     }
     if acceptance.is_empty() {
         reasons.push("missing_acceptance");
     }
     result["acceptance"] = json!(acceptance);
     availability(&result, &mut reasons);
-    let claim = comments(repo, number, &root).await;
+    let claim = comments(&get, number, root).await;
     result["comments_complete"] = json!(claim.is_some());
     match &claim {
         None => reasons.push("comments_incomplete"),
@@ -33,9 +115,12 @@ pub(super) async fn read(repo: &str, number: u64) -> Result<Value, (i32, &'stati
         _ => {}
     }
     result["latest_claim"] = json!(claim);
-    let parent = read_parent(repo, number, &root, body, &mut reasons).await;
-    result["parent"] = json!(parent);
-    let deps = dependencies(repo, number, &root, body, &mut reasons).await;
+    let parent = read_parent(&get, repo, number, root, body, &mut reasons).await;
+    result["parent"] =
+        json!(parent.as_ref().map(
+            |item| json!({"number":item["number"],"title":item["title"],"state":item["state"]})
+        ));
+    let deps = dependencies(&get, repo, number, root, body, &mut reasons).await;
     result["dependencies_complete"] = json!(deps.is_some());
     if let Some(items) = &deps {
         if items.iter().any(|item| item["state"] == "open") {
@@ -51,7 +136,7 @@ pub(super) async fn read(repo: &str, number: u64) -> Result<Value, (i32, &'stati
     result["dependencies"] = json!(deps);
     result["candidate"] = json!(reasons.is_empty());
     result["reasons"] = json!(reasons);
-    Ok(result)
+    Ok((result, parent))
 }
 
 fn availability(issue: &Value, reasons: &mut Vec<&'static str>) {
@@ -87,14 +172,23 @@ fn availability(issue: &Value, reasons: &mut Vec<&'static str>) {
 }
 
 // Use one bounded page. A full page cannot prove that there is no next page.
-async fn page(repo: &str, number: u64, path: &str, count: &Value) -> Option<Vec<Value>> {
-    let mut data = get(repo, number, path, ".").await.ok()?;
+async fn page<F: Future<Output = Option<Value>>>(
+    get: &impl Fn(u64, &'static str) -> F,
+    number: u64,
+    path: &'static str,
+    count: &Value,
+) -> Option<Vec<Value>> {
+    let mut data = get(number, path).await?;
     let items = data.as_array_mut()?;
     (items.len() < 100 && Some(items.len() as u64) == count.as_u64()).then(|| std::mem::take(items))
 }
 
-async fn comments(repo: &str, number: u64, root: &Value) -> Option<Value> {
-    let items = page(repo, number, "/comments?per_page=100", &root["comments"]).await?;
+async fn comments<F: Future<Output = Option<Value>>>(
+    get: &impl Fn(u64, &'static str) -> F,
+    number: u64,
+    root: &Value,
+) -> Option<Value> {
+    let items = page(get, number, "/comments?per_page=100", &root["comments"]).await?;
     let mut seen = BTreeSet::new();
     let mut latest = Value::Null;
     for item in items {
@@ -107,8 +201,8 @@ async fn comments(repo: &str, number: u64, root: &Value) -> Option<Value> {
             .lines()
             .any(|line| line.trim_start().to_ascii_lowercase().starts_with("agent:"))
         {
-            let author = super::text(&item["user"]["login"]).ok()?;
-            let created = super::text(&item["created_at"]).ok()?;
+            let author = text(&item["user"]["login"]).ok()?;
+            let created = text(&item["created_at"]).ok()?;
             latest = json!({"id":id, "author":author, "created_at":created});
         }
     }
@@ -202,7 +296,8 @@ fn declared(body: &str, heading: &str, marker: &str) -> Result<Option<BTreeSet<u
     Ok(refs)
 }
 
-async fn read_parent(
+async fn read_parent<F: Future<Output = Option<Value>>>(
+    get: &impl Fn(u64, &'static str) -> F,
     repo: &str,
     current: u64,
     root: &Value,
@@ -234,14 +329,15 @@ async fn read_parent(
         reasons.push("parent_unverified");
         return None;
     };
-    match super::get_issue(repo, id).await {
-        Ok(parent)
-            if parent["labels"]
-                .as_array()?
-                .iter()
-                .any(|v| v == "type:spec") =>
+    match get(id, "").await {
+        Some(parent)
+            if project(&parent, repo, id).is_ok_and(|issue| {
+                issue["labels"]
+                    .as_array()
+                    .is_some_and(|labels| labels.iter().any(|v| v == "type:spec"))
+            }) =>
         {
-            Some(json!({"number":id,"title":parent["title"],"state":parent["state"]}))
+            Some(parent)
         }
         _ => {
             reasons.push("parent_unverified");
@@ -250,7 +346,8 @@ async fn read_parent(
     }
 }
 
-async fn dependencies(
+async fn dependencies<F: Future<Output = Option<Value>>>(
+    get: &impl Fn(u64, &'static str) -> F,
     repo: &str,
     current: u64,
     root: &Value,
@@ -259,7 +356,7 @@ async fn dependencies(
 ) -> Option<Vec<Value>> {
     let summary = &root["issue_dependencies_summary"];
     let items = page(
-        repo,
+        get,
         current,
         "/dependencies/blocked_by?per_page=100",
         &summary["total_blocked_by"],
@@ -286,7 +383,7 @@ async fn dependencies(
                 return None;
             }
             for id in expected {
-                let issue = super::get_issue(repo, id).await.ok()?;
+                let issue = project(&get(id, "").await?, repo, id).ok()?;
                 deps.push(json!({"number":id,"state":issue["state"]}));
             }
         } else if expected != ids {
@@ -294,4 +391,16 @@ async fn dependencies(
         }
     }
     Some(deps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_recognizable_credential_prefixes_in_hyphenated_text() {
+        let example = format!("{}{}", "ghs_", "a-b-".repeat(5));
+        assert!(contains_secret(&example));
+        assert!(!contains_secret("ghs_"));
+    }
 }

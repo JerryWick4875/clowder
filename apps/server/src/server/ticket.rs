@@ -1,0 +1,400 @@
+//! Owner-only, read-only GitHub ticket trial.
+use super::*;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::io::{IsTerminal, Read};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registration {
+    isolated_https: bool,
+    account_id: i64,
+    username: String,
+    repo: String,
+    repo_id: u64,
+    installation_id: u64,
+    identity_sha256: String,
+    permissions: Value,
+    token: String,
+}
+
+impl Registration {
+    fn parse(data: &[u8]) -> Option<Self> {
+        let StrictJson(record) = serde_json::from_slice::<StrictJson<Self>>(data).ok()?;
+        // The trusted issuer pins this installation's exact short-lived grant.
+        // GitHub's installation repository list does not name the installation.
+        let identity = Sha256::digest(format!("{}:{}", record.installation_id, record.token));
+        (record.isolated_https
+            && record.account_id > 0
+            && is_valid_username(&record.username)
+            && !clowder_github::contains_secret(&record.username)
+            && clowder_github::valid_repo(&record.repo)
+            && record.repo_id > 0
+            && record.installation_id > 0
+            && record.token.starts_with("ghs_")
+            && record.token.len() >= 32
+            && record.token.bytes().all(|b| b.is_ascii_graphic())
+            && record.identity_sha256 == format!("{identity:x}")
+            && record.permissions == json!({"issues":"read","metadata":"read"}))
+        .then_some(record)
+    }
+
+    fn checked_repo(&self, response: Value) -> Option<()> {
+        let [repo] = response["repositories"].as_array()?.as_slice() else {
+            return None;
+        };
+        (response["total_count"] == 1
+            && repo["id"] == self.repo_id
+            && repo["full_name"] == self.repo)
+            .then_some(())
+    }
+
+    async fn preview<F: Future<Output = Option<Value>>>(
+        &self,
+        number: u64,
+        get: impl Fn(String) -> F,
+    ) -> Option<Value> {
+        const INSTALLATION: &str = "installation/repositories?per_page=1";
+        self.checked_repo(get(INSTALLATION.into()).await?)?;
+        let repo = &self.repo;
+        let issue =
+            |id: u64, suffix: &'static str| get(format!("repos/{repo}/issues/{id}{suffix}"));
+        let root = issue(number, "").await?;
+        let id = root["id"].as_u64().filter(|id| *id > 0)?;
+        let (mut ticket, parent) = clowder_github::read(repo, number, &root, issue)
+            .await
+            .ok()?;
+        if ticket["reasons"].as_array()?.iter().any(|reason| {
+            !matches!(
+                reason.as_str().unwrap_or_default(),
+                "assigned"
+                    | "closed"
+                    | "claim_found"
+                    | "open_dependency"
+                    | "merge_unverified"
+                    | "missing_ticket_label"
+                    | "missing_ready_label"
+                    | "conflicting_labels"
+            )
+        }) {
+            return None;
+        }
+        let parent = parent?;
+        let parent_id = parent["id"].as_u64().filter(|p| *p > 0 && *p != id)?;
+        ticket["parent"]["issue_id"] = json!(parent_id.to_string());
+        ticket["parent"]["constraints"] = json!(constraints(parent["body"].as_str()?)?);
+        ticket["issue_id"] = json!(id.to_string());
+        if ticket.to_string().contains(&self.token) {
+            return None;
+        }
+        self.checked_repo(get(INSTALLATION.into()).await?)?;
+        Some(ticket)
+    }
+}
+
+fn constraints(body: &str) -> Option<String> {
+    let mut sections = Vec::new();
+    for heading in [
+        "## 验收标准",
+        "## 实现决策",
+        "## 不在本次范围",
+        "## 待确认问题",
+    ] {
+        let mut lines = body.lines().map(str::trim);
+        lines.find(|line| *line == heading)?;
+        let section = lines
+            .by_ref()
+            .take_while(|line| !line.starts_with("## "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if section.trim().is_empty()
+            || clowder_github::contains_secret(&section)
+            || body.lines().filter(|line| line.trim() == heading).count() != 1
+        {
+            return None;
+        }
+        sections.push(format!("{}\n{}", &heading[3..], section.trim()));
+    }
+    Some(sections.join("\n\n"))
+}
+
+pub(super) struct Trial {
+    registration: Registration,
+    client: reqwest::Client,
+    revision: String,
+    permits: Semaphore,
+}
+
+impl Trial {
+    pub(super) fn start(store: &Store) -> Result<Arc<Self>, CliError> {
+        let invalid = || {
+            CliError::usage("请从可信本机管道登记隔离 HTTPS 试用库的本人账号和独立的单仓只读身份。")
+        };
+        let mut bytes = Vec::new();
+        if std::io::stdin().is_terminal()
+            || std::io::stdin().take(8193).read_to_end(&mut bytes).is_err()
+            || bytes.len() > 8192
+        {
+            return Err(invalid());
+        }
+        let registration = Registration::parse(&bytes).ok_or_else(invalid)?;
+        let account = store
+            .find_account(&registration.username)
+            .map_err(|_| invalid())?
+            .ok_or_else(invalid)?;
+        if account.id != registration.account_id {
+            return Err(invalid());
+        }
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .user_agent("clowder-server")
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|_| invalid())?;
+        Ok(Arc::new(Self {
+            registration,
+            client,
+            revision: auth::generate_token(),
+            permits: Semaphore::new(2),
+        }))
+    }
+
+    async fn get(&self, path: String) -> Option<Value> {
+        let mut response = self
+            .client
+            .get(format!("https://api.github.com/{path}"))
+            .bearer_auth(&self.registration.token)
+            .send()
+            .await
+            .ok()?;
+        if response.status() != StatusCode::OK || response.headers().contains_key(header::LINK) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if bytes.len() + chunk.len() > 512 * 1024 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Some(
+            serde_json::from_slice::<StrictValue>(&bytes)
+                .ok()?
+                .into_inner(),
+        )
+    }
+}
+
+pub(super) fn account(id: i64, username: &str, trial: Option<Extension<Arc<Trial>>>) -> Value {
+    let mut account = json!({"username":username});
+    if let Some(Extension(trial)) = trial
+        && trial.registration.account_id == id
+        && trial.registration.username == username
+    {
+        account["ticket_trial"] = json!({"repo":trial.registration.repo,"revision":trial.revision});
+    }
+    account
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Selection {
+    request_id: String,
+    revision: String,
+    repo: String,
+    number: u64,
+}
+
+pub(super) async fn preview(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    trial: Option<Extension<Arc<Trial>>>,
+    headers: HeaderMap,
+    uri: Uri,
+    payload: Result<Json<StrictJson<Selection>>, JsonRejection>,
+) -> Response {
+    let (Some(Extension(trial)), Some(browser)) = (trial, context.browser()) else {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    };
+    if let Err(error) = require_browser_mutation(&headers, &uri, &context) {
+        return error;
+    }
+    let Ok(StrictJson(selection)) = invalid_json(payload) else {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let registration = &trial.registration;
+    if !matches!(browser.transport, Transport::Https)
+        || registration.account_id != context.account_id
+        || registration.username != context.username
+        || selection.repo != registration.repo
+        || selection.revision != trial.revision
+    {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if !(1..=9_007_199_254_740_991).contains(&selection.number)
+        || !clowder_protocol::is_valid_chat_request_id(&selection.request_id)
+        || clowder_github::contains_secret(&selection.request_id)
+    {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    let Ok(_permit) = trial.permits.try_acquire() else {
+        return rate_limited(1);
+    };
+    let read = registration.preview(selection.number, |path| trial.get(path));
+    let Ok(Some(mut ticket)) = tokio::time::timeout(Duration::from_secs(15), read).await else {
+        return error_response(StatusCode::BAD_GATEWAY, "unverified");
+    };
+    let Ok(Some(current)) = session_from_headers(&state, &headers, Transport::Https) else {
+        return error_response(StatusCode::UNAUTHORIZED, "unauthenticated");
+    };
+    if current.account_id != context.account_id
+        || current.username != context.username
+        || current.browser().is_none_or(|b| {
+            b.session_id != browser.session_id || b.csrf_token != browser.csrf_token
+        })
+    {
+        return error_response(StatusCode::FORBIDDEN, "forbidden");
+    }
+    ticket["request_id"] = json!(selection.request_id);
+    ticket["revision"] = json!(trial.revision);
+    Json(ticket).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enrollment() -> Value {
+        let token = format!("ghs_{}", auth::generate_token());
+        json!({"isolated_https":true,"username":"alice","account_id":1,
+            "repo":"demo/client","repo_id":99,"installation_id":17,
+            "identity_sha256":format!("{:x}", Sha256::digest(format!("17:{token}"))),
+            "permissions":{"issues":"read","metadata":"read"},"token":token})
+    }
+
+    #[test]
+    fn trial_requires_a_pinned_single_repository_read_identity() {
+        let record = enrollment();
+        assert!(Registration::parse(record.to_string().as_bytes()).is_some());
+        for (field, value) in [
+            ("token", enrollment()["token"].clone()),
+            ("installation_id", json!(18)),
+            ("isolated_https", json!(false)),
+            ("repo", json!("demo/../other")),
+            ("repo_id", json!(0)),
+            ("permissions", json!({"issues":"write","metadata":"read"})),
+            (
+                "permissions",
+                json!({"issues":"read","metadata":"read","contents":"read"}),
+            ),
+            ("username", Value::Null),
+        ] {
+            let mut other = record.clone();
+            other[field] = value;
+            assert!(
+                Registration::parse(other.to_string().as_bytes()).is_none(),
+                "{field}"
+            );
+        }
+    }
+
+    fn issue(number: u64) -> Value {
+        let repo = "demo/client";
+        json!({
+          "url":format!("https://api.github.com/repos/{repo}/issues/{number}"),
+          "repository_url":format!("https://api.github.com/repos/{repo}"),
+          "html_url":format!("https://github.com/{repo}/issues/{number}"),
+          "title":"示例","state":"open","assignees":[],"comments":0,
+          "number":number,"id":1000+number,
+          "issue_dependencies_summary":{"total_blocked_by":0,"blocked_by":0},
+          "labels":[{"name":"type:ticket"},{"name":"ready-for-agent"}],
+          "body":"## 验收标准\n- [ ] AC01 保留输入\n## 父 spec\n#3\n## 依赖（Blocked by）\nNone"
+        })
+    }
+
+    #[tokio::test]
+    async fn preview_checks_the_installation_and_complete_context_before_returning_data() {
+        let record = enrollment();
+        let registration = Registration::parse(record.to_string().as_bytes()).unwrap();
+        let mut parent = issue(3);
+        parent["labels"] = json!([{"name":"type:spec"}]);
+        parent["body"] = json!(
+            "## 验收标准\n- [ ] AC01 保留输入\n## 实现决策\n只读\n## 不在本次范围\n写入\n## 待确认问题\nNone\n## 执行信息\nprivate"
+        );
+        let installation =
+            json!({"total_count":1,"repositories":[{"id":99,"full_name":"demo/client"}]});
+        let cases = [
+            ("ok", true),
+            ("wrong_repo", false),
+            ("second_repo", false),
+            ("changed", false),
+            ("missing_parent", false),
+            ("missing_comments", false),
+            ("credential", false),
+            ("wrong_ticket", false),
+        ];
+        for (scenario, valid) in cases {
+            let mut root = issue(42);
+            if scenario == "credential" {
+                root["title"] = record["token"].clone();
+            }
+            if scenario == "wrong_ticket" {
+                root["number"] = json!(45);
+            }
+            let checks = &std::cell::Cell::new(0);
+            let (installation, root, parent) = (&installation, &root, &parent);
+            let result = registration
+                .preview(42, |path: String| async move {
+                    Some(match path.as_str() {
+                        "installation/repositories?per_page=1" => {
+                            checks.set(checks.get() + 1);
+                            let mut value = installation.clone();
+                            if scenario == "wrong_repo" || scenario == "changed" && checks.get() > 1
+                            {
+                                value["repositories"][0]["id"] = json!(777);
+                            }
+                            if scenario == "second_repo" {
+                                value["total_count"] = json!(2);
+                            }
+                            value
+                        }
+                        "repos/demo/client/issues/42" => root.clone(),
+                        "repos/demo/client/issues/3" if scenario != "missing_parent" => {
+                            parent.clone()
+                        }
+                        "repos/demo/client/issues/42/comments?per_page=100"
+                            if scenario != "missing_comments" =>
+                        {
+                            json!([])
+                        }
+                        "repos/demo/client/issues/42/dependencies/blocked_by?per_page=100" => {
+                            json!([])
+                        }
+                        _ => return None,
+                    })
+                })
+                .await;
+            assert_eq!(result.is_some(), valid, "{scenario}");
+            if let Some(ticket) = result {
+                assert_eq!(ticket["candidate"], true);
+                assert_eq!(ticket["issue_id"], "1042");
+                assert!(
+                    ticket["parent"]["constraints"]
+                        .as_str()
+                        .unwrap()
+                        .contains("只读")
+                );
+                assert!(!ticket.to_string().contains("private"));
+                assert!(
+                    !ticket
+                        .to_string()
+                        .contains(record["token"].as_str().unwrap())
+                );
+                assert_eq!(checks.get(), 2);
+            }
+        }
+    }
+}

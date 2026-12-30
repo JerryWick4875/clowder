@@ -93,6 +93,7 @@ fn subcommand_help_documents_options_and_environment_variables() {
         "--cert",
         "--key",
         "--web-dir",
+        "--ticket-trial",
         "--session-ttl-secs",
         "--pairing-ttl-secs",
         "CLOWDER_DATABASE",
@@ -114,4 +115,24 @@ fn subcommand_help_documents_options_and_environment_variables() {
         !serve_help.contains("schema v4"),
         "serve help should not mention stale schema v4: {serve_help}"
     );
+}
+
+#[test]
+fn ticket_trial_requires_an_explicit_database_and_https_only() {
+    use clowder_server::cli::{Command, parse};
+    let serve = |options: &[&str]| {
+        let Command::Serve(args) = parse(
+            ["serve", "--ticket-trial", "--cert", "crt", "--key", "key"]
+                .into_iter()
+                .chain(options.iter().copied())
+                .map(Into::into),
+        )
+        .unwrap() else {
+            panic!()
+        };
+        args.resolve()
+    };
+    assert!(serve(&["--database", "new.db"]).is_ok());
+    assert!(serve(&[]).is_err());
+    assert!(serve(&["--database", "db", "--http", "--https-port", "8443"]).is_err());
 }

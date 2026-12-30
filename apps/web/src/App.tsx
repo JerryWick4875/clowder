@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type Ref } from 'react'
 import { AlertDialog, Badge, Button, Empty, Input, Switch, useDocumentTheme } from '@clowder/ui'
-import { Bot, KeyRound, MessagesSquare, Server, Wifi, WifiOff } from 'lucide-react'
+import { Bot, BookOpenCheck, KeyRound, MessagesSquare, Server, Wifi, WifiOff } from 'lucide-react'
 import { Chat, type BotChatEntry, type BotChatSelection, type ChatEventMessage } from './Chat'
 import { useFileDraftGuard } from './FileDraft'
 import { useNarrowLayout } from './ChatNavigation'
 import { TargetSelection, type ChatTarget } from './TargetSelection'
+import { TicketPreview } from './TicketPreview'
 import { TokenManagement } from './TokenManagement'
 import { BotManagement } from './BotManagement'
 import { BotSessionPicker } from './BotSessionPicker'
@@ -16,6 +17,14 @@ import styles from './App.module.css'
 
 interface Account {
   username: string
+  trial?: { repo: string; revision: string }
+}
+
+function ticketTrial(value: unknown) {
+  if (isRecord(value) && typeof value.repo === 'string' && value.repo &&
+      typeof value.revision === 'string' && value.revision) {
+    return { repo: value.repo, revision: value.revision }
+  }
 }
 
 type EnvironmentStatus = 'online' | 'offline' | 'revoked'
@@ -367,7 +376,10 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
   const [requestedRoute, setRoute] = useState<AppRoute>(() =>
     initialNotice ? 'chat' : parseRoute(location.pathname ?? window.location.pathname),
   )
-  const route = http && (requestedRoute === 'tokens' || requestedRoute === 'device') ? 'chat' : requestedRoute
+  const [account, setAccount] = useState<Account | null>(null)
+  const trial = http ? undefined : account?.trial
+  const route = (http && (requestedRoute === 'tokens' || requestedRoute === 'device')) ||
+    (!trial && requestedRoute === 'ticket') ? 'chat' : requestedRoute
   const [managing, setManaging] = useState(false)
   const pairingPanel = useRef<HTMLElement>(null)
   const pairingSource = useRef<HTMLButtonElement>(null)
@@ -397,7 +409,6 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
   const [phase, setPhase] = useState<Phase>(initialNotice ? 'login' : 'checking')
   const [sessionCheck, setSessionCheck] = useState(0)
   const [faultMessage, setFaultMessage] = useState(SYSTEM_FAULT)
-  const [account, setAccount] = useState<Account | null>(null)
   const [csrfToken, setCsrfToken] = useState('')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -503,12 +514,12 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
         if (cancelled) return
         if (response.ok) {
           const data = (await response.json()) as {
-            account?: { username?: unknown }
+            account?: { username?: unknown; ticket_trial?: unknown }
             csrf_token?: unknown
           }
           if (cancelled) return
           if (typeof data.account?.username === 'string' && typeof data.csrf_token === 'string') {
-            setAccount({ username: data.account.username })
+            setAccount({ username: data.account.username, trial: ticketTrial(data.account.ticket_trial) })
             setCsrfToken(data.csrf_token)
             setFaultMessage(SYSTEM_FAULT)
             setNotice('')
@@ -574,7 +585,7 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
     }
   }, [phase, account, reloadEnvironments, expireSession])
 
-  const revalidate = useCallback(async (signal: AbortSignal) => {
+  const verifyLogin = useCallback(async (signal: AbortSignal, expected?: Account['trial']) => {
     const options = { credentials: 'same-origin', redirect: 'error', signal } as const
     const response = await fetch('/api/auth/session', options)
     signal.throwIfAborted()
@@ -591,6 +602,13 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
       expireSession()
       return false
     }
+    const current = ticketTrial(session.account.ticket_trial)
+    return !expected || (current?.repo === expected.repo && current?.revision === expected.revision)
+  }, [account, csrfToken, expireSession])
+
+  const revalidate = useCallback(async (signal: AbortSignal) => {
+    if (!await verifyLogin(signal)) return false
+    const options = { credentials: 'same-origin', redirect: 'error', signal } as const
     const epoch = directoryEpoch.current
     const read = ++environmentRead.current
     const directory = await fetch('/api/environments', options)
@@ -610,7 +628,7 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
     setEnvironments(parseEnvironmentList(data))
     setEnvironmentError('')
     return true
-  }, [account, csrfToken, expireSession])
+  }, [verifyLogin, expireSession])
 
   useEffect(() => {
     if (phase !== 'ready' || !account || !pairingServer) return
@@ -737,11 +755,12 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
       })
       if (response.ok) {
         const data = (await response.json()) as {
-          account?: { username?: unknown }
+          account?: { username?: unknown; ticket_trial?: unknown }
           csrf_token?: unknown
         }
         setPassword('')
         setAccount({
+          trial: ticketTrial(data.account?.ticket_trial),
           username:
             typeof data.account?.username === 'string' ? data.account.username : username,
         })
@@ -1023,6 +1042,17 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
             )}
             {route === 'chat' && managing ? '返回对话' : pairingServer ? '环境与配对' : '运行环境'}
           </Button>
+          {trial && <Button
+            variant="quiet"
+            aria-current={route === 'ticket' ? 'page' : undefined}
+            onClick={event => {
+              if (route === 'ticket') rememberReturn(event.currentTarget)
+              navigate(route === 'ticket' ? 'chat' : 'ticket')
+            }}
+          >
+            {route === 'ticket' ? <MessagesSquare aria-hidden /> : <BookOpenCheck aria-hidden />}
+            {route === 'ticket' ? '返回对话' : 'GitHub 选票'}
+          </Button>}
           {!http && <Button
             variant="quiet"
             aria-current={route === 'tokens' ? 'page' : undefined}
@@ -1275,6 +1305,9 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
           当前登录账号：{account.username}。连接状态会随服务端会话变化更新。
         </p>
       </main>
+      {route === 'ticket' && trial && !loggingOut && (
+        <TicketPreview {...trial} csrfToken={csrfToken} revalidate={signal => verifyLogin(signal, trial)} />
+      )}
       {route === 'tokens' && (
         <main className={styles.content}>
           <TokenManagement csrfToken={csrfToken} onSessionExpired={expireSession} />

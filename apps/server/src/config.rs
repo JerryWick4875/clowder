@@ -12,6 +12,7 @@ pub struct InitArgs {
 /// Raw serve options before environment fallback and validation.
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct ServeArgs {
+    pub ticket_trial: bool,
     pub database: Option<PathBuf>,
     pub bind: Option<String>,
     pub port: Option<String>,
@@ -38,6 +39,7 @@ pub(crate) fn lan_address(ip: IpAddr) -> bool {
 /// Validated runtime configuration for one or both listeners.
 #[derive(Debug, Clone)]
 pub struct ServeConfig {
+    pub ticket_trial: bool,
     pub database: PathBuf,
     pub bind: IpAddr,
     pub http_port: Option<u16>,
@@ -67,6 +69,11 @@ impl std::error::Error for ConfigError {}
 
 impl ServeArgs {
     pub fn resolve(self) -> Result<ServeConfig, ConfigError> {
+        if self.ticket_trial && (self.http || self.database.is_none()) {
+            return Err(ConfigError(
+                "选票试用只能在独立 HTTPS 服务上运行，须指定 --database。".into(),
+            ));
+        }
         let database = self
             .database
             .or_else(|| env_path("CLOWDER_DATABASE"))
@@ -172,6 +179,7 @@ impl ServeArgs {
         }
 
         Ok(ServeConfig {
+            ticket_trial: self.ticket_trial,
             database,
             bind,
             http_port: self.http.then_some(port),

@@ -1,4 +1,5 @@
 mod session_activity;
+mod ticket;
 mod transport;
 
 pub(crate) use transport::Transport;
@@ -239,6 +240,7 @@ fn router_for(state: AppState, transport: Transport) -> Router {
         .route("/api/auth/login", post(login))
         .route("/api/auth/session", get(current_session))
         .route("/api/auth/logout", post(logout))
+        .route("/api/github/ticket", post(ticket::preview))
         .route(
             "/api/tokens",
             get(list_external_tokens).post(create_external_token),
@@ -598,6 +600,7 @@ fn sqlite_extended_code(error: &StoreError) -> Option<i32> {
 }
 
 async fn login(
+    trial: Option<Extension<Arc<ticket::Trial>>>,
     Extension(transport): Extension<Transport>,
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -678,7 +681,7 @@ async fn login(
     tracing::info!(account_id = account.id, "login succeeded");
 
     let mut response = Json(json!({
-        "account": { "username": account.username },
+        "account": ticket::account(account.id, &account.username, trial),
         "csrf_token": csrf_token,
     }))
     .into_response();
@@ -1104,12 +1107,15 @@ async fn consume_dummy_hash(state: &AppState) {
     .await;
 }
 
-async fn current_session(Extension(context): Extension<AuthContext>) -> Response {
+async fn current_session(
+    Extension(context): Extension<AuthContext>,
+    trial: Option<Extension<Arc<ticket::Trial>>>,
+) -> Response {
     let Some(browser) = context.browser() else {
         return error_response(StatusCode::FORBIDDEN, "forbidden");
     };
     Json(json!({
-        "account": { "username": context.username },
+        "account": ticket::account(context.account_id, &context.username, trial),
         "csrf_token": browser.csrf_token,
     }))
     .into_response()
@@ -10406,6 +10412,14 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
             config.database.display()
         )),
     })?;
+    let trial = if config.ticket_trial {
+        if http.is_some() || https.is_none() {
+            return Err(CliError::usage("选票试用仅允许独立 HTTPS 服务。"));
+        }
+        Some(ticket::Trial::start(&store)?)
+    } else {
+        None
+    };
     store
         .expire_device_codes(auth::now_unix_secs())
         .map_err(|err| CliError::runtime(format!("启动清理 device flow 状态失败：{err}")))?;
@@ -10554,7 +10568,10 @@ pub async fn run(config: ServeConfig) -> Result<(), CliError> {
     };
     let serve_https = async {
         if let Some((server, addr)) = https {
-            let app = build_router(state.clone());
+            let mut app = build_router(state.clone());
+            if let Some(trial) = trial {
+                app = app.layer(Extension(trial));
+            }
             tracing::info!("listening on https://{addr}");
             server
                 .handle(Handle::with_control(control.clone()))

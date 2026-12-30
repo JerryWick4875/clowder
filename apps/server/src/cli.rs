@@ -88,6 +88,7 @@ fn serve_help() -> String {
   --database <路径>     SQLite 数据库文件（默认取 CLOWDER_DATABASE，否则 clowder.db）\n\
   --bind <地址>         监听地址（默认取 CLOWDER_BIND，否则 127.0.0.1）\n\
   --port <端口>         监听端口（默认取 CLOWDER_PORT，否则 HTTPS 8443、HTTP 8080）\n\
+  --ticket-trial        仅限独立 HTTPS 试用库，由本机私有管道输入单仓只读登记\n\
   --http                仅限回环或私有 IPv4 直连，密码、会话与数据明文传输\n\
   --https-port <端口>   与 --http 同用，另开 HTTPS 供 Daemon 等接入，须配置证书\n\
   --cert <路径>         PEM 证书链文件（默认取 CLOWDER_TLS_CERT）\n\
@@ -205,6 +206,7 @@ where
     let mut args = args.into_iter();
     let mut database = None;
     let mut bind = None;
+    let mut ticket_trial = false;
     let mut http = false;
     let mut https_port = None;
     let mut port = None;
@@ -220,6 +222,10 @@ where
                 return Err(ParseError);
             }
             return Ok(Command::Help(HelpTopic::Serve));
+        }
+        if arg == "--ticket-trial" {
+            ticket_trial = true;
+            continue;
         }
         if arg == "--http" {
             http = true;
@@ -244,6 +250,7 @@ where
         }
     }
     Ok(Command::Serve(ServeArgs {
+        ticket_trial,
         database,
         bind,
         port,

@@ -4,6 +4,29 @@ Server 是浏览器和 Daemon 的统一入口，职责见[整体架构](../../do
 
 Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](../../docs/self-hosting.md#systemd-用户服务)。模板只运行 `serve`，启用前先完成账号初始化。
 
+## 单仓选票试用
+
+仅适用于[独立纯 HTTPS 试用实例](../../docs/adr/0042-development-contract.md#单仓只读试用538)。默认关闭。请先在隔离机器或独立系统账号下准备私有的数据目录、独立域名和证书，用 `clowder-server init --database /private/trial.db --username alice` 新建账号，使用全新口令和独立配对。不要复用曾经开放 HTTP 的身份、数据库或配对。仅停掉 HTTP、换端口或换一份旧库副本都不满足隔离条件。Server 无法推断外部部署历史，部署者须核实并明确登记隔离条件。不能确认就不要开启。
+
+部署者在可信本机单独准备 [GitHub App 安装身份](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app)，仅该仓库，权限只有 Issues 和 Metadata 读取。由可信签发者核对安装、仓库和实际授权并提供本次短期令牌的身份摘要。Server 不负责签发或续期，不读取个人账号、gh 或 CLI 的配置。
+
+启动 `clowder-server serve --ticket-trial --database /private/trial.db --cert /private/trial.pem --key /private/trial.key --web-dir apps/web/dist` 时，从本机私有管道一次性输入以下 JSON 并关闭管道（最多 8192 字节，禁止终端明文输入）。示意值须换成已核实的登记，凭据不得进入命令行、环境变量、Web 根目录、会话或日志。
+
+```json
+{
+  "isolated_https": true, "account_id": 1, "username": "alice",
+  "repo": "demo/client", "repo_id": 99, "installation_id": 17,
+  "identity_sha256": "<签发时登记的摘要>",
+  "permissions": {"issues": "read", "metadata": "read"},
+  "token": "<本次安装令牌>"
+}
+```
+
+- `account_id` 是该库内置账号的 ID，`repo_id` 和 `installation_id` 为 GitHub 数字 ID。摘要用十进制安装 ID、英文冒号、令牌依次拼接，无换行，取 UTF-8 字节的 SHA-256 小写十六进制。令牌与摘要要分别核对，不能从未核实的令牌现场推定身份和权限。[安装可见仓库接口](https://docs.github.com/en/rest/apps/installations#list-repositories-accessible-to-the-app-installation)用于在线核对该令牌和唯一仓库。安装 ID 与授权明细以可信签发登记为准。
+- 未指定试用参数时没有新权限。试用参数与 HTTP、双入口互斥。缺登记、用户不符或摘要不符将拒绝启动。停止实例即可撤销这次登记，并在 GitHub 侧撤销令牌。重启可沿用隔离库，须重新提供有效登记。重启前页面须刷新。
+- 本人登录后，登录响应和会话查询的 `account.ticket_trial` 包含 `repo` 与本次进程的随机 `revision`。浏览器以同源 Cookie 和 `X-CSRF-Token` 调用 `POST /api/github/ticket`，仅提交 `repo`、`revision`、正整数 `number` 和随机 `request_id`。不接受 Bearer。每次点选只向 `api.github.com` 发有限次 GET，单次请求限 5 秒和 512 KiB，整次读取限 15 秒。身份、仓库、内容或时效无法核实时停止。
+- 成功返回同一请求号、登记修订、票据与父规格的稳定 ID 和核对摘要，沿用 [CLI 候选规则](../cli/README.md#只读核对-github-ticket-能否进入候选)。试用要求父规格有验收标准、实现决策、不在本次范围、待确认问题四节。进入确认页时再次读取并核对内容。无领取、建任务或派发接口。
+
 ## 离线检查
 
 `clowder-server check-db --snapshot /mnt/cold/clowder.db` 只核对停写后隔离、只读挂载的副本，检查当前结构和内置账号是否存在。含证书、安装产物的完整检查见[离线诊断](../../deploy/README.md)。

@@ -270,6 +270,7 @@ dependencies = [
 name = "clowder-cli"
 version = "0.1.0"
 dependencies = [
+ "clowder-github",
  "libc",
  "rand 0.8.8",
  "reqwest",
@@ -308,6 +309,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "clowder-github"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "clowder-offline"
 version = "0.1.0"
 dependencies = [
@@ -332,6 +340,7 @@ dependencies = [
  "axum",
  "axum-server",
  "base64 0.22.1",
+ "clowder-github",
  "clowder-offline",
  "clowder-protocol",
  "futures-util",

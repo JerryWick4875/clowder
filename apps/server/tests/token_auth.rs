@@ -557,6 +557,20 @@ async fn bearer_cannot_access_daemon_browser_only_or_device_confirmation_routes(
         );
     }
 
+    let ticket = server.url("/api/github/ticket");
+    for request in [
+        client.post(&ticket).bearer_auth(secret),
+        client
+            .post(&ticket)
+            .header("Cookie", &cookie)
+            .header("Origin", server.origin())
+            .header("X-CSRF-Token", &csrf),
+    ] {
+        // Even a browser login cannot opt an ordinary installation into the trial.
+        let response = request.json(&json!({})).send().await.unwrap();
+        assert_eq!(response.status(), 403);
+    }
+
     let daemon = client
         .post(server.url("/api/daemon/pairing/status"))
         .bearer_auth(secret)
