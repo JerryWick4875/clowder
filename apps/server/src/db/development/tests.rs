@@ -839,17 +839,11 @@ fn development_authorization_reserves_only_a_fresh_root_once() {
     );
 }
 
-#[test]
-fn draft_pr_keeps_the_claim_and_prevents_recreation_even_after_recovery() {
-    use serde_json::json;
-    let dir = tempfile::tempdir().unwrap();
-    let path = fixture(dir.path());
-    let store = Store::open_initialized(&path).unwrap();
-    let login = store
-        .create_login_session(1, &[1; 32], "csrf", 0, i64::MAX)
-        .unwrap();
-    let mut db = store.development_tasks();
-    let mut task = db.bind(1, login, "bind", &target()).unwrap().task;
+fn claim_for_draft(
+    db: &mut DevelopmentTasks,
+    login: i64,
+    mut task: DevelopmentTask,
+) -> (DevelopmentTask, Claim) {
     let claim = Claim {
         bound_request: "bind".into(),
         request_id: "claim".into(),
@@ -859,8 +853,6 @@ fn draft_pr_keeps_the_claim_and_prevents_recreation_even_after_recovery() {
         digest: "digest".into(),
         comment: "agent: one".into(),
     };
-    let intent = json!({"operation":"draft"});
-    assert!(db.begin_draft(1, login, &task, "draft", &intent).is_err());
     use ClaimEffect::*;
     for effect in [Assign, AddProgress, RemoveReady, Comment] {
         let sent = db.claim(1, login, &task, &claim, effect).unwrap().task;
@@ -871,6 +863,119 @@ fn draft_pr_keeps_the_claim_and_prevents_recreation_even_after_recovery() {
         };
         task = db.settle(1, &sent, outcome).unwrap();
     }
+    (task, claim)
+}
+
+#[test]
+fn proof_publication_reserves_one_revision_until_readback() {
+    use clowder_protocol::{CheckReport, CheckResult, WorktreeVersion};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let store = Store::open_initialized(&path).unwrap();
+    let login = store
+        .create_login_session(1, &[1; 32], "csrf", 0, i64::MAX)
+        .unwrap();
+    let mut db = store.development_tasks();
+    let task = db.bind(1, login, "bind", &target()).unwrap().task;
+    let (task, _) = claim_for_draft(&mut db, login, task);
+    let intent = json!({"operation":"draft"});
+    let pending = db.begin_draft(1, login, &task, "draft", &intent).unwrap();
+    db.confirm_draft(1, login, &pending, &json!({"number":73}))
+        .unwrap();
+    let current = || db.current(1, &task.task_id).unwrap().unwrap();
+    let version = WorktreeVersion {
+        head: "a".repeat(40),
+        tree: "b".repeat(40),
+        manifest: "c".repeat(64),
+    };
+    let check = db
+        .begin_check(1, login, "check", &current(), &version)
+        .unwrap();
+    db.finish_check(
+        1,
+        &check,
+        Some(&CheckReport {
+            result: CheckResult::Finished,
+            started_ms: Some(7),
+            ended_ms: Some(12),
+            elapsed_ms: Some(5),
+            exit_code: Some(0),
+            summary: clowder_protocol::CheckSummary {
+                suites: vec![clowder_protocol::Suite {
+                    unit: "apps/web".into(),
+                    passed: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        }),
+    )
+    .unwrap();
+    let current = current();
+    let save = |id, previous, proof| db.save_proof(1, login, &current, id, previous, &proof);
+    save("old", None, json!({"complete":true})).unwrap();
+    let proof = json!({"complete":true,"summary":"corrected"});
+    save("saved", Some("old"), proof.clone()).unwrap();
+    let send = |user, id, saved| {
+        db.begin_publication(1,user,&current,&json!({"operation":id,"check_request":"check","proof_request":saved,"draft_request":"draft"}))
+    };
+    assert!(send(login, "stale", "old").is_err());
+    assert!(send(login + 1, "wrong", "saved").is_err());
+    let pending = send(login, "first", "saved").unwrap();
+    assert!(send(login, "race", "saved").is_err());
+    assert!(save("other", Some("saved"), proof.clone()).is_err());
+    assert!(
+        db.begin_check(1, login, "check2", &current, &version)
+            .is_err()
+    );
+    assert!(db.publication(2, &current, None).unwrap().is_none());
+    assert_eq!(
+        db.publication(1, &current, Some("first")).unwrap().unwrap(),
+        pending
+    );
+    db.confirm_publication(1, login, &current, &pending, &json!({"id":123}))
+        .unwrap();
+    // Two readers can both have fetched the same pending record before either verifies it.
+    db.confirm_publication(1, login, &current, &pending, &json!({"id":123}))
+        .unwrap();
+    assert!(
+        db.confirm_publication(1, login, &current, &pending, &json!({"id":124}))
+            .is_err()
+    );
+    assert!(send(login, "retry", "saved").is_err());
+    save("copy", Some("saved"), proof).unwrap();
+    assert!(send(login, "same", "copy").is_err());
+    save(
+        "amended",
+        Some("copy"),
+        json!({"complete":true,"summary":"edited"}),
+    )
+    .unwrap();
+    send(login, "updated", "amended").unwrap();
+    assert_eq!(
+        db.publication(1, &current, Some("first"))
+            .unwrap()
+            .unwrap()
+            .receipt,
+        Some(json!({"id":123}))
+    );
+}
+
+#[test]
+fn draft_pr_keeps_the_claim_and_prevents_recreation_even_after_recovery() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let store = Store::open_initialized(&path).unwrap();
+    let login = store
+        .create_login_session(1, &[1; 32], "csrf", 0, i64::MAX)
+        .unwrap();
+    let mut db = store.development_tasks();
+    let task = db.bind(1, login, "bind", &target()).unwrap().task;
+    let intent = json!({"operation":"draft"});
+    assert!(db.begin_draft(1, login, &task, "draft", &intent).is_err());
+    let (task, claim) = claim_for_draft(&mut db, login, task);
     assert!(
         db.begin_draft(1, login + 1, &task, "draft", &intent)
             .is_err()

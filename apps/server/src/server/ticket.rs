@@ -39,6 +39,8 @@ struct Sandbox {
     reports: bool,
     #[serde(default)]
     draft_pr: bool,
+    #[serde(default)]
+    proof_publication: bool,
     socket: String,
     actor: String,
     actor_id: u64,
@@ -121,6 +123,7 @@ impl Registration {
                 cfg!(target_os = "linux")
                     && record.binding.is_some()
                     && (!mock.draft_pr || record.candidate_push_v1.is_some())
+                    && (!mock.proof_publication || (mock.draft_pr && record.proof_drafts))
                     && record.token.is_empty()
                     && record.identity_sha256.is_empty()
                     && Path::new(&mock.socket).is_absolute()

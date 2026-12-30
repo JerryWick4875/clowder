@@ -416,6 +416,21 @@ Server 集成测试需要可写的本地临时目录，文件系统须支持硬�
 
 每次确认在 `development_requests` 追加非当前记录，保留本次尝试、原始基线、分支、提交、树、清单、检查回执、票据摘要、操作者、上次草稿号及逐项证据。不会执行填写的命令、读取工作区附件、上传或写入 GitHub。后续独立发布须复核草稿版本、原图摘要和发布目标，另获授权。
 
+## 发布草稿 PR 验收证据
+
+同时开启[保存验收草稿](#保存验收草稿)和[本人确认草稿 PR](#本人确认草稿-pr)，再在同一个 `claim_sandbox` 添加 `"proof_publication": true`。仅用于无凭据的单仓离线试用。先完成确认领取、提交、推送和草稿 PR，运行检查并确认保存本次齐备的证据。也可以在提交后先完成检查及保存，再推送、建草稿 PR。停用时移除此开关，保留试用库和替身记录。无迁移，不接入本机 gh 账号。
+
+本人同源 HTTPS 浏览器带 CSRF 向 `POST /api/github/publication` 提交与检查相同的仓库、票号、授权修订、任务号、请求号和动作，另带 `publication.bound_request` 与 `publication.check_request`。限 14 MiB。
+
+- `inspect` 预览本次检查最新齐备的报告、附件角色与摘要、实际 PR、版本和身份。只有 `confirm` 携带原请求号、两分钟内同登录的一次性 `confirmation` 及 `publication.images`，按所列顺序提供 PNG 的标准 Base64 数组。每张最多 5 MiB、4000 万像素，限静态 PNG，不接受文本、EXIF 等额外元数据。无附件传空数组。不给文件路径。原图只交给隔离替身，Server 库仅保存摘要及发布记录。
+- `history` 按 `publication.original` 查询原号，省略时取本次尝试最近一次。结果不明或部分完成时保留占用，只能核对，不补传。未核实的记录不带 `receipt`。`uploaded` 只表示替身登记的份数。按 `attachment_issues` 中的 `baseline`、`candidate` 对照实际评论，`missing` 表示缺失，`mismatch` 表示摘要不一致，`unverified` 表示无法核实。拒绝重发相同证据。修改报告后重新预览并单独确认，新评论保留旧记录。不改变 PR 的草稿状态。
+- 未授权返回 403，不能核实当前候选、身份、报告修订、附件或目标时拒绝写入并返回 409。原请求响应中断先核对原号，不能依据 HTTP 状态推断外部写入。
+
+部署者须确保原 Unix 发布替身按原号持久登记每项效果，分别核对身份、归属、预期版本与唯一开放草稿并拒绝重复。无法保证时不开启。以下接口均限同一套接字，不向公网请求模拟地址。
+
+- `POST /publications` 接收预览的 `command` 和确认的 `images`，依次记录附件和一条评论。命令包括操作、任务、尝试、领取、推送、草稿、检查及保存号，原票摘要、发布人、目标、PR、报告正文 `body` 和有序 `files`（`role`、`sha256`）。返回 200 和操作记录，含原 `command`、按顺序添加 `url` 的 `attachments` 与 `comment_id`。未完成时保留已写项。按 `GET /publications/{operation}` 回读同一操作记录。
+- `GET /repos/{repo}/issues/comments/{comment_id}` 另从实际评论返回 `id`、`url`、`operation`、`actor`、`actor_id`、`pull`、`body` 与 `attachments`。替身须从已存图片实际核对摘要。每张图用独立的 `https://github.com/user-attachments/assets/<小写 UUID>`，正文依次用两个换行追加 `![角色](地址)`。只有两份回读都完整匹配且原草稿、推送、候选和票据仍可核实，才返回评论与图片地址。
+
 ## 本人运行候选检查
 
 仅供[专用工作树绑定](#专用工作树绑定)的隔离试用。先按 [Daemon 说明](../daemon/README.md#离线检查环境)准备可信的私有运行环境。Server 登记在 `binding` 同级另加 `"check_recipe":"just_check_v1"`。两端默认均关闭。只在明确获准执行该项目的独立环境中开启。

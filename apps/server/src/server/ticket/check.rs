@@ -3,6 +3,7 @@
 use super::*;
 mod commit;
 mod draft;
+mod publication;
 mod push;
 use crate::db::development::DevelopmentTask;
 use clowder_protocol::{
@@ -34,6 +35,7 @@ pub(in crate::server) struct Input {
     commit: Option<commit::Input>,
     push: Option<push::Input>,
     draft: Option<draft::Input>,
+    publication: Option<publication::Input>,
 }
 
 pub(super) struct Pending {
@@ -63,7 +65,12 @@ pub(in crate::server) async fn handle(
     if !matches!(browser.transport, Transport::Https)
         || context.account_id != registration.account_id
         || context.username != registration.username
-        || if uri.path() == "/api/github/draft" {
+        || if uri.path() == "/api/github/publication" {
+            !registration
+                .claim_sandbox
+                .as_ref()
+                .is_some_and(|s| s.proof_publication)
+        } else if uri.path() == "/api/github/draft" {
             !registration
                 .claim_sandbox
                 .as_ref()
@@ -89,7 +96,11 @@ pub(in crate::server) async fn handle(
         || (uri.path() == "/api/github/commit") != input.commit.is_some()
         || (uri.path() == "/api/github/push") != input.push.is_some()
         || (uri.path() == "/api/github/draft") != input.draft.is_some()
-        || ((input.commit.is_some() || input.push.is_some() || input.draft.is_some())
+        || (uri.path() == "/api/github/publication") != input.publication.is_some()
+        || ((input.publication.is_some()
+            || input.commit.is_some()
+            || input.push.is_some()
+            || input.draft.is_some())
             && uri.query().is_some())
     {
         return denied();
@@ -158,6 +169,11 @@ impl Trial {
         task: &DevelopmentTask,
         p: &WorktreePermit,
     ) -> Option<Value> {
+        if let Some(evidence) = &input.publication {
+            return self
+                .publish_proof(state, login, input, task, p, evidence)
+                .await;
+        }
         if let Some(draft) = &input.draft {
             return self.draft(state, login, input, task, p, draft).await;
         }
@@ -283,6 +299,15 @@ impl Trial {
         let history = tasks.checks(owner, task).ok()?;
         if self.registration.proof_drafts {
             response["proof_drafts"] = json!(true);
+            if self
+                .registration
+                .claim_sandbox
+                .as_ref()
+                .is_some_and(|s| s.proof_publication)
+                && task.claim.is_some()
+            {
+                response["proof_publication"] = json!(true);
+            }
             // A local commit can supersede the last check without creating another check.
             if can_run
                 && history
