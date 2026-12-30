@@ -15,6 +15,8 @@ enum Action {
     InspectDevelopment,
     AuthorizeDevelopment,
     LookupDevelopment,
+    RunPatch,
+    PatchInbox,
     Inspect,
     Confirm,
     Lookup,
@@ -36,6 +38,7 @@ pub(in crate::server) struct Input {
     ticket_digest: Option<String>,
     confirmation: Option<String>,
     approvals: Option<Value>,
+    patch: Option<development::Command>,
     development_v1: Option<clowder_protocol::DevelopmentScope>,
     report: Option<report::Request>,
 }
@@ -53,13 +56,45 @@ pub(super) fn digest(ticket: &Value) -> String {
     format!("{:x}", Sha256::digest(ticket.to_string()))
 }
 
+async fn read_input(
+    headers: HeaderMap,
+    body: axum::body::Body,
+    patch_enabled: bool,
+) -> Option<Input> {
+    use axum::extract::FromRequest;
+    // Count actual bytes, including chunked requests. The browser escapes
+    // quotes, backslashes, tabs and line breaks in the echoed unified diff.
+    let limit = if patch_enabled {
+        LOGIN_BODY_LIMIT + 2 * clowder_protocol::MAX_PATCH_DIFF_BYTES
+    } else {
+        LOGIN_BODY_LIMIT
+    };
+    let bytes = axum::body::to_bytes(body, limit).await.ok()?;
+    let oversized = bytes.len() > LOGIN_BODY_LIMIT;
+    // Retain Axum's JSON media-type check and the duplicate-key rejection.
+    let mut request = Request::new(axum::body::Body::from(bytes));
+    *request.headers_mut() = headers;
+    let Json(StrictJson(input)) = Json::<StrictJson<Input>>::from_request(request, &())
+        .await
+        .ok()?;
+    if oversized {
+        let answer = input.patch.as_ref()?.answer.as_ref()?;
+        if input.action != Action::RunPatch
+            || answer.patch.diff.len() > clowder_protocol::MAX_PATCH_DIFF_BYTES
+        {
+            return None;
+        }
+    }
+    Some(input)
+}
+
 pub(in crate::server) async fn handle(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
     trial: Option<Extension<Arc<Trial>>>,
     headers: HeaderMap,
     uri: Uri,
-    payload: Result<Json<StrictJson<Input>>, JsonRejection>,
+    body: axum::body::Body,
 ) -> Response {
     let denied = || error_response(StatusCode::FORBIDDEN, "forbidden");
     let (Some(Extension(trial)), Some(browser)) = (trial, context.browser()) else {
@@ -78,7 +113,7 @@ pub(in crate::server) async fn handle(
     if let Err(error) = require_browser_mutation(&headers, &uri, &context) {
         return error;
     }
-    let Ok(StrictJson(input)) = invalid_json(payload) else {
+    let Some(input) = read_input(headers, body, registration.development_patch_v1).await else {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     };
     if input.revision != trial.revision || input.repo != registration.repo {
@@ -86,16 +121,23 @@ pub(in crate::server) async fn handle(
     }
     let developing = matches!(
         input.action,
-        Action::InspectDevelopment | Action::AuthorizeDevelopment | Action::LookupDevelopment
+        Action::InspectDevelopment
+            | Action::AuthorizeDevelopment
+            | Action::LookupDevelopment
+            | Action::RunPatch
+            | Action::PatchInbox
     );
     if developing != registration.development_v1.is_some()
+        || (input.action == Action::RunPatch) != input.patch.is_some()
+        || matches!(input.action, Action::RunPatch | Action::PatchInbox)
+            && !registration.development_patch_v1
         || (input.action == Action::AuthorizeDevelopment) != input.development_v1.is_some()
         || input.development_v1.is_some() && input.development_v1 != registration.development_v1
     {
         return denied();
     }
     let valid_number = match input.action {
-        Action::Overview => input.number == 0,
+        Action::Overview | Action::PatchInbox => input.number == 0,
         _ => (1..=9_007_199_254_740_991).contains(&input.number),
     };
     if !valid_number
@@ -109,7 +151,12 @@ pub(in crate::server) async fn handle(
         || (input.action == Action::Report) != input.report.is_some()
         || (!matches!(
             input.action,
-            Action::Lookup | Action::LookupDevelopment | Action::Overview | Action::Report
+            Action::Lookup
+                | Action::LookupDevelopment
+                | Action::RunPatch
+                | Action::PatchInbox
+                | Action::Overview
+                | Action::Report
         )) != input.ticket_digest.is_some()
     {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
@@ -122,6 +169,18 @@ pub(in crate::server) async fn handle(
         return rate_limited(1);
     };
     let owner = context.account_id;
+    if input.action == Action::PatchInbox {
+        return trial
+            .patch_inbox(&state, browser.session_id)
+            .unwrap_or_else(denied);
+    }
+    // A trial has one development target. Queue competing reads before
+    // loading the revision, outside the deadline for each live inspection.
+    let _inspection = if developing && input.action != Action::RunPatch {
+        Some(trial.inspection.lock().await)
+    } else {
+        None
+    };
     if developing {
         match state
             .store
@@ -134,7 +193,11 @@ pub(in crate::server) async fn handle(
                     .await
                     .unwrap_or_else(|| error_response(StatusCode::NOT_FOUND, "not_found"));
             }
-            Ok(None) if input.action != Action::LookupDevelopment => {}
+            Ok(None)
+                if matches!(
+                    input.action,
+                    Action::InspectDevelopment | Action::AuthorizeDevelopment
+                ) => {}
             _ => return error_response(StatusCode::NOT_FOUND, "not_found"),
         }
     }
@@ -313,6 +376,7 @@ impl Trial {
             }
             return self.publish(state, login, input, c).await;
         }
+        let patch_available = scope.is_some() && self.supports_patch(state, &target);
         state
             .targets
             .with_generation_current(&p.environment_id, generation, || {
@@ -332,7 +396,7 @@ impl Trial {
                             .development_tasks()
                             .authorize(owner, &input.request_id, &target, &authorization)
                             .ok()?;
-                        return Some(input.authorized(&saved.task, scope, false));
+                        return Some(input.authorized(&saved.task, scope, false, patch_available));
                     }
                     let saved = state
                         .store
@@ -503,4 +567,48 @@ fn claim_checks_the_only_claim_comment_and_the_entire_original_candidate() {
     rival["body"] = json!("agent: task-2");
     assert!(!check(ticket.clone(), &json!([rival])));
     assert!(!check(ticket, &json!([rival, comments[0]])));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn patch_answer_allows_escaped_diff_without_raising_other_binding_limits() {
+        let parse = |value: Value, enabled| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            read_input(headers, axum::body::Body::from(value.to_string()), enabled)
+        };
+        let mut value = json!({
+            "action": "run_patch", "revision": "v", "repo": "a/b", "request_id": "id",
+            "patch": {
+                "task_id": "task", "attempt_id": "attempt", "revision": 3,
+                "answer": {
+                    "decision": "reject",
+                    "patch": {
+                        "item": "i", "path": "src/main.rs", "before": "a", "after": "b",
+                        "diff": "\"".repeat(clowder_protocol::MAX_PATCH_DIFF_BYTES)
+                    }
+                }
+            }
+        });
+        assert!(value.to_string().len() > 2 * LOGIN_BODY_LIMIT);
+        assert!(parse(value.clone(), true).await.is_some());
+        assert!(parse(value.clone(), false).await.is_none());
+        value["patch"]["answer"]["patch"]["diff"] =
+            json!("x".repeat(clowder_protocol::MAX_PATCH_DIFF_BYTES + 1));
+        assert!(parse(value.clone(), true).await.is_none());
+        value["patch"]["answer"]["patch"]["diff"] = json!("x".repeat(32 * 1024));
+        assert!(parse(value.clone(), true).await.is_none());
+        value["patch"]["answer"] = Value::Null;
+        value["request_id"] = json!("x".repeat(LOGIN_BODY_LIMIT));
+        assert!(parse(value.clone(), true).await.is_none());
+        value["action"] = json!("lookup_development");
+        value["patch"] = Value::Null;
+        assert!(parse(value, true).await.is_none());
+    }
 }

@@ -2,7 +2,7 @@
 //! Clowder Daemon (ADR-0023).
 //!
 //! These invariants apply to read requests. The independently authorized
-//! Linux commit trial is described in ADR-0042 and linux_git/commit.rs.
+//! Linux commit and patch trials are described in ADR-0042.
 //!
 //! Security invariants:
 //! - Linux-only fail-closed (`#[cfg(not(target_os = "linux"))]` returns `unsupported_platform`).
@@ -526,8 +526,11 @@ fn is_forbidden_config_entry(section: &str, key: &str, value: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use linux_git::binding::PatchWorkspace;
+
+#[cfg(target_os = "linux")]
 mod linux_git {
-    mod binding;
+    pub(super) mod binding;
     mod candidate;
     mod commit;
     mod push;
@@ -4659,7 +4662,7 @@ mod unit_tests {
         }
 
         #[tokio::test]
-        async fn binding_checks_the_registered_clean_tree_and_local_session_without_writing() {
+        async fn binding_checks_the_registered_checkout_before_scoped_file_publication() {
             use clowder_protocol::{WorktreePermit, WorktreeProbe};
             use std::os::unix::fs::MetadataExt;
             let _guard = crate::mcp_bridge::tests::PROCESS_ISOLATED_TEST_LOCK
@@ -4734,6 +4737,44 @@ mod unit_tests {
                 .clone_from(&local.instance_id);
             let authorize = |r| service.inspect_development(&local, &scope, r, Some(1));
             assert!(authorize(requested.clone()).await == Some(original.clone()));
+            let isolated = tempfile::tempdir().unwrap();
+            let mut workspace = service
+                .patch_workspace(&requested, &original, isolated.path())
+                .unwrap();
+            assert!(workspace.source("file").is_none());
+            let (handle, before) = workspace.source("main.rs").unwrap();
+            assert_eq!(before, "fn main() {}");
+            let same_bytes = std::fs::File::open(isolated.path().join("main.rs"))
+                .unwrap()
+                .into();
+            assert!(
+                workspace
+                    .checked_source("main.rs", &same_bytes, &before)
+                    .is_none()
+            );
+            let check = || false;
+            assert!(
+                workspace
+                    .install("main.rs", &handle, &before, "fn main() { }", &check)
+                    .is_none()
+            );
+            assert_eq!(workspace.source("main.rs").unwrap().1, before);
+            assert_eq!(
+                workspace
+                    .install("main.rs", &handle, &before, "fn main() { }", &|| true)
+                    .unwrap(),
+                "fn main() { }"
+            );
+            assert!(
+                workspace
+                    .install("main.rs", &handle, &before, "stale", &|| true)
+                    .is_none()
+            );
+            assert_eq!(
+                std::fs::read_to_string(fx.workspace.join("main.rs")).unwrap(),
+                "fn main() { }"
+            );
+            std::fs::write(fx.workspace.join("main.rs"), before).unwrap();
             let mut changed = requested.clone();
             changed.scope.files.push("other.rs".into());
             assert!(authorize(changed).await.is_none());

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use super::{Store, StoreError};
 
 mod checks;
+mod patches;
 mod proof;
 pub(crate) mod reports;
 #[cfg(test)]
@@ -47,13 +48,23 @@ pub(super) fn validate(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub(super) fn recover(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+pub(super) fn recover(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<(), StoreError> {
+    // No native turn survives a Server restart. Expire only unanswered
+    // permissions. A claimed answer may have taken effect and stays uncertain.
+    let mut waiting = tx.prepare(
+        "SELECT snapshot->>'$.target.binding.session_id' FROM development_requests
+        WHERE current AND phase='Waiting' AND snapshot->>'$.patches' IS NOT NULL",
+    )?;
+    for id in waiting.query_map([], |row| row.get::<_, String>(0))? {
+        let id = id?;
+        Store::expire_open_interactions_tx(tx, &id, &id, now)?;
+    }
     // An in-flight operation may already have taken effect. Keep its reservation
     // and fence every receipt from the previous process.
     tx.execute(
         "UPDATE development_requests SET snapshot = json_set(snapshot,
             '$.phase', 'Unknown', '$.revision', (snapshot ->> '$.revision') + 1)
-         WHERE current AND phase='Sent'",
+         WHERE current AND (phase='Sent' OR (phase='Waiting' AND snapshot->>'$.patches' IS NOT NULL))",
         [],
     )?;
     Ok(())
@@ -152,7 +163,7 @@ impl DevelopmentTasks<'_> {
         )
     }
 
-    /// A failed probe consumes the initial grant, not its reservation. A late
+    /// A failed probe fences the grant and preserves its reservation. A late
     /// failure must never overwrite a newer revision or another login's grant.
     pub(crate) fn require_authorization_review(
         &self,
@@ -160,14 +171,27 @@ impl DevelopmentTasks<'_> {
         login: i64,
         task: &DevelopmentTask,
     ) -> Result<(), StoreError> {
-        self.connection().execute(
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             "UPDATE development_requests SET snapshot=json_set(snapshot,
                  '$.phase','Unknown','$.revision',(snapshot->>'$.revision') + 1)
              WHERE current AND account_id=? AND request_id=? AND task_id=?
-               AND phase='Waiting' AND snapshot->>'$.revision'=1
+               AND phase='Waiting' AND snapshot->>'$.revision'=?
                AND snapshot->>'$.authorization.login'=?",
-            params![owner, task.request_id, task.task_id, login],
+            params![
+                owner,
+                task.request_id,
+                task.task_id,
+                task.revision as i64,
+                login
+            ],
         )?;
+        if changed == 1 && task.patches.is_some() {
+            let id = &task.target.binding.session_id;
+            Store::expire_open_interactions_tx(&tx, id, id, crate::auth::now_unix_secs())?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -308,6 +332,8 @@ pub struct DevelopmentTask {
     pub claim_receipt: Option<ClaimReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) authorization: Option<DevelopmentAuthorization>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) patches: Option<patches::Patches>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,6 +587,7 @@ impl DevelopmentTasks<'_> {
                 claim: None,
                 claim_receipt: None,
                 authorization: authorization.cloned(),
+                patches: None,
             },
             Change::Claim(old, _, _)
             | Change::Intent(old)

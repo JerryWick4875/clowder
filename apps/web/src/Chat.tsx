@@ -39,6 +39,7 @@ import {
 } from 'lucide-react'
 import { usePendingReminders, type Remind } from './BrowserReminders'
 import { groups, useSessionActivity, verifyInteraction, type Pending, type CapabilityCheck } from './useSessionActivity'
+import { usePatchInbox, type PatchTrial } from './DevelopmentPatch'
 import { TaskOverview, type TaskTrial } from './TaskOverview'
 import { useChatRecovery } from './useChatRecovery'
 import { DelegationTree, readPendingChild } from './DelegationTree'
@@ -3730,6 +3731,7 @@ export function Chat({
   remind,
   handshakeFailures = 0,
   taskTrial,
+  patchTrial,
   revalidate,
   environments,
   csrfToken,
@@ -3764,6 +3766,7 @@ export function Chat({
   remind?: Remind
   handshakeFailures?: number
   taskTrial?: TaskTrial
+  patchTrial?: PatchTrial
   revalidate?: (signal: AbortSignal) => Promise<boolean>
   onSessionExpired: () => void
 }) {
@@ -4846,6 +4849,7 @@ export function Chat({
   }, [managingBots, activity.refresh])
   usePendingReminders(activity, remind)
   const { byId, missing, phase } = activity
+  const patchInbox = usePatchInbox(recovery.accountReady && connection === 'connected' ? patchTrial : undefined, csrfToken, byId)
   // A Daemon reconnect can rebind a pending interaction without a chat event.
   // A fresh inbox snapshot triggers at most one detail read for the open card.
   const checkedActivity = useRef<typeof byId | null>(null)
@@ -6211,6 +6215,7 @@ export function Chat({
       session, item, parent: sessions?.find((candidate) => candidate.id === item.parent_session_id),
     })),
   )
+  const pendingCount = pending.length + (patchInbox.pending ? 1 : 0)
   const incomplete = activity.missing || sessions?.some((session) => !byId.has(session.id))
   const taskOverview = taskTrial && recovery.accountReady && connection === 'connected' && sessions && !sessionsError && environments && (
     <TaskOverview trial={taskTrial} csrfToken={csrfToken} sessions={sessions} environments={environments}
@@ -6255,12 +6260,19 @@ export function Chat({
             )}
           </div>
         )}
-        {!sessionsError && !!sessions?.length && recovery.accountReady && phase !== 'loading' && (
+        {!sessionsError && (!!sessions?.length || patchInbox.pending || patchInbox.failed) && recovery.accountReady && phase !== 'loading' && (
           <section className={styles.inbox} aria-label="集中待办">
             <strong aria-live="polite">
               {phase !== 'ready' ? '待办 · 待核对'
-                : incomplete ? '已核对待办 ' + pending.length + ' · 部分会话未核对' : '待办 ' + pending.length}
+                : incomplete ? '已核对待办 ' + pendingCount + ' · 部分会话未核对' : '待办 ' + pendingCount}
             </strong>
+            {patchInbox.failed && <small>开发待办未核对，请在 GitHub 选票查询开发授权。</small>}
+            {patchInbox.pending && <button type="button" className={styles.sessionButton} onClick={() => {
+              nav.close()
+              if (patchInbox.pending) patchTrial?.open(patchInbox.pending)
+            }}>
+              <ShieldAlert aria-hidden />审批 · Codex 文件补丁 #{patchInbox.pending.number}
+            </button>}
             {!!toTakeOver.length && <small> · 需接管 {toTakeOver.length}</small>}
             {toTakeOver.map(({ session, item, parent }) => (
               <button

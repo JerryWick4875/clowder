@@ -202,6 +202,16 @@ where
         );
     }
     #[cfg(target_os = "linux")]
+    if development
+        .as_ref()
+        .is_some_and(|d| d.offline_model_port.is_some())
+    {
+        request.headers_mut().append(
+            clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+            HeaderValue::from_static(clowder_protocol::PATCH_CAPABILITY),
+        );
+    }
+    #[cfg(target_os = "linux")]
     if development.is_some() {
         request.headers_mut().append(
             clowder_protocol::DAEMON_CAPABILITIES_HEADER,
@@ -285,6 +295,8 @@ where
     };
     registry.set_connection_generation_shared(chat_generation);
     let server_generation = ready.connection_generation;
+    #[cfg(target_os = "linux")]
+    let active_patch = Arc::new(development::Active::default());
     let coordinator = Arc::new(targets::TargetProbeCoordinator::new(
         registry.instance_count(),
     ));
@@ -530,6 +542,22 @@ where
                                     let _ = replies.send(Message::Text(text.into()));
                                 }
                             });
+                        } else if let Some(local)=binding.as_ref()
+                            && let Ok(StrictJson(WorktreeFrame::RunPatch(request)))=serde_json::from_str::<StrictJson<WorktreeFrame>>(text.as_str()){
+                            #[cfg(target_os="linux")]
+                            if let Some(instance)=development.clone(){
+                                let (git,local,active,cancel,replies)=(git.clone(),local.clone(),active_patch.clone(),cancel_rx.clone(),out_tx.clone());
+                                git_tasks.spawn(async move{
+                                    let job=instance.execute(&git,&local,&request,server_generation,&active,&cancel);
+                                    let progress=tokio::time::timeout(Duration::from_secs(90),job).await.ok().flatten();
+                                    let frame=WorktreeFrame::PatchReply(Box::new(clowder_protocol::PatchReply{request:*request,progress}));
+                                    if let Ok(text)=serde_json::to_string(&frame){
+                                        let _=replies.send(Message::Text(text.into()));
+                                    }
+                                });
+                            }
+                            #[cfg(not(target_os="linux"))]
+                            let _=(local,request);
                         } else if let Some(local) = binding.as_ref()
                             && let Ok(WorktreeFrame::InspectDevelopment(probe)) = serde_json::from_str(text.as_str())
                         {
@@ -538,8 +566,9 @@ where
                                 let git = git.clone();
                                 let replies = out_tx.clone();
                                 let local = local.clone();
+                                let active=active_patch.clone();
                                 git_tasks.spawn(async move {
-                                    let job = instance.inspect(&git, &local, *probe.clone(), server_generation);
+                                    let job = instance.inspect(&git, &local, *probe.clone(), server_generation,&active);
                                     let version = tokio::time::timeout(Duration::from_secs(5), job).await.ok().flatten();
                                     let reply = WorktreeFrame::DevelopmentInspection(Box::new(
                                         clowder_protocol::DevelopmentInspection { request: *probe, version }));
@@ -826,7 +855,7 @@ async fn run_connect_with_runtime_dir(
             #[cfg(target_os = "linux")]
             let new = if let Ok(StrictJson(entry)) = registration {
                 development = Some(Arc::new(
-                    development::Instance::register(&entry).ok_or_else(invalid)?,
+                    development::Instance::register(&entry, &state_dir).ok_or_else(invalid)?,
                 ));
                 Some(entry.binding)
             } else {

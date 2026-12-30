@@ -12,6 +12,8 @@ use std::io::{IsTerminal, Read};
 #[serde(deny_unknown_fields)]
 struct Registration {
     isolated_https: bool,
+    #[serde(default)]
+    development_patch_v1: bool,
     development_v1: Option<clowder_protocol::DevelopmentScope>,
     check_recipe: Option<String>,
     candidate_commit_v1: Option<clowder_protocol::CommitPermit>,
@@ -88,6 +90,7 @@ impl Registration {
                 .check_recipe
                 .as_ref()
                 .is_none_or(|r| r == clowder_protocol::PROJECT_CHECK && record.binding.is_some())
+            && (!record.development_patch_v1 || record.development_v1.is_some())
             && record.development_v1.as_ref().is_none_or(|scope| {
                 scope.valid()
                     && record.check_recipe.is_none()
@@ -260,6 +263,7 @@ pub(super) struct Trial {
     client: reqwest::Client,
     revision: String,
     permits: Semaphore,
+    inspection: tokio::sync::Mutex<()>,
     checks: Mutex<HashMap<String, check::Pending>>,
     proofs: Mutex<HashMap<String, proof::Pending>>,
     authority: u64,
@@ -316,6 +320,7 @@ impl Trial {
             client,
             revision: auth::generate_token(),
             permits: Semaphore::new(2),
+            inspection: tokio::sync::Mutex::new(()),
             checks: Mutex::default(),
             commits: Mutex::default(),
             pushes: Mutex::default(),
@@ -370,6 +375,9 @@ pub(super) fn account(id: i64, username: &str, trial: Option<Extension<Arc<Trial
         }
         if trial.registration.development_v1.is_some() {
             account["ticket_trial"]["development_v1"] = json!(true);
+            if trial.registration.development_patch_v1 {
+                account["ticket_trial"]["development_patch_v1"] = json!(true);
+            }
         } else if trial.registration.binding.is_some() {
             account["ticket_trial"]["binding"] = json!(true);
         }

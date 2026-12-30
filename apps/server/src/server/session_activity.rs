@@ -187,7 +187,7 @@ LEFT JOIN chat_interactions i ON i.session_id = s.id AND i.request_id = r.reques
     AND i.environment_id = s.environment_id AND r.environment_id = s.environment_id
     AND i.state IN ('pending','claimed','uncertain')
     AND (i.state != 'pending' OR json_extract(i.spec_json, '$.kind') = i.kind)
-WHERE s.account_id = ?1
+WHERE s.account_id = ?1 AND NOT (s.id GLOB 'dev_*' AND s.provider_id='codex' AND s.model_id='')
   AND EXISTS (SELECT 1 FROM chat_requests r WHERE r.session_id = s.id AND r.state != 'failed')
 ORDER BY activity_time DESC, s.id, i.created_at, i.interaction_id";
 
