@@ -1,7 +1,8 @@
 //! A preview is one short-lived, browser-local confirmation of a fixed target.
-//! The only mutation is the Server-side reservation. No Git or GitHub writes.
+//! Claims require separate approval and only run against the local sandbox.
+mod claim;
 use super::*;
-use crate::db::development::{Binding, DevelopmentTask, Phase, Target, Ticket};
+use crate::db::development::{Binding, Claim, DevelopmentTask, Phase, Target, Ticket};
 use clowder_protocol::{WorktreePermit, WorktreeProbe};
 use std::time::Instant;
 
@@ -11,6 +12,8 @@ enum Action {
     Inspect,
     Confirm,
     Lookup,
+    InspectClaim,
+    Claim,
 }
 
 #[derive(serde::Deserialize)]
@@ -23,6 +26,7 @@ pub(in crate::server) struct Input {
     number: i64,
     ticket_digest: Option<String>,
     confirmation: Option<String>,
+    approvals: Option<Value>,
 }
 
 pub(super) struct Confirmation {
@@ -30,6 +34,7 @@ pub(super) struct Confirmation {
     request_id: String,
     digest: String,
     target: Target,
+    claim: Option<(DevelopmentTask, Claim)>,
     expires: Instant,
 }
 
@@ -71,11 +76,19 @@ pub(in crate::server) async fn handle(
     if !(1..=9_007_199_254_740_991).contains(&input.number)
         || !clowder_protocol::is_valid_chat_request_id(&input.request_id)
         || clowder_github::contains_secret(&input.request_id)
-        || (input.action == Action::Confirm) != input.confirmation.is_some()
+        || matches!(input.action, Action::Confirm | Action::Claim) != input.confirmation.is_some()
+        || (input.action == Action::Claim) != input.approvals.is_some()
         || (input.action != Action::Lookup) != input.ticket_digest.is_some()
     {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     }
+    let claiming = matches!(input.action, Action::InspectClaim | Action::Claim);
+    if claiming && registration.claim_sandbox.is_none() {
+        return denied();
+    }
+    let Ok(_slot) = trial.permits.try_acquire() else {
+        return rate_limited(1);
+    };
     let owner = context.account_id;
     if input.action == Action::Lookup {
         let Ok(Some(task)) =
@@ -95,21 +108,33 @@ pub(in crate::server) async fn handle(
         {
             return error_response(StatusCode::NOT_FOUND, "not_found");
         }
+        if task.claim.is_some() {
+            let lookup = trial.claim_view(&state, browser.session_id, &input, &task);
+            return match tokio::time::timeout(Duration::from_secs(20), lookup).await {
+                Ok(Some(response)) => response,
+                _ => error_response(StatusCode::CONFLICT, "unverified"),
+            };
+        }
         let review = b.authority_revision != trial.authority
             || !state
                 .targets
                 .is_generation_current(&b.environment_id, b.generation)
             || task.phase != Phase::Waiting;
-        return input.recorded(&task, review);
+        return input.recorded(&task, review, registration.claim_sandbox.is_some());
     }
-    let Ok(_slot) = trial.permits.try_acquire() else {
-        return rate_limited(1);
-    };
     let check = trial.reserve(&state, p, browser.session_id, &input);
-    match tokio::time::timeout(Duration::from_secs(21), check).await {
+    match tokio::time::timeout(Duration::from_secs(if claiming { 60 } else { 21 }), check).await {
         Ok(Some(response)) => response,
         _ => error_response(StatusCode::CONFLICT, "unverified"),
     }
+}
+
+fn comment_limit(state: &AppState, login: i64) -> Option<Response> {
+    state
+        .store
+        .is_login_session_valid(login, auth::now_unix_secs())
+        .ok()?
+        .then(|| error_response(StatusCode::CONFLICT, "claim_comment_limit"))
 }
 
 impl Trial {
@@ -130,6 +155,7 @@ impl Trial {
                 || c.expires <= Instant::now()
                 || c.target.binding.generation != generation
                 || c.target.ticket.number != input.number
+                || c.claim.is_some() != (input.action == Action::Claim)
             {
                 return None;
             }
@@ -143,11 +169,17 @@ impl Trial {
         let read = self
             .registration
             .preview(input.number as u64, |path| self.get(path));
-        let ticket = tokio::time::timeout(Duration::from_secs(15), read)
+        let Preview {
+            ticket,
+            can_comment,
+        } = tokio::time::timeout(Duration::from_secs(15), read)
             .await
             .ok()??;
         if ticket["candidate"] != true || &digest(&ticket) != expected {
             return None;
+        }
+        if matches!(input.action, Action::InspectClaim | Action::Claim) && !can_comment {
+            return comment_limit(state, login);
         }
         let version = state
             .targets
@@ -183,6 +215,13 @@ impl Trial {
                 authority_revision: self.authority,
             },
         };
+        if input.action == Action::Claim {
+            let c = prior?;
+            if c.target != target {
+                return None;
+            }
+            return self.publish(state, login, input, c).await;
+        }
         state
             .targets
             .with_generation_current(&p.environment_id, generation, || {
@@ -195,7 +234,11 @@ impl Trial {
                         .development_tasks()
                         .bind(owner, login, &input.request_id, &target)
                         .ok()?;
-                    return Some(input.recorded(&saved.task, false));
+                    return Some(input.recorded(
+                        &saved.task,
+                        false,
+                        self.registration.claim_sandbox.is_some(),
+                    ));
                 }
                 if !state
                     .store
@@ -214,6 +257,39 @@ impl Trial {
                 let key = auth::generate_token();
                 let mut response = input.view(&target.binding);
                 response["confirmation"] = json!(key);
+                let claim = if input.action == Action::InspectClaim {
+                    let mock = self.registration.claim_sandbox.as_ref()?;
+                    let task = tasks.for_ticket(owner, p.repo_id, input.number).ok()??;
+                    if task.target != target
+                        || task.revision != 1
+                        || task.phase != Phase::Waiting
+                        || ticket["parent"]["state"] != "open"
+                    {
+                        return None;
+                    }
+                    let plan = Claim {
+                        bound_request: task.request_id.clone(),
+                        request_id: input.request_id.clone(),
+                        repo: p.repo.clone(),
+                        actor: mock.actor.clone(),
+                        actor_id: mock.actor_id,
+                        digest: expected.clone(),
+                        comment: format!(
+                            "agent: Clowder/{} | branch: {} | started: {}",
+                            input.request_id,
+                            p.branch,
+                            auth::now_unix_secs()
+                        ),
+                    };
+                    response["task_id"] = json!(task.task_id);
+                    response["bound_request"] = json!(plan.bound_request);
+                    response["needs_review"] = json!(false);
+                    response["actor"] = json!(plan.actor);
+                    response["comment"] = json!(plan.comment);
+                    Some((task, plan))
+                } else {
+                    None
+                };
                 pending.insert(
                     key,
                     Confirmation {
@@ -221,6 +297,7 @@ impl Trial {
                         request_id: input.request_id.clone(),
                         digest: expected.clone(),
                         target,
+                        claim,
                         expires: Instant::now() + Duration::from_secs(120),
                     },
                 );
@@ -247,11 +324,59 @@ impl Input {
         })
     }
 
-    fn recorded(&self, task: &DevelopmentTask, review: bool) -> Response {
+    fn recorded(&self, task: &DevelopmentTask, review: bool, sandbox: bool) -> Response {
         let mut value = self.view(&task.target.binding);
         value["task_id"] = json!(task.task_id);
         value["bound_request"] = json!(task.request_id);
         value["needs_review"] = json!(review);
+        if sandbox && !review && task.revision == 1 {
+            value["can_claim"] = json!(true);
+        }
         Json(value).into_response()
     }
+}
+
+#[test]
+fn claim_checks_the_only_claim_comment_and_the_entire_original_candidate() {
+    use crate::db::development::{Claim, ClaimEffect::Comment};
+    let mut ticket = json!({"candidate":true,"reasons":[],"assignees":[],"assignee_ids":[],
+        "labels":["ready-for-agent","type:ticket"], "latest_claim":null,"parent":{"state":"open"}});
+    let plan = Claim {
+        actor: "tester".into(),
+        actor_id: 123,
+        comment: "agent: task-1".into(),
+        repo: "demo/client".into(),
+        request_id: "one".into(),
+        bound_request: "bind".into(),
+        digest: digest(&ticket),
+    };
+    ticket["candidate"] = json!(false);
+    ticket["assignees"] = json!(["tester"]);
+    ticket["assignee_ids"] = json!([123]);
+    ticket["labels"] = json!(["in-progress", "type:ticket"]);
+    ticket["reasons"] = json!([
+        "assigned",
+        "missing_ready_label",
+        "conflicting_labels",
+        "claim_found"
+    ]);
+    ticket["latest_claim"] = json!({"author":"tester","id":42});
+    let comments = json!([{"user":{"login":"tester","id":123},"body":"agent: task-1","id":42}]);
+    let check = |ticket: Value, comments: &Value| claim::matches(&plan, Comment, ticket, comments);
+    assert!(check(ticket.clone(), &comments));
+    for key in [
+        "parent",
+        "labels",
+        "assignees",
+        "assignee_ids",
+        "latest_claim",
+    ] {
+        let mut changed = ticket.clone();
+        changed[key] = Value::Null;
+        assert!(!check(changed, &comments), "{key}");
+    }
+    let mut rival = comments[0].clone();
+    rival["body"] = json!("agent: task-2");
+    assert!(!check(ticket.clone(), &json!([rival])));
+    assert!(!check(ticket, &json!([rival, comments[0]])));
 }

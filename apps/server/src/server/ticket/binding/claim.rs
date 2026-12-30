@@ -1,0 +1,254 @@
+//! One confirmed plan, four separately recorded sandbox effects. Never retry a write.
+use super::*;
+use crate::db::development::{
+    ClaimEffect::{self, *},
+    Outcome, Step,
+};
+
+pub(super) fn matches(
+    plan: &Claim,
+    effect: ClaimEffect,
+    mut ticket: Value,
+    comments: &Value,
+) -> bool {
+    if ticket["assignees"] != json!([plan.actor])
+        || ticket["assignee_ids"] != json!([plan.actor_id])
+    {
+        return false;
+    }
+    // Undo only the expected projection changes, then compare the whole preview.
+    let mut reasons = vec!["assigned"];
+    let Some(labels) = ticket["labels"].as_array_mut() else {
+        return false;
+    };
+    if matches!(effect, RemoveReady | Comment) {
+        labels.push(json!("ready-for-agent"));
+        reasons.push("missing_ready_label");
+    }
+    if effect != Assign {
+        let Some(i) = labels.iter().position(|l| l == "in-progress") else {
+            return false;
+        };
+        labels.remove(i);
+        reasons.push("conflicting_labels");
+    }
+    labels.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    if effect == Comment {
+        reasons.push("claim_found");
+        let Some(items) = comments.as_array() else {
+            return false;
+        };
+        let mut claims = items.iter().filter(|c| {
+            c["body"].as_str().is_some_and(|text| {
+                text.lines()
+                    .any(|line| line.trim_start().to_ascii_lowercase().starts_with("agent:"))
+            })
+        });
+        let Some(item) = claims.next() else {
+            return false;
+        };
+        if claims.next().is_some()
+            || item["user"]["login"] != plan.actor
+            || item["user"]["id"] != plan.actor_id
+            || item["body"] != plan.comment
+            || item["id"] != ticket["latest_claim"]["id"]
+            || ticket["latest_claim"]["author"] != plan.actor
+        {
+            return false;
+        }
+        ticket["latest_claim"] = Value::Null;
+    }
+    if ticket["reasons"] != json!(reasons) {
+        return false;
+    }
+    ticket["assignees"] = json!([]);
+    ticket["assignee_ids"] = json!([]);
+    ticket["candidate"] = json!(true);
+    ticket["reasons"] = json!([]);
+    digest(&ticket) == plan.digest
+}
+
+impl Trial {
+    fn command(&self, task: &DevelopmentTask, plan: &Claim, effect: ClaimEffect) -> Option<Value> {
+        let mock = self.registration.claim_sandbox.as_ref()?;
+        let t = &task.target.ticket;
+        if t.number != mock.number
+            || t.ticket_id != mock.issue_id
+            || plan.actor != mock.actor
+            || plan.actor_id != mock.actor_id
+            || plan.repo != self.registration.repo
+        {
+            return None;
+        }
+        let value = match effect {
+            Assign => &plan.actor,
+            AddProgress => "in-progress",
+            RemoveReady => "ready-for-agent",
+            Comment => &plan.comment,
+        };
+        Some(
+            json!({"operation":plan.operation(effect),"action":effect,"value":value,
+            "repo":plan.repo,"repo_id":t.repository_id,"number":t.number,"issue_id":t.ticket_id,
+            "actor":plan.actor,"actor_id":plan.actor_id,"task_id":task.task_id,"attempt_id":task.attempt_id}),
+        )
+    }
+
+    async fn readback(&self, task: &DevelopmentTask) -> Option<Value> {
+        let plan = task.claim.as_ref()?;
+        let Step::Claim(effect) = task.step else {
+            return None;
+        };
+        let mut command = self.command(task, plan, effect)?;
+        let receipt = self.get(format!("claims/{}", task.request_id)).await;
+        let Preview {
+            ticket,
+            can_comment,
+        } = self
+            .registration
+            .preview(task.target.ticket.number as u64, |path| self.get(path))
+            .await?;
+        if effect != Comment && !can_comment {
+            return None;
+        }
+        let comments = if effect == Comment {
+            let id = ticket["latest_claim"]["id"].as_u64()?;
+            if task
+                .claim_receipt
+                .as_ref()?
+                .comment_id
+                .is_some_and(|prior| prior != id)
+            {
+                return None;
+            }
+            command["comment_id"] = json!(id);
+            self.get(format!(
+                "repos/{}/issues/{}/comments?per_page=100",
+                plan.repo, task.target.ticket.number
+            ))
+            .await?
+        } else {
+            Value::Null
+        };
+        (receipt.as_ref() == Some(&command) && matches(plan, effect, ticket, &comments))
+            .then_some(command)
+    }
+
+    pub(super) async fn claim_view(
+        &self,
+        state: &AppState,
+        login: i64,
+        input: &Input,
+        task: &DevelopmentTask,
+    ) -> Option<Response> {
+        let plan = task.claim.as_ref()?;
+        let Step::Claim(effect) = task.step else {
+            return None;
+        };
+        self.command(task, plan, effect)?;
+        let verified = self.readback(task).await;
+        if !state
+            .store
+            .is_login_session_valid(login, auth::now_unix_secs())
+            .ok()?
+        {
+            return None;
+        }
+        let b = &task.target.binding;
+        let review = verified.is_none()
+            || effect != Comment
+            || task.phase != Phase::Confirmed
+            || b.authority_revision != self.authority
+            || !state
+                .targets
+                .is_generation_current(&b.environment_id, b.generation);
+        let mut response = input.view(b);
+        response["task_id"] = json!(task.task_id);
+        response["bound_request"] = json!(plan.bound_request);
+        response["needs_review"] = json!(review);
+        response["claim_request"] = json!(plan.request_id);
+        response["effect"] = json!(effect);
+        response["actor"] = json!(plan.actor);
+        response["comment"] = json!(plan.comment);
+        response["verified"] = json!(verified.is_some());
+        if let Some(id) = verified.and_then(|v| v["comment_id"].as_u64()) {
+            response["comment_id"] = json!(id.to_string());
+        }
+        Some(Json(response).into_response())
+    }
+
+    pub(super) async fn publish(
+        &self,
+        state: &AppState,
+        login: i64,
+        input: &Input,
+        confirmation: Confirmation,
+    ) -> Option<Response> {
+        let owner = self.registration.account_id;
+        let mut db = state.store.development_tasks();
+        let (mut task, plan) = confirmation.claim?;
+        if input.approvals.as_ref()
+            != Some(&json!({"actor":plan.actor,"add":"in-progress",
+            "remove":"ready-for-agent","comment":plan.comment}))
+        {
+            return None;
+        }
+        let b = &confirmation.target.binding;
+        for effect in [Assign, AddProgress, RemoveReady, Comment] {
+            let command = self.command(&task, &plan, effect)?;
+            // The post-write read and the next pre-write read are independent.
+            if effect == Assign {
+                let Preview {
+                    ticket,
+                    can_comment,
+                } = self
+                    .registration
+                    .preview(input.number as u64, |path| self.get(path))
+                    .await?;
+                if !can_comment {
+                    return comment_limit(state, login);
+                }
+                if ticket["candidate"] != true || digest(&ticket) != plan.digest {
+                    return None;
+                }
+            } else if self.readback(&task).await.is_none() {
+                break;
+            }
+            let saved = state.targets.with_generation_current(
+                &b.environment_id,
+                b.generation,
+                || {
+                    if Instant::now() >= confirmation.expires {
+                        return None;
+                    }
+                    db.claim(owner, login, &task, &plan, effect).ok()
+                },
+            )??;
+            if saved.replayed {
+                return None;
+            }
+            let sent = saved.task;
+            let reply = Self::read_json(
+                self.client
+                    .post("http://trial.invalid/claims")
+                    .json(&command),
+            )
+            .await;
+            let observed = self.readback(&sent).await;
+            if reply != observed || observed.is_none() {
+                task = db.settle(owner, &sent, Outcome::Unknown).ok()?;
+                break;
+            }
+            let outcome = if effect == Comment {
+                Outcome::Commented(observed?["comment_id"].as_u64()?)
+            } else {
+                Outcome::Succeeded
+            };
+            task = state.targets.with_generation_current(
+                &b.environment_id,
+                b.generation,
+                || db.settle(owner, &sent, outcome).ok(),
+            )??;
+        }
+        self.claim_view(state, login, input, &task).await
+    }
+}

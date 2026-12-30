@@ -113,6 +113,23 @@ impl DevelopmentTasks<'_> {
         self.record_checked(owner, request, target, Change::Start, Some(login))
     }
 
+    pub(crate) fn claim(
+        &mut self,
+        owner: i64,
+        login: i64,
+        task: &DevelopmentTask,
+        plan: &Claim,
+        effect: ClaimEffect,
+    ) -> Result<Recorded, StoreError> {
+        self.record_checked(
+            owner,
+            &plan.operation(effect),
+            &task.target,
+            Change::Claim(task, plan, effect),
+            Some(login),
+        )
+    }
+
     pub fn by_request(
         &self,
         owner: i64,
@@ -172,6 +189,7 @@ pub enum Phase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Step {
+    Claim(ClaimEffect),
     Implement,
     Check,
     Deliver,
@@ -184,6 +202,36 @@ pub enum Next {
     Server,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClaimEffect {
+    Assign,
+    AddProgress,
+    RemoveReady,
+    Comment,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    pub bound_request: String,
+    pub request_id: String,
+    pub repo: String,
+    pub actor: String,
+    pub actor_id: u64,
+    pub digest: String,
+    pub comment: String,
+}
+
+impl Claim {
+    pub fn operation(&self, effect: ClaimEffect) -> String {
+        if effect == ClaimEffect::Assign {
+            self.request_id.clone()
+        } else {
+            // Browser request IDs cannot contain a colon.
+            format!("{}:{effect:?}", self.request_id)
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DevelopmentTask {
     pub task_id: String,
@@ -193,6 +241,17 @@ pub struct DevelopmentTask {
     pub target: Target,
     pub phase: Phase,
     pub step: Step,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<Claim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_receipt: Option<ClaimReceipt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimReceipt {
+    pub started: i64,
+    pub ended: Option<i64>,
+    pub comment_id: Option<u64>,
 }
 
 impl DevelopmentTask {
@@ -200,6 +259,7 @@ impl DevelopmentTask {
         match self.phase {
             Phase::Waiting | Phase::Unknown => Some(Next::User),
             Phase::Sent => Some(Next::Executor),
+            Phase::Confirmed if self.claim.is_some() => Some(Next::User),
             Phase::Confirmed => Some(Next::Server),
             Phase::Terminated => None,
         }
@@ -207,6 +267,7 @@ impl DevelopmentTask {
 }
 
 pub enum Outcome {
+    Commented(u64),
     Succeeded,
     Failed,
     Unknown,
@@ -215,6 +276,7 @@ pub enum Outcome {
 #[derive(Clone, Copy, Serialize)]
 pub enum Change<'a> {
     Start,
+    Claim(&'a DevelopmentTask, &'a Claim, ClaimEffect),
     Intent(&'a DevelopmentTask),
     Terminate(&'a DevelopmentTask),
     Retry(&'a DevelopmentTask),
@@ -351,6 +413,9 @@ impl DevelopmentTasks<'_> {
         if request.trim().is_empty() || request.contains('\0') {
             return Err(StoreError::RequestConflict);
         }
+        if matches!(change, Change::Claim(..)) && login.is_none() {
+            return Err(StoreError::RequestConflict);
+        }
         let fingerprint = Sha256::digest(encode((target, &change))?);
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -375,7 +440,7 @@ impl DevelopmentTasks<'_> {
         verify_target(&tx, owner, target)?;
         // Replacing a reserved directory must not silently free its path
         // or allow its root session to take on a second ticket.
-        if login.is_some() && tx.prepare(
+        if login.is_some() && matches!(change,Change::Start) && tx.prepare(
             "SELECT 1 FROM development_requests WHERE current AND phase != 'Terminated'
                AND (snapshot->>'$.target.binding.directory'=? OR snapshot->>'$.target.binding.session_id'=?)"
         )?.exists(params![target.binding.directory, target.binding.session_id])? {
@@ -390,8 +455,13 @@ impl DevelopmentTasks<'_> {
                 revision: 1,
                 phase: Phase::Waiting,
                 step: Step::Implement,
+                claim: None,
+                claim_receipt: None,
             },
-            Change::Intent(old) | Change::Terminate(old) | Change::Retry(old) => {
+            Change::Claim(old, _, _)
+            | Change::Intent(old)
+            | Change::Terminate(old)
+            | Change::Retry(old) => {
                 if current(&tx, owner, &old.task_id)?.as_ref() != Some(old) {
                     return Err(StoreError::RequestConflict);
                 }
@@ -439,7 +509,23 @@ impl DevelopmentTasks<'_> {
             verify_target(&tx, owner, &operation.target)?;
         }
         let mut task = operation.clone();
+        if let Some(receipt) = task.claim_receipt.as_mut() {
+            receipt.ended = Some(crate::auth::now_unix_secs());
+        }
         task.phase = match outcome {
+            Outcome::Commented(id) => {
+                if id == 0 || task.step != Step::Claim(ClaimEffect::Comment) {
+                    return Err(StoreError::RequestConflict);
+                }
+                task.claim_receipt
+                    .as_mut()
+                    .ok_or(StoreError::RequestConflict)?
+                    .comment_id = Some(id);
+                Phase::Confirmed
+            }
+            Outcome::Succeeded if task.step == Step::Claim(ClaimEffect::Comment) => {
+                return Err(StoreError::RequestConflict);
+            }
             Outcome::Succeeded => Phase::Confirmed,
             Outcome::Failed => Phase::Waiting,
             Outcome::Unknown => Phase::Unknown,
@@ -464,13 +550,40 @@ impl DevelopmentTask {
         }
         let mut task = self.clone();
         task.revision += 1;
+        use ClaimEffect::*;
         match (change, self.phase) {
+            (Change::Claim(_, plan, effect), phase) => {
+                let allowed = match (self.step, phase, effect) {
+                    (Step::Implement, Phase::Waiting, Assign) => {
+                        self.revision == 1 && self.request_id == plan.bound_request
+                    }
+                    (Step::Claim(Assign), Phase::Confirmed, AddProgress)
+                    | (Step::Claim(AddProgress), Phase::Confirmed, RemoveReady)
+                    | (Step::Claim(RemoveReady), Phase::Confirmed, Comment) => {
+                        self.claim.as_ref() == Some(plan)
+                    }
+                    _ => false,
+                };
+                if !allowed {
+                    return Err(StoreError::RequestConflict);
+                }
+                task.claim = Some(plan.clone());
+                task.claim_receipt = Some(ClaimReceipt {
+                    started: crate::auth::now_unix_secs(),
+                    ended: None,
+                    comment_id: None,
+                });
+                task.step = Step::Claim(effect);
+                task.phase = Phase::Sent;
+            }
+            // No general execution, termination or retry of a sandbox claim.
+            _ if self.claim.is_some() => return Err(StoreError::RequestConflict),
             (Change::Intent(_), Phase::Waiting) => task.phase = Phase::Sent,
             (Change::Intent(_), Phase::Confirmed) => {
                 task.step = match self.step {
                     Step::Implement => Step::Check,
                     Step::Check => Step::Deliver,
-                    Step::Deliver => return Err(StoreError::RequestConflict),
+                    Step::Deliver | Step::Claim(_) => return Err(StoreError::RequestConflict),
                 };
                 task.phase = Phase::Sent;
             }

@@ -48,6 +48,7 @@ const unavailable = '待核对。请检查登录身份、仓库和票据内容�
 
 type Trial = {
   binding?: boolean
+  sandbox?: boolean
   repo: string
   revision: string
   csrfToken: string
@@ -127,7 +128,8 @@ export function TicketPreview(props: Trial) {
   return <main className={styles.content}>
     <div className={styles.eyebrow}><GitBranch aria-hidden />github.com/{repo}</div>
     <h1 ref={heading} tabIndex={-1}>{confirming ? '确认票据' : '选择 GitHub 票据'}</h1>
-    <p>仅查看当前仓库的内容。不会领取票据或向会话发送指令。</p>
+    <p>{props.sandbox ? '隔离替身 · 票据仅展示读取时的状态。领取需另行确认，不会写入真实 GitHub 或启动实现。' :
+      '仅查看当前仓库的内容。不会领取票据或向会话发送指令。'}</p>
     {!confirming && <form className={css.lookup} onSubmit={event => { event.preventDefault(); void read() }}>
       <Input label="票号" inputMode="numeric" autoComplete="off" value={input}
         onChange={event => reset(event.target.value)} placeholder="例如 42" />
@@ -163,7 +165,7 @@ export function TicketPreview(props: Trial) {
   </main>
 }
 
-type Action = 'inspect' | 'confirm' | 'lookup'
+type Action = 'inspect' | 'confirm' | 'lookup' | 'inspect_claim' | 'claim'
 
 interface Binding {
   request_id: string
@@ -182,9 +184,20 @@ interface Binding {
   task_id?: string
   bound_request?: string
   needs_review?: boolean
+  can_claim?: boolean
+  actor?: string
+  comment?: string
+  claim_request?: string
+  effect?: keyof typeof effects
+  verified?: boolean
+  comment_id?: string
 }
 
-function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate }: Trial & {
+const effects = {
+  Assign: '添加负责人', AddProgress: '添加 in-progress', RemoveReady: '移除 ready-for-agent', Comment: '追加领取评论',
+}
+
+function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate, sandbox }: Trial & {
   number: number
   digest?: string
 }) {
@@ -192,6 +205,9 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [submitted, setSubmitted] = useState('')
+  const [claimRequest, setClaimRequest] = useState('')
+  const [checked, setChecked] = useState<boolean[]>([])
+  const approved = checked.filter(Boolean).length === 3
   const pending = useRef<AbortController | null>(null)
   const result = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => () => pending.current?.abort(), [])
@@ -199,11 +215,16 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
 
   async function run(action: Action) {
     if (pending.current || !Number.isSafeInteger(number) || number < 1) return
-    const request = action === 'confirm' && view?.confirmation ? view.request_id : newRequestId()
+    const confirming = action === 'confirm' || action === 'claim'
+    const claiming = action === 'inspect_claim' || action === 'claim'
+    if (action === 'claim' && (!approved || !view?.actor || !view?.comment)) return
+    const request = confirming && view?.confirmation ? view.request_id : newRequestId()
+    if (action === 'claim') setClaimRequest(request)
+    setChecked([])
     if (action === 'confirm') setSubmitted(request)
     const controller = new AbortController()
     pending.current = controller
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(25_000)])
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(action === 'claim' ? 65_000 : 25_000)])
     setBusy(true)
     setError('')
     setView(undefined)
@@ -213,8 +234,17 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
         body: JSON.stringify({ repo, revision, number, request_id: request, action,
           ticket_digest: action === 'lookup' ? undefined : digest,
-          confirmation: action === 'confirm' ? view?.confirmation : undefined }),
+          confirmation: confirming ? view?.confirmation : undefined,
+          approvals: action === 'claim' ? {
+            actor: view?.actor, add: 'in-progress', remove: 'ready-for-agent', comment: view?.comment,
+          } : undefined }),
       })
+      if (claiming && response.status === 409 && (await response.json()).error === 'claim_comment_limit') {
+        if (!await revalidate(signal)) throw new Error()
+        signal.throwIfAborted()
+        setError('已有 99 条评论。追加领取评论后无法完整核对，本次未写入。')
+        return
+      }
       if (!response.ok) throw new Error()
       const data = await response.json() as Binding
       signal.throwIfAborted()
@@ -226,10 +256,20 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
         !/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(data.base)) throw new Error()
       if (action === 'inspect' ? !text(data.confirmation) || data.task_id :
         !text(data.task_id) || !text(data.bound_request) || typeof data.needs_review !== 'boolean' ||
-        data.confirmation || (action === 'confirm' && data.bound_request !== request)) throw new Error()
+        (action === 'inspect_claim' ? !text(data.confirmation) || !text(data.actor) || !text(data.comment) :
+          !!data.confirmation) || (action === 'confirm' && data.bound_request !== request)) throw new Error()
+      if (claiming && (!view || view.task_id !== data.task_id || view.bound_request !== data.bound_request ||
+          view.session_id !== data.session_id || view.base !== data.base || view.branch !== data.branch ||
+          view.directory !== data.directory || view.generation !== data.generation ||
+          view.environment_id !== data.environment_id || view.system_account !== data.system_account ||
+          view.instance_id !== data.instance_id || (action === 'claim' && (data.claim_request !== request ||
+            data.actor !== view.actor || data.comment !== view.comment)))) throw new Error()
+      if (data.claim_request && (!data.effect || !Object.hasOwn(effects, data.effect) ||
+          !text(data.actor) || !text(data.comment) || typeof data.verified !== 'boolean' ||
+          (!data.needs_review && (!data.verified || data.effect !== 'Comment' || !text(data.comment_id))))) throw new Error()
       setView(data)
     } catch {
-      if (!controller.signal.aborted) setError(action === 'inspect'
+      if (!controller.signal.aborted) setError(claiming ? '领取待核对。请查询绑定，核对原请求号，不要重复领取。' : action === 'inspect'
         ? '工作树待核对。请检查配对、目录、分支和未提交的文件。'
         : '绑定待核对。请按原票号查询占用，核对请求号，不要重复提交。')
     } finally {
@@ -242,13 +282,19 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
 
   return <section className={css.binding}>
     <h2>专用工作树</h2>
-    {digest && <p className={styles.note}>仅保留已有工作树和分支，不修改文件，也不领取票据。</p>}
-    {submitted && <p>本次请求 {submitted}</p>}
+    {digest && <p className={styles.note}>{sandbox ? '绑定只保留工作树和分支，领取需另行确认。' :
+      '仅保留已有工作树和分支，不修改文件，也不领取票据。'}</p>}
+    {submitted && <p>本次绑定请求 {submitted}</p>}
+    {claimRequest && <p>本次领取请求 {claimRequest}</p>}
     <div ref={result} tabIndex={-1}>
       {busy && <p role="status">正在核对…</p>}
       {error && <p className={styles.error} role="alert">{error}</p>}
+      {claimRequest && view?.claim_request && claimRequest !== view.claim_request &&
+        <p role="alert">已记录另一笔领取请求，请核对请求号。</p>}
       {view && <>
-        <p className={styles.notice} role="status">{view.task_id
+        <p className={styles.notice} role="status">{view.claim_request
+          ? view.needs_review ? '领取待核对，保留占用' : '已在隔离替身领取，未派发实现'
+          : view.task_id
           ? view.needs_review ? '保留占用，现场待核对' : '已独占绑定'
           : '请核对以下目标和基线'}</p>
         <dl>
@@ -259,12 +305,33 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
           <dt>工作树</dt><dd>{view.directory}</dd>
           <dt>分支</dt><dd>{view.branch}</dd>
           <dt>基线</dt><dd>{view.base}</dd>
+          {view.claim_request && view.effect && <>
+            <dt>领取请求</dt><dd>{view.claim_request}</dd>
+            <dt>{view.verified ? '负责人' : '计划负责人'}</dt><dd>@{view.actor}</dd>
+            {view.verified && <><dt>状态标签</dt><dd>{view.effect === 'Assign' ? 'ready-for-agent' :
+              view.effect === 'AddProgress' ? 'ready-for-agent · in-progress' : 'in-progress'}</dd></>}
+            <dt>最近一项</dt><dd>{effects[view.effect]} · {view.verified ? '回读一致' : '未核实'}</dd>
+            <dt>{view.comment_id ? '领取评论' : '计划评论'}</dt><dd>{view.comment_id && `#${view.comment_id} · `}{view.comment}</dd>
+          </>}
         </dl>
+        {view.confirmation && view.actor && <fieldset className={css.approvals}>
+          <legend>逐项确认领取 · 仅隔离替身</legend>
+          {[`添加负责人 @${view.actor}`, '添加 in-progress，移除 ready-for-agent', `追加评论 ${view.comment}`].map((label, i) =>
+            <label key={label}><input type="checkbox" checked={!!checked[i]} onChange={() => {
+              const next = [...checked]
+              next[i] = !next[i]
+              setChecked(next)
+            }} /> {label}</label>)}
+        </fieldset>}
       </>}
     </div>
     <div>
       {digest && !submitted && !view && <Button disabled={busy} onClick={() => void run('inspect')}>核对工作树</Button>}
-      {view?.confirmation && <Button variant="primary" disabled={busy} onClick={() => void run('confirm')}>确认基线并独占绑定</Button>}
+      {view?.can_claim && !view.confirmation && !view.claim_request && !claimRequest && digest &&
+        <Button disabled={busy} onClick={() => void run('inspect_claim')}>核对领取内容</Button>}
+      {view?.confirmation && view.actor &&
+        <Button variant="primary" disabled={busy || !approved} onClick={() => void run('claim')}>确认领取</Button>}
+      {view?.confirmation && !view.actor && <Button variant="primary" disabled={busy} onClick={() => void run('confirm')}>确认基线并独占绑定</Button>}
       <Button disabled={busy || !number || !Number.isSafeInteger(number)} onClick={() => void run('lookup')}>查询绑定</Button>
     </div>
   </section>
