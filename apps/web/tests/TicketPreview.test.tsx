@@ -90,3 +90,30 @@ test('a candidate with incomplete evidence cannot proceed, even when its summary
   await screen.findByRole('alert')
   expect(screen.queryByText('进入确认页')).toBeNull()
 })
+
+test('binding requires a reviewed baseline, a lost reply can only be queried', async () => {
+  const requests: string[] = []
+  const fetch = vi.fn(async (url: string, options: RequestInit) => {
+    if (url === '/api/github/ticket') return Response.json({ ...result(options), ticket_digest: 'a'.repeat(64) })
+    const input = JSON.parse(String(options.body))
+    requests.push(input.action)
+    if (input.action === 'confirm') throw new Error('disconnected')
+    return Response.json({ ...input, confirmation: input.action === 'inspect' ? 'demo' : undefined, session_id: 'root',
+      environment_id: 'linux', instance_id: 'tool', system_account: 'test', directory: '/project/work',
+      branch: 'feat/42', base: 'b'.repeat(40), generation: 3,
+      ...(input.action === 'lookup' && { task_id: 'abc', bound_request: 'lost', needs_review: true }) })
+  })
+  vi.stubGlobal('fetch', fetch)
+  render(<TicketPreview binding repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  lookup('42')
+  fireEvent.click(await screen.findByText('进入确认页'))
+  fireEvent.click(await screen.findByText('核对工作树'))
+  expect((await screen.findByText('feat/42')).textContent).toBe('feat/42')
+  expect(requests).toEqual(['inspect'])
+  fireEvent.click(screen.getByText('确认基线并独占绑定'))
+  await screen.findByRole('alert')
+  expect(screen.queryByText('确认基线并独占绑定')).toBeNull()
+  fireEvent.click(screen.getByText('查询绑定'))
+  await screen.findByText('abc')
+  expect(requests).toEqual(['inspect', 'confirm', 'lookup'])
+})

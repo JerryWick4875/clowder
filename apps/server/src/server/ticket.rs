@@ -1,5 +1,6 @@
 //! Owner-only, read-only GitHub ticket trial.
 use super::*;
+pub(super) mod binding;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::{IsTerminal, Read};
@@ -16,6 +17,7 @@ struct Registration {
     identity_sha256: String,
     permissions: Value,
     token: String,
+    binding: Option<clowder_protocol::WorktreePermit>,
 }
 
 impl Registration {
@@ -25,6 +27,12 @@ impl Registration {
         // GitHub's installation repository list does not name the installation.
         let identity = Sha256::digest(format!("{}:{}", record.installation_id, record.token));
         (record.isolated_https
+            && record.binding.as_ref().is_none_or(|p| {
+                p.valid()
+                    && p.repo == record.repo
+                    && p.repo_id as u64 == record.repo_id
+                    && p.username == record.username
+            })
             && record.account_id > 0
             && is_valid_username(&record.username)
             && !clowder_github::contains_secret(&record.username)
@@ -123,6 +131,8 @@ pub(super) struct Trial {
     client: reqwest::Client,
     revision: String,
     permits: Semaphore,
+    authority: u64,
+    pending: Mutex<HashMap<String, binding::Confirmation>>,
 }
 
 impl Trial {
@@ -159,6 +169,8 @@ impl Trial {
             client,
             revision: auth::generate_token(),
             permits: Semaphore::new(2),
+            authority: OsRng.next_u64().max(1),
+            pending: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -195,6 +207,9 @@ pub(super) fn account(id: i64, username: &str, trial: Option<Extension<Arc<Trial
         && trial.registration.username == username
     {
         account["ticket_trial"] = json!({"repo":trial.registration.repo,"revision":trial.revision});
+        if trial.registration.binding.is_some() {
+            account["ticket_trial"]["binding"] = json!(true);
+        }
     }
     account
 }
@@ -257,6 +272,9 @@ pub(super) async fn preview(
         })
     {
         return error_response(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if registration.binding.is_some() {
+        ticket["ticket_digest"] = json!(binding::digest(&ticket));
     }
     ticket["request_id"] = json!(selection.request_id);
     ticket["revision"] = json!(trial.revision);

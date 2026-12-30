@@ -25,7 +25,31 @@ Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](..
 - `account_id` 是该库内置账号的 ID，`repo_id` 和 `installation_id` 为 GitHub 数字 ID。摘要用十进制安装 ID、英文冒号、令牌依次拼接，无换行，取 UTF-8 字节的 SHA-256 小写十六进制。令牌与摘要要分别核对，不能从未核实的令牌现场推定身份和权限。[安装可见仓库接口](https://docs.github.com/en/rest/apps/installations#list-repositories-accessible-to-the-app-installation)用于在线核对该令牌和唯一仓库。安装 ID 与授权明细以可信签发登记为准。
 - 未指定试用参数时没有新权限。试用参数与 HTTP、双入口互斥。缺登记、用户不符或摘要不符将拒绝启动。停止实例即可撤销这次登记，并在 GitHub 侧撤销令牌。重启可沿用隔离库，须重新提供有效登记。重启前页面须刷新。
 - 本人登录后，登录响应和会话查询的 `account.ticket_trial` 包含 `repo` 与本次进程的随机 `revision`。浏览器以同源 Cookie 和 `X-CSRF-Token` 调用 `POST /api/github/ticket`，仅提交 `repo`、`revision`、正整数 `number` 和随机 `request_id`。不接受 Bearer。每次点选只向 `api.github.com` 发有限次 GET，单次请求限 5 秒和 512 KiB，整次读取限 15 秒。身份、仓库、内容或时效无法核实时停止。
-- 成功返回同一请求号、登记修订、票据与父规格的稳定 ID 和核对摘要，沿用 [CLI 候选规则](../cli/README.md#只读核对-github-ticket-能否进入候选)。试用要求父规格有验收标准、实现决策、不在本次范围、待确认问题四节。进入确认页时再次读取并核对内容。无领取、建任务或派发接口。
+- 成功返回同一请求号、登记修订、票据与父规格的稳定 ID 和核对摘要，沿用 [CLI 候选规则](../cli/README.md#只读核对-github-ticket-能否进入候选)。试用要求父规格有验收标准、实现决策、不在本次范围、待确认问题四节。进入确认页时再次读取并核对内容。单仓选票本身不建任务、不领取、不派发。
+
+## 专用工作树绑定
+
+在上面的单仓登记中额外设置 `binding`，才允许本人预览、确认和查询一个占用。未设置时仍然只能选票。试用限同一台 Linux 主机、单一 Server 数据库和本地文件系统。先准备私有项目根（本人所有、0700）、独立仓库和已存在的专用工作树。普通仓库和关联工作树都可以，分支必须专用，不能是 main 或 master。先在独立试用环境中为这个工作树建立本人的普通直聊根会话，确认两端都已保存会话，结束正在运行的工具并停止该 Daemon。
+
+部署者须核实仓库、系统账号、实例与本地 Git 元数据的对应关系。只允许已隔离的工作树和元数据，不得复用个人目录、共享分支、其他配对或仍可写入的工具。无法排除其他写者时不要登记。不要让运行工具的账号接触 Server 的私有输入。下面是单独的 `binding` 值示意。
+
+```json
+{
+  "isolated_linux": true, "username": "alice", "repo": "demo/client", "repo_id": 99,
+  "session_id": "<根会话 ID>", "environment_id": "<运行环境 ID>",
+  "instance_id": "opencode-work", "system_account": "dev", "uid": 1001,
+  "project": "/private/project", "directory": "/private/project/work",
+  "common_dir": "/private/project/main/.git", "branch": "feat/demo",
+  "directories": [[10, 20], [10, 21], [10, 22], [10, 23]],
+  "config_sha256": "<公共 Git 目录中 config 文件的 SHA-256 小写十六进制>"
+}
+```
+
+依次对项目根、工作树、实际 Git 目录和公共 Git 目录运行 `stat -c '%d %i'`，将设备号和 inode 作为十进制整数对填入 `directories`。关联树的 Git 目录是公共目录中 `worktrees` 下回指该工作树的目录。普通仓库最后两项均为该仓库的 `.git`。填写完整绝对路径。对已经核对过的公共配置取 `sha256sum`。两端分别授权同一目标。[Daemon](../daemon/README.md#仅核对专用工作树) 只接收上述对象，不接收任何安装身份或凭据。
+
+在选票确认页核对工作树并确认基线。浏览器沿用上面的 HTTPS 登录与同源保护，向 `POST /api/github/binding` 发送登记仓库、修订、票号、请求号和 `action`。预览 `inspect` 和确认 `confirm` 都携带选票响应中的 `ticket_digest`，重新读取候选和工作树。确认复用预览请求号并提交预览返回的 `confirmation`，限原登录，两分钟内有效一次。核对失败返回 409，不能继续。成功保存任务、尝试、根会话、原始基线与占用。不会领取或派发。
+
+`lookup` 按本人、仓库和票号只读查询，返回任务号、绑定请求号、目标和原基线。查不到时返回 404。断线后先查询并核对原请求号，查不到也不自动重发。重启或换代后仍保留占用，旧确认失效。查询只展示已记录的事实，不证明工作树此刻仍干净。当前试用不提供释放、删除或接管入口。退出试用时停掉两端，移除两端的登记及试用参数，保留隔离库与现场。
 
 ## 离线检查
 
@@ -37,7 +61,7 @@ Linux 上显式执行 `clowder-server migrate-db --snapshot /mnt/cold/clowder.db
 
 v12 保留 v11 的 `bot_memory`、v10 的 `bot_reminders` 和 v9 的 `session_organization`。Server 的 `Store` 按账号和根会话读写，缺省无标题、未置顶、未归档、修订 0。每次按预期修订仅设置一个字段，成功返回新修订，冲突需先重读。现有会话、历史、任务和待办保持原样。见 [ADR-0035](../../docs/adr/0035-session-organization.md)。
 
-v12 在同一数据库新增 [开发任务存储](src/db/development.rs)。新建库和升级副本的 `development_requests` 初始为空，不新增授权。仅在 `serve` 启动恢复时，当前仍为 `Sent` 的操作改为 `Unknown`（待核对），修订加一，保留原归属与占用，不重发。普通读取、打开连接和只读检查不会触发恢复。试验库（−548）不能启动或升级。Web、CLI 和 Daemon 沿用现有协议，不提供开发任务入口。详见 [ADR-0042](../../docs/adr/0042-development-contract.md)。可用 `cargo test --locked -p clowder-server --lib db::development` 在临时库复验并发、重启和回执处理。
+v12 在同一数据库新增 [开发任务存储](src/db/development.rs)。新建库和升级副本的 `development_requests` 初始为空，不新增授权。仅在 `serve` 启动恢复时，当前仍为 `Sent` 的操作改为 `Unknown`（待核对），修订加一，保留原归属与占用，不重发。普通读取、打开连接和只读检查不会触发恢复。试验库（−548）不能启动或升级。普通部署不提供开发任务入口。详见 [ADR-0042](../../docs/adr/0042-development-contract.md)。可用 `cargo test --locked -p clowder-server --lib db::development` 在临时库复验并发、重启和回执处理。
 
 ## 本机首次初始化
 

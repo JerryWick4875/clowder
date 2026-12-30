@@ -21,11 +21,11 @@ use clowder_protocol::{
     ResolvedTargetCapabilities, ResolvedTargetToolSource, TARGET_ACTION_CHECK_DIRECTORY,
     TARGET_ACTION_LIST_INSTANCES, TARGET_CANCEL_TYPE, TARGET_REQUEST_TYPE, TARGET_RESPONSE_TYPE,
     TargetCancel, TargetCapabilitiesWire, TargetCapabilityProjection, TargetRequest,
-    TargetResponse, TargetResponseWire, validate_chat_stop, validate_chat_stop_ack,
-    validate_delegation_cancel, validate_delegation_cancel_ack, validate_delegation_submit,
-    validate_delegation_submit_ack, validate_file_request, validate_file_response,
-    validate_git_request, validate_git_response, validate_interaction_ack,
-    validate_interaction_reply, validate_target_capability_projection,
+    TargetResponse, TargetResponseWire, WorktreeFrame, WorktreeInspection, WorktreeProbe,
+    WorktreeVersion, validate_chat_stop, validate_chat_stop_ack, validate_delegation_cancel,
+    validate_delegation_cancel_ack, validate_delegation_submit, validate_delegation_submit_ack,
+    validate_file_request, validate_file_response, validate_git_request, validate_git_response,
+    validate_interaction_ack, validate_interaction_reply, validate_target_capability_projection,
 };
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -410,9 +410,14 @@ pub struct FilePendingRequest {
 pub type FilePendingResponses = Arc<Mutex<HashMap<String, FilePendingRequest>>>;
 type FilePendingMap = FilePendingResponses;
 
+enum RepositoryReply {
+    Git(GitResponse),
+    Inspection(WorktreeInspection),
+}
+
 pub struct GitPendingRequest {
     registration_id: String,
-    sender: oneshot::Sender<GitResponse>,
+    sender: oneshot::Sender<RepositoryReply>,
     cancel: watch::Sender<bool>,
 }
 
@@ -957,6 +962,7 @@ fn validated_projection(
 
 #[derive(Default, Clone, Copy)]
 pub struct DaemonCapabilities {
+    pub worktree_inspection: bool,
     pub windows_direct_chat: bool,
     pub delegation_supplement: bool,
     pub chat_references: bool,
@@ -5011,12 +5017,28 @@ impl TargetBroker {
     }
 
     pub fn complete_git(&self, pending: &GitPendingMap, response: GitResponse) -> bool {
+        self.complete_read(pending, RepositoryReply::Git(response))
+    }
+
+    pub(crate) fn complete_inspection(
+        &self,
+        pending: &GitPendingMap,
+        response: WorktreeInspection,
+    ) -> bool {
+        self.complete_read(pending, RepositoryReply::Inspection(response))
+    }
+
+    fn complete_read(&self, pending: &GitPendingMap, response: RepositoryReply) -> bool {
+        let id = match &response {
+            RepositoryReply::Git(git) => &git.request_id,
+            RepositoryReply::Inspection(reply) => &reply.probe.request_id,
+        };
         let _gate = self.lock_gate();
         let waiter = {
             let mut guard = pending
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.remove(&response.request_id)
+            guard.remove(id)
         };
         match waiter {
             Some(entry) => entry.sender.send(response).is_ok(),
@@ -5057,6 +5079,99 @@ impl TargetBroker {
         if !validate_git_request(&request) {
             return Err(TargetError::InvalidResponse);
         }
+        let serialized =
+            serde_json::to_string(&request).map_err(|_| TargetError::InvalidResponse)?;
+        let environment_id = request.environment_id.clone();
+        let request_id = request.request_id.clone();
+        let generation = request.expected_generation;
+        let RepositoryReply::Git(response) = self
+            .exchange_read(
+                request_id.clone(),
+                environment_id.clone(),
+                request.session_id.clone(),
+                generation,
+                serialized,
+                false,
+            )
+            .await?
+        else {
+            return Err(TargetError::Mismatch);
+        };
+        if response.message_type != GIT_RESPONSE_TYPE
+            || response.request_id != request_id
+            || response.session_id != request.session_id
+            || response.environment_id != environment_id
+            || response.instance_id != request.instance_id
+            || response.connection_generation != generation
+            || response.root != request.root
+            || response.action != request.action
+            || response.path != request.path
+            || response.scope != request.scope
+            || !validate_git_response(&response)
+        {
+            tracing::warn!(
+                request_id = %request_id,
+                session_id = %request.session_id,
+                environment_id = %environment_id,
+                "git response binding or validation mismatch"
+            );
+            return Err(TargetError::Mismatch);
+        }
+        if !self.is_generation_current(&environment_id, generation) {
+            return Err(TargetError::Unavailable);
+        }
+        Ok((generation, response))
+    }
+
+    pub(crate) async fn inspect_worktree(
+        &self,
+        probe: WorktreeProbe,
+    ) -> Result<WorktreeVersion, TargetError> {
+        let serialized = serde_json::to_string(&WorktreeFrame::InspectWorktree(probe.clone()))
+            .map_err(|_| TargetError::InvalidResponse)?;
+        let environment_id = &probe.permit.environment_id;
+        let RepositoryReply::Inspection(reply) = self
+            .exchange_read(
+                probe.request_id.clone(),
+                environment_id.clone(),
+                probe.permit.session_id.clone(),
+                probe.generation,
+                serialized,
+                true,
+            )
+            .await?
+        else {
+            return Err(TargetError::Mismatch);
+        };
+        if reply.probe != probe || !self.is_generation_current(environment_id, probe.generation) {
+            return Err(TargetError::Mismatch);
+        }
+        let version = reply.version.ok_or(TargetError::InvalidResponse)?;
+        let valid = |s: &str| {
+            s.bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        };
+        if !matches!(version.head.len(), 40 | 64)
+            || version.head.len() != version.tree.len()
+            || version.manifest.len() != 64
+            || !valid(&version.head)
+            || !valid(&version.tree)
+            || !valid(&version.manifest)
+        {
+            return Err(TargetError::InvalidResponse);
+        }
+        Ok(version)
+    }
+
+    async fn exchange_read(
+        &self,
+        request_id: String,
+        environment_id: String,
+        session_id: String,
+        expected_generation: u64,
+        serialized: String,
+        inspection: bool,
+    ) -> Result<RepositoryReply, TargetError> {
         struct SessionGitSlotGuard {
             in_flight: Arc<Mutex<HashMap<String, usize>>>,
             session_id: String,
@@ -5081,29 +5196,24 @@ impl TargetBroker {
                 .git_in_flight
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let current = guard.get(&request.session_id).copied().unwrap_or(0);
+            let current = guard.get(&session_id).copied().unwrap_or(0);
             if current >= GIT_MAX_CONCURRENT_PER_SESSION {
                 return Err(TargetError::ConcurrencyLimit);
             }
-            guard.insert(request.session_id.clone(), current + 1);
+            guard.insert(session_id.clone(), current + 1);
         }
         let _slot_guard = SessionGitSlotGuard {
             in_flight: Arc::clone(&self.git_in_flight),
-            session_id: request.session_id.clone(),
+            session_id: session_id.clone(),
         };
 
-        let serialized =
-            serde_json::to_string(&request).map_err(|_| TargetError::InvalidResponse)?;
         if serialized.len() > GIT_RESPONSE_MAX_BYTES {
             return Err(TargetError::InvalidResponse);
         }
 
-        let environment_id = request.environment_id.clone();
-        let expected_generation = request.expected_generation;
-        let request_id = request.request_id.clone();
         let (sender, mut receiver) = oneshot::channel();
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let (pending, generation, registration_id) = {
+        let (pending, registration_id) = {
             let _gate = self.lock_gate();
             if self.presence.current_generation(&environment_id) != Some(expected_generation) {
                 return Err(TargetError::GenerationMismatch);
@@ -5118,7 +5228,9 @@ impl TargetBroker {
             if entry.generation != expected_generation {
                 return Err(TargetError::GenerationMismatch);
             }
-            if entry.daemon_capabilities.windows_direct_chat {
+            if entry.daemon_capabilities.windows_direct_chat
+                || inspection && !entry.daemon_capabilities.worktree_inspection
+            {
                 return Err(TargetError::Mismatch);
             }
             let registration_id = next_registration_id();
@@ -5158,11 +5270,7 @@ impl TargetBroker {
                 }
                 return Err(TargetError::Unavailable);
             }
-            (
-                Arc::clone(&entry.git_pending),
-                entry.generation,
-                registration_id,
-            )
+            (Arc::clone(&entry.git_pending), registration_id)
         };
         struct GitPendingGuard {
             gate: Arc<Mutex<()>>,
@@ -5201,43 +5309,13 @@ impl TargetBroker {
             request_id: request_id.clone(),
             registration_id,
         };
-        tracing::info!(
-            request_id = %request_id,
-            session_id = %request.session_id,
-            environment_id = %environment_id,
-            instance_id = %request.instance_id,
-            action = %request.action,
-            "git request dispatched"
-        );
+        tracing::info!(request_id=%request_id,session_id=%session_id,environment_id=%environment_id,"git request dispatched");
         let response = match tokio::time::timeout(self.git_timeout, &mut receiver).await {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => return Err(TargetError::Unavailable),
             Err(_) => return Err(TargetError::Timeout),
         };
-        if response.message_type != GIT_RESPONSE_TYPE
-            || response.request_id != request_id
-            || response.session_id != request.session_id
-            || response.environment_id != environment_id
-            || response.instance_id != request.instance_id
-            || response.connection_generation != generation
-            || response.root != request.root
-            || response.action != request.action
-            || response.path != request.path
-            || response.scope != request.scope
-            || !validate_git_response(&response)
-        {
-            tracing::warn!(
-                request_id = %request_id,
-                session_id = %request.session_id,
-                environment_id = %environment_id,
-                "git response binding or validation mismatch"
-            );
-            return Err(TargetError::Mismatch);
-        }
-        if !self.is_generation_current(&environment_id, generation) {
-            return Err(TargetError::Unavailable);
-        }
-        Ok((generation, response))
+        Ok(response)
     }
 }
 

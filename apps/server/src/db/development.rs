@@ -1,4 +1,4 @@
-//! Internal task arbitration in the Server database. No product entry point.
+//! Task arbitration in the Server database.
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,49 @@ impl Store {
 impl DevelopmentTasks<'_> {
     fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.0.conn.lock().expect("database mutex poisoned")
+    }
+
+    pub(crate) fn for_ticket(
+        &self,
+        owner: i64,
+        repo: i64,
+        number: i64,
+    ) -> Result<Option<DevelopmentTask>, StoreError> {
+        self.connection().query_row(
+            "SELECT snapshot FROM development_requests WHERE current AND account_id=?
+               AND snapshot->>'$.target.ticket.host'='github.com'
+               AND snapshot->>'$.target.ticket.repository_id'=? AND snapshot->>'$.target.ticket.number'=?",
+            params![owner, repo, number],
+            |r| r.get::<_, String>(0),
+        ).optional()?.as_deref().map(decode).transpose()
+    }
+
+    pub(crate) fn check_root(
+        &self,
+        owner: i64,
+        p: &clowder_protocol::WorktreePermit,
+    ) -> Result<(), StoreError> {
+        verify_root(
+            &self.connection(),
+            params![
+                p.session_id,
+                owner,
+                p.environment_id,
+                p.instance_id,
+                p.directory,
+                p.system_account
+            ],
+        )
+    }
+
+    pub(crate) fn bind(
+        &mut self,
+        owner: i64,
+        login: i64,
+        request: &str,
+        target: &Target,
+    ) -> Result<Recorded, StoreError> {
+        self.record_checked(owner, request, target, Change::Start, Some(login))
     }
 
     pub fn by_request(
@@ -219,23 +262,30 @@ fn verify_target(db: &Connection, owner: i64, target: &Target) -> Result<(), Sto
         return Err(StoreError::RequestConflict);
     }
 
+    verify_root(
+        db,
+        params![
+            b.session_id,
+            owner,
+            b.environment_id,
+            b.instance_id,
+            b.directory,
+            b.system_account
+        ],
+    )
+}
+
+fn verify_root(db: &Connection, values: impl rusqlite::Params) -> Result<(), StoreError> {
     let mut root = db.prepare(
         "SELECT 1 FROM chat_sessions s
            JOIN environment_identities e ON s.environment_id=e.environment_id
            JOIN pairing_invitations p ON p.environment_id=e.environment_id
-           WHERE s.id=? AND s.account_id=? AND s.environment_id=? AND s.instance_id=? AND s.canonical_directory=?
+           WHERE s.id=? AND s.bot_id IS NULL AND s.account_id=? AND s.environment_id=? AND s.instance_id=? AND s.canonical_directory=?
              AND e.system_account=? AND e.status='active'
              AND p.created_by_account_id=s.account_id AND p.status='consumed'
              AND NOT EXISTS(SELECT 1 FROM delegations WHERE reserved_child_session_id=s.id)",
     )?;
-    if !root.exists(params![
-        b.session_id,
-        owner,
-        b.environment_id,
-        b.instance_id,
-        b.directory,
-        b.system_account
-    ])? {
+    if !root.exists(values)? {
         return Err(StoreError::RequestConflict);
     }
     Ok(())
@@ -286,6 +336,17 @@ impl DevelopmentTasks<'_> {
         target: &Target,
         change: Change<'_>,
     ) -> Result<Recorded, StoreError> {
+        self.record_checked(owner, request, target, change, None)
+    }
+
+    fn record_checked(
+        &mut self,
+        owner: i64,
+        request: &str,
+        target: &Target,
+        change: Change<'_>,
+        login: Option<i64>,
+    ) -> Result<Recorded, StoreError> {
         use sha2::{Digest, Sha256};
         if request.trim().is_empty() || request.contains('\0') {
             return Err(StoreError::RequestConflict);
@@ -293,6 +354,15 @@ impl DevelopmentTasks<'_> {
         let fingerprint = Sha256::digest(encode((target, &change))?);
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(login) = login
+            && !tx
+                .prepare(
+                    "SELECT 1 FROM login_sessions WHERE id=? AND account_id=? AND expires_at>?",
+                )?
+                .exists(params![login, owner, crate::auth::now_unix_secs()])?
+        {
+            return Err(StoreError::RequestConflict);
+        }
         if let Some((stored, task)) = by_request(&tx, owner, request)? {
             if stored != fingerprint[..] {
                 return Err(StoreError::IdempotencyConflict);
@@ -303,6 +373,14 @@ impl DevelopmentTasks<'_> {
             });
         }
         verify_target(&tx, owner, target)?;
+        // Replacing a reserved directory must not silently free its path
+        // or allow its root session to take on a second ticket.
+        if login.is_some() && tx.prepare(
+            "SELECT 1 FROM development_requests WHERE current AND phase != 'Terminated'
+               AND (snapshot->>'$.target.binding.directory'=? OR snapshot->>'$.target.binding.session_id'=?)"
+        )?.exists(params![target.binding.directory, target.binding.session_id])? {
+            return Err(StoreError::RequestConflict);
+        }
         let task = match change {
             Change::Start => DevelopmentTask {
                 task_id: format!("{:032x}", rand::random::<u128>()),

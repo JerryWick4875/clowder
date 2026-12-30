@@ -2,6 +2,8 @@
 
 [单仓选票试用](../server/README.md#单仓选票试用)仅向登记本人的独立 HTTPS 入口开放。在工作台选择「GitHub 选票」（窄屏先展开「管理」），输入票号，查看本票验收、父规格约束与前置项。可核实的候选可以再次读取并进入只读确认页。换号、离开页面、登录变化或读取超时会丢弃旧结果。已关闭的前置项仍需核对实际合入，不能直接推进。普通聊天不需要选票。
 
+另行开启[专用工作树绑定](../server/README.md#专用工作树绑定)后，在确认页选择「核对工作树」，检查本人根会话、环境、实例、系统账号、目录、分支和基线，再点「确认基线并独占绑定」。不会领取票据。响应丢失时在选票页输入原票号，点「查询绑定」，对照请求号。待核对时保留现场。
+
 HTTPS 入口的 CLI 设备确认使用独立的 `/device/confirm` 路由和 `DeviceConfirmation.tsx` 组件。owner 输入 CLI 显示的独立 `user_code` 后，页面先展示 client name、requested scopes 和有效期，再复用登录会话与 CSRF 确认或拒绝，保持与 `/tokens` TokenManagement 页面分离。页面不读取或提交 URL 中的 device code，确认请求不会把 Bearer secret 写入 URL 或浏览器存储，终态操作会被禁用。
 
 [入口](src/main.tsx)加载 React 和共享主题。[正式入口](src/App.tsx)通过同源 API 完成登录、退出、创建配对邀请、核对候选设备与系统账号后批准/拒绝、展示实时运行环境目录和连接状态；未登录时显示登录表单，错误凭据使用统一提示，会话过期或服务端撤销后自动回到登录页。HTTPS 登录状态保存在 `Secure; HttpOnly; SameSite=Strict` 的 cookie 中，页面刷新后通过 `/api/auth/session` 恢复。

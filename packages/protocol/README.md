@@ -37,3 +37,7 @@
 ## Bot 的 Hermes 内置记忆
 
 协议仍为 1。Daemon 在 Upgrade 头声明 `bot_memory`，成功的 `check_directory` 对当前目标返回可选 `bot_memory_proof`。Server 仅在两者齐备且与会话绑定相符时下发 `ChatSubmit.bot_memory`。内容为 `mode`（`native` 或 `off`）、`scope` 和 `proof`，后两项各为 64 位小写十六进制字符串。标识限定账号、Bot、环境和实例，不能用调用方指定的路径代替。未选择的会话省略此字段，旧端不得执行带选择的会话。该能力独立于委派能力表。见 [ADR-0039](../../docs/adr/0039-hermes-bot-memory.md)。
+
+## 专用工作树只读核对
+
+协议 1 的可选能力 `worktree_inspection_v1` 仅由[专用 Linux 连接](../../apps/daemon/README.md#仅核对专用工作树)在升级时声明。旧端不声明就不发送。Server 仅在独立试用中发送 `inspect_worktree`，携带新生成的内部请求号、当前连接代次与两端独立登记的 `permit`。Daemon 对照本机登记、配对、UID、既有会话和实际仓库，返回 `worktree_inspection`。其中 `probe` 回显原始请求内容（无 type），`version` 包含提交 `head`、Git 树 `tree`、SHA-256 清单 `manifest`。核对失败时 `version` 为空。未知字段、缺能力、晚到、失联、目标或代次不符均不能确认。帧结构见 [worktree.rs](src/worktree.rs)。沿用只读 Git 调度队列、时限与取消机制，旧 Git 帧、文件接口和普通聊天无新增权限。

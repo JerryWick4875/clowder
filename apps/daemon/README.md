@@ -375,3 +375,9 @@ clowder-daemon mcp-bridge --help
   2. **同 UID 账本篡改限制**：崩溃恢复账本归属同 UID 且无跨 UID MAC，不声称防恶意同 UID 删改账本破坏崩溃恢复或直接 `kill(2)`；双锁/inode/6 段 `cmdline`/`live_ppid` 仅阻断锁替换与伪造账本诱导误杀活跃 Daemon 或其活跃 bridge。
   3. **秘密内存驻留与 `D`-state**：`write_volatile` + `compiler_fence(SeqCst)` 仅尽力缩短已知明文缓冲驻留时间；不承诺对内核不可中断睡眠（`D`-state）进程即时回收（超时留 `residual_pids` 与账本）。
   4. **Mode A-only 范围**：当前 `#194` 仅交付 Mode A（Daemon 直接拥有子进程）；Mode B（OpenCode `McpInjection` 外部启动）与 `#107` B2/B7 归属 adapter owner 后续票，本票不修改 `adapter.rs`/`opencode.rs`。
+
+## 仅核对专用工作树
+
+Linux 上按[隔离试用要求](../server/README.md#专用工作树绑定)准备工作树和已有会话，停止原进程、隔离其他写者后，使用配对时的私有状态目录运行 `clowder-daemon connect --server https://trial.example --ca-cert /private/ca.pem --state-dir /private/trial --binding-trial`。从可信本机管道只输入自己核实过的 `binding` 对象并关闭管道，最多 8192 字节。不要传入 Server 登记全文。不能同时使用 `--instances` 或 `CLOWDER_DAEMON_INSTANCES`。此连接不加载可执行的工具实例，不能用于普通工具工作。
+
+核对有效 UID、配对和本地会话，逐段无链接打开已登记目录，使用原有只读 Git 快照核对当前分支、提交和树。只接受普通、无硬链接的已提交文件。逐一比较实际内容、可执行位和 Git 对象，记录 SHA-256 清单摘要。忽略文件、额外目录、子模块、转换后与原始内容不同、工作树专用配置、清单不完整均拒绝。最多检查 2 万项、256 MiB、32 层目录，沿用 5 秒时限。没有创建、修复或清理动作。同 UID 进程及挂载来源的隔离须由部署者保证。
