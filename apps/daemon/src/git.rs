@@ -1,6 +1,9 @@
 //! Safe read-only Git status/diff service and worktree metadata validation for
 //! Clowder Daemon (ADR-0023).
 //!
+//! These invariants apply to read requests. The independently authorized
+//! Linux commit trial is described in ADR-0042 and linux_git/commit.rs.
+//!
 //! Security invariants:
 //! - Linux-only fail-closed (`#[cfg(not(target_os = "linux"))]` returns `unsupported_platform`).
 //! - Never discovers parent `.git` directories: inspects only `<workspace>/.git` relative to
@@ -526,6 +529,7 @@ fn is_forbidden_config_entry(section: &str, key: &str, value: &str) -> bool {
 mod linux_git {
     mod binding;
     mod candidate;
+    mod commit;
     use super::*;
     use std::ffi::{CStr, CString, OsString};
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -4733,12 +4737,53 @@ mod unit_tests {
             std::fs::write(&extra, "keep").unwrap();
             assert!(inspect(probe.clone()).await.is_none());
             assert_eq!(std::fs::read_to_string(&extra).unwrap(), "keep");
-            std::fs::remove_file(extra).unwrap();
+            std::fs::remove_file(&extra).unwrap();
             assert_eq!(std::fs::read(git.join("index")).unwrap(), index);
             std::fs::write(fx.workspace.join("file"), "candidate\n").unwrap();
             std::fs::write(fx.workspace.join("image"), [0, 1]).unwrap();
             clean_git(&fx.workspace, &["add", "."]);
+            let hooks = common.join("hooks");
+            let script = b"#!/bin/sh\nexit 0\n";
+            for name in ["pre-commit", "commit-msg"] {
+                std::fs::write(hooks.join(name), script).unwrap();
+                std::fs::set_permissions(hooks.join(name), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let registration = clowder_protocol::CommitPermit {
+                files: vec!["file".into(), "image".into()],
+                pre_commit: sha256_hex(script),
+                commit_msg: sha256_hex(script),
+            };
+            let request = clowder_protocol::CommitTarget {
+                probe: probe.clone(),
+                permit: registration.clone(),
+                base: original.clone(),
+                head: original.head.clone(),
+            };
+            let preview = |r| service.preview_commit(&permit, &registration, r, Some(1));
+            let plan = preview(&request).unwrap();
+            assert_ne!(plan.tree, original.tree);
+            let remote = common.join("refs/remotes/origin/feat");
+            std::fs::create_dir_all(&remote).unwrap();
+            std::fs::write(remote.join("demo"), format!("{}\n", original.head)).unwrap();
+            assert!(preview(&request).is_none());
+            std::fs::remove_file(remote.join("demo")).unwrap();
+            std::fs::write(hooks.join("post-commit"), script).unwrap();
+            assert!(preview(&request).is_none());
+            std::fs::remove_file(hooks.join("post-commit")).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(fx.workspace.join("file")).unwrap(),
+                "candidate\n"
+            );
+            std::fs::write(&extra, "keep").unwrap();
+            assert!(preview(&request).is_none());
+            assert_eq!(std::fs::read_to_string(&extra).unwrap(), "keep");
+            std::fs::remove_file(&extra).unwrap();
+            std::fs::write(fx.workspace.join("file"), "newer").unwrap();
+            assert!(preview(&request).is_none());
+            std::fs::write(fx.workspace.join("file"), "candidate\n").unwrap();
             clean_git(&fx.workspace, &["commit", "-m", "candidate"]);
+            assert!(preview(&request).is_none());
             let compare = |base| service.candidate_diff(&permit, probe.clone(), Some(1), base);
             let diff = compare(original.clone()).await.unwrap();
             assert_ne!(diff.version.head, original.head);

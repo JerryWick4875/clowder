@@ -287,3 +287,38 @@ test('a follow-up sends only the reviewed draft once and queries the original op
   expect(operations[1]).toMatchObject({ request_id: operations[0]?.request_id, approval: { issue, actor: 'tester' } })
   expect(operations[2]?.original).toEqual(operations[0]?.request_id)
 })
+
+test('candidate commit binds the exact message, clears edited previews and only queries uncertain writes', async () => {
+  const actions: string[] = []
+  const head = 'a'.repeat(40)
+  const subject = 'feat(web): 支持草稿'
+  const intent = { message: subject, head, task_id: 'task', permit: { files: ['note.txt'] },
+    plan: { tree: 'c'.repeat(40), manifest: 'd'.repeat(64), changes: ['M'] } }
+  vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    const body = { ...input, task_id: 'task', directory: '/work', branch: 'feat/42', base: head, head, bound_request: 'bound' }
+    if (url === '/api/github/binding') return Response.json({ ...body, session_id: 'root', environment_id: 'linux',
+      instance_id: 'tool', generation: 1, system_account: 'trial', needs_review: false, candidate_commit_v1: true })
+    actions.push(input.action)
+    if (input.action === 'inspect') return Response.json({ ...body, history: [], can_run: true, intent, confirmation: 'once' })
+    if (input.action === 'confirm') throw new Error('lost')
+    return Response.json({ ...body, history: [], can_run: true })
+  })
+  render(<TicketPreview binding repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  fireEvent.change(screen.getByLabelText('票号'), { target: { value: '42' } })
+  fireEvent.click(screen.getByText('查询绑定'))
+  const message = await screen.findByLabelText('提交说明')
+  fireEvent.change(message, { target: { value: subject } })
+  fireEvent.click(screen.getByText('核对暂存内容'))
+  await screen.findByText(/note.txt/)
+  fireEvent.change(message, { target: { value: '另一条说明' } })
+  expect(screen.queryByText('确认本地提交')).toBeNull()
+  fireEvent.change(message, { target: { value: subject } })
+  fireEvent.click(screen.getByText('核对暂存内容'))
+  fireEvent.click(await screen.findByText('确认本地提交'))
+  await screen.findByRole('alert')
+  fireEvent.click(screen.getByText('查询提交记录'))
+  await screen.findByText(/未查到原请求/)
+  expect(screen.queryByText('确认本地提交')).toBeNull()
+  expect(actions).toEqual(['inspect', 'inspect', 'confirm', 'history'])
+})

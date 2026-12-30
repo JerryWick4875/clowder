@@ -168,6 +168,9 @@ impl Trial {
         response["task_id"] = json!(task.task_id);
         response["bound_request"] = json!(plan.bound_request);
         response["needs_review"] = json!(review);
+        if self.registration.candidate_commit_v1.is_some() {
+            response["candidate_commit_v1"] = json!(true);
+        }
         if let Some(recipe) = &self.registration.check_recipe {
             response["check_recipe"] = json!(recipe);
         }

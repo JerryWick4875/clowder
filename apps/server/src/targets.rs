@@ -412,6 +412,7 @@ type FilePendingMap = FilePendingResponses;
 
 #[derive(PartialEq)]
 enum RepositoryAction {
+    Commit,
     Git,
     Inspect,
     Check,
@@ -419,6 +420,7 @@ enum RepositoryAction {
 }
 
 enum RepositoryReply {
+    Commit(Box<clowder_protocol::CommitReply>),
     Check(Box<clowder_protocol::ProjectReceipt>),
     Git(GitResponse),
     Inspection(WorktreeInspection),
@@ -977,6 +979,7 @@ pub struct DaemonCapabilities {
     pub candidate_diff: bool,
     pub worktree_inspection: bool,
     pub project_check: bool,
+    pub candidate_commit: bool,
     pub windows_direct_chat: bool,
     pub delegation_supplement: bool,
     pub chat_references: bool,
@@ -5127,6 +5130,14 @@ impl TargetBroker {
         self.complete_read(pending, RepositoryReply::Inspection(response))
     }
 
+    pub(crate) fn complete_commit(
+        &self,
+        pending: &GitPendingMap,
+        reply: clowder_protocol::CommitReply,
+    ) -> bool {
+        self.complete_read(pending, RepositoryReply::Commit(Box::new(reply)))
+    }
+
     pub(crate) fn complete_project_check(
         &self,
         pending: &GitPendingMap,
@@ -5137,6 +5148,7 @@ impl TargetBroker {
 
     fn complete_read(&self, pending: &GitPendingMap, response: RepositoryReply) -> bool {
         let id = match &response {
+            RepositoryReply::Commit(r) => &r.request.target.probe.request_id,
             RepositoryReply::Check(r) => &r.check.probe.request_id,
             RepositoryReply::Git(git) => &git.request_id,
             RepositoryReply::Inspection(reply) => &reply.probe.request_id,
@@ -5298,6 +5310,42 @@ impl TargetBroker {
         Ok(version)
     }
 
+    pub(crate) async fn candidate_commit(
+        &self,
+        request: clowder_protocol::CommitRequest,
+    ) -> Result<clowder_protocol::CommitReply, TargetError> {
+        let probe = &request.target.probe;
+        let payload = serde_json::to_string(&clowder_protocol::CommitFrame::CandidateCommit(
+            request.clone(),
+        ))
+        .map_err(|_| TargetError::InvalidResponse)?;
+        let reply = self
+            .exchange_repository(
+                probe.request_id.clone(),
+                probe.permit.environment_id.clone(),
+                probe.permit.session_id.clone(),
+                probe.generation,
+                payload,
+                RepositoryAction::Commit,
+            )
+            .await?;
+        let RepositoryReply::Commit(reply) = reply else {
+            return Err(TargetError::Mismatch);
+        };
+        if reply.request != request
+            || !match (&request.intent, &reply.preview, &reply.report) {
+                (None, Some(plan), None) => plan.valid_for(&request.target),
+                (Some(intent), None, Some(report)) => {
+                    report.valid_for(&request.target, &intent.plan)
+                }
+                _ => false,
+            }
+        {
+            return Err(TargetError::Mismatch);
+        }
+        Ok(*reply)
+    }
+
     pub(crate) async fn project_check(
         &self,
         check: clowder_protocol::ProjectCheck,
@@ -5392,6 +5440,7 @@ impl TargetBroker {
             }
             if entry.daemon_capabilities.windows_direct_chat
                 || action != RepositoryAction::Git && !entry.daemon_capabilities.worktree_inspection
+                || action == RepositoryAction::Commit && !entry.daemon_capabilities.candidate_commit
                 || action == RepositoryAction::Check && !entry.daemon_capabilities.project_check
                 || action == RepositoryAction::Candidate
                     && !entry.daemon_capabilities.candidate_diff
@@ -5475,7 +5524,7 @@ impl TargetBroker {
             registration_id,
         };
         tracing::info!(request_id=%request_id,session_id=%session_id,environment_id=%environment_id,"git request dispatched");
-        let timeout = if action == RepositoryAction::Check {
+        let timeout = if matches!(action, RepositoryAction::Check | RepositoryAction::Commit) {
             Duration::from_secs(6 * 3600)
         } else {
             self.git_timeout

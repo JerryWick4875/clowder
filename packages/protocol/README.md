@@ -51,3 +51,7 @@
 协议 1 另行协商 `just_check_v1`，仅适用于同时支持 `worktree_inspection_v1` 的[隔离连接](../../apps/daemon/README.md#离线检查环境)。Server 在取得一次执行权后发送 `run_project_check`，内含工作树 `probe`、`version`、配方标识、任务、尝试、修订与授权修订。沿用当前连接的仓库队列，单独核对动作和能力。Daemon 在 `project_receipt` 回显完整 `check`，另附 `report` 的结束情况、时间、退出码和受限摘要。字段见 [worktree.rs](src/worktree.rs)。不传命令文本、日志、凭据或宿主运行时路径。旧端不派发，失联或回执不符按原号待核对，不转聊天或自动重试。
 
 仅确认工作树与预览版本不符时返回 `changed`。若已观察到内层退出，但结束时无法核对工作树，`unknown` 保留实际退出码、时间和摘要。未知结果不释放执行权。
+
+### 单个本地候选
+
+`candidate_commit_v1` 只供独立 Linux 合成试用双方显式登记。沿用协议 1，另需 `worktree_inspection_v1`。单独的 `candidate_commit` 与 `commit_reply` 帧携带完整目标及本次操作，预览和执行共用目标，只有执行含确认后的说明、版本、清单、任务、尝试、修订及授权代次。响应须匹配原请求，成功须有退出 0、完整提交 ID、唯一父提交等于原基线且实际树等于确认树。缺证明、换代或终态丢失时保留占用，禁止重发。旧端及普通 Git、聊天、令牌入口不获得写权限。

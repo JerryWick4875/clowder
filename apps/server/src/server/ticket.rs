@@ -12,6 +12,7 @@ use std::io::{IsTerminal, Read};
 struct Registration {
     isolated_https: bool,
     check_recipe: Option<String>,
+    candidate_commit_v1: Option<clowder_protocol::CommitPermit>,
     account_id: i64,
     username: String,
     repo: String,
@@ -48,6 +49,14 @@ impl Registration {
         // GitHub's installation repository list does not name the installation.
         let identity = Sha256::digest(format!("{}:{}", record.installation_id, record.token));
         (record.isolated_https
+            && record.candidate_commit_v1.as_ref().is_none_or(|permit| {
+                permit.valid()
+                    && record.claim_sandbox.is_some()
+                    && permit
+                        .files
+                        .iter()
+                        .all(|s| !clowder_github::contains_secret(s))
+            })
             && record
                 .check_recipe
                 .as_ref()
@@ -210,6 +219,7 @@ pub(super) struct Trial {
     permits: Semaphore,
     checks: Mutex<HashMap<String, check::Pending>>,
     authority: u64,
+    commits: Mutex<HashMap<String, check::CommitPending>>,
     report_previews: Mutex<HashMap<String, binding::report::Preview>>,
     pending: Mutex<HashMap<String, binding::Confirmation>>,
 }
@@ -261,6 +271,7 @@ impl Trial {
             revision: auth::generate_token(),
             permits: Semaphore::new(2),
             checks: Mutex::default(),
+            commits: Mutex::default(),
             authority: OsRng.next_u64().max(1),
             report_previews: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
