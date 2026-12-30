@@ -1,6 +1,7 @@
 //! A preview is one short-lived, browser-local confirmation of a fixed target.
 //! Claims require separate approval and only run against the local sandbox.
 mod claim;
+mod overview;
 use super::*;
 use crate::db::development::{Binding, Claim, DevelopmentTask, Phase, Target, Ticket};
 use clowder_protocol::{WorktreePermit, WorktreeProbe};
@@ -12,6 +13,7 @@ enum Action {
     Inspect,
     Confirm,
     Lookup,
+    Overview,
     InspectClaim,
     Claim,
 }
@@ -23,6 +25,7 @@ pub(in crate::server) struct Input {
     request_id: String,
     revision: String,
     repo: String,
+    #[serde(default)]
     number: i64,
     ticket_digest: Option<String>,
     confirmation: Option<String>,
@@ -73,12 +76,17 @@ pub(in crate::server) async fn handle(
     if input.revision != trial.revision || input.repo != registration.repo {
         return denied();
     }
-    if !(1..=9_007_199_254_740_991).contains(&input.number)
+    let valid_number = match input.action {
+        Action::Overview => input.number == 0,
+        _ => (1..=9_007_199_254_740_991).contains(&input.number),
+    };
+    if !valid_number
         || !clowder_protocol::is_valid_chat_request_id(&input.request_id)
         || clowder_github::contains_secret(&input.request_id)
         || matches!(input.action, Action::Confirm | Action::Claim) != input.confirmation.is_some()
         || (input.action == Action::Claim) != input.approvals.is_some()
-        || (input.action != Action::Lookup) != input.ticket_digest.is_some()
+        || (!matches!(input.action, Action::Lookup | Action::Overview))
+            != input.ticket_digest.is_some()
     {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     }
@@ -90,6 +98,9 @@ pub(in crate::server) async fn handle(
         return rate_limited(1);
     };
     let owner = context.account_id;
+    if input.action == Action::Overview {
+        return trial.overview(&state, p, browser.session_id, &input).await;
+    }
     if input.action == Action::Lookup {
         let Ok(Some(task)) =
             state

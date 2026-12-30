@@ -603,8 +603,11 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
       return false
     }
     const current = ticketTrial(session.account.ticket_trial)
-    return !expected || (current?.repo === expected.repo && current?.revision === expected.revision)
+    return !expected || (current?.repo === expected.repo && current.revision === expected.revision &&
+      current.binding === expected.binding && current.sandbox === expected.sandbox)
   }, [account, csrfToken, expireSession])
+
+  const verifyTrial = useCallback((signal: AbortSignal) => verifyLogin(signal, trial), [verifyLogin, trial])
 
   const revalidate = useCallback(async (signal: AbortSignal) => {
     if (!await verifyLogin(signal)) return false
@@ -1103,6 +1106,8 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
           draftGuard={guard}
           remind={loggingOut ? undefined : remind}
           revalidate={revalidate}
+          taskTrial={route === 'chat' && !managing && !loggingOut && trial?.binding
+            ? { ...trial, verify: verifyTrial } : undefined}
           handshakeFailures={handshakeFailures}
           environments={environments}
           csrfToken={csrfToken}
@@ -1306,7 +1311,7 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
         </p>
       </main>
       {route === 'ticket' && trial && !loggingOut && (
-        <TicketPreview {...trial} csrfToken={csrfToken} revalidate={signal => verifyLogin(signal, trial)} />
+        <TicketPreview {...trial} csrfToken={csrfToken} revalidate={verifyTrial} />
       )}
       {route === 'tokens' && (
         <main className={styles.content}>

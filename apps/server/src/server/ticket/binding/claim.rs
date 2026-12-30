@@ -93,7 +93,10 @@ impl Trial {
         )
     }
 
-    async fn readback(&self, task: &DevelopmentTask) -> Option<Value> {
+    pub(in crate::server::ticket) async fn readback(
+        &self,
+        task: &DevelopmentTask,
+    ) -> Option<Value> {
         let plan = task.claim.as_ref()?;
         let Step::Claim(effect) = task.step else {
             return None;

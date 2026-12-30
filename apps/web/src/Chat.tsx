@@ -39,6 +39,7 @@ import {
 } from 'lucide-react'
 import { usePendingReminders, type Remind } from './BrowserReminders'
 import { groups, useSessionActivity, verifyInteraction, type Pending, type CapabilityCheck } from './useSessionActivity'
+import { TaskOverview, type TaskTrial } from './TaskOverview'
 import { useChatRecovery } from './useChatRecovery'
 import { DelegationTree, readPendingChild } from './DelegationTree'
 import { DelegationDispatch } from './DelegationDispatch'
@@ -3728,6 +3729,7 @@ const recoveryStatus = {
 export function Chat({
   remind,
   handshakeFailures = 0,
+  taskTrial,
   revalidate,
   environments,
   csrfToken,
@@ -3761,6 +3763,7 @@ export function Chat({
   onChatEventsConsumed?: (throughNonce: number) => void
   remind?: Remind
   handshakeFailures?: number
+  taskTrial?: TaskTrial
   revalidate?: (signal: AbortSignal) => Promise<boolean>
   onSessionExpired: () => void
 }) {
@@ -6209,6 +6212,10 @@ export function Chat({
     })),
   )
   const incomplete = activity.missing || sessions?.some((session) => !byId.has(session.id))
+  const taskOverview = taskTrial && recovery.accountReady && connection === 'connected' && sessions && !sessionsError && environments && (
+    <TaskOverview trial={taskTrial} csrfToken={csrfToken} sessions={sessions} environments={environments}
+      open={root => { nav.close(); selectSession(root) }} />
+  )
   const sessionList = (
       <aside ref={listRef} tabIndex={-1} className={styles.sessionList} aria-label="会话导航">
         <div className={styles.statusRow}>
@@ -6232,6 +6239,7 @@ export function Chat({
             })
           }} />
         )}
+        {taskOverview}
         {hasEnvironments && activity.stale && (
           <div aria-live="polite">
             <small>
@@ -6318,7 +6326,7 @@ export function Chat({
             <span>选好目标或 Bot 后发送第一条消息，会创建一条 Clowder 会话。</span>
           </Empty>
         ) : (
-          <ul className={styles.sessionItems}>
+          <ul className={styles.sessionItems} data-with-task={taskOverview ? true : undefined}>
             {sessionFilter.visible.map(({ session, item, status, ended }) => (
               <li key={session.id}>
                 <button
