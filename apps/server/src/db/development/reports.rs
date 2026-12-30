@@ -15,7 +15,7 @@ pub(crate) struct Report {
     ended: Option<i64>,
 }
 
-fn authorize(
+pub(super) fn authorize(
     db: &Connection,
     owner: i64,
     login: i64,

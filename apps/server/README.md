@@ -446,6 +446,15 @@ Server 集成测试需要可写的本地临时目录，文件系统须支持硬�
 
 成功派发后用 `history` 核对执行记录，可传 `push.original` 指定原请求号，否则核对最近一次。操作记录保留启动和结束时间、钩子及 Git 的退出码、完成时远端提交。当前回读仅供核对。失联、换代或结果不明时保留原占用，不重发、不按相同提交推断成功。停用时去掉双端推送登记，保留试用库、执行记录与裸仓。无数据库迁移。
 
+### 本人确认草稿 PR
+
+仅在[离线推送试用](#本人确认离线推送)的 Server 上给 [领取替身](#单票领取替身) 的 `claim_sandbox` 另加 `"draft_pr": true`。须先完成领取、本次候选提交和推送。沿用同一私有 Unix 套接字，不接收真实凭据。停用时移除开关并保留隔离库和替身记录。无数据库迁移。部署者须核实替身独占本票和分支、能核对同一裸仓和隔离主干、完整列出相关 PR 并提供下列保证，否则保持关闭。
+
+- `GET /repos/{repo}/draft-target/{number}` 返回完整的 `target` 和 `pulls`。前者包含 `repo`、`repo_id`、`number`、`issue_id`、独占分支 `branch`、主干 `base`（固定 main）和 `base_sha`、远端候选 `head`、`tree` 与完整的父提交数组 `parents`。主干仍须为原基线且是唯一父提交。后者列出本票或分支的所有 PR，含关闭的记录，不能分页。创建前必须为空。
+- `POST /drafts` 接收上述 `target`，另含 `operation`、`task_id`、`attempt_id`、`claim_request`、`push_request`、`actor`、`actor_id`、`ticket_digest`、`parent`、`parent_id`（字符串）、`title`、`body` 与固定的 `draft: true`。替身独立核对发布人、领取归属、父规格和推送目标，仅在版本不变且仍没有相关 PR 时原子创建一次，持久记录操作。返回 200、原请求对象和新增的 `created`（数字 `id`、`number` 与规范的 `url`）。`GET /drafts/{operation}` 返回相同回执。另从实际 PR 构造 `pulls` 条目，字段与回执相同，另带 `state`。仅唯一、开放、逐项一致的草稿可核实。
+
+Web 通过同源 HTTPS 本人登录和 CSRF 使用 `POST /api/github/draft`，沿用检查入口的请求字段，另传 `draft.bound_request`、`draft.claim_request`。`inspect` 生成中文模板，`confirm` 限同一次登录、同一请求号和两分钟内有效的单次确认。未授权返回 403，版本、归属或唯一性无法核实返回 409。只用 `history` 查询，`draft.original` 可指定原号。结果不明时保持待核对，不能重发。核实后保留编号与地址。地址仅用于核对，禁止在真实仓库执行。附件、评审、转 Ready 和合并均未授权。
+
 ## 本人核准新开发会话
 
 仅适用于[独立 HTTPS 试用](../../docs/adr/0042-development-contract.md#仅为新开发会话核准申请范围593)中的 Linux 普通账号。沿用[单票领取替身](#单票领取替身)的无凭据登记，仅调用 GET。沿用[专用工作树绑定](#专用工作树绑定)的项目隔离、目录身份和基线要求，跳过原来的直聊会话准备步骤。使用全新的专用实例 ID，如 `codex-development`，将 `binding.session_id` 固定为 `new`，在 `binding` 同级加上以下登记。

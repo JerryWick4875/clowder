@@ -5,6 +5,7 @@ import { ProjectChecks } from './ProjectChecks'
 import { newRequestId } from './requestId'
 import { CandidateCommit } from './CandidateCommit'
 import { CandidatePush } from './CandidatePush'
+import { CandidateDraft } from './CandidateDraft'
 import { CandidateDiff } from './CandidateDiff'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
@@ -194,6 +195,7 @@ export interface Binding {
   check_recipe?: string
   candidate_commit_v1?: boolean
   candidate_push_v1?: boolean
+  draft_pr?: boolean
   needs_review?: boolean
   can_claim?: boolean
   actor?: string
@@ -398,6 +400,8 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
       }} />}
     {view?.task_id && !view.confirmation && view.candidate_push_v1 && <CandidatePush
       key={`push-${commit}`} binding={view} csrfToken={csrfToken} revalidate={revalidate} onSubmit={() => setPush(n => n + 1)} />}
+    {sandbox && view?.draft_pr && view.task_id && view.claim_request && !view.confirmation && <CandidateDraft
+      key={`draft-${commit}-${push}`} binding={view} csrfToken={csrfToken} revalidate={revalidate} />}
     {view?.can_claim && view.check_recipe === 'just_check_v1' &&
       <p className={styles.note}>如需在替身领取，请先领取。先运行检查后，本次绑定只能做本地核对。</p>}
     {view?.task_id && view.bound_request && !view.confirmation && view.check_recipe === 'just_check_v1' &&

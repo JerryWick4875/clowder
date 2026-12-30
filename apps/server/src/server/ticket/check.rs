@@ -2,12 +2,14 @@
 //! cannot cancel the observer or reissue an ambiguous operation.
 use super::*;
 mod commit;
+mod draft;
 mod push;
 use crate::db::development::DevelopmentTask;
 use clowder_protocol::{
     PROJECT_CHECK, ProjectCheck, WorktreePermit, WorktreeProbe, WorktreeVersion,
 };
 pub(super) use commit::CommitPending;
+pub(super) use draft::DraftPending;
 pub(super) use push::PushPending;
 use std::time::Instant;
 
@@ -31,6 +33,7 @@ pub(in crate::server) struct Input {
     confirmation: Option<String>,
     commit: Option<commit::Input>,
     push: Option<push::Input>,
+    draft: Option<draft::Input>,
 }
 
 pub(super) struct Pending {
@@ -60,7 +63,12 @@ pub(in crate::server) async fn handle(
     if !matches!(browser.transport, Transport::Https)
         || context.account_id != registration.account_id
         || context.username != registration.username
-        || if uri.path() == "/api/github/push" {
+        || if uri.path() == "/api/github/draft" {
+            !registration
+                .claim_sandbox
+                .as_ref()
+                .is_some_and(|s| s.draft_pr)
+        } else if uri.path() == "/api/github/push" {
             registration.candidate_push_v1.is_none()
         } else if uri.path() == "/api/github/commit" {
             registration.candidate_commit_v1.is_none()
@@ -80,7 +88,9 @@ pub(in crate::server) async fn handle(
         || input.repo != registration.repo
         || (uri.path() == "/api/github/commit") != input.commit.is_some()
         || (uri.path() == "/api/github/push") != input.push.is_some()
-        || ((input.commit.is_some() || input.push.is_some()) && uri.query().is_some())
+        || (uri.path() == "/api/github/draft") != input.draft.is_some()
+        || ((input.commit.is_some() || input.push.is_some() || input.draft.is_some())
+            && uri.query().is_some())
     {
         return denied();
     }
@@ -148,6 +158,9 @@ impl Trial {
         task: &DevelopmentTask,
         p: &WorktreePermit,
     ) -> Option<Value> {
+        if let Some(draft) = &input.draft {
+            return self.draft(state, login, input, task, p, draft).await;
+        }
         if let Some(push) = &input.push {
             return self.push(state, login, input, task, p, push).await;
         }
