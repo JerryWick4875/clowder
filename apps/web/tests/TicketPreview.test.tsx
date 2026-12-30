@@ -669,3 +669,51 @@ test('restricted worktree mode needs a fresh choice for this Codex session befor
   expect(requests.map(r => r.action)).toEqual([...Array(5).fill('lookup_development'), 'run_patch'])
   expect(requests[5]).toMatchObject({ request_id: original, patch: { task_id: 'task', attempt_id: 'attempt', revision: 1 } })
 })
+
+test('review requires selecting the probed read-only instance and only looks up the original after response loss', async () => {
+  const entry = { request_id: 'check', phase: 'Confirmed', head: 'a'.repeat(40), tree: 'b'.repeat(40), manifest: 'c'.repeat(64),
+    report: { result: 'finished', started_ms: 1, elapsed_ms: 2, exit_code: 0,
+      summary: { suites: [], first_failure: null, incomplete: false } } }
+  let rerun = false
+  const actions: { action: string; request_id: string }[] = []
+  vi.stubGlobal('fetch', async (path: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    if (path.endsWith('/binding')) return Response.json({ ...input, task_id: 'task', bound_request: 'bound',
+      session_id: 'root', environment_id: 'linux', instance_id: 'tool', system_account: 'trial', directory: '/work',
+      generation: 1, branch: 'demo', base: 'd'.repeat(40), needs_review: false, check_recipe: 'just_check_v1' })
+    if (path.endsWith('/check')) return Response.json({ ...input, history: rerun ? [entry, { ...entry, request_id: 'repeat' }] : [entry], can_run: true, recipe: 'just_check_v1',
+      proof_drafts: true, review_v1: true, review_available: !rerun })
+    actions.push(input)
+    if (input.action === 'confirm') throw new Error('lost')
+    return Response.json({ ...input, bound_request: 'bound', operation: actions[0]?.request_id,
+      check_request: entry.request_id, head: entry.head, tree: entry.tree, manifest: entry.manifest,
+      target: { environment_id: 'remote', instance_id: 'codex-audit', system_account: 'tester' },
+      ...(input.action === 'inspect' ? { prompt: 'AC01 差异和证据', confirmation: 'once' } : { completed: rerun, current_check: rerun ? 'repeat' : 'check' }) })
+  })
+  render(<TicketPreview sandbox binding repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  fireEvent.change(screen.getByLabelText('票号'), { target: { value: '42' } })
+  fireEvent.click(screen.getByText('查询绑定'))
+  fireEvent.click(await screen.findByText('查询检查记录'))
+  fireEvent.click(await screen.findByText('探测只读审核实例'))
+  await screen.findByText('AC01 差异和证据')
+  const send = screen.getByRole('button', { name: '确认发起一次审核' }) as HTMLButtonElement
+  expect(send.disabled).toBe(true)
+  fireEvent.click(screen.getByRole('radio', { name: /codex-audit/ }))
+  fireEvent.click(screen.getByRole('checkbox', { name: /已核对审核输入/ }))
+  fireEvent.click(send)
+  fireEvent.click(send)
+  await screen.findByRole('alert')
+  expect(screen.queryByText('探测只读审核实例')).toBeNull()
+  fireEvent.click(screen.getByText('查询审核请求'))
+  await screen.findByText(/审核结果待核对/)
+  expect(actions.map(a => a.action)).toEqual(['inspect', 'confirm', 'history'])
+  expect(actions[1]).toMatchObject({ request_id: actions[0]?.request_id, confirmation: 'once', review: { instance_id: 'codex-audit' } })
+  expect(actions[2]).toMatchObject({ review: { original: actions[0]?.request_id } })
+  rerun = true
+  fireEvent.click(screen.getByText('查询检查记录'))
+  fireEvent.click(await screen.findByText('查询审核请求'))
+  await screen.findByText('原审核检查 check')
+  await screen.findByText('历史审核 · 检查已重跑，原回复不适用于当前检查。')
+  expect(screen.queryByText('探测只读审核实例')).toBeNull()
+  expect(actions[3]).toMatchObject({ action: 'history', review: { check_request: 'repeat' } })
+})

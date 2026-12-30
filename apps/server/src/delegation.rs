@@ -1802,15 +1802,15 @@ struct CreateDelegationHttpRequest {
     references: Vec<ChatReferenceHttp>,
 }
 
-fn new_delegation_id() -> String {
+pub(crate) fn new_delegation_id() -> String {
     format!("dlg_{}", &auth::generate_token()[..24])
 }
 
-fn new_child_request_id() -> String {
+pub(crate) fn new_child_request_id() -> String {
     format!("creq_{}", &auth::generate_token()[..24])
 }
 
-fn new_reserved_child_session_id() -> String {
+pub(crate) fn new_reserved_child_session_id() -> String {
     format!("ses_{}", &auth::generate_token()[..24])
 }
 

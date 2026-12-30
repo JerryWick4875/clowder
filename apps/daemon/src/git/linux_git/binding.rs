@@ -59,6 +59,46 @@ impl GitService {
         Some(())
     }
 
+    pub(crate) fn review_snapshot(
+        &self,
+        local: &WorktreePermit,
+        request: &clowder_protocol::ReviewRequest,
+        generation: Option<u64>,
+        destination: &Path,
+    ) -> Option<()> {
+        let probe = &request.probe;
+        if local.session_id != "new"
+            || local.repo != probe.repo
+            || local.repo_id != probe.repo_id
+            || local.branch != probe.branch
+            || local.environment_id != probe.target.environment_id
+            || local.system_account != probe.target.system_account
+            || local.instance_id != probe.target.instance_id
+            || !probe.version.valid()
+        {
+            return None;
+        }
+        self.verify_identity(
+            local,
+            &WorktreeProbe {
+                request_id: request.request_id.clone(),
+                generation: probe.generation,
+                permit: local.clone(),
+            },
+            generation,
+        )?;
+        let _permit = self.concurrency.try_acquire(&local.session_id)?;
+        match inspect(
+            local,
+            Instant::now() + self.request_timeout,
+            &AtomicBool::new(false),
+            Some(destination),
+        )? {
+            WorktreeState::Clean(actual) if actual == probe.version => Some(()),
+            _ => None,
+        }
+    }
+
     fn check_session(&self, local: &WorktreePermit) -> Option<()> {
         let row = self.chat.session_file_binding(&local.session_id).ok()??;
         (row.environment_id == local.environment_id

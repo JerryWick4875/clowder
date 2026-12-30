@@ -877,7 +877,17 @@ fn proof_publication_reserves_one_revision_until_readback() {
         .create_login_session(1, &[1; 32], "csrf", 0, i64::MAX)
         .unwrap();
     let mut db = store.development_tasks();
-    let task = db.bind(1, login, "bind", &target()).unwrap().task;
+    db.connection().execute_batch("
+        UPDATE chat_sessions SET id='implementation_001' WHERE id='root';
+        INSERT INTO environments VALUES('review','linux',0);
+        INSERT INTO environment_identities(environment_id,device_name,system_account,status,created_at)
+            VALUES('review','linux','user','active',0);
+        INSERT INTO pairing_invitations(id,token_hash,created_by_account_id,created_at,expires_at,status,environment_id)
+            VALUES('review',X'07',1,0,1,'consumed','review');
+    ").unwrap();
+    let mut source = target();
+    source.binding.session_id = "implementation_001".into();
+    let task = db.bind(1, login, "bind", &source).unwrap().task;
     let (task, _) = claim_for_draft(&mut db, login, task);
     let intent = json!({"operation":"draft"});
     let pending = db.begin_draft(1, login, &task, "draft", &intent).unwrap();
@@ -944,8 +954,67 @@ fn proof_publication_reserves_one_revision_until_readback() {
             .is_err()
     );
     assert!(send(login, "retry", "saved").is_err());
+    let probe = clowder_protocol::ReviewProbe {
+        target: clowder_protocol::ReviewTarget {
+            environment_id: "review".into(),
+            system_account: "user".into(),
+            instance_id: "codex".into(),
+        },
+        generation: 3,
+        repo: "demo/client".into(),
+        repo_id: 7,
+        branch: source.binding.branch.clone(),
+        version: version.clone(),
+    };
+    let request = clowder_protocol::ReviewRequest {
+        request_id: "probe_0000000001".into(),
+        job: probe.delegate(
+            &source.binding.session_id,
+            "dlg_000000000001",
+            "creq_000000000001",
+            "ses_000000000001",
+            "AC01".into(),
+        ),
+        probe,
+    };
+    let review = |id| db.begin_review(1, login, &current, id, "first", &request);
+    assert!(
+        db.begin_review(1, login, &current, "early", "wrong", &request)
+            .is_err()
+    );
+    let mut wrong = request.clone();
+    wrong.probe.target.environment_id = "env2".into();
+    assert!(
+        db.review(1, login, &current, &wrong.probe.target, None)
+            .is_err()
+    );
+    review("review").unwrap();
+    assert!(review("concurrent").is_err());
+    assert!(save("blocked", Some("saved"), proof.clone()).is_err());
+    assert!(
+        db.finish_review(1, login, &current, "review", &wrong, "reply")
+            .is_err()
+    );
+    let lookup = || {
+        db.review(1, login, &current, &request.probe.target, None)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(lookup()["operation"], "review");
+    assert_eq!(lookup()["check"], "check");
+    assert!(
+        db.review(1, login, &current, &request.probe.target, Some("wrong"))
+            .unwrap()
+            .is_none()
+    );
+    assert!(lookup()["answer"].is_null());
+    db.finish_review(1, login, &current, "review", &request, "reply")
+        .unwrap();
+    assert_eq!(lookup()["answer"], "reply");
+    assert!(review("repeat").is_err());
     save("copy", Some("saved"), proof).unwrap();
     assert!(send(login, "same", "copy").is_err());
+    assert!(review("after_save").is_err());
     save(
         "amended",
         Some("copy"),

@@ -9,6 +9,7 @@ mod checks;
 mod patches;
 mod proof;
 pub(crate) mod reports;
+mod reviews;
 #[cfg(test)]
 mod tests;
 

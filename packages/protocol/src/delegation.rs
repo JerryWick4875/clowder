@@ -818,7 +818,7 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     encode_hex_lower(&sha256_bytes(data))
 }
 

@@ -250,6 +250,7 @@ fn router_for(state: AppState, transport: Transport) -> Router {
             "/api/github/publication",
             post(ticket::check::handle).layer(DefaultBodyLimit::max(14 * 1024 * 1024)),
         )
+        .route("/api/github/review", post(ticket::check::handle))
         .route("/api/github/check", post(ticket::check::handle))
         .route(
             "/api/github/proof",
@@ -7498,6 +7499,10 @@ async fn daemon_websocket(
     } else {
         crate::targets::DaemonCapabilities {
             windows_direct_chat: false,
+            review: https_only.is_some()
+                && daemon_supports(&headers, clowder_protocol::REVIEW_CAPABILITY)
+                && !daemon_supports(&headers, clowder_protocol::WORKTREE_CAPABILITY)
+                && !daemon_supports(&headers, clowder_protocol::DEVELOPMENT_CAPABILITY),
             patch: https_only.is_some()
                 && daemon_supports(&headers, clowder_protocol::PATCH_CAPABILITY),
             development: https_only.is_some()
@@ -8900,6 +8905,9 @@ async fn run_daemon_reader<St>(
                             && let Ok(clowder_protocol::WorktreeFrame::ProjectReceipt(receipt))=serde_json::from_str(text.as_str())
                         {
                             state.targets.complete_project_check(&git_pending,receipt);
+                        } else if frame_type==Some("review_reply")
+                            && let Ok(StrictJson(clowder_protocol::ReviewFrame::ReviewReply(reply)))=serde_json::from_str::<StrictJson<clowder_protocol::ReviewFrame>>(text.as_str()){
+                            state.targets.complete_review(&git_pending,reply);
                         } else if frame_type==Some("patch_reply")
                             && let Ok(StrictJson(clowder_protocol::WorktreeFrame::PatchReply(reply)))=serde_json::from_str::<StrictJson<clowder_protocol::WorktreeFrame>>(text.as_str()){
                             state.targets.complete_patch(&git_pending,reply);

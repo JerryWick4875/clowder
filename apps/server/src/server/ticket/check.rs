@@ -5,6 +5,7 @@ mod commit;
 mod draft;
 mod publication;
 mod push;
+mod review;
 use crate::db::development::DevelopmentTask;
 use clowder_protocol::{
     PROJECT_CHECK, ProjectCheck, WorktreePermit, WorktreeProbe, WorktreeVersion,
@@ -36,6 +37,7 @@ pub(in crate::server) struct Input {
     push: Option<push::Input>,
     draft: Option<draft::Input>,
     publication: Option<publication::Input>,
+    review: Option<review::Input>,
 }
 
 pub(super) struct Pending {
@@ -65,7 +67,9 @@ pub(in crate::server) async fn handle(
     if !matches!(browser.transport, Transport::Https)
         || context.account_id != registration.account_id
         || context.username != registration.username
-        || if uri.path() == "/api/github/publication" {
+        || if uri.path() == "/api/github/review" {
+            registration.review_v1.is_none()
+        } else if uri.path() == "/api/github/publication" {
             !registration
                 .claim_sandbox
                 .as_ref()
@@ -97,7 +101,9 @@ pub(in crate::server) async fn handle(
         || (uri.path() == "/api/github/push") != input.push.is_some()
         || (uri.path() == "/api/github/draft") != input.draft.is_some()
         || (uri.path() == "/api/github/publication") != input.publication.is_some()
-        || ((input.publication.is_some()
+        || (uri.path() == "/api/github/review") != input.review.is_some()
+        || ((input.review.is_some()
+            || input.publication.is_some()
             || input.commit.is_some()
             || input.push.is_some()
             || input.draft.is_some())
@@ -134,7 +140,8 @@ pub(in crate::server) async fn handle(
         return missing();
     }
     let response = trial.check(&state, browser.session_id, &input, &task, p);
-    match tokio::time::timeout(Duration::from_secs(15), response).await {
+    let seconds = if input.review.is_some() { 40 } else { 15 };
+    match tokio::time::timeout(Duration::from_secs(seconds), response).await {
         Ok(Some(data)) => ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response(),
         _ => error_response(StatusCode::CONFLICT, "unverified"),
     }
@@ -169,6 +176,11 @@ impl Trial {
         task: &DevelopmentTask,
         p: &WorktreePermit,
     ) -> Option<Value> {
+        if let Some(review) = &input.review {
+            return self
+                .request_review(state, login, input, task, p, review)
+                .await;
+        }
         if let Some(evidence) = &input.publication {
             return self
                 .publish_proof(state, login, input, task, p, evidence)
@@ -307,6 +319,16 @@ impl Trial {
                 && task.claim.is_some()
             {
                 response["proof_publication"] = json!(true);
+                if let Some(target) = &self.registration.review_v1 {
+                    response["review_v1"] = json!(true);
+                    response["review_available"] = json!(
+                        can_run
+                            && history.last().is_some_and(|entry| entry.head == b.head
+                                && entry.tree == b.tree
+                                && entry.manifest == b.manifest)
+                            && matches!(tasks.review(owner, login, task, target, None), Ok(None))
+                    );
+                }
             }
             // A local commit can supersede the last check without creating another check.
             if can_run
