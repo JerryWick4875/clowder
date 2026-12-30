@@ -481,6 +481,9 @@ test('candidate push approves only the displayed target once and reads the same 
   expect(requests[2]).toMatchObject({ push: { original: requests[0]?.request_id } })
 })
 
+const online = { id: 'env', system_account: 'alice', status: 'online', schedulable: true, connection_generation: 2 } as const
+const developmentTrial = { repo, revision: 'trial', csrfToken: 'session', revalidate: async () => true, development: true, live: [online] }
+
 test('development approval names the new root and file scope and recovers only by request', async () => {
   const requests: { action: string; request_id: string }[] = []
   const scope = { codex_version: '0.179.0', files: ['src/main.rs'] }
@@ -496,7 +499,7 @@ test('development approval names the new root and file scope and recovers only b
         ? { confirmation: 'confirm' }
         : { task_id: 'task', attempt_id: 'attempt', bound_request: input.request_id, needs_review: true }) })
   })
-  render(<TicketPreview repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} development />)
+  render(<TicketPreview {...developmentTrial} />)
   lookup('42')
   fireEvent.click(await screen.findByText('进入确认页'))
   fireEvent.click(await screen.findByText('核对新开发会话'))
@@ -504,11 +507,13 @@ test('development approval names the new root and file scope and recovers only b
   expect(screen.getByText(requests[0]!.request_id)).toBeTruthy()
   expect(screen.getByText('src/main.rs')).toBeTruthy()
   expect(screen.getByText('Codex 0.179.0')).toBeTruthy()
+  expect(screen.getByText('未授权，尚未启动')).toBeTruthy()
   fireEvent.click(screen.getByText('确认新会话和申请范围'))
   await screen.findByRole('alert')
   expect(screen.queryByText('确认新会话和申请范围')).toBeNull()
   fireEvent.click(screen.getByText('查询开发授权'))
   await screen.findByText('attempt')
+  expect(screen.getByText('待核对，不能继续')).toBeTruthy()
   expect(screen.queryByText('查看候选差异')).toBeNull()
   expect(requests.map(r => r.action)).toEqual(['inspect_development', 'authorize_development', 'lookup_development'])
   expect(requests[1]).toMatchObject({ development_v1: scope, confirmation: 'confirm' })
@@ -557,6 +562,7 @@ test('only the displayed patch is answered once and loss offers lookup without r
   const patch = { item: 'a'.repeat(32), path: 'src/main.rs', diff: '@@ -1 +1 @@\n-old\n+new\n', before: 'b'.repeat(64), after: 'd'.repeat(64) }
   const original = 'original_session_42'
   const answer = vi.fn()
+  let revision = 1
   vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
     const input = JSON.parse(String(options.body))
     if (input.action === 'run_patch') {
@@ -567,13 +573,25 @@ test('only the displayed patch is answered once and loss offers lookup without r
       session_id: 'dev_' + 'b'.repeat(32), branch: 'feat/demo', environment_id: 'env', instance_id: 'codex-work',
       system_account: 'alice', generation: 2, directory: '/work/demo', base: 'c'.repeat(40),
       task_id: 'task', attempt_id: 'attempt', bound_request: original, needs_review: false,
-      patches: { revision: 3, phase: 'Waiting', pending: patch, receipts: [] } })
+      patches: { revision, phase: 'Waiting', pending: patch, receipts: [] } })
   })
-  render(<TicketPreview repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} development />)
+  const { rerender } = render(<TicketPreview {...developmentTrial} patch />)
   fireEvent.change(screen.getByLabelText('票号'), { target: { value: '42' } })
   fireEvent.change(screen.getByLabelText('开发授权请求号'), { target: { value: original } })
   fireEvent.click(screen.getByText('查询开发授权'))
+  await screen.findByRole('alert')
+  expect(screen.queryByText('仅批准这次补丁')).toBeNull()
+  revision = 3
+  fireEvent.click(screen.getByText('查询开发授权'))
+  await screen.findByText('仅批准这次补丁')
+  rerender(<TicketPreview {...developmentTrial} patch live={[{ ...online, connection_generation: 3 }]} />)
+  expect(screen.queryByText('仅批准这次补丁')).toBeNull()
+  expect(screen.queryByText('拒绝这次补丁')).toBeNull()
+  rerender(<TicketPreview {...developmentTrial} patch />)
+  expect(screen.getByText('待核对，不能继续')).toBeTruthy()
+  fireEvent.click(screen.getByText('查询开发授权'))
   const submit = await screen.findByText('仅批准这次补丁')
+  expect(screen.getByText('受限工作树写入 · 等待本次审批')).toBeTruthy()
   expect(screen.getByText(/-old/).textContent).toBe(patch.diff)
   expect(screen.getByText('拒绝这次补丁')).toBeTruthy()
   fireEvent.click(submit)
@@ -583,4 +601,71 @@ test('only the displayed patch is answered once and loss offers lookup without r
     revision: 3, task_id: 'task', attempt_id: 'attempt', answer: { patch, decision: 'once' },
   } }))
   expect(screen.queryByText('仅批准这次补丁')).toBeNull()
+})
+
+test('restricted worktree mode needs a fresh choice for this Codex session before launch', async () => {
+  const original = 'original_session_42'
+  const session = 'dev_' + 'c'.repeat(32)
+  const requests: { action: string }[] = []
+  vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    requests.push(input)
+    return Response.json({ ...input, development_v1: { codex_version: '0.179.0', files: ['src/demo.py'] },
+      session_id: session, branch: 'feat/demo', environment_id: 'env', instance_id: 'codex-work',
+      system_account: 'alice', generation: 2, directory: '/work/demo', base: 'c'.repeat(40),
+      task_id: 'task', attempt_id: 'attempt', bound_request: original, needs_review: false,
+      patches: input.action === 'run_patch'
+        ? { revision: 3, phase: 'Confirmed', pending: null, receipts: [], test_exit: 0 }
+        : { revision: 1, phase: 'Waiting', pending: null, receipts: [] } })
+  })
+  const { rerender } = render(<TicketPreview {...developmentTrial} />)
+  fireEvent.change(screen.getByLabelText('票号'), { target: { value: '42' } })
+  fireEvent.change(screen.getByLabelText('开发授权请求号'), { target: { value: original } })
+  fireEvent.click(screen.getByText('查询开发授权'))
+  await screen.findByRole('alert')
+  expect(screen.queryByText('启动离线开发会话')).toBeNull()
+  rerender(<TicketPreview {...developmentTrial} patch />)
+  fireEvent.change(screen.getByLabelText('开发授权请求号'), { target: { value: original } })
+  fireEvent.click(screen.getByText('查询开发授权'))
+  const choice = () => screen.findByRole('checkbox', { name: /受限工作树写入.*Codex 0.179.0.*src\/demo.py/ })
+  const launch = () => screen.getByRole<HTMLButtonElement>('button', { name: '启动离线开发会话' })
+  const option = await choice()
+  expect(screen.getByText('codex-work')).toBeTruthy()
+  expect(screen.getByText(session)).toBeTruthy()
+  expect(screen.getByText('已核准范围，尚未启动')).toBeTruthy()
+  expect(launch().disabled).toBe(true)
+  fireEvent.click(option)
+  expect(launch().disabled).toBe(false)
+  fireEvent.click(screen.getByText('查询开发授权'))
+  const rechecked = await choice()
+  expect(launch().disabled).toBe(true)
+  fireEvent.click(rechecked)
+  rerender(<TicketPreview {...developmentTrial} patch live={[{ ...online, status: 'offline', schedulable: false, connection_generation: null }]} />)
+  expect(screen.queryByText('Codex 只读沙箱 · 逐次审批')).toBeNull()
+  expect(screen.queryByRole('checkbox')).toBeNull()
+  expect(screen.queryByText('启动离线开发会话')).toBeNull()
+  rerender(<TicketPreview {...developmentTrial} patch />)
+  expect(screen.getByText('待核对，不能继续')).toBeTruthy()
+  expect(screen.getByDisplayValue(original)).toBeTruthy()
+
+  // A response started before a realtime gap cannot restore the choice after reconnect.
+  let release!: (current: boolean) => void
+  const verification = new Promise<boolean>(resolve => { release = resolve })
+  rerender(<TicketPreview {...developmentTrial} patch revalidate={() => verification} />)
+  fireEvent.click(screen.getByText('查询开发授权'))
+  rerender(<TicketPreview {...developmentTrial} patch live={null} />)
+  rerender(<TicketPreview {...developmentTrial} patch />)
+  release(true)
+  await screen.findByText('待核对，不能继续')
+  expect(screen.queryByText('启动离线开发会话')).toBeNull()
+  fireEvent.click(screen.getByText('查询开发授权'))
+  const refreshed = await choice()
+  expect(launch().disabled).toBe(true)
+  fireEvent.click(refreshed)
+  fireEvent.click(launch())
+  await screen.findByText('受限工作树写入 · 本轮已结束')
+  expect(screen.getByText(/退出码 0/)).toBeTruthy()
+  expect(screen.queryByText('启动离线开发会话')).toBeNull()
+  expect(requests.map(r => r.action)).toEqual([...Array(5).fill('lookup_development'), 'run_patch'])
+  expect(requests[5]).toMatchObject({ request_id: original, patch: { task_id: 'task', attempt_id: 'attempt', revision: 1 } })
 })

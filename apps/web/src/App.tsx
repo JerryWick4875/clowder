@@ -1321,7 +1321,8 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
         </p>
       </main>
       {route === 'ticket' && trial && !loggingOut && (
-        <TicketPreview {...trial} index={patchIndex?.revision === trial.revision ? patchIndex : undefined} csrfToken={csrfToken} revalidate={verifyTrial} />
+        <TicketPreview {...trial} live={connection === 'connected' ? environments : null}
+          index={patchIndex?.revision === trial.revision ? patchIndex : undefined} csrfToken={csrfToken} revalidate={verifyTrial} />
       )}
       {route === 'tokens' && (
         <main className={styles.content}>

@@ -53,9 +53,19 @@ const reasons: Record<string, string> = {
 }
 const unavailable = '待核对。请检查登录身份、仓库和票据内容，再重新读取。'
 
+type LiveEnvironment = {
+  id: string
+  system_account: string
+  status: 'online' | 'offline' | 'revoked'
+  schedulable: boolean
+  connection_generation: number | null
+}
+
 type Trial = {
+  live?: LiveEnvironment[] | null
   index?: PatchIndex
   development?: boolean
+  patch?: boolean
   binding?: boolean
   sandbox?: boolean
   repo: string
@@ -168,7 +178,7 @@ export function TicketPreview(props: Trial) {
           ? <Button variant="primary" onClick={() => void read(ticket)}>进入确认页</Button>
           : <div role="status">暂不能确认。{ticket.reasons.map(key => Object.hasOwn(reasons, key) ? reasons[key] : '信息待核对').join('。')}</div>}
     </article>}
-    {(props.binding || props.development) && !busy && <WorktreeBinding key={JSON.stringify([repo, revision, input, confirming])}
+    {(props.binding || props.development) && !busy && <WorktreeBinding key={JSON.stringify([repo, revision, input, confirming, props.development, props.patch])}
       {...props} number={/^[1-9]\d*$/.test(input) ? Number(input) : 0}
       digest={confirming ? ticket?.ticket_digest : undefined} />}
   </main>
@@ -214,7 +224,19 @@ const effects = {
   Assign: '添加负责人', AddProgress: '添加 in-progress', RemoveReady: '移除 ready-for-agent', Comment: '追加领取评论',
 }
 
-function WorktreeBinding({ index, number, repo, revision, digest, csrfToken, revalidate, sandbox, development }: Trial & {
+function matchesConnection(live: Trial['live'], id: string, account: string, generation: number | null) {
+  return live?.some(env => env.id === id && env.status === 'online' && env.schedulable &&
+    env.system_account === account && env.connection_generation === generation)
+}
+
+function sessionMode(view: Binding) {
+  if (view.needs_review) return '待核对，不能继续'
+  if (!view.task_id) return '未授权，尚未启动'
+  if (!view.patches || view.patches.revision === 1) return '已核准范围，尚未启动'
+  return view.patches.phase === 'Confirmed' ? '受限工作树写入 · 本轮已结束' : '受限工作树写入 · 等待本次审批'
+}
+
+function WorktreeBinding({ index, number, repo, revision, digest, csrfToken, revalidate, sandbox, development, patch, live }: Trial & {
   number: number
   digest?: string
 }) {
@@ -230,12 +252,26 @@ function WorktreeBinding({ index, number, repo, revision, digest, csrfToken, rev
   const approved = checked.filter(Boolean).length === 3
   const pending = useRef<AbortController | null>(null)
   const result = useRef<HTMLDivElement>(null)
+  const observed = useRef<LiveEnvironment[]>([])
+  useLayoutEffect(() => {
+    if (!development) return
+    if (pending.current) {
+      // A late response cannot bridge a disconnect, even if the same generation reappears.
+      observed.current = observed.current.filter(env => matchesConnection(live, env.id, env.system_account, env.connection_generation))
+    }
+    if (!view || view.needs_review || matchesConnection(live, view.environment_id, view.system_account, view.generation)) return
+    if (view.task_id) setView({ ...view, needs_review: true })
+    else {
+      setView(undefined)
+      setError('专用连接已变化，请重新核对新开发会话。')
+    }
+  }, [development, live, view])
   useLayoutEffect(() => () => pending.current?.abort(), [])
   useLayoutEffect(() => { if (view || error) result.current?.focus() }, [view, error])
 
   async function run(action: Action, answer?: Patches['receipts'][number]['answer']) {
     const patching = action === 'run_patch'
-    if (patching && (!development || !view?.patches || view.needs_review || view.patches.phase !== 'Waiting' ||
+    if (patching && (!development || !patch || !view?.patches || view.needs_review || view.patches.phase !== 'Waiting' ||
         (answer ? view.patches.pending !== answer.patch : view.patches.revision !== 1))) return
     if (pending.current || !Number.isSafeInteger(number) || number < 1) return
     const confirming = action === 'confirm' || action === 'claim'
@@ -246,6 +282,7 @@ function WorktreeBinding({ index, number, repo, revision, digest, csrfToken, rev
     const request = development && (action === 'lookup' || patching) ? original :
       confirming && view?.confirmation ? view.request_id : newRequestId()
     if (!operation || !request) return
+    if (development) observed.current = live?.filter(env => env.status === 'online' && env.schedulable) ?? []
     if (action === 'claim') setClaimRequest(request)
     setChecked([])
     if (action === 'confirm') setSubmitted(request)
@@ -292,7 +329,7 @@ function WorktreeBinding({ index, number, repo, revision, digest, csrfToken, rev
         if (!scope || scope.codex_version !== '0.179.0' || !strings(scope.files) ||
             !scope.files.length || scope.files.length > 16 || !/^dev_[a-f0-9]{32}$/.test(data.session_id) ||
             (action !== 'inspect' && (!text(data.attempt_id) || data.bound_request !== request)) ||
-            (data.patches && !validPatches(data.patches, scope.files)) ||
+            (data.patches && (!patch || action === 'inspect' || !validPatches(data.patches, scope.files, !!data.needs_review))) ||
             (patching && (!data.patches || view?.task_id !== data.task_id || view?.attempt_id !== data.attempt_id)) ||
             ((confirming || patching) && (!view || data.session_id !== view.session_id || data.base !== view.base ||
               data.branch !== view.branch || data.directory !== view.directory || data.generation !== view.generation ||
@@ -309,7 +346,13 @@ function WorktreeBinding({ index, number, repo, revision, digest, csrfToken, rev
       if (data.claim_request && (!data.effect || !Object.hasOwn(effects, data.effect) ||
           !text(data.actor) || !text(data.comment) || typeof data.verified !== 'boolean' ||
           (!data.needs_review && (!data.verified || data.effect !== 'Comment' || !text(data.comment_id))))) throw new Error()
-      if (development) setOriginal(request)
+      if (development) {
+        if (!matchesConnection(observed.current, data.environment_id, data.system_account, data.generation)) {
+          if (action === 'inspect') throw new Error()
+          data.needs_review = true
+        }
+        setOriginal(request)
+      }
       setView(data)
     } catch {
       if (!controller.signal.aborted) setError(development ? action === 'inspect'
@@ -327,7 +370,9 @@ function WorktreeBinding({ index, number, repo, revision, digest, csrfToken, rev
 
   return <section className={css.binding}>
     <h2>{development ? '新开发会话' : '专用工作树'}</h2>
-    {development && <p className={styles.note}>{view?.patches && view.patches.revision > 1
+    {development && <p className={styles.note}>{view?.needs_review
+      ? '以下为授权记录。请按原请求号核对现场，不要重发。'
+      : view?.patches && view.patches.revision > 1
       ? 'Codex 使用只读沙箱。只允许就清单内的文件申请修改，每次补丁都需本人确认。'
       : '核准申请范围不会启动工具会话或写入文件，每次补丁仍需本人确认。'}</p>}
     {!development && digest && <p className={styles.note}>{sandbox ? '绑定只保留工作树和分支，领取需另行确认。' :
@@ -362,6 +407,8 @@ function WorktreeBinding({ index, number, repo, revision, digest, csrfToken, rev
             <dt>运行环境</dt><dd>{view.environment_id} · 第 {view.generation} 代</dd>
             <dt>系统账号</dt><dd>{view.system_account}</dd>
             <dt>专用实例</dt><dd>{view.instance_id}</dd>
+            <dt>实例模式</dt><dd>{view.needs_review ? '待核对' : view.patches ? 'Codex 只读沙箱 · 逐次审批' : '未确认补丁能力'}</dd>
+            <dt>会话模式</dt><dd>{sessionMode(view)}</dd>
           </> : <><dt>环境与实例</dt><dd>{view.environment_id} · {view.system_account} · {view.instance_id} · 第 {view.generation} 代</dd></>}
           <dt>工作树</dt><dd>{view.directory}</dd>
           <dt>分支</dt><dd>{view.branch}</dd>
@@ -375,7 +422,8 @@ function WorktreeBinding({ index, number, repo, revision, digest, csrfToken, rev
             <dt>{view.comment_id ? '领取评论' : '计划评论'}</dt><dd>{view.comment_id && `#${view.comment_id} · `}{view.comment}</dd>
           </>}
         </dl>
-        {development && view.patches && <DevelopmentPatch run={view.patches} review={!!view.needs_review}
+        {view.development_v1 && view.patches && <DevelopmentPatch key={view.needs_review ? 'history' : 'live'}
+          scope={view.development_v1} run={view.patches} review={!!view.needs_review}
           submit={answer => void run('run_patch', answer)} />}
         {!development && view.task_id && view.bound_request && !view.needs_review && !view.confirmation &&
           <CandidateDiff key={`push-${commit}`} binding={view} csrfToken={csrfToken} revalidate={revalidate} />}
