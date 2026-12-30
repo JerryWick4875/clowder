@@ -1,5 +1,5 @@
 use super::*;
-use std::fs;
+use std::path::Path;
 
 fn snapshot(dir: &Path) -> std::path::PathBuf {
     let source = dir.join("clowder.db");
@@ -8,46 +8,81 @@ fn snapshot(dir: &Path) -> std::path::PathBuf {
     source
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn upgrades_only_an_initialized_v11_copy_and_rechecks_it_before_recovery() {
-    let dir = private_dir();
-    let source = snapshot(dir.path());
+    use crate::db::migration::publish;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let source = fixture(dir.path());
+    Connection::open(&source)
+        .unwrap()
+        .execute_batch("DROP TABLE development_requests; PRAGMA user_version = 11;")
+        .unwrap();
     let original = fs::read(&source).unwrap();
     let out = dir.path().join("private");
-    assert!(prepare_copy(&source, &out).is_err());
-    assert!(DevelopmentTasks::restart(&source).is_err());
-    publish(File::open(&source).unwrap(), &out).unwrap();
+    assert_eq!(
+        crate::db::migrate_snapshot(&source, &out),
+        std::process::ExitCode::FAILURE
+    );
+    assert!(!out.exists());
+    assert!(matches!(
+        Store::open_initialized(&source),
+        Err(StoreError::UnsupportedSchema(11))
+    ));
+    publish(fs::File::open(&source).unwrap(), &out).unwrap();
     let copy = out.join("clowder.db");
-    let tasks = DevelopmentTasks::restart(&copy).unwrap();
+    let store = Store::open_initialized(&copy).unwrap();
+    let mut tasks = store.development_tasks();
     assert_eq!(tasks.by_request(1, "missing").unwrap(), None);
-    drop(tasks);
+    let task = tasks
+        .record(1, "start", &target(), Change::Start)
+        .unwrap()
+        .task;
+    drop(store);
+    let reopened = Store::open_initialized(&copy).unwrap();
+    reopened.recover_on_startup(1).unwrap();
+    assert_eq!(
+        reopened
+            .development_tasks()
+            .current(1, &task.task_id)
+            .unwrap(),
+        Some(task)
+    );
+    drop(reopened);
     assert_eq!(fs::read(&source).unwrap(), original);
-    assert!(Store::open_initialized(&source).is_ok());
-    assert!(Store::open_initialized(&copy).is_err());
     let conn = Connection::open(&copy).unwrap();
     assert_eq!(
-        conn.query_row("SELECT username FROM accounts", [], |r| r
+        conn.query_row("SELECT username FROM accounts WHERE id=1", [], |r| r
             .get::<_, String>(0))
             .unwrap(),
         "alice"
     );
     conn.execute("DROP INDEX active_worktree", []).unwrap();
-    assert!(DevelopmentTasks::restart(&copy).is_err());
+    assert!(matches!(
+        Store::open_initialized(&copy),
+        Err(StoreError::InvalidSchema)
+    ));
+    conn.execute(
+        "CREATE INDEX active_worktree ON development_requests(task_id)",
+        [],
+    )
+    .unwrap();
+    assert!(matches!(
+        Store::open_initialized(&copy),
+        Err(StoreError::InvalidSchema)
+    ));
     Connection::open(&source)
         .unwrap()
         .execute("CREATE TABLE unexpected(id)", [])
         .unwrap();
     let rejected = dir.path().join("rejected");
-    assert!(publish(File::open(&source).unwrap(), &rejected).is_err());
+    assert!(publish(fs::File::open(&source).unwrap(), &rejected).is_err());
     assert!(!rejected.exists());
-}
-
-fn private_dir() -> tempfile::TempDir {
-    use std::os::unix::fs::PermissionsExt;
-    tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap()
 }
 
 fn fixture(dir: &Path) -> std::path::PathBuf {
@@ -64,10 +99,7 @@ fn fixture(dir: &Path) -> std::path::PathBuf {
             VALUES('root',1,'env','tool','/work','/work','provider','model','',0,0),
                   ('peer',2,'env2','tool','/work','/work','provider','model','',0,0);
     ").unwrap();
-    drop(conn);
-    let out = dir.join("private");
-    publish(File::open(source).unwrap(), &out).unwrap();
-    out.join("clowder.db")
+    source
 }
 
 fn target() -> Target {
@@ -100,17 +132,19 @@ fn target() -> Target {
 
 #[test]
 fn competing_connections_get_one_task_and_replay_the_original_request_after_restart() {
-    let dir = private_dir();
+    let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());
     let barrier = std::sync::Barrier::new(2);
     let winner = std::thread::scope(|scope| {
         let results = ["one", "two"]
             .map(|id| {
                 let barrier = &barrier;
-                let mut db = DevelopmentTasks::restart(&path).unwrap();
+                let store = Store::open_initialized(&path).unwrap();
                 scope.spawn(move || {
                     barrier.wait();
-                    db.record(1, id, &target(), Change::Start)
+                    store
+                        .development_tasks()
+                        .record(1, id, &target(), Change::Start)
                 })
             })
             .map(|join| join.join().unwrap());
@@ -128,7 +162,9 @@ fn competing_connections_get_one_task_and_replay_the_original_request_after_rest
         (Phase::Waiting, Some(Next::User), 1)
     );
     assert_eq!(winner.target, target());
-    let mut db = DevelopmentTasks::restart(&path).unwrap();
+    let store = Store::open_initialized(&path).unwrap();
+    store.recover_on_startup(1).unwrap();
+    let mut db = store.development_tasks();
     let replay = db
         .record(1, &winner.request_id, &target(), Change::Start)
         .unwrap();
@@ -156,9 +192,10 @@ fn competing_connections_get_one_task_and_replay_the_original_request_after_rest
 
 #[test]
 fn restart_keeps_an_unsettled_operation_under_its_original_number_and_holds_the_slot() {
-    let dir = private_dir();
+    let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());
-    let mut db = DevelopmentTasks::restart(&path).unwrap();
+    let store = Store::open_initialized(&path).unwrap();
+    let mut db = store.development_tasks();
     let start = db
         .record(1, "start", &target(), Change::Start)
         .unwrap()
@@ -175,9 +212,18 @@ fn restart_keeps_an_unsettled_operation_under_its_original_number_and_holds_the_
         db.record(1, "again", &target(), Change::Intent(&sent))
             .is_err()
     );
-    drop(db);
+    let peer = Store::open_initialized(&path).unwrap();
+    assert_eq!(
+        peer.development_tasks().current(1, &sent.task_id).unwrap(),
+        Some(sent.clone())
+    );
+    assert_eq!(db.by_request(1, "action").unwrap(), Some(sent.clone()));
+    drop(peer);
+    drop(store);
 
-    let mut db = DevelopmentTasks::restart(&path).unwrap();
+    let store = Store::open_initialized(&path).unwrap();
+    store.recover_on_startup(1).unwrap();
+    let mut db = store.development_tasks();
     let replay = db
         .record(1, "action", &target(), Change::Intent(&start))
         .unwrap();
@@ -214,16 +260,20 @@ fn restart_keeps_an_unsettled_operation_under_its_original_number_and_holds_the_
     let separate = db.record(2, "action", &peer, Change::Start).unwrap().task;
     assert_ne!(separate.task_id, start.task_id);
     assert_eq!(db.by_request(1, "action").unwrap(), Some(unknown.clone()));
-    drop(db);
-    let db = DevelopmentTasks::restart(&path).unwrap();
+    drop(store);
+    let store = Store::open_initialized(&path).unwrap();
+    store.recover_on_startup(2).unwrap();
+    let db = store.development_tasks();
+    assert_eq!(db.by_request(2, "action").unwrap(), Some(separate));
     assert_eq!(db.current(1, &start.task_id).unwrap(), Some(unknown));
 }
 
 #[test]
 fn only_the_current_verified_receipt_advances_the_attempt() {
-    let dir = private_dir();
+    let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());
-    let mut db = DevelopmentTasks::restart(&path).unwrap();
+    let store = Store::open_initialized(&path).unwrap();
+    let mut db = store.development_tasks();
     let t = target();
     let start = db.record(1, "new", &t, Change::Start).unwrap().task;
     let sent = db
