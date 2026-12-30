@@ -113,7 +113,7 @@ export function ProofPublication({ repo, number, task, revision, bound, check, c
 
   return <section className={css.approvals + ' ' + css.proof} aria-label="发布验收证据">
     <h2>发布验收证据</h2>
-    <p className={styles.note}>仅在隔离替身追加评论，PR 保持草稿。地址仅供核对。</p>
+    <p className={styles.note}>仅在隔离替身的草稿 PR 追加评论。地址仅供核对。</p>
     <div className={css.actions}>
       {canPublish && !original && !view && <Button disabled={busy} onClick={() => void send('inspect')}>核对发布内容</Button>}
       <Button disabled={busy} onClick={() => void send('history')}>查询发布记录</Button>
@@ -141,7 +141,7 @@ export function ProofPublication({ repo, number, task, revision, bound, check, c
             已核对目标、报告和 {cmd.files.length} 份脱敏附件及元数据</label>
           <Button variant="primary" disabled={!complete || !approved} onClick={() => void send('confirm')}>确认发布验收证据</Button>
         </> : view.receipt ? <div role="status">
-          <strong>已回读隔离评论及 {view.receipt.attachments.length} 份附件 · PR 仍为草稿</strong>
+          <strong>发布时已回读隔离评论及 {view.receipt.attachments.length} 份附件</strong>
           <div>{view.receipt.url}</div>
           {view.receipt.attachments.map(file => <p key={file.role}>{labels[file.role]} · {file.url}</p>)}
         </div> : <div role="status">

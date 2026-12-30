@@ -5,6 +5,7 @@ mod commit;
 mod draft;
 mod publication;
 mod push;
+mod ready;
 mod review;
 mod verdict;
 use crate::db::development::{DevelopmentTask, ResourceReceipt};

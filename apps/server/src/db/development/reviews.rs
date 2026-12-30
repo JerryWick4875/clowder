@@ -117,6 +117,31 @@ fn current_review(
     Ok(())
 }
 
+// Both effects reserve the task before leaving the transaction. A Ready
+// request carries the entire confirmed edit, never a caller's pass flag.
+fn write_path(
+    tx: &Connection,
+    owner: i64,
+    task: &DevelopmentTask,
+    target: &ReviewTarget,
+    command: &Value,
+) -> Result<&'static str, StoreError> {
+    let Some(verdict) = command.get("verdict") else {
+        current_review(tx, owner, task, target, command)?;
+        return Ok("$.verdict");
+    };
+    current_review(tx, owner, task, target, verdict)?;
+    if verdict["passed"] != true || verdict["open"].as_array().is_none_or(|rows| !rows.is_empty()) ||
+        !tx.prepare(
+            "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=? AND request_id=?
+             AND NOT current AND phase='Confirmed' AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=?
+             AND snapshot->>'$.verdict'=json(?)"
+        )?.exists(params![owner,task.task_id,verdict["operation"].as_str(),task.attempt_id, task.revision as i64,encode(verdict)?])? {
+        return Err(StoreError::RequestConflict);
+    }
+    Ok("$.ready")
+}
+
 impl DevelopmentTasks<'_> {
     pub(crate) fn review(
         &self,
@@ -266,7 +291,40 @@ impl DevelopmentTasks<'_> {
             .transpose()
     }
 
-    pub(crate) fn reserve_verdict(
+    pub(crate) fn check_ready_verdict(
+        &self,
+        owner: i64,
+        login: i64,
+        task: &DevelopmentTask,
+        target: &ReviewTarget,
+        command: &Value,
+    ) -> Result<(), StoreError> {
+        let mut db = self.connection();
+        let tx = db.transaction()?;
+        authorize(&tx, owner, login, task, target)?;
+        if write_path(&tx, owner, task, target, command)? != "$.ready"
+            || proof::pending(&tx, owner, task)?
+        {
+            return Err(StoreError::RequestConflict);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ready(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+    ) -> Result<Option<Value>, StoreError> {
+        let text=self.connection().query_row(
+            "SELECT snapshot->>'$.ready' FROM development_requests WHERE account_id=? AND task_id=?
+             AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.ready' IS NOT NULL",
+            params![owner,task.task_id,task.attempt_id],|r|r.get::<_,String>(0)
+        ).optional()?;
+        text.map(|s| serde_json::from_str(&s).map_err(|_| StoreError::InvalidSchema))
+            .transpose()
+    }
+
+    pub(crate) fn reserve_review_write(
         &self,
         owner: i64,
         login: i64,
@@ -278,7 +336,7 @@ impl DevelopmentTasks<'_> {
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         authorize(&tx, owner, login, task, target)?;
-        current_review(&tx, owner, task, target, command)?;
+        let path = write_path(&tx, owner, task, target, command)?;
         let mut record = task.clone();
         record.phase = Phase::Unknown;
         let request = command["operation"]
@@ -289,12 +347,13 @@ impl DevelopmentTasks<'_> {
         let hash = Sha256::digest(&body);
         if proof::pending(&tx,owner,task)? || tx.execute(
             "INSERT INTO development_requests(account_id,request_id,fingerprint,current,snapshot)
-             SELECT ?,?,?,0,json_set(?,'$.verdict',json(?),'$.login',?,'$.started',?)
+             SELECT ?,?,?,0,json_set(?,?,json(?),'$.login',?,'$.started',?)
              WHERE NOT EXISTS (SELECT 1 FROM development_requests WHERE account_id=? AND task_id=?
-               AND snapshot->>'$.verdict.review'=?)
+               AND snapshot->>? IS NOT NULL AND snapshot->>'$.attempt_id'=?
+               AND (?='$.ready' OR snapshot->>'$.verdict.review'=?))
              ON CONFLICT DO NOTHING",
-            params![owner,request,&hash[..],encode(record)?,body,login,crate::auth::now_unix_secs(),
-                owner,task.task_id,command["review"].as_str()]
+            params![owner,request,&hash[..],encode(record)?,path,body,login,crate::auth::now_unix_secs(),
+                owner,task.task_id,path,task.attempt_id,path,command["review"].as_str()]
         )? != 1 {
             return Err(StoreError::RequestConflict);
         }
@@ -302,7 +361,7 @@ impl DevelopmentTasks<'_> {
         Ok(())
     }
 
-    pub(crate) fn confirm_verdict(
+    pub(crate) fn confirm_review_write(
         &self,
         owner: i64,
         login: i64,
@@ -313,7 +372,7 @@ impl DevelopmentTasks<'_> {
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         authorize(&tx, owner, login, task, target)?;
-        current_review(&tx, owner, task, target, command)?;
+        let path = write_path(&tx, owner, task, target, command)?;
         let id = command["operation"]
             .as_str()
             .ok_or(StoreError::RequestConflict)?;
@@ -321,18 +380,28 @@ impl DevelopmentTasks<'_> {
         if tx.prepare(
             "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=? AND request_id=?
              AND NOT current AND phase='Confirmed' AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=?
-             AND snapshot->>'$.verdict'=json(?)"
-        )?.exists(params![owner,task.task_id,id,task.attempt_id,task.revision as i64,body])? {
+             AND snapshot->>?=json(?)"
+        )?.exists(params![owner,task.task_id,id,task.attempt_id,task.revision as i64,path,body])? {
             return Ok(());
         }
         if tx.execute(
             "UPDATE development_requests SET snapshot=json_set(snapshot,'$.phase','Confirmed',
                '$.ended',?)
              WHERE account_id=? AND task_id=? AND request_id=? AND NOT current
-             AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=? AND snapshot->>'$.verdict'=json(?)
+             AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=? AND snapshot->>?=json(?)
              AND phase='Unknown'",
-            params![crate::auth::now_unix_secs(),owner,task.task_id,id,task.attempt_id, task.revision as i64, body]
-        )? != 1 {
+            params![
+                crate::auth::now_unix_secs(),
+                owner,
+                task.task_id,
+                id,
+                task.attempt_id,
+                task.revision as i64,
+                path,
+                body
+            ],
+        )? != 1
+        {
             return Err(StoreError::RequestConflict);
         }
         tx.commit()?;

@@ -108,7 +108,7 @@ export function CandidateDraft({ binding, csrfToken, revalidate }: {
     <div role="status" tabIndex={-1} ref={preview ? undefined : result}>
       {busy && '正在核对…'}
       {empty && '本次尝试还没有草稿 PR 记录。'}
-      {created && <><strong>已核实隔离草稿 PR #{created.number}</strong><p>{created.url}</p></>}
+      {created && <><strong>隔离 PR #{created.number} · 创建时为草稿</strong><p>{created.url}</p></>}
       {error && <p role="alert" className={styles.error}>{error}</p>}
     </div>
   </section>

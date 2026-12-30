@@ -82,3 +82,7 @@
   border: 1px solid var(--divider);
   border-radius: var(--radius);
 }
+
+.ready a {
+  color: var(--accent);
+}
