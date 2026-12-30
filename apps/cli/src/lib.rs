@@ -1,5 +1,6 @@
 //! Secure profile storage and HTTP client primitives for the Clowder CLI.
 pub mod args;
+pub mod github;
 pub mod http;
 pub mod interaction;
 pub mod profile;
