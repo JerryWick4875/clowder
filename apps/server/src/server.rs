@@ -246,6 +246,10 @@ fn router_for(state: AppState, transport: Transport) -> Router {
         .route("/api/github/commit", post(ticket::check::handle))
         .route("/api/github/push", post(ticket::check::handle))
         .route("/api/github/draft", post(ticket::check::handle))
+        .route(
+            "/api/github/publication",
+            post(ticket::check::handle).layer(DefaultBodyLimit::max(14 * 1024 * 1024)),
+        )
         .route("/api/github/check", post(ticket::check::handle))
         .route(
             "/api/github/proof",

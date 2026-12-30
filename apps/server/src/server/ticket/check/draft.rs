@@ -12,14 +12,42 @@ pub(super) struct Input {
 }
 
 pub(in crate::server::ticket) struct DraftPending {
-    login: i64,
-    task: DevelopmentTask,
-    command: Value,
-    expires: Instant,
+    pub(super) login: i64,
+    pub(super) task: DevelopmentTask,
+    pub(super) command: Value,
+    pub(super) expires: Instant,
 }
 
 impl Trial {
-    async fn draft_state(
+    pub(super) fn preview_draft_action(
+        &self,
+        login: i64,
+        task: &DevelopmentTask,
+        command: Value,
+    ) -> Option<String> {
+        let mut previews = self.drafts.lock().ok()?;
+        previews.retain(|_, v| v.expires > Instant::now());
+        if previews.len() >= 32
+            || previews
+                .values()
+                .any(|v| v.command["operation"] == command["operation"])
+        {
+            return None;
+        }
+        let key = auth::generate_token();
+        previews.insert(
+            key.clone(),
+            DraftPending {
+                login,
+                task: task.clone(),
+                command,
+                expires: Instant::now() + Duration::from_secs(120),
+            },
+        );
+        Some(key)
+    }
+
+    pub(super) async fn draft_state(
         &self,
         state: &AppState,
         task: &DevelopmentTask,
@@ -175,28 +203,9 @@ impl Trial {
                 {
                     return None;
                 }
-                let mut previews = self.drafts.lock().ok()?;
-                previews.retain(|_, v| v.expires > Instant::now());
-                if previews.len() >= 32
-                    || previews
-                        .values()
-                        .any(|v| v.command["operation"] == input.request_id)
-                {
-                    return None;
-                }
-                let key = auth::generate_token();
-                view["confirmation"] = json!(key);
                 view["original"] = json!(input.request_id);
                 view["draft"] = json!({"head":b.head,"tree":b.tree,"title":command["title"],"body":command["body"]});
-                previews.insert(
-                    key,
-                    DraftPending {
-                        login,
-                        task: task.clone(),
-                        command,
-                        expires: Instant::now() + Duration::from_secs(120),
-                    },
-                );
+                view["confirmation"] = json!(self.preview_draft_action(login, task, command)?);
                 return Some(view);
             };
             if preview.login != login || preview.task != *task || preview.command != command {
@@ -271,7 +280,7 @@ impl Trial {
 
 // The ledger proves attribution. The complete PR set proves uniqueness,
 // current contents and draft state independently of that receipt.
-fn verified(command: &Value, receipt: &Value, current: &Value) -> Option<Value> {
+pub(super) fn verified(command: &Value, receipt: &Value, current: &Value) -> Option<Value> {
     let target = &command["target"];
     let repo = target["repo"].as_str()?;
     let created = &receipt["created"];

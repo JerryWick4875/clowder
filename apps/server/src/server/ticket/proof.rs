@@ -244,6 +244,108 @@ impl Draft {
     }
 }
 
+// Publish only the reviewed summary fields. Never interpolate GitHub ticket
+// prose, free-form logs or browser markup into a comment.
+pub(super) fn publication(
+    repo: &str,
+    proof: &Value,
+    operation: &str,
+    saved: &str,
+) -> Option<(String, Vec<Value>)> {
+    use std::fmt::Write;
+    let d: Draft = serde_json::from_value(proof["draft"].clone()).ok()?;
+    let evaluated = d.evaluate(repo, proof["criteria"].as_array()?.len(), true)?;
+    if evaluated["complete"] != true || evaluated["results"] != proof["results"] {
+        return None;
+    }
+    let c = &proof["check"];
+    let report = &c["report"];
+    let mut body = format!(
+        "## 验收报告 · {}\n\n发布 {operation} · 草稿 {saved}\n\n",
+        d.kind
+    );
+    writeln!(
+        body,
+        "- 仓库 `{repo}` · 分支 `{}` · 基线 `{}`",
+        proof["branch"].as_str()?,
+        proof["base"].as_str()?
+    )
+    .ok()?;
+    for (label, field) in [
+        ("提交", "head"),
+        ("代码树", "tree"),
+        ("清单摘要", "manifest"),
+        ("检查", "request_id"),
+    ] {
+        writeln!(body, "- {label} `{}`", c[field].as_str()?).ok()?;
+    }
+    writeln!(
+        body,
+        "- just check · 退出码 0 · 耗时 {} ms",
+        report["elapsed_ms"]
+    )
+    .ok()?;
+    for s in report["summary"]["suites"].as_array()? {
+        writeln!(
+            body,
+            "- {} · {} 通过 · {} 失败 · {} 忽略",
+            s["unit"].as_str()?,
+            s["passed"],
+            s["failed"],
+            s["ignored"]
+        )
+        .ok()?;
+    }
+    for (label, text) in [
+        ("改动摘要", &d.summary),
+        ("验证人或工具与模型", &d.verifier),
+        ("环境", &d.environment),
+        ("数据与清理", &d.data),
+        ("复现命令", &d.command),
+        ("变更前", &d.before),
+        ("变更后", &d.after),
+        ("免验理由", &d.waiver),
+        ("关键边界 · PASS", &d.boundary),
+    ] {
+        if !text.is_empty() {
+            writeln!(body, "- {label}　{text}").ok()?;
+        }
+    }
+    if let Some(ci) = d.ci {
+        let baseline = if ci.new_workflow {
+            "新增工作流"
+        } else {
+            &ci.baseline
+        };
+        writeln!(
+            body,
+            "- CI · {} · 本次 {} · 基线 {baseline}\n- 负向用例 · PASS　{}",
+            ci.trigger, ci.run, ci.negative
+        )
+        .ok()?;
+    }
+    for (index, i) in d.items.iter().enumerate() {
+        writeln!(
+            body,
+            "\n### AC{:02} · PASS\n\n- 操作　{}\n- 预期　{}\n- 实际　{}\n- 证据　{}",
+            index + 1,
+            i.action,
+            i.expected,
+            i.actual,
+            i.evidence
+        )
+        .ok()?;
+    }
+    let mut files = Vec::new();
+    for (role, attachment) in [("baseline", d.baseline), ("candidate", d.candidate)] {
+        if let Some(file) = attachment {
+            files.push(json!({"role":role,"sha256":file.sha256}));
+        }
+    }
+    body.push_str("\n本次草稿仅提交证据，评论和附件须另行回读核对。");
+    (body.len() <= 64000).then_some((body, files))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct Input {

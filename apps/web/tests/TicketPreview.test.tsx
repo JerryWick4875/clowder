@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, test, vi } from 'vitest'
+import { ProofPublication } from '../src/ProofPublication'
 import { TicketPreview } from '../src/TicketPreview'
 
 afterEach(() => {
@@ -373,6 +374,73 @@ test('proof preview needs explicit confirmation and expires when a commit supers
   expect(screen.queryByText('整理验收证据')).toBeNull()
   expect(screen.getByText('回看历史草稿')).toBeTruthy()
   expect(actions).toEqual(['lookup', 'inspect'])
+})
+
+test('proof publication needs separate approval and a lost reply only enables original lookup', async () => {
+  const actions: { action: string; request_id: string }[] = []
+  const entry = { request_id: 'check', phase: 'Confirmed', head: 'a'.repeat(40), tree: 'b'.repeat(40), manifest: 'c'.repeat(64),
+    report: { result: 'finished', started_ms: 1, elapsed_ms: 2, exit_code: 0,
+      summary: { suites: [], first_failure: null, incomplete: false } } }
+  vi.stubGlobal('fetch', async (path: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    if (path.endsWith('/binding')) return Response.json({ ...input, task_id: 'task', bound_request: 'bound',
+      session_id: 'root', environment_id: 'linux', instance_id: 'tool', system_account: 'trial', directory: '/work',
+      generation: 1, branch: 'demo', base: 'd'.repeat(40), needs_review: false, check_recipe: 'just_check_v1' })
+    if (path.endsWith('/check')) return Response.json({ ...input, history: [entry], can_run: true, recipe: 'just_check_v1',
+      proof_publication: true, proof_drafts: true, proof_check: 'check' })
+    actions.push(input)
+    if (actions.length === 4) return Response.json({ error: 'unverified' }, { status: 409 })
+    if (input.action === 'confirm') throw new Error('lost')
+    const command = { operation: actions[0]?.request_id, check_request: entry.request_id, proof_request: 'saved',
+      task_id: 'task', actor: 'worker', pull: { id: 88, number: 73, url: 'https://github.com/demo/client/pull/73' },
+      target: { repo, number: 42, branch: 'demo', head: entry.head, tree: entry.tree }, files: [], body: '已核实本次文档变更' }
+    return Response.json({ ...input, bound_request: 'bound', command,
+      ...(input.action === 'inspect' ? { confirmation: 'once' } : { uploaded: 0 }) })
+  })
+  render(<TicketPreview sandbox binding repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  fireEvent.change(screen.getByLabelText('票号'), { target: { value: '42' } })
+  fireEvent.click(screen.getByText('查询绑定'))
+  fireEvent.click(await screen.findByText('查询检查记录'))
+  fireEvent.click(await screen.findByText('核对发布内容'))
+  expect(await screen.findByText('已核实本次文档变更')).toBeTruthy()
+  const confirm = screen.getByText('确认发布验收证据')
+  expect((confirm as HTMLButtonElement).disabled).toBe(true)
+  fireEvent.click(screen.getByRole('checkbox'))
+  fireEvent.click(confirm)
+  fireEvent.click(confirm)
+  await screen.findByRole('alert')
+  expect(screen.queryByText('核对发布内容')).toBeNull()
+  fireEvent.click(screen.getByText('查询发布记录'))
+  await screen.findByText('评论待核对 · PR 状态待核对')
+  expect(screen.queryByText(/PR 仍为草稿/)).toBeNull()
+  expect(actions.map(a => a.action)).toEqual(['inspect', 'confirm', 'history'])
+  expect(actions[1]).toMatchObject({ request_id: actions[0]?.request_id, confirmation: 'once', publication: { images: [] } })
+  expect(actions[2]).toMatchObject({ publication: { original: actions[0]?.request_id } })
+  fireEvent.click(screen.getByText('查询发布记录'))
+  await screen.findByText(/查询检查记录.*核对发布内容.*新预览/)
+  expect(screen.queryByText('核对发布内容')).toBeNull()
+  expect(actions[3]).toMatchObject({ action: 'history', publication: { original: actions[0]?.request_id } })
+})
+
+test('proof publication distinguishes missing and changed attachments from a complete ledger', async () => {
+  const check = { request_id: 'check', head: 'a'.repeat(40), tree: 'b'.repeat(40) }
+  const command = { operation: 'first', task_id: 'task', check_request: 'check', proof_request: 'saved', actor: 'worker',
+    target: { repo, number: 42, head: check.head, tree: check.tree, branch: 'demo' },
+    pull: { number: 73, url: 'https://github.com/demo/client/pull/73' },
+    files: [{ role: 'baseline', sha256: 'a'.repeat(64) }, { role: 'candidate', sha256: 'b'.repeat(64) }] }
+  const fetch = vi.fn(async (_path: string, options: RequestInit) => Response.json({
+    ...JSON.parse(String(options.body)), bound_request: 'bound', command, uploaded: 2,
+    attachment_issues: { baseline: 'missing', candidate: 'mismatch' },
+  }))
+  vi.stubGlobal('fetch', fetch)
+  render(<ProofPublication repo={repo} number={42} task="task" revision="trial" bound="bound" check={check}
+    canPublish csrfToken="session" revalidate={async () => true} />)
+  fireEvent.click(screen.getByText('查询发布记录'))
+  await screen.findByText(/变更前或入口截图.*缺失/)
+  expect(screen.getByText(/变更后截图.*摘要不一致/)).toBeTruthy()
+  expect(screen.queryByText('核对发布内容')).toBeNull()
+  expect(screen.queryByText(/已回读隔离评论/)).toBeNull()
+  expect(fetch).toHaveBeenCalledTimes(1)
 })
 
 test('candidate push approves only the displayed target once and reads the same operation after disconnect', async () => {

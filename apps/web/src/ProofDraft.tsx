@@ -11,6 +11,7 @@ interface Props {
   number: number
   task: string
   bound: string
+  onSaved: () => void
   history: Check[]
   current?: Check
   csrfToken: string
@@ -92,8 +93,8 @@ function CiFields({ repo, ci, update }: { repo: string; ci: CiEvidence; update: 
   </fieldset>
 }
 
-function Screenshot({ label, onChange, value }: {
-  label: string; onChange: (value: Attachment | null) => void; value: Attachment | null
+export function Screenshot({ label, onChange, value, expected }: {
+  label: string; onChange: (value: Attachment | null, src?: string) => void; value?: Attachment | null; expected?: string
 }) {
   const [src, setSrc] = useState('')
   const [error, setError] = useState(false)
@@ -121,17 +122,19 @@ function Screenshot({ label, onChange, value }: {
       })
       await preview.decode()
       if (turn !== selection.current) return
+      const sha256 = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('')
+      if (expected && sha256 !== expected) throw new Error()
       setSrc(preview.src)
-      onChange({ sha256: Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join(''), confirmed: false })
+      onChange({ sha256, confirmed: false }, preview.src)
     } catch {
       if (turn === selection.current) setError(true)
     }
   }
   return <div className={css.shot}>
     <label>{label}<input type="file" accept="image/png" onChange={e => void choose(e.target.files?.[0])} /></label>
-    {error && <p role="alert">无法预览。请选择不超过 5 MiB 和 4000 万像素的 PNG。</p>}
+    {error && <p role="alert">{expected && '摘要不一致或'}无法预览。请选择不超过 5 MiB 和 4000 万像素的 PNG。</p>}
+    {src && <img src={src} alt={label} />}
     {src && value && <>
-      <img src={src} alt={label} />
       <small>SHA-256 {value.sha256}</small>
       <label><input type="checkbox" checked={value.confirmed}
         onChange={e => onChange({ ...value, confirmed: e.target.checked })} /> 已核对此图及元数据脱敏</label>
@@ -161,14 +164,14 @@ function Report({ proof, archived }: { proof: Proof; archived: boolean }) {
       <strong>{proof.criteria[i]} · {proof.results[i]}</strong>
       {keys(details).map(k => <div key={k}>{details[k]}　{item[k] || '待填写'}</div>)}
     </div>)}
-    {keys(shots).map(k => d[k] && <div key={k}>{shots[k]} · {d[k].confirmed ? '已确认脱敏' : '未确认'} · 待上传
+    {keys(shots).map(k => d[k] && <div key={k}>{shots[k]} · {d[k].confirmed ? '已确认脱敏' : '未确认'} · 保存时待上传
       <div>SHA-256 {d[k].sha256}</div></div>)}
     {proof.gaps.length > 0 && <div>待验 · 缺少{proof.gaps.join('、')}</div>}
     <strong>{archived ? '当时结论' : '草稿总评'} · {proof.overall}</strong>
   </article>
 }
 
-export function ProofDraft({ repo, revision, number, task, bound, current, history, csrfToken, revalidate }: Props) {
+export function ProofDraft({ repo, revision, number, task, bound, current, history, onSaved, csrfToken, revalidate }: Props) {
   const [view, setView] = useState<View>()
   const [draft, setDraft] = useState<Draft>()
   const [approved, setApproved] = useState(false)
@@ -219,6 +222,7 @@ export function ProofDraft({ repo, revision, number, task, bound, current, histo
         !await revalidate(signal)) throw new Error()
       signal.throwIfAborted()
       setView(data)
+      if (action === 'confirm') onSaved()
       if (action === 'lookup') setDraft(data.proof?.draft ?? fresh(data.criteria))
       if (action === 'confirm' || action === 'archive') setDraft(undefined)
     } catch {
@@ -260,7 +264,7 @@ export function ProofDraft({ repo, revision, number, task, bound, current, histo
             已核对候选、各项结论和脱敏内容，仅保存本次草稿</label>
           <Button variant="primary" disabled={!approved} onClick={() => void run('confirm')}>确认保存草稿</Button>
         </> : <div role="status">已保存 {view.previous} · {view.proof.complete
-          ? '可交给独立发布动作核对，尚未发布' : '待验，请补齐证据或处理失败项'}</div>}
+          ? '可交给独立发布动作核对，发布情况请另行查询' : '待验，请补齐证据或处理失败项'}</div>}
         <Button onClick={edit}>修改草稿并重新核对附件</Button>
       </>}
     </>}

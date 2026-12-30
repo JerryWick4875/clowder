@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Button } from '@clowder/ui'
+import { ProofPublication } from './ProofPublication'
 import { ProofDraft } from './ProofDraft'
 import { newRequestId } from './requestId'
 import styles from './App.module.css'
@@ -94,7 +95,8 @@ function Receipt({ entry, first }: { entry: Entry; first: boolean }) {
 
 export function ProjectChecks({ bound, task, number, repo, revision, review, onCheck, csrfToken, revalidate }: Props) {
   const [history, setHistory] = useState<Entry[]>()
-  const [proofs, setProofs] = useState<{ current?: string }>()
+  const [proofs, setProofs] = useState<{ current?: string; publish: boolean }>()
+  const [saved, setSaved] = useState(0)
   const [preview, setPreview] = useState<Preview>()
   const [canRun, setCanRun] = useState(!review)
   const [error, setError] = useState(false)
@@ -135,7 +137,7 @@ export function ProjectChecks({ bound, task, number, repo, revision, review, onC
       }
       if (data.history.length) onCheck()
       setCanRun(data.can_run === true)
-      setProofs(data.proof_drafts === true ? { current: data.proof_check } : undefined)
+      setProofs(data.proof_drafts === true ? { current: data.proof_check, publish: data.proof_publication === true } : undefined)
       setHistory(data.history)
     } catch {
       if (!controller.signal.aborted) {
@@ -174,8 +176,11 @@ export function ProjectChecks({ bound, task, number, repo, revision, review, onC
     </div>
     {proofs && !busy && !preview && !error && history && latest && <ProofDraft
       repo={repo} revision={revision} task={task} bound={bound} number={number}
-      csrfToken={csrfToken} revalidate={revalidate} history={history.filter(e => e.report?.result === 'finished')}
+      onSaved={() => setSaved(n => n + 1)} csrfToken={csrfToken} revalidate={revalidate} history={history.filter(e => e.report?.result === 'finished')}
       current={canRun && proofs.current === latest.request_id && latest.report?.result === 'finished' ? latest : undefined} />}
+    {proofs?.publish && !busy && !preview && !error && latest && <ProofPublication key={saved}
+      repo={repo} revision={revision} task={task} bound={bound} number={number} check={latest}
+      canPublish={canRun && latest.report?.result === 'finished'} csrfToken={csrfToken} revalidate={revalidate} />}
     {history?.slice().reverse().map(entry => <Receipt key={entry.request_id} entry={entry} first={entry === first} />)}
   </section>
 }

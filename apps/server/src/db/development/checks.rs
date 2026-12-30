@@ -379,6 +379,7 @@ impl DevelopmentTasks<'_> {
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !old.check_ready()
+            || proof::pending(&tx, owner, old)?
             || current(&tx, owner, &old.task_id)?.as_ref() != Some(old)
             || (recipe == DRAFT_PR
                 && tx
