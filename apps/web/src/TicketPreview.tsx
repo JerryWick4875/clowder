@@ -5,6 +5,7 @@ import { ProjectChecks } from './ProjectChecks'
 import { newRequestId } from './requestId'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
+import { ReportIssue } from './ReportIssue'
 
 interface Issue { number: number; state: 'open' | 'closed' }
 interface Ticket extends Issue {
@@ -193,6 +194,7 @@ interface Binding {
   effect?: keyof typeof effects
   verified?: boolean
   comment_id?: string
+  reports?: boolean
 }
 
 const effects = {
@@ -342,5 +344,8 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
       <ProjectChecks repo={repo} revision={revision} task={view.task_id} number={number}
         onCheck={() => setView(current => current?.can_claim ? { ...current, can_claim: false } : current)}
         review={!!view.needs_review} csrfToken={csrfToken} revalidate={revalidate} />}
+    {sandbox && view?.reports && view.task_id && view.actor && view.claim_request && !view.confirmation &&
+      <ReportIssue repo={repo} revision={revision} number={number} task={view.task_id} actor={view.actor}
+        claim={view.claim_request} review={!!view.needs_review} csrfToken={csrfToken} revalidate={revalidate} />}
   </section>
 }

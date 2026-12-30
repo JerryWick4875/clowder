@@ -176,6 +176,9 @@ impl Trial {
         response["actor"] = json!(plan.actor);
         response["comment"] = json!(plan.comment);
         response["verified"] = json!(verified.is_some());
+        if effect == Comment && self.registration.claim_sandbox.as_ref()?.reports {
+            response["reports"] = json!(true);
+        }
         if let Some(id) = verified.and_then(|v| v["comment_id"].as_u64()) {
             response["comment_id"] = json!(id.to_string());
         }

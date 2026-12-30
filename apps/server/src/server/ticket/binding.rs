@@ -2,6 +2,7 @@
 //! Claims require separate approval and only run against the local sandbox.
 mod claim;
 mod overview;
+pub(super) mod report;
 use super::*;
 use crate::db::development::{Binding, Claim, DevelopmentTask, Phase, Target, Ticket};
 use clowder_protocol::{WorktreePermit, WorktreeProbe};
@@ -16,6 +17,7 @@ enum Action {
     Overview,
     InspectClaim,
     Claim,
+    Report,
 }
 
 #[derive(serde::Deserialize)]
@@ -30,6 +32,7 @@ pub(in crate::server) struct Input {
     ticket_digest: Option<String>,
     confirmation: Option<String>,
     approvals: Option<Value>,
+    report: Option<report::Request>,
 }
 
 pub(super) struct Confirmation {
@@ -85,8 +88,11 @@ pub(in crate::server) async fn handle(
         || clowder_github::contains_secret(&input.request_id)
         || matches!(input.action, Action::Confirm | Action::Claim) != input.confirmation.is_some()
         || (input.action == Action::Claim) != input.approvals.is_some()
-        || (!matches!(input.action, Action::Lookup | Action::Overview))
-            != input.ticket_digest.is_some()
+        || (input.action == Action::Report) != input.report.is_some()
+        || (!matches!(
+            input.action,
+            Action::Lookup | Action::Overview | Action::Report
+        )) != input.ticket_digest.is_some()
     {
         return error_response(StatusCode::BAD_REQUEST, "invalid_request");
     }
@@ -100,6 +106,20 @@ pub(in crate::server) async fn handle(
     let owner = context.account_id;
     if input.action == Action::Overview {
         return trial.overview(&state, p, browser.session_id, &input).await;
+    }
+    if let Some(request) = &input.report {
+        if !registration
+            .claim_sandbox
+            .as_ref()
+            .is_some_and(|s| s.reports && s.number == input.number)
+        {
+            return denied();
+        }
+        let operation = trial.report(&state, browser.session_id, &input, request);
+        return match tokio::time::timeout(Duration::from_secs(30), operation).await {
+            Ok(Some(response)) => response,
+            _ => error_response(StatusCode::CONFLICT, "unverified"),
+        };
     }
     if input.action == Action::Lookup {
         let Ok(Some(task)) =

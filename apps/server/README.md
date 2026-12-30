@@ -64,11 +64,23 @@ Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](..
 }
 ```
 
-仅登记者可以指定替身。部署者须确保套接字和上级目录私有，替身无凭据、无外网、仅服务登记仓库和单票的领取，不能从其他会话或工具访问。不能保证隔离或操作归属时不要登记。替身由验证方提供，使用 Unix 套接字上的 HTTP，不发送凭据，不连接真实 GitHub。读取接口沿用 GitHub 的安装仓库、票据、评论和依赖 GET，另由 `GET /user` 提供模拟发布人的 `login` 和数字 `id`。
+仅登记者可以指定替身。部署者须确保套接字和上级目录私有，替身无凭据、无外网、只服务登记仓库和指定来源票，默认只能模拟领取，不能从其他会话或工具访问。不能保证隔离或操作归属时不要登记。替身由验证方提供，使用 Unix 套接字上的 HTTP，不发送凭据，不连接真实 GitHub。读取接口沿用 GitHub 的安装仓库、票据、评论和依赖 GET，另由 `GET /user` 提供模拟发布人的 `login` 和数字 `id`。
 
 `POST /claims` 一次只做一项。JSON 包含 `operation`（领取请求号，后续项追加英文冒号和动作名）、`repo`、`repo_id`、`number`、`issue_id`、`actor`、`actor_id`、`task_id`、`attempt_id`、`action` 和 `value`。按顺序添加负责人（Assign）、添加 in-progress（AddProgress）、移除 ready-for-agent（RemoveReady）、追加评论（Comment）。禁止替换整组标签或负责人。替身独立核实身份和目标，按操作号持久去重，仅在能确认该项由本次操作完成时以 200 返回同一对象（追加评论时另带实际数字 `comment_id`），`GET /claims/{operation}` 只读查询同一回执。无法确定归属时拒绝确认。真实 GitHub 不提供这组保证。
 
 Web 绑定成功后用同一接口的 `inspect_claim` 取得独立预览，向本人展示本次负责人、具体标签和评论。勾选三项后使用 `claim` 提交原预览、原票据摘要和确认内容。领取预览和首写前需为领取评论预留位置。单页满 100 条时无法证明读取完整，已有 99 条评论就返回 409（`claim_comment_limit`），不写入。普通只读选票的完整性检查不变。不确定时按票号 `lookup`，对照原领取请求号、最近一项和远端核对状态。即使远端内容相同也不自行恢复或补发。当前试用不派发实现，也不能将替身的记录转为真实授权。停用时关闭替身与两端试用实例。
+
+## 范围外问题登记替身
+
+仅在上述私有替身支持[登记与核对](../../docs/adr/0042-development-contract.md#范围外问题登记替身544)时，在 `claim_sandbox` 里另加 `"reports": true`。不配置时保持关闭。沿用模拟发布人、账号、绑定和试用库。只接受已核实的领取与本次现场，既不读取日志，也不更改来源票、任务进度或检查历史。停用时移除该字段并重启试用实例。
+
+Web 沿用 `POST /api/github/binding` 的仓库、修订、票号和请求号，设 `action` 为 `report`。另传 `report` 对象，含 `task_id`、`claim_request` 与 `operation`。后者的 `action` 可以是以下三种。
+
+- `inspect` 带 `draft`，只收 `kind`（`bug` 或 `question`）、`title`、`steps`、`actual`、`expected` 和 `impact`。返回本人核对用的完整内容和两分钟内一次有效的 `confirmation`。
+- `create` 沿用预览请求号，带 `confirmation` 和其余完整预览 `approval`。写前再次读取领取，核对完整任务快照和当前授权。同一内容或仍有待核对请求时拒绝新写入。回复冲突、超时或缺少新票编号时，按原号核对，不重试。
+- `lookup` 可带 `original` 查原请求号，省略时查本次尝试最近的一条。替身只读核对成功后，在本地保存原号对应的新票编号和稳定 ID。来源、发布身份、回执或新票有一项无法核实，就不返回链接。
+
+替身必须独立核实原票、发布身份和操作归属，按操作号持久去重。`POST /reports` 收取与领取相同的 `operation`、仓库、来源票、身份、任务和尝试字段，另带 `claim_request` 与 `issue`（`title`、`body`、`labels`）。用一次操作新建待分类问题，成功返回 200、原请求对象及新增的 `created`（数字 `number`、`id`）。`GET /reports/{operation}` 返回相同回执。Server 再通过替身的 `GET /repos/{repo}/issues/{number}` 核对新票内容、创建人和状态。新票的 API 地址（`url`）、网页地址（`html_url`）和仓库地址（`repository_url`）都须与登记仓库及回执中的票号相符，缺失或冲突时保留待核对。只有隔离替身具备此契约，真实 GitHub 写入保持关闭。
 
 ## 离线检查
 
