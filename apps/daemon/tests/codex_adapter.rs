@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use clowder_daemon::adapter::{
-    AdapterCapabilities, AdapterFactory, AdapterFuture, AdapterLaunchOptions, AdapterLaunchRequest,
+    AdapterCapabilities, AdapterFuture, AdapterLaunchOptions, AdapterLaunchRequest,
     AdapterRegistry, AdapterTurn, AgentAdapter, BoundedStdioProcess, McpInjection,
     NativeTurnHandle, ProcessLifecyclePolicy, SessionAdoptRequest, SessionCreateRequest,
     StdioShutdownPolicy, TurnRequest,
@@ -1715,35 +1715,8 @@ async fn codex_native_ids_and_stderr_never_cross_public_event() {
     );
 }
 
-struct PrebuiltCodexFactory {
-    adapter: Arc<dyn AgentAdapter>,
-}
-
-impl AdapterFactory for PrebuiltCodexFactory {
-    fn tool_id(&self) -> &str {
-        "codex"
-    }
-
-    fn tool_label(&self) -> &str {
-        "Codex"
-    }
-
-    fn process_policy(&self) -> ProcessLifecyclePolicy {
-        ProcessLifecyclePolicy::PerSession
-    }
-
-    fn is_available(&self, _def: &InstanceDef) -> bool {
-        true
-    }
-
-    fn launch<'a>(
-        &'a self,
-        _request: AdapterLaunchRequest<'a>,
-    ) -> AdapterFuture<'a, Result<Arc<dyn AgentAdapter>, AdapterError>> {
-        let adapter = Arc::clone(&self.adapter);
-        Box::pin(async move { Ok(adapter) })
-    }
-}
+#[path = "support/prebuilt_codex.rs"]
+mod prebuilt_codex;
 
 fn build_prebuilt_chat(
     work: &TempDir,
@@ -1765,16 +1738,12 @@ fn build_prebuilt_chat(
         allowed_git_metadata_roots: Vec::new(),
         system_account: Some(account.clone()),
     };
-    let mut registry = AdapterRegistry::new();
-    assert!(registry.register(Arc::new(PrebuiltCodexFactory {
-        adapter: adapter as Arc<dyn AgentAdapter>,
-    })));
     let state_dir = work.path().join(format!("state-{}", unique_suffix()));
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut chat = ChatService::new("env_codex", account, vec![def], &state_dir)
         .unwrap()
-        .with_adapter_registry(Arc::new(registry));
+        .with_adapter_registry(prebuilt_codex::registry(adapter));
     if let Some(turn_timeout) = turn_timeout {
         chat = chat.with_turn_timeout(turn_timeout);
     }

@@ -4,6 +4,7 @@ mod support;
 
 use clowder_daemon::adapter::AdapterCapabilities;
 use clowder_daemon::chat::{ChatService, ChatStoreError};
+use clowder_daemon::codex::{CodexAdapter, CodexInstanceConfig};
 use clowder_daemon::targets::{
     ConfigSource, ConfigSourceKind, InstanceDef, current_system_account,
 };
@@ -1915,6 +1916,9 @@ async fn recv_stop_acks_and_terminal(
     (acks, terminal.expect("terminal"))
 }
 
+#[path = "support/prebuilt_codex.rs"]
+mod prebuilt_codex;
+
 #[tokio::test]
 async fn codex_stopped_stdin_turn_start_chat_converges_stop_concurrent_and_next_session_recovers() {
     codex_stall(false, false).await;
@@ -2022,11 +2026,38 @@ if launch == 1:
         allowed_git_metadata_roots: Vec::new(),
         system_account: Some(effective_account()),
     };
-    let chat = Arc::new(
-        ChatService::new("env_pair", effective_account(), vec![def], &state_dir)
-            .unwrap()
-            .with_turn_timeout(Duration::from_millis(600)),
-    );
+    let mut chat = ChatService::new(
+        "env_pair",
+        effective_account(),
+        vec![def.clone()],
+        &state_dir,
+    )
+    .unwrap()
+    .with_turn_timeout(Duration::from_millis(600));
+    let (retiring, retirement) = tokio::sync::oneshot::channel();
+    if opened {
+        let mut config = CodexInstanceConfig::new(
+            def.id,
+            def.binary,
+            &def.root,
+            def.root.join("sessions/opened"),
+            def.allowed_directories,
+            def.config_sources[0].path.clone(),
+        );
+        config.persistent_session = true;
+        let adapter = CodexAdapter::launch(config).await.unwrap();
+        let owned_pid = adapter.child_pid().expect("live Codex child");
+        // A queued terminal does not order the receiver before the cleanup worker.
+        // Hold only this adapter's retirement until the runtime observes both.
+        adapter.set_retire_test_hook(move || {
+            let (release, wait) = std::sync::mpsc::channel();
+            if retiring.send((owned_pid, release)).is_ok() {
+                let _ = wait.recv_timeout(Duration::from_secs(2));
+            }
+        });
+        chat = chat.with_adapter_registry(prebuilt_codex::registry(adapter));
+    }
+    let chat = Arc::new(chat);
     chat.set_instance_adapter_capabilities(
         "codex-chat-stopped",
         AdapterCapabilities {
@@ -2055,18 +2086,30 @@ if launch == 1:
         text: "x".repeat(16384),
         references: Vec::new(),
     };
-    spawn_submit(&chat, &tx, submit);
-    let ack = recv_ack(&mut rx, req).await;
+    let task = tokio::spawn(Arc::clone(&chat).handle_submit(submit, tx.clone()));
+    let ack = recv_frame(&mut rx).await;
+    assert_eq!(ack["type"], CHAT_ACK_TYPE, "{ack}");
+    assert_eq!(ack["request_id"], req, "{ack}");
     assert_eq!(ack["ok"], json!(true), "{ack}");
     let pid = wait_pid_file(&launch_log, "codex chat launch pid").await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    assert!(!pid_reaped(pid));
     if opened {
         let start = std::time::Instant::now();
-        let terminal = timeout(Duration::from_secs(2), recv_terminal(&mut rx, req))
-            .await
-            .unwrap();
-        assert_eq!(terminal["error"], "timeout", "{terminal}");
+        let (owned_pid, release) = timeout(Duration::from_secs(2), async {
+            let running = recv_event(&mut rx).await;
+            assert_eq!(running.request_id, req);
+            assert!(
+                matches!(running.event, ChatEventData::Status { status } if status == "running")
+            );
+            assert!(!pid_reaped(pid));
+            let terminal = recv_terminal(&mut rx, req).await;
+            assert_eq!(terminal["status"], "incomplete", "{terminal}");
+            assert_eq!(terminal["error"], "timeout", "{terminal}");
+            task.await.expect("submit finished while cleanup is paused");
+            retirement.await.expect("cleanup started")
+        })
+        .await
+        .expect("terminal delivery and retirement");
+        assert_eq!(pid, owned_pid);
         assert!(work.path().join("codex-chat-launch.log.opened").exists());
         assert!(
             start.elapsed() < Duration::from_millis(1400),
@@ -2074,10 +2117,15 @@ if launch == 1:
             start.elapsed()
         );
         assert!(!pid_reaped(pid));
+        release.send(()).expect("cleanup still paused");
         chat.shutdown().await;
         wait_pid_reaped(pid, "opened codex").await;
+        assert!(!Path::new(&format!("/proc/{pid}")).try_exists().unwrap());
+        assert!(rx.is_empty(), "unexpected frame after timeout terminal");
         return;
     }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!pid_reaped(pid));
     let stop = ChatStop {
         message_type: "chat_stop".into(),
         request_id: req.into(),
