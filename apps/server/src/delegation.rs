@@ -2591,7 +2591,7 @@ async fn materialize_next_queued_supplement(state: AppState, delegation_id: Stri
                     )
                 } else {
                     let dlg_code = map_chat_ack_error_to_delegation_code(chat_code);
-                    let res = state.store.settle_dispatching_supplement_failed(
+                    state.store.settle_dispatching_supplement_failed(
                         &claimed.queue_id,
                         &claimed.materialized_request_id,
                         claimed.delegation.account_id,
@@ -2599,20 +2599,7 @@ async fn materialize_next_queued_supplement(state: AppState, delegation_id: Stri
                         chat_code,
                         dlg_code,
                         settle_now,
-                    );
-                    if matches!(res, Ok(true))
-                        && matches!(
-                            chat_code,
-                            "session_mapping_missing" | "session_binding_changed"
-                        )
-                    {
-                        let _ = state.store.mark_session_continuation_unavailable(
-                            &claimed.child_session_id,
-                            chat_code,
-                            settle_now,
-                        );
-                    }
-                    res
+                    )
                 }
             }
             Err(target_err) => {
