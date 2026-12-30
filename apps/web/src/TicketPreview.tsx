@@ -4,6 +4,7 @@ import { BookOpenCheck, GitBranch } from 'lucide-react'
 import { ProjectChecks } from './ProjectChecks'
 import { newRequestId } from './requestId'
 import { CandidateCommit } from './CandidateCommit'
+import { CandidatePush } from './CandidatePush'
 import { CandidateDiff } from './CandidateDiff'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
@@ -189,6 +190,7 @@ export interface Binding {
   bound_request?: string
   check_recipe?: string
   candidate_commit_v1?: boolean
+  candidate_push_v1?: boolean
   needs_review?: boolean
   can_claim?: boolean
   actor?: string
@@ -213,6 +215,7 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
   const [busy, setBusy] = useState(false)
   const [submitted, setSubmitted] = useState('')
   const [commit, setCommit] = useState(0)
+  const [push, setPush] = useState(0)
   const [claimRequest, setClaimRequest] = useState('')
   const [checked, setChecked] = useState<boolean[]>([])
   const approved = checked.filter(Boolean).length === 3
@@ -323,7 +326,7 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
           </>}
         </dl>
         {view.task_id && view.bound_request && !view.needs_review && !view.confirmation &&
-          <CandidateDiff key={commit} binding={view} csrfToken={csrfToken} revalidate={revalidate} />}
+          <CandidateDiff key={`push-${commit}`} binding={view} csrfToken={csrfToken} revalidate={revalidate} />}
         {view.confirmation && view.actor && <fieldset className={css.approvals}>
           <legend>逐项确认领取 · 仅隔离替身</legend>
           {[`添加负责人 @${view.actor}`, '添加 in-progress，移除 ready-for-agent', `追加评论 ${view.comment}`].map((label, i) =>
@@ -349,10 +352,12 @@ function WorktreeBinding({ number, repo, revision, digest, csrfToken, revalidate
         setCommit(n => n + 1)
         setView(current => current?.can_claim ? { ...current, can_claim: false } : current)
       }} />}
+    {view?.task_id && !view.confirmation && view.candidate_push_v1 && <CandidatePush
+      key={`push-${commit}`} binding={view} csrfToken={csrfToken} revalidate={revalidate} onSubmit={() => setPush(n => n + 1)} />}
     {view?.can_claim && view.check_recipe === 'just_check_v1' &&
       <p className={styles.note}>如需在替身领取，请先领取。先运行检查后，本次绑定只能做本地核对。</p>}
     {view?.task_id && view.bound_request && !view.confirmation && view.check_recipe === 'just_check_v1' &&
-      <ProjectChecks key={commit} bound={view.bound_request} repo={repo} revision={revision} task={view.task_id} number={number}
+      <ProjectChecks key={`checks-${commit}-${push}`} bound={view.bound_request} repo={repo} revision={revision} task={view.task_id} number={number}
         onCheck={() => setView(current => current?.can_claim ? { ...current, can_claim: false } : current)}
         review={!!view.needs_review} csrfToken={csrfToken} revalidate={revalidate} />}
     {sandbox && view?.reports && view.task_id && view.actor && view.claim_request && !view.confirmation &&

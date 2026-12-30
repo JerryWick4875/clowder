@@ -373,3 +373,148 @@ pub(crate) fn record_commit(
         .ok()?
         .commit
 }
+
+pub(crate) fn record_push(
+    request: &clowder_protocol::PushRequest,
+    state: &Path,
+    execute: impl FnOnce(&Path) -> Option<clowder_protocol::PushReport>,
+) -> Option<clowder_protocol::PushReport> {
+    use clowder_protocol::{PushAction, PushResult};
+    let intent = &request.intent;
+    let local = &request.probe.permit;
+    if state.starts_with(&local.project) || Path::new(&local.project).starts_with(state) {
+        return None;
+    }
+    let check = Check {
+        operation_id: intent.operation_id.clone(),
+        task_id: intent.task_id.clone(),
+        attempt_id: intent.attempt_id.clone(),
+        revision: intent.revision,
+        authorization_revision: intent.authority,
+        binding: FileSessionBinding {
+            account: local.username.clone(),
+            session_id: local.session_id.clone(),
+            environment_id: local.environment_id.clone(),
+            instance_id: local.instance_id.clone(),
+            system_account: local.system_account.clone(),
+            connection_generation: intent.generation,
+            root: local.directory.clone(),
+        },
+        candidate: Candidate {
+            branch: local.branch.clone(),
+            head: intent.version.head.clone(),
+            tree: intent.version.tree.clone(),
+            manifest: Some(format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&(intent, local)).ok()?)
+            )),
+            common: local.common_dir.clone().into(),
+            directories: local.directories[1..].try_into().ok()?,
+            uid: local.uid,
+            justfile: None,
+        },
+        recipe: Recipe::PushV1,
+    };
+
+    if request.action == PushAction::Lookup {
+        // An explicit lookup may use a new connection but cannot reserve a
+        // slot, create a journal, or change the original execution record.
+        let db = Connection::open_with_flags(
+            state.join("checks.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .ok()?;
+        let raw: String = db
+            .query_row(
+                "SELECT receipt FROM checks WHERE account=? AND operation=?",
+                params![check.binding.account, check.operation_id],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let receipt: Receipt = serde_json::from_str(&raw).ok()?;
+        return (receipt.check == check).then_some(receipt.push).flatten();
+    }
+    if request.action != PushAction::Publish {
+        return None;
+    }
+    let checks = LocalChecks::open(state, &check).ok()?;
+    approved_history(&checks, intent)?;
+    checks
+        .run_with(&check, |receipt| {
+            let path = state.join(format!("push-{}", check.operation_id));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .map_err(|_| Error::Storage)?;
+            let copy = InputCopy(path);
+            receipt.outcome = Outcome::Running;
+            receipt.started_ms = Some(now());
+            checks.store(receipt)?;
+            let report = execute(&copy.0).ok_or(Error::Unverified)?;
+            receipt.started_ms = Some(report.started_ms);
+            receipt.ended_ms = Some(report.ended_ms);
+            receipt.exit_code = report.git_exit;
+            receipt.outcome = match report.result {
+                PushResult::Unknown => Outcome::NeedsVerification,
+                _ => report.git_exit.map_or(Outcome::NotRun, Outcome::Exited),
+            };
+            receipt.push = Some(report);
+            Ok(())
+        })
+        .ok()?
+        .push
+}
+
+// Check the independent local journal while holding the slot. A valid
+// version on disk, even with a matching remote, does not prove ownership.
+fn approved_history(checks: &LocalChecks, intent: &clowder_protocol::PushIntent) -> Option<()> {
+    let check = &checks.approved;
+    let journal = checks.journal().ok()?;
+    let mut rows = journal
+        .db
+        .prepare(
+            "SELECT receipt FROM checks WHERE account=? AND task=? AND revision<?
+         AND (receipt->>'$.commit.result'='committed' OR receipt->>'$.push.result'='pushed')
+         ORDER BY revision DESC",
+        )
+        .ok()?;
+    let mut history = rows
+        .query(params![
+            check.binding.account,
+            check.task_id,
+            i64::try_from(check.revision).ok()?
+        ])
+        .ok()?;
+    let mut committed = false;
+    let mut expected = None;
+    while let Some(row) = history.next().ok()? {
+        let prior: Receipt = serde_json::from_str(&row.get::<_, String>(0).ok()?).ok()?;
+        let p = &prior.check;
+        if p.attempt_id != check.attempt_id {
+            continue;
+        }
+        if p.binding != check.binding
+            || p.authorization_revision != check.authorization_revision
+            || p.candidate.branch != check.candidate.branch
+            || p.candidate.common != check.candidate.common
+            || p.candidate.directories != check.candidate.directories
+            || prior.outcome != Outcome::Exited(0)
+        {
+            return None;
+        }
+        if !committed && let Some(report) = prior.commit {
+            if report.head.as_ref() != Some(&intent.version.head)
+                || report.parent.as_ref() != Some(&intent.base)
+                || report.tree.as_ref() != Some(&intent.version.tree)
+            {
+                return None;
+            }
+            committed = true;
+        }
+        if let Some(report) = prior.push {
+            expected = Some(report.remote?.head?);
+            break;
+        }
+    }
+    (committed && expected == intent.expected).then_some(())
+}

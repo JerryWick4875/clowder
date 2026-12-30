@@ -373,6 +373,9 @@ impl Input {
         if registration.candidate_commit_v1.is_some() {
             value["candidate_commit_v1"] = json!(true);
         }
+        if registration.candidate_push_v1.is_some() {
+            value["candidate_push_v1"] = json!(true);
+        }
         if let Some(recipe) = &registration.check_recipe {
             value["check_recipe"] = json!(recipe);
         }

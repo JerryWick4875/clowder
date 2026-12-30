@@ -82,22 +82,7 @@ impl Trial {
             if &b.head != expected {
                 return None;
             }
-            let ticket = if task.claim.is_some() {
-                self.readback(task).await?;
-                task.claim.as_ref()?.digest.clone()
-            } else {
-                let preview = self
-                    .registration
-                    .preview(input.number as u64, |path| self.get(path))
-                    .await?;
-                if preview.ticket["issue_id"].as_str()?.parse::<i64>().ok()? != mock.issue_id
-                    || preview.ticket["candidate"] != true
-                    || preview.ticket["parent"]["state"] != "open"
-                {
-                    return None;
-                }
-                binding::digest(&preview.ticket)
-            };
+            let ticket = self.ticket_digest(task, input.number).await?;
             let target = CommitTarget {
                 probe: WorktreeProbe {
                     request_id: input.request_id.clone(),

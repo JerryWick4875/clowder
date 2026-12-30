@@ -374,3 +374,41 @@ test('proof preview needs explicit confirmation and expires when a commit supers
   expect(screen.getByText('回看历史草稿')).toBeTruthy()
   expect(actions).toEqual(['lookup', 'inspect'])
 })
+
+test('candidate push approves only the displayed target once and reads the same operation after disconnect', async () => {
+  const requests: Array<{ action: string; request_id: string }> = []
+  const base = 'a'.repeat(40)
+  const head = 'b'.repeat(40)
+  vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    const body = { ...input, task_id: 'task', directory: '/work', branch: 'feat/42-demo', base, bound_request: 'bound' }
+    if (url === '/api/github/binding') return Response.json({ ...body, session_id: 'root', environment_id: 'linux',
+      instance_id: 'tool', generation: 1, system_account: 'trial', needs_review: false, candidate_push_v1: true, check_recipe: 'just_check_v1' })
+    expect(url).toBe('/api/github/push')
+    requests.push(input)
+    const operation_id = requests[0]?.request_id
+    const intent = { operation_id, task_id: 'task', base, expected: null, version: { head, tree: 'c'.repeat(40) },
+      permit: { number: 42, pre_push: 'd'.repeat(64) } }
+    if (input.action === 'inspect') return Response.json({ ...body, history: [], can_run: true, intent, confirmation: 'once' })
+    if (input.action === 'confirm') throw new Error('lost')
+    return Response.json({ ...body, history: [{ request_id: operation_id, intent, phase: 'Unknown', report: null }],
+      observed: { head }, can_run: false })
+  })
+  render(<TicketPreview binding repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  fireEvent.change(screen.getByLabelText('票号'), { target: { value: '42' } })
+  fireEvent.click(screen.getByText('查询绑定'))
+  fireEvent.click(await screen.findByText('核对推送目标'))
+  await screen.findByText(head)
+  expect(screen.getByText(/首次推送/)).toBeTruthy()
+  const confirm = screen.getByText('确认推送到隔离裸仓')
+  fireEvent.click(confirm)
+  fireEvent.click(confirm)
+  await screen.findByRole('alert')
+  fireEvent.click(screen.getByText('查询推送记录'))
+  await screen.findByText(/推送结果待核对/)
+  expect(screen.queryByText('核对推送目标')).toBeNull()
+  expect(screen.queryByText('推送已核实')).toBeNull()
+  expect(requests.map(r => r.action)).toEqual(['inspect', 'confirm', 'history'])
+  expect(requests[1]?.request_id).toBe(requests[0]?.request_id)
+  expect(requests[2]).toMatchObject({ push: { original: requests[0]?.request_id } })
+})

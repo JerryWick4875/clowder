@@ -59,6 +59,7 @@ struct CheckRegistration {
     binding: WorktreePermit,
     check_recipe: Option<String>,
     candidate_commit_v1: Option<clowder_protocol::CommitPermit>,
+    candidate_push_v1: Option<clowder_protocol::PushPermit>,
 }
 
 struct ConnectOnceRequest<'a, F> {
@@ -74,6 +75,7 @@ struct ConnectOnceRequest<'a, F> {
     binding: Option<Arc<WorktreePermit>>,
     check_state: Option<PathBuf>,
     commit_state: Option<(PathBuf, clowder_protocol::CommitPermit)>,
+    push_state: Option<(PathBuf, clowder_protocol::PushPermit)>,
     bridge_runtime: Option<Arc<BridgeRuntimeInstance>>,
     bridge_binary: Option<PathBuf>,
     bridge_has_residuals: Arc<AtomicBool>,
@@ -152,6 +154,7 @@ where
         binding,
         check_state,
         commit_state,
+        push_state,
         bridge_runtime,
         bridge_binary,
         bridge_has_residuals,
@@ -177,6 +180,12 @@ where
         request.headers_mut().append(
             clowder_protocol::DAEMON_CAPABILITIES_HEADER,
             HeaderValue::from_static(clowder_protocol::CANDIDATE_COMMIT),
+        );
+    }
+    if push_state.is_some() {
+        request.headers_mut().append(
+            clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+            HeaderValue::from_static(clowder_protocol::CANDIDATE_PUSH),
         );
     }
     if check_state.is_some() {
@@ -540,6 +549,26 @@ where
                                 #[cfg(not(target_os="linux"))]
                                 drop((local,permit,git,request,state,cancel,replies));
                             });
+                        } else if let (Some(local),Some((state,permit)))=(binding.as_ref(),push_state.as_ref())
+                            && let Ok(clowder_protocol::PushFrame::CandidatePush(request))=serde_json::from_str(text.as_str())
+                        {
+                            let local=local.clone();
+                            let permit=permit.clone();
+                            let git=git.clone();
+                            let state=state.clone();
+                            let replies=out_tx.clone();
+                            let cancel=cancel_rx.clone();
+                            git_tasks.spawn_blocking(move||{
+                                #[cfg(target_os="linux")]
+                                {
+                                    let reply=git.push_request(&local,&permit,request,server_generation,&state,cancel);
+                                    if let Ok(text)=serde_json::to_string(&clowder_protocol::PushFrame::PushReply(reply)){
+                                        let _=replies.send(Message::Text(text.into()));
+                                    }
+                                }
+                                #[cfg(not(target_os="linux"))]
+                                drop((local,permit,git,request,state,cancel,replies));
+                            });
                         } else if let (Some(permit), Some(state)) = (binding.as_ref(), check_state.as_ref())
                             && let Ok(WorktreeFrame::RunProjectCheck(check)) = serde_json::from_str(text.as_str())
                         {
@@ -715,6 +744,7 @@ async fn run_connect_with_runtime_dir(
     }
     let mut check_state = None;
     let mut commit_state = None;
+    let mut push_state = None;
     let binding = if args.binding_trial {
         use std::io::{IsTerminal, Read};
         let invalid = || DaemonError::usage("请从可信本机管道提供独占工作树登记。");
@@ -734,6 +764,9 @@ async fn run_connect_with_runtime_dir(
                     v != clowder_protocol::PROJECT_CHECK
                         || !state_dir.join("check-root/usr/bin/just").is_file()
                 })
+                || entry.candidate_push_v1.as_ref().is_some_and(|v| {
+                    entry.candidate_commit_v1.is_none() || !v.valid_for(&entry.binding.branch)
+                })
                 || entry.candidate_commit_v1.as_ref().is_some_and(|v| {
                     !cfg!(target_os = "linux")
                         || !v.valid()
@@ -745,6 +778,7 @@ async fn run_connect_with_runtime_dir(
             }
             check_state = entry.check_recipe.map(|_| state_dir.clone());
             commit_state = entry.candidate_commit_v1.map(|v| (state_dir.clone(), v));
+            push_state = entry.candidate_push_v1.map(|v| (state_dir.clone(), v));
             entry.binding
         } else {
             serde_json::from_slice::<StrictJson<WorktreePermit>>(&bytes)
@@ -877,6 +911,7 @@ async fn run_connect_with_runtime_dir(
                 binding: binding.clone(),
                 check_state: check_state.clone(),
                 commit_state: commit_state.clone(),
+                push_state: push_state.clone(),
                 bridge_runtime: bridge_runtime.clone(),
                 bridge_binary: bridge_binary.clone(),
                 bridge_has_residuals: Arc::clone(&bridge_has_residuals),

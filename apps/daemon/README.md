@@ -402,3 +402,17 @@ Linux 上按[隔离试用要求](../server/README.md#专用工作树绑定)准�
 仅限[本人确认一个本地候选](../server/README.md#本人确认一个本地候选)的专用合成项目。沿用 `--binding-trial` 的管道输入，传入 `binding` 和独立核实的 `candidate_commit_v1` 两个字段。需要运行检查时另加 `check_recipe`。目录、状态、资源隔离和只读离线根 `check-root` 要求同候选检查，另需支持 `--bind-fd` 的 bubblewrap、可信的 `/usr/bin/git`、`/usr/bin/sh`、`cp` 和完整钩子依赖，预留空目录 `/hooks`、`/meta`、`/source` 和空文件 `/object`。不挂载宿主根或任何含凭据、服务、其他写者的项目。
 
 要求标准 Git files 引用、现有独占本地分支和完整的暂存清单。只接受普通文件和已独立核实的原 `pre-commit` 与 `commit-msg`，可保留样例和 `pre-push`，其余钩子一律拒绝。合成提交者固定为 `Clowder Trial <trial@example.invalid>`。在只读工作文件和原钩子副本、临时私有 Git 元数据中执行真实 `git commit`。修订时仅对上次核实的本地提交使用 `--amend`。核对提交对象和现场后，在另一隔离进程中仅开放对象库及本地分支引用，按预期旧值更新目标，重新核实父提交、树和完整清单。原索引和工作文件保持原样。无推送、清理、回滚或自动重试。结果未知请保留任务、独立状态目录及仓库，按原请求核对。
+
+### 隔离裸仓推送试用
+
+在[本地候选提交试用](#本地候选提交试用)的同一独立环境中，部署者须预留全新的私有状态目录，隔离其他写者。仅支持本机 SHA-1 合成项目。使用本次专用的空目录 `push.git`，在状态目录下按下列方式初始化。只操作新建的试用目录，若已有同名路径立即停止。
+
+```bash
+(umask 077 && mkdir push.git &&
+  env -i PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 git init --bare --template= --initial-branch=main --object-format=sha1 push.git &&
+  stat -c '%d %i' push.git)
+```
+
+两端按[本人确认离线推送](../server/README.md#本人确认离线推送)另加登记。只允许原始、可执行、大小不超过 64 KiB 的 `pre-push` 和已核实的离线依赖，禁止候选改动。运行根另备空目录 `/remote`、`/gate` 与 `cat`、`sleep`、完整 Git 收发工具。仅支持普通松散直接分支引用、空模板默认配置。拒绝额外分支、标签、打包引用、符号引用目标和自定义配置。
+
+实际 Git 推送只使用核对过的私有 Git 快照、固定入口和裸仓的对象库及分支目录句柄。原钩子接收此次推送的两个参数和引用更新，在另一隔离环境只读访问工作副本和 Git 快照，不能接触发布环境及裸仓。钩子退出 0 并复核通过才放行，按预期旧值更新唯一分支。核对接收端回执、父提交、树和实际引用。两侧退出码及回读写入 `checks.sqlite` 的 `receipt.push`，不记录钩子原文输出。失联时用原号核对，不手动释放占用或清理未确认结束的 `push-` 副本。

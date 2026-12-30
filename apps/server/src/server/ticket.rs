@@ -14,6 +14,7 @@ struct Registration {
     isolated_https: bool,
     check_recipe: Option<String>,
     candidate_commit_v1: Option<clowder_protocol::CommitPermit>,
+    candidate_push_v1: Option<clowder_protocol::PushPermit>,
     #[serde(default)]
     proof_drafts: bool,
     account_id: i64,
@@ -60,6 +61,17 @@ impl Registration {
         // GitHub's installation repository list does not name the installation.
         let identity = Sha256::digest(format!("{}:{}", record.installation_id, record.token));
         (record.isolated_https
+            && record.candidate_push_v1.as_ref().is_none_or(|permit| {
+                record.candidate_commit_v1.is_some()
+                    && record
+                        .claim_sandbox
+                        .as_ref()
+                        .is_some_and(|m| m.number == permit.number)
+                    && record
+                        .binding
+                        .as_ref()
+                        .is_some_and(|p| permit.valid_for(&p.branch))
+            })
             && record.candidate_commit_v1.as_ref().is_none_or(|permit| {
                 permit.valid()
                     && record.claim_sandbox.is_some()
@@ -234,6 +246,7 @@ pub(super) struct Trial {
     proofs: Mutex<HashMap<String, proof::Pending>>,
     authority: u64,
     commits: Mutex<HashMap<String, check::CommitPending>>,
+    pushes: Mutex<HashMap<String, check::PushPending>>,
     report_previews: Mutex<HashMap<String, binding::report::Preview>>,
     pending: Mutex<HashMap<String, binding::Confirmation>>,
 }
@@ -286,6 +299,7 @@ impl Trial {
             permits: Semaphore::new(2),
             checks: Mutex::default(),
             commits: Mutex::default(),
+            pushes: Mutex::default(),
             proofs: Mutex::default(),
             authority: OsRng.next_u64().max(1),
             report_previews: Mutex::new(HashMap::new()),

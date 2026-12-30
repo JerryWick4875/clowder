@@ -45,7 +45,8 @@ impl Trial {
         // a real repository when querying a saved sandbox reservation.
         let claim_ok = match task.step {
             Step::Claim(ClaimEffect::Comment)
-                if task.phase == Phase::Confirmed || matches!(step, Step::Check | Step::Commit) =>
+                if task.phase == Phase::Confirmed
+                    || matches!(step, Step::Check | Step::Commit | Step::Push) =>
             {
                 matches!(
                     tokio::time::timeout(Duration::from_secs(20), self.readback(&task)).await,
@@ -82,6 +83,7 @@ impl Trial {
             Step::Claim(_) => "claim",
             Step::Implement => "implement",
             Step::Check => "check",
+            Step::Push => "push",
             Step::Commit => "commit",
             Step::Deliver => "deliver",
         };

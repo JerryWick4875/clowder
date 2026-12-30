@@ -30,7 +30,7 @@ impl GitService {
     }
 }
 
-fn git(repo: &ValidatedGitRepo, args: &[&str], deadline: Instant) -> Option<String> {
+pub(super) fn git(repo: &ValidatedGitRepo, args: &[&str], deadline: Instant) -> Option<String> {
     let args = std::iter::once("--no-replace-objects")
         .chain(args.iter().copied())
         .map(OsString::from)
