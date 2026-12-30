@@ -769,6 +769,41 @@ test('creating a task worktree needs a separate approval and never resends after
   expect(requests).toEqual(['inspect_creation', 'create_worktree', 'lookup_creation'])
 })
 
+test('a development batch requires every selected action and a lost reply is only queried', async () => {
+  const actions = { number: 42, create: 'clowder-99-582', assign: 'worker', add: 'in-progress', remove: 'ready-for-agent', comment: 'agent: Clowder/demo' }
+  const fetch = vi.fn(async (_url: string, options: RequestInit) => {
+    const request = JSON.parse(String(options.body))
+    if (request.action === 'start_batch') throw new Error('disconnected')
+    const batch = request.action === 'batch_status' ? null : {
+      slots: 1, confirmation: 'once', actor_id: '17', base: 'a'.repeat(40), source: '/project/demo',
+      environment: 'linux', account: 'user', instance: 'tool',
+      items: [{ actions, number: 42, issue_id: '582', title: '保留草稿', directory: '/project/clowder-99-582',
+        acceptance: ['保存输入'], constraints: '仅本机', files: ['src/main.rs'], dependencies: [], session: 'dev_42' }],
+    }
+    return Response.json({ ...request, batch })
+  })
+  vi.stubGlobal('fetch', fetch)
+  render(<TicketPreview batch={[42, 43]} repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  fireEvent.click(screen.getByLabelText('#42'))
+  fireEvent.click(screen.getByText('核对批次'))
+  const start = await screen.findByRole('button', { name: '确认启动批次' })
+  const checks = screen.getAllByRole('checkbox')
+  expect(checks).toHaveLength(5)
+  for (const check of checks) {
+    expect(start.hasAttribute('disabled')).toBe(true)
+    fireEvent.click(check)
+  }
+  fireEvent.click(start)
+  await screen.findByRole('alert')
+  expect(screen.queryByText('确认启动批次')).toBeNull()
+  fireEvent.click(screen.getByText('查询批次'))
+  await screen.findByText('尚无批次。')
+  const calls = fetch.mock.calls.map(([, options]) => JSON.parse(String(options.body)))
+  expect(calls.map(c => c.action)).toEqual(['inspect_batch', 'start_batch', 'batch_status'])
+  expect(calls[0].approvals).toEqual({ slots: 1, numbers: [42] })
+  expect(calls[1]).toMatchObject({ confirmation: 'once', request_id: calls[0].request_id, approvals: { slots: 1, actions: [actions] } })
+})
+
 test('review verdict previews every disposition and never submits an approval or retries a lost write', async () => {
   const check = { request_id: 'check', head: 'candidate', tree: 'source', manifest: 'manifest' }
   const actions: { action: string; request_id: string }[] = []

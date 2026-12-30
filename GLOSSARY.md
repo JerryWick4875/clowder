@@ -7,6 +7,7 @@
 | Spec | 带 `type:spec` 标签的 GitHub issue：一个场景/功能的详细规格 |
 | Ticket | 带 `type:ticket` 标签的 GitHub issue：一个可独立完成并验收的功能项，含 AC |
 | Development Task | 开发任务，属于一位用户、围绕一个仓库的一张 **Ticket** 持续跟踪的工作，可有多次尝试和多个 **Session** |
+| Development Batch | 开发批次，本人确认的有序开发任务清单，每张票的目标与动作固定，共用指定数量的开发名额 |
 | Operation Receipt | 操作回执，标明一次开发操作的请求、实际目标和可核实结果的记录 |
 | AC | Acceptance criterion：可观察、可验证的验收标准，如 `AC01`（跨 issue 引用写 `#123 AC01`） |
 | Pairing Invitation | 配对邀请，已登录用户在 Web 创建、通过标准输入交给目标系统账号下 Daemon 的短期随机一次性邀请；Server 只保存哈希，认领和完成都在事务内原子进行 |

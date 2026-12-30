@@ -1357,6 +1357,7 @@ fn task_worktree_reservation_survives_restart_and_only_binds_verified_inodes() {
         .create_login_session(1, &[1; 32], "alice", 0, i64::MAX)
         .unwrap();
     let creation = Creation {
+        batch: None,
         login,
         registration: "same".into(),
         digest: "ticket".into(),
@@ -1528,4 +1529,171 @@ fn one_device_runs_confirmed_requests_in_order_and_retains_an_unverified_holder(
         history[0].report.as_ref().unwrap().result,
         CheckResult::Unknown
     );
+}
+
+#[test]
+fn batch_connections_reserve_each_selected_ticket_once_and_keep_uncertain_slots() {
+    use batch::{Entry, Status};
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let store = Store::open_initialized(&path).unwrap();
+    let tasks = store.development_tasks();
+    let login = store
+        .create_login_session(1, &[1; 32], "alice", 0, i64::MAX)
+        .unwrap();
+    let queue = [1, 2, 3, 4, 5, 6].map(|n| {
+        let mut t = target();
+        t.ticket.number = n;
+        t.ticket.ticket_id = n + 100;
+        let b = &mut t.binding;
+        b.session_id = format!("dev_{n:032x}");
+        b.instance_id = "isolated".into();
+        b.worktree = (0, n as u64 + 100);
+        b.git_dir = b.worktree;
+        b.branch = format!("task-{n}");
+        b.directory = format!("/work/{n}");
+        let entry = Entry {
+            id: "selected".into(),
+            slots: 2,
+            dependencies: match n {
+                3 => vec![1],
+                6 => vec![2],
+                _ => vec![],
+            },
+            files: vec![if n == 4 {
+                "file-1".into()
+            } else {
+                format!("file-{n}")
+            }],
+            status: Status::Queued,
+            claim: Claim {
+                request_id: format!("claim-{n}"),
+                bound_request: format!("bind-{n}"),
+                repo: "demo/client".into(),
+                digest: "ticket".into(),
+                actor: "worker".into(),
+                actor_id: 7,
+                comment: "claim".into(),
+            },
+        };
+        (
+            t,
+            Creation {
+                login,
+                digest: "ticket".into(),
+                confirmation_hash: "once".into(),
+                registration: "same".into(),
+                result: None,
+                batch: Some(entry),
+            },
+        )
+    });
+    tasks.start_batch(1, &queue).unwrap();
+    assert!(tasks.start_batch(1, &queue).is_err());
+    let rows = tasks.batch(1, 7).unwrap();
+    assert_eq!(rows.len(), 6);
+    assert!(tasks.batch(2, 7).unwrap().is_empty());
+    let barrier = std::sync::Barrier::new(2);
+    let a = &rows[0];
+    let active = std::thread::scope(|scope| {
+        let results = [0, 1]
+            .map(|_| {
+                let store = Store::open_initialized(&path).unwrap();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    store
+                        .development_tasks()
+                        .batch_transition(1, a, Status::Active)
+                })
+            })
+            .map(|thread| thread.join().unwrap());
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        results.into_iter().find_map(Result::ok).unwrap()
+    });
+    assert!(tasks.batch_transition(1, &rows[2], Status::Active).is_err());
+    assert!(tasks.batch_transition(1, &rows[3], Status::Active).is_err());
+    let b = tasks.batch_transition(1, &rows[1], Status::Active).unwrap();
+    let mut b = tasks
+        .finish_creation(
+            1,
+            login,
+            &b,
+            Some(clowder_protocol::WorktreeResult::Created {
+                worktree: (1, 45),
+                git_dir: (1, 46),
+            }),
+        )
+        .unwrap();
+    let plan = b.entry().unwrap().claim.clone();
+    let mut wrong = plan.clone();
+    wrong.comment.push('!');
+    let mut writes = store.development_tasks();
+    assert!(
+        writes
+            .claim(1, login, &b, &wrong, ClaimEffect::Assign)
+            .is_err()
+    );
+    assert!(
+        writes
+            .claim(1, login, &b, &plan, ClaimEffect::Comment)
+            .is_err()
+    );
+    for effect in [
+        ClaimEffect::Assign,
+        ClaimEffect::AddProgress,
+        ClaimEffect::RemoveReady,
+        ClaimEffect::Comment,
+    ] {
+        let sent = writes.claim(1, login, &b, &plan, effect).unwrap().task;
+        assert!(tasks.batch_transition(1, &sent, Status::Released).is_err());
+        b = writes
+            .settle(
+                1,
+                &sent,
+                if effect == ClaimEffect::Comment {
+                    Outcome::Commented(70)
+                } else {
+                    Outcome::Succeeded
+                },
+            )
+            .unwrap();
+        assert_eq!(b.attempt_id, rows[1].attempt_id);
+    }
+    assert!(tasks.batch_transition(1, &rows[4], Status::Active).is_err());
+    let review = tasks.batch_transition(1, &b, Status::Review).unwrap();
+    assert!(tasks.batch_transition(1, &rows[4], Status::Active).is_err());
+    let rework = tasks.batch_transition(1, &review, Status::Rework).unwrap();
+    assert_eq!(rework.target, b.target);
+    tasks
+        .batch_transition(1, &rework, Status::Released)
+        .unwrap();
+    assert!(
+        rows[5]
+            .wait_reason(&tasks.batch(1, 7).unwrap())
+            .unwrap()
+            .contains("#2")
+    );
+    assert!(
+        tasks
+            .batch_transition(
+                1,
+                &b,
+                Status::Merged {
+                    commit: "commit".into(),
+                    tree: "tree".into()
+                }
+            )
+            .is_err()
+    );
+    assert!(tasks.batch_transition(1, &rows[5], Status::Active).is_err());
+    tasks.batch_transition(1, &rows[4], Status::Active).unwrap();
+
+    let uncertain = tasks.finish_creation(1, login, &active, None).unwrap();
+    assert!(
+        tasks
+            .batch_transition(1, &uncertain, Status::Released)
+            .is_err()
+    );
+    assert!(tasks.batch_transition(1, &rows[2], Status::Active).is_err());
 }

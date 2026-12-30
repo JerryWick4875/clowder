@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Store, StoreError};
 
+pub(crate) mod batch;
 mod checks;
 mod patches;
 mod proof;
@@ -167,7 +168,8 @@ impl DevelopmentTasks<'_> {
         use clowder_protocol::WorktreeResult;
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !matches!(operation.phase, Phase::Sent | Phase::Unknown)
+        if operation.step != Step::Implement
+            || !matches!(operation.phase, Phase::Sent | Phase::Unknown)
             || current(&tx, owner, &operation.task_id)?.as_ref() != Some(operation)
             || !tx
                 .prepare(
@@ -179,7 +181,9 @@ impl DevelopmentTasks<'_> {
         }
         let mut task = operation.clone();
         let creation = task.creation.as_mut().ok_or(StoreError::RequestConflict)?;
-        if creation.result.is_some() && creation.result != result {
+        if creation.batch.is_some() && creation.login != login
+            || creation.result.is_some() && creation.result != result
+        {
             return Err(StoreError::RequestConflict);
         }
         creation.result = result;
@@ -412,6 +416,8 @@ pub struct DevelopmentTask {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Creation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) batch: Option<batch::Entry>,
     pub login: i64,
     pub registration: String,
     pub digest: String,
@@ -436,6 +442,13 @@ pub struct ClaimReceipt {
 
 impl DevelopmentTask {
     pub fn next(&self) -> Option<Next> {
+        use batch::Status::*;
+        match self.entry().map(|e| &e.status) {
+            Some(Queued) => return Some(Next::Server),
+            Some(Released | Merged { .. }) => return None,
+            Some(Unverified) => return Some(Next::User),
+            _ => {}
+        }
         match self.phase {
             Phase::Waiting | Phase::Unknown => Some(Next::User),
             Phase::Sent => Some(Next::Executor),
@@ -591,19 +604,41 @@ impl DevelopmentTasks<'_> {
         login: Option<i64>,
         authorization: Option<&DevelopmentAuthorization>,
     ) -> Result<Recorded, StoreError> {
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let recorded = Self::record_in(&tx, owner, request, target, change, login, authorization)?;
+        tx.commit()?;
+        Ok(recorded)
+    }
+
+    fn record_in(
+        tx: &Connection,
+        owner: i64,
+        request: &str,
+        target: &Target,
+        change: Change<'_>,
+        login: Option<i64>,
+        authorization: Option<&DevelopmentAuthorization>,
+    ) -> Result<Recorded, StoreError> {
         use sha2::{Digest, Sha256};
         if request.trim().is_empty() || request.contains('\0') {
             return Err(StoreError::RequestConflict);
         }
-        if matches!(change, Change::Claim(..)) && login.is_none() {
+        if let Change::Claim(task, plan, ..) = change
+            && (login.is_none()
+                || task.creation.as_ref().is_some_and(|c| {
+                    Some(c.login) != login
+                        || c.batch
+                            .as_ref()
+                            .is_none_or(|e| e.status != batch::Status::Active || &e.claim != plan)
+                }))
+        {
             return Err(StoreError::RequestConflict);
         }
         let fingerprint = Sha256::digest(match authorization {
             Some(approval) => encode((target, &change, approval))?,
             None => encode((target, &change))?,
         });
-        let mut db = self.connection();
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(login) = login
             && !tx
                 .prepare(
@@ -613,7 +648,7 @@ impl DevelopmentTasks<'_> {
         {
             return Err(StoreError::RequestConflict);
         }
-        if let Some((stored, task)) = by_request(&tx, owner, request)? {
+        if let Some((stored, task)) = by_request(tx, owner, request)? {
             if stored != fingerprint[..] {
                 return Err(StoreError::IdempotencyConflict);
             }
@@ -664,7 +699,7 @@ impl DevelopmentTasks<'_> {
                 return Err(StoreError::RequestConflict);
             }
         }
-        verify_target(&tx, owner, target)?;
+        verify_target(tx, owner, target)?;
         // Replacing a reserved directory must not silently free its path
         // or allow its root session to take on a second ticket.
         if login.is_some() && matches!(change,Change::Start|Change::Create(_)) && tx.prepare(
@@ -680,7 +715,7 @@ impl DevelopmentTasks<'_> {
                 request_id: request.to_owned(),
                 target: target.clone(),
                 revision: 1,
-                phase: if creation.is_some() {
+                phase: if creation.is_some_and(|c| c.batch.is_none()) {
                     Phase::Sent
                 } else {
                     Phase::Waiting
@@ -696,7 +731,7 @@ impl DevelopmentTasks<'_> {
             | Change::Intent(old)
             | Change::Terminate(old)
             | Change::Retry(old) => {
-                if current(&tx, owner, &old.task_id)?.as_ref() != Some(old) {
+                if current(tx, owner, &old.task_id)?.as_ref() != Some(old) {
                     return Err(StoreError::RequestConflict);
                 }
                 let mut task = old.advance(target, change)?;
@@ -717,7 +752,6 @@ impl DevelopmentTasks<'_> {
         {
             return Err(StoreError::RequestConflict);
         }
-        tx.commit()?;
         Ok(Recorded {
             task,
             replayed: false,
@@ -734,7 +768,7 @@ impl DevelopmentTasks<'_> {
     ) -> Result<DevelopmentTask, StoreError> {
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if operation.creation.is_some()
+        if operation.creation.is_some() && operation.claim.is_none()
             || operation.phase != Phase::Sent
             || current(&tx, owner, &operation.task_id)?.as_ref() != Some(operation)
         {
@@ -778,7 +812,7 @@ impl DevelopmentTasks<'_> {
 
 impl DevelopmentTask {
     fn advance(&self, target: &Target, change: Change<'_>) -> Result<Self, StoreError> {
-        if self.creation.is_some()
+        if self.creation.is_some() && !matches!(change, Change::Claim(..))
             || self.authorization.is_some()
             || self.target.ticket != target.ticket
             || (!matches!(change, Change::Retry(_)) && self.target != *target)
@@ -792,7 +826,18 @@ impl DevelopmentTask {
             (Change::Claim(_, plan, effect), phase) => {
                 let allowed = match (self.step, phase, effect) {
                     (Step::Implement, Phase::Waiting, Assign) => {
-                        self.revision == 1 && self.request_id == plan.bound_request
+                        self.request_id == plan.bound_request
+                            && match &self.creation {
+                                None => self.revision == 1,
+                                Some(c) => {
+                                    matches!(
+                                        c.result,
+                                        Some(clowder_protocol::WorktreeResult::Created { .. })
+                                    ) && c.batch.as_ref().is_some_and(|e| {
+                                        e.status == batch::Status::Active && &e.claim == plan
+                                    })
+                                }
+                            }
                     }
                     (Step::Claim(Assign), Phase::Confirmed, AddProgress)
                     | (Step::Claim(AddProgress), Phase::Confirmed, RemoveReady)

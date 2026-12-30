@@ -69,11 +69,28 @@ pub(super) fn matches(
 }
 
 impl Trial {
-    fn command(&self, task: &DevelopmentTask, plan: &Claim, effect: ClaimEffect) -> Option<Value> {
+    pub(super) fn command(
+        &self,
+        task: &DevelopmentTask,
+        plan: &Claim,
+        effect: ClaimEffect,
+    ) -> Option<Value> {
         let mock = self.registration.claim_sandbox.as_ref()?;
         let t = &task.target.ticket;
-        if t.number != mock.number
-            || t.ticket_id != mock.issue_id
+        let allowed = if self.registration.batch_v1.is_some() {
+            task.entry()?.claim == *plan
+                && self
+                    .registration
+                    .task_worktree_v1
+                    .as_ref()?
+                    .target(t.repository_id, t.number)?
+                    .0
+                    == t.ticket_id
+        } else {
+            task.entry().is_none() && t.number == mock.number && t.ticket_id == mock.issue_id
+        };
+        if !allowed
+            || t.repository_id as u64 != self.registration.repo_id
             || plan.actor != mock.actor
             || plan.actor_id != mock.actor_id
             || plan.repo != self.registration.repo
@@ -206,18 +223,36 @@ impl Trial {
         input: &Input,
         confirmation: Confirmation,
     ) -> Option<Response> {
-        let owner = self.registration.account_id;
-        let mut db = state.store.development_tasks();
-        let (mut task, plan) = confirmation.claim?;
+        let (task, plan) = confirmation.claim?;
         if input.approvals.as_ref()
             != Some(&json!({"actor":plan.actor,"add":"in-progress",
             "remove":"ready-for-agent","comment":plan.comment}))
         {
             return None;
         }
-        let b = &confirmation.target.binding;
+        let task = match self
+            .publish_claim(state, login, task, &plan, confirmation.expires)
+            .await?
+        {
+            Ok(t) => t,
+            Err(r) => return Some(r),
+        };
+        self.claim_view(state, login, input, &task).await
+    }
+
+    pub(super) async fn publish_claim(
+        &self,
+        state: &AppState,
+        login: i64,
+        mut task: DevelopmentTask,
+        plan: &Claim,
+        expires: Instant,
+    ) -> Option<Result<DevelopmentTask, Response>> {
+        let owner = self.registration.account_id;
+        let mut db = state.store.development_tasks();
+        let b = task.target.binding.clone();
         for effect in [Assign, AddProgress, RemoveReady, Comment] {
-            let command = self.command(&task, &plan, effect)?;
+            let command = self.command(&task, plan, effect)?;
             // The post-write read and the next pre-write read are independent.
             if effect == Assign {
                 let Preview {
@@ -226,10 +261,10 @@ impl Trial {
                     ..
                 } = self
                     .registration
-                    .preview(input.number as u64, |path| self.get(path))
+                    .preview(task.target.ticket.number as u64, |path| self.get(path))
                     .await?;
                 if !can_comment {
-                    return comment_limit(state, login);
+                    return comment_limit(state, login).map(Err);
                 }
                 if ticket["candidate"] != true || digest(&ticket) != plan.digest {
                     return None;
@@ -237,14 +272,15 @@ impl Trial {
             } else if self.readback(&task).await.is_none() {
                 break;
             }
+            self.verify_batch_claim(state, login, &task).await?;
             let saved = state.targets.with_generation_current(
                 &b.environment_id,
                 b.generation,
                 || {
-                    if Instant::now() >= confirmation.expires {
+                    if Instant::now() >= expires {
                         return None;
                     }
-                    db.claim(owner, login, &task, &plan, effect).ok()
+                    db.claim(owner, login, &task, plan, effect).ok()
                 },
             )??;
             if saved.replayed {
@@ -273,6 +309,6 @@ impl Trial {
                 || db.settle(owner, &sent, outcome).ok(),
             )??;
         }
-        self.claim_view(state, login, input, &task).await
+        Some(Ok(task))
     }
 }

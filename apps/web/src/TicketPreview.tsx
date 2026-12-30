@@ -10,6 +10,7 @@ import { CandidateDraft } from './CandidateDraft'
 import { CandidateDiff } from './CandidateDiff'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
+import { DevelopmentBatch } from './DevelopmentBatch'
 import { ReportIssue } from './ReportIssue'
 
 interface Issue { number: number; state: 'open' | 'closed' }
@@ -62,6 +63,7 @@ type LiveEnvironment = {
 }
 
 type Trial = {
+  batch?: number[]
   live?: LiveEnvironment[] | null
   index?: PatchIndex
   development?: boolean
@@ -76,6 +78,10 @@ type Trial = {
 }
 
 export function TicketPreview(props: Trial) {
+  return props.batch ? <DevelopmentBatch key={props.revision} {...props} numbers={props.batch} /> : <SingleTicket {...props} />
+}
+
+function SingleTicket(props: Trial) {
   const { repo, revision, csrfToken, revalidate } = props
   const [input, setInput] = useState(props.index ? String(props.index.number) : '')
   const [ticket, setTicket] = useState<Ticket | null>(null)

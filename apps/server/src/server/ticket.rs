@@ -15,6 +15,7 @@ struct Registration {
     #[serde(default)]
     development_patch_v1: bool,
     development_v1: Option<clowder_protocol::DevelopmentScope>,
+    batch_v1: Option<Vec<BatchPermit>>,
     task_worktree_v1: Option<clowder_protocol::TaskWorktreePermit>,
     check_recipe: Option<String>,
     review_v1: Option<clowder_protocol::ReviewTarget>,
@@ -54,6 +55,36 @@ struct Sandbox {
     issue_id: i64,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct BatchPermit {
+    number: i64,
+    dependencies: Vec<i64>,
+    files: Vec<String>,
+}
+
+impl BatchPermit {
+    fn valid(items: &[Self], grant: &clowder_protocol::TaskWorktreePermit) -> bool {
+        items.len() == grant.tickets.len()
+            && items
+                .iter()
+                .zip(&grant.tickets)
+                .all(|(item, &(number, _))| {
+                    item.number == number
+                        && number <= 9_007_199_254_740_991
+                        && item
+                            .dependencies
+                            .iter()
+                            .all(|&n| n != number && items.iter().any(|i| i.number == n))
+                        && !item.files.is_empty()
+                        && item.files.iter().all(|f| {
+                            clowder_protocol::validate_relative_file_path(f, false).is_ok()
+                                && !clowder_github::contains_secret(f)
+                        })
+                })
+    }
+}
+
 struct Preview {
     ticket: Value,
     can_comment: bool,
@@ -86,6 +117,12 @@ impl Registration {
                         .binding
                         .as_ref()
                         .is_some_and(|p| target.environment_id != p.environment_id)
+            })
+            && record.batch_v1.as_ref().is_none_or(|items| {
+                record
+                    .task_worktree_v1
+                    .as_ref()
+                    .is_some_and(|grant| BatchPermit::valid(items, grant))
             })
             && record.task_worktree_v1.as_ref().is_none_or(|grant| {
                 record.binding.as_ref().is_some_and(|p| grant.valid_for(p))
@@ -249,6 +286,9 @@ impl Registration {
         let parent_sections = constraints(parent["body"].as_str()?)?;
         ticket["parent"]["constraints"] = json!(parent_sections.join("\n\n"));
         ticket["issue_id"] = json!(id.to_string());
+        if self.batch_v1.is_some() {
+            ticket["body_digest"] = json!(binding::digest(&root["body"]));
+        }
         if let Some(issue_id) = sandbox_ticket {
             if id != issue_id as u64 {
                 return None;
@@ -350,6 +390,7 @@ pub(super) struct Trial {
     pushes: Mutex<HashMap<String, check::PushPending>>,
     drafts: Mutex<HashMap<String, check::DraftPending>>,
     report_previews: Mutex<HashMap<String, binding::report::Preview>>,
+    batches: Mutex<HashMap<String, binding::batch::Pending>>,
     pending: Mutex<HashMap<String, binding::Confirmation>>,
 }
 
@@ -439,6 +480,7 @@ impl Trial {
             proofs: Mutex::default(),
             authority: OsRng.next_u64().max(1),
             report_previews: Mutex::new(HashMap::new()),
+            batches: Mutex::default(),
             pending: Mutex::new(HashMap::new()),
         }))
     }
@@ -484,7 +526,10 @@ pub(super) fn account(id: i64, username: &str, trial: Option<Extension<Arc<Trial
         if trial.registration.claim_sandbox.is_some() {
             account["ticket_trial"]["sandbox"] = json!(true);
         }
-        if trial.registration.task_worktree_v1.is_some() {
+        if let Some(items) = &trial.registration.batch_v1 {
+            account["ticket_trial"]["batch_v1"] =
+                json!(items.iter().map(|i| i.number).collect::<Vec<_>>());
+        } else if trial.registration.task_worktree_v1.is_some() {
             account["ticket_trial"]["task_worktree_v1"] = json!(true);
         } else if trial.registration.development_v1.is_some() {
             account["ticket_trial"]["development_v1"] = json!(true);
@@ -739,4 +784,32 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn batch_requires_an_explicit_sandbox_plan_matching_the_worktree_allowlist() {
+    let mut record = json!({
+        "isolated_https":true, "account_id":1, "username":"alice","repo":"a/b","repo_id":7,"installation_id":1,
+        "identity_sha256":"","permissions":{"issues":"read","metadata":"read"},"token":"",
+        "claim_sandbox":{"actor":"tester","actor_id":5,"socket":"/mock","number":5,"issue_id":51},
+        "binding":{"environment_id":"linux","instance_id":"test","uid":7,"isolated_linux":true,"repo":"a/b",
+            "repo_id":7,"session_id":"new","username":"alice","system_account":"user","project":"/p",
+            "directory":"/p/site","branch":"demo","common_dir":"/p/site/.git","directories":[[1,1],[1,2],[1,3],[1,3]],"config_sha256":"a".repeat(64)},
+        "task_worktree_v1":{"base":"a".repeat(40),"tickets":[[5,51],[6,52]]}
+    });
+    let valid = |v: &Value| Registration::parse(v.to_string().as_bytes()).is_some();
+    assert_eq!(valid(&record), cfg!(target_os = "linux"));
+    record["batch_v1"] = json!([{"number":5,"dependencies":[],"files":["src/a"]},{"number":6,"dependencies":[5],"files":["src/b"]}]);
+    assert_eq!(valid(&record), cfg!(target_os = "linux"));
+    for (key, value) in [
+        ("number", json!(7)),
+        ("files", json!(["src/../b"])),
+        ("dependencies", json!([7])),
+    ] {
+        let mut bad = record.clone();
+        bad["batch_v1"][1][key] = value;
+        assert!(!valid(&bad));
+    }
+    record["task_worktree_v1"] = Value::Null;
+    assert!(!valid(&record));
 }
