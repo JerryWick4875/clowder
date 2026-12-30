@@ -203,6 +203,21 @@ impl Trial {
                 view["attachment_issues"] = attachment_issues(command, &ledger, &comment);
                 return None;
             };
+            if input.action == Action::History
+                && let Some(ready) = db.ready(owner, task).ok()?
+            {
+                let verdict = &ready["verdict"];
+                if verdict["publication"] != operation
+                    || verdict["check_request"] != evidence.check_request
+                    || verdict["comment"] != comment
+                    || record.receipt.as_ref()? != &result
+                {
+                    return None;
+                }
+                self.confirmed_transition(state, login, task, p, generation, &ready)
+                    .await?;
+                return Some(result);
+            }
             if self
                 .publication_command(
                     state,

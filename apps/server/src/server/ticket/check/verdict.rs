@@ -208,6 +208,29 @@ impl Round<'_> {
         Some(context)
     }
 
+    async fn command(
+        &self,
+        request: &clowder_protocol::ReviewRequest,
+        a: &Assessment,
+        rows: &[Disposition],
+        operation: &str,
+    ) -> Option<Value> {
+        let (section, pass, open) = a.section(self.prior["round"].as_u64()?, rows)?;
+        let mut command = self.current(request).await?;
+        let body = command["before"]
+            .as_str()?
+            .replace("待独立评审规格符合度和工程质量。", &section);
+        if body.len() > 65536 || body == command["before"] {
+            return None;
+        }
+        command["operation"] = json!(operation);
+        command["body"] = json!(body);
+        command["rows"] = json!(rows);
+        command["open"] = json!(open);
+        command["passed"] = json!(pass);
+        Some(command)
+    }
+
     pub(super) async fn handle(
         &self,
         input: &super::Input,
@@ -250,6 +273,32 @@ impl Round<'_> {
         if let Some(v) = &stored {
             show(&mut view, v);
         }
+        if t.registration.claim_sandbox.as_ref()?.ready_pr {
+            view["ready_pr"] = json!(true);
+            let pending = db.ready(owner, task).ok()?;
+            if let Some(id) = input.review.as_ref()?.ready.as_deref() {
+                let stored = stored?;
+                if stored["operation"] != id || pending.is_some() || stored["passed"] != true {
+                    return None;
+                }
+                let preview = if let Some(key) = &input.confirmation {
+                    Some(t.drafts.lock().ok()?.remove(key)?)
+                } else {
+                    None
+                };
+                let rows: Vec<Disposition> = serde_json::from_value(stored["rows"].clone()).ok()?;
+                if self.command(&request, &a, &rows, id).await? != stored {
+                    return None;
+                }
+                return self.promote(input, view, stored, preview, current).await;
+            }
+            if history
+                && let Some(command) = pending
+                && Some(&command["verdict"]) == stored.as_ref()
+            {
+                return self.observe_ready(view, &command, true).await;
+            }
+        }
         if history {
             view["status"] = json!("historical");
             if prior["check"] != view["current_check"]
@@ -277,7 +326,7 @@ impl Round<'_> {
                     }
                     if let Some(command) = stored {
                         if db
-                            .confirm_verdict(owner, login, task, target, &command)
+                            .confirm_review_write(owner, login, task, target, &command)
                             .is_ok()
                         {
                             view["status"] = json!("saved");
@@ -312,19 +361,7 @@ impl Round<'_> {
             None
         };
         let rows = dispositions?;
-        let (section, pass, open) = a.section(prior["round"].as_u64()?, rows)?;
-        let mut command = self.current(&request).await?;
-        let body = command["before"]
-            .as_str()?
-            .replace("待独立评审规格符合度和工程质量。", &section);
-        if body.len() > 65536 || body == command["before"] {
-            return None;
-        }
-        command["operation"] = json!(input.request_id);
-        command["body"] = json!(body);
-        command["rows"] = json!(rows);
-        command["open"] = json!(open);
-        command["passed"] = json!(pass);
+        let command = self.command(&request, &a, rows, &input.request_id).await?;
         show(&mut view, &command);
         let Some(preview) = preview else {
             return self.state.targets.with_generation_gate(|| {
@@ -343,7 +380,7 @@ impl Round<'_> {
             if preview.expires <= Instant::now() || !current() {
                 return None;
             }
-            db.reserve_verdict(owner, login, task, target, &command)
+            db.reserve_review_write(owner, login, task, target, &command)
                 .ok()
         })?;
         view["status"] = json!("unknown");
@@ -358,11 +395,11 @@ impl Round<'_> {
                 if !current() {
                     return None;
                 }
-                db.confirm_verdict(owner, login, task, target, &command)
+                db.confirm_review_write(owner, login, task, target, &command)
                     .ok()
             })?;
             view["status"] = json!("saved");
-            view["passed"] = json!(pass);
+            view["passed"] = command["passed"].clone();
         }
         db.review(owner, login, task, target, None).ok()??;
         Some(view)

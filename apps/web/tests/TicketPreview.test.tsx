@@ -432,9 +432,12 @@ test('proof publication distinguishes missing and changed attachments from a com
     target: { repo, number: 42, head: check.head, tree: check.tree, branch: 'demo' },
     pull: { number: 73, url: 'https://github.com/demo/client/pull/73' },
     files: [{ role: 'baseline', sha256: 'a'.repeat(64) }, { role: 'candidate', sha256: 'b'.repeat(64) }] }
+  let verified = false
   const fetch = vi.fn(async (_path: string, options: RequestInit) => Response.json({
     ...JSON.parse(String(options.body)), bound_request: 'bound', command, uploaded: 2,
-    attachment_issues: { baseline: 'missing', candidate: 'mismatch' },
+    ...(!verified ? { attachment_issues: { baseline: 'missing', candidate: 'mismatch' } } : {
+      receipt: { url: command.pull.url + '#issuecomment-123', attachments: command.files },
+    }),
   }))
   vi.stubGlobal('fetch', fetch)
   render(<ProofPublication repo={repo} number={42} task="task" revision="trial" bound="bound" check={check}
@@ -445,6 +448,12 @@ test('proof publication distinguishes missing and changed attachments from a com
   expect(screen.queryByText('核对发布内容')).toBeNull()
   expect(screen.queryByText(/已回读隔离评论/)).toBeNull()
   expect(fetch).toHaveBeenCalledTimes(1)
+
+  verified = true
+  fireEvent.click(screen.getByText('查询发布记录'))
+  await screen.findByText('发布时已回读隔离评论及 2 份附件')
+  expect(screen.queryByText(/PR 仍为草稿|PR 保持草稿/)).toBeNull()
+  expect(screen.queryByText('核对发布内容')).toBeNull()
 })
 
 test('candidate push approves only the displayed target once and reads the same operation after disconnect', async () => {
@@ -556,6 +565,7 @@ test('draft PR shows the approved version and recovers a lost creation by the or
   expect(screen.queryByText('核对草稿 PR')).toBeNull()
   fireEvent.click(screen.getByText('查询草稿 PR'))
   await screen.findByText(url)
+  expect(screen.getByText('隔离 PR #73 · 创建时为草稿')).toBeTruthy()
   expect(screen.queryByText('确认创建草稿 PR')).toBeNull()
   expect(requests.map(r => r.action)).toEqual(['inspect', 'confirm', 'history'])
   expect(requests[1]?.request_id).toBe(requests[0]?.request_id)
@@ -835,4 +845,51 @@ test('review dispositions survive a refused preview only for the same round and 
   await act(async () => { lookup() })
   await screen.findByText(/第 2 轮 · 复审/)
   expect(screen.queryByDisplayValue('新的处理')).toBeNull()
+})
+
+test('Ready needs a new confirmation and only reads the original operation after a lost response', async () => {
+  const check = { request_id: 'check', head: 'candidate', tree: 'tree', manifest: 'manifest' }
+  const actions: { action: string; request_id: string }[] = []
+  const ci = { target: { base_sha: 'base', branch: 'feat/42-demo' }, merge_tree: 'tree',
+    checks: [{ workflow: 'ci', job: 'check', result: 'failure', run: 17, attempt: 1 }] }
+  vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    actions.push(input)
+    if (input.action === 'confirm') throw new Error('lost')
+    const inspect = input.action === 'inspect'
+    const pass = inspect && actions.length === 3
+    return Response.json({ ...check, ...input, bound_request: 'bound', operation: 'review',
+      check_request: 'check', current_check: 'check', completed: true, round: 1,
+      target: { environment_id: 'remote', instance_id: 'audit', system_account: 'tester' },
+      proof_request: 'proof', publication: 'published', status: 'saved', passed: true,
+      assessment: { spec: 'PASS', quality: 'PASS', findings: [] },
+      verdict: { operation: 'edit', pull: { number: 73 }, rows: [], open: [], body: '评审' },
+      ready_pr: true,
+      ...(inspect && { ready: { operation: input.request_id, status: pass ? 'preview' : 'blocked',
+        ci, actor: 'worker', comment: { url: 'https://github.com/demo/client/pull/73#issuecomment-7', body: '验收报告', attachments: [] } } }),
+      ...(pass && { confirmation: 'once' }),
+      ...(!inspect && actions.length > 1 && { ready: { operation: actions[2]?.request_id, status: 'unknown' } }) })
+  })
+  render(<ReviewRequest repo="demo/client" number={42} task="task" revision="trial" bound="bound" check={check}
+    canReview={false} csrfToken="session" revalidate={async () => true} />)
+  fireEvent.click(screen.getByText('查询审核请求'))
+  const inspect = async () => fireEvent.click(await screen.findByText('核对转 Ready 条件'))
+  await inspect()
+  expect((await screen.findByRole('link', { name: /ci .*check/ })).getAttribute('href')).toBe('https://github.com/demo/client/actions/runs/17/attempts/1')
+  expect(screen.queryByText('确认转为 Ready')).toBeNull()
+  ci.checks[0]!.result = 'success'
+  ci.checks.push({ workflow: 'pr-title', job: 'title', result: 'success', run: 18, attempt: 1 })
+  await inspect()
+  const send = await screen.findByText('确认转为 Ready') as HTMLButtonElement
+  expect(send.disabled).toBe(true)
+  fireEvent.click(screen.getByRole('checkbox'))
+  fireEvent.click(send)
+  fireEvent.click(send)
+  await screen.findByRole('alert')
+  fireEvent.click(screen.getByText('查询审核请求'))
+  await screen.findByText(/转 Ready 待核对/)
+  expect(actions.map(a => a.action)).toEqual(['history', 'inspect', 'inspect', 'confirm', 'history'])
+  expect(actions[3]).toMatchObject({ request_id: actions[2]?.request_id, confirmation: 'once',
+    review: { original: 'review', ready: 'edit' } })
+  expect(screen.queryByText('确认转为 Ready')).toBeNull()
 })

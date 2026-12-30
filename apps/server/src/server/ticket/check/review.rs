@@ -13,9 +13,28 @@ pub(super) struct Input {
     instance_id: Option<String>,
     original: Option<String>,
     dispositions: Option<Vec<verdict::Disposition>>,
+    pub(super) ready: Option<String>,
 }
 
 impl Trial {
+    pub(super) async fn published_comment(
+        &self,
+        command: &Value,
+        saved: &Value,
+    ) -> Option<(Value, Value)> {
+        let operation = command["operation"].as_str()?;
+        let ledger = self.get(format!("publications/{operation}")).await?;
+        let id = ledger["comment_id"].as_u64()?;
+        let comment = self
+            .get(format!(
+                "repos/{}/issues/comments/{id}",
+                self.registration.repo
+            ))
+            .await?;
+        let receipt = publication::verified(command, &ledger, &comment)?;
+        (saved == &receipt).then_some((receipt, comment))
+    }
+
     pub(super) async fn review_prompt(
         &self,
         state: &AppState,
@@ -32,15 +51,9 @@ impl Trial {
             return None;
         }
         let operation = command["operation"].as_str()?;
-        let ledger = self.get(format!("publications/{operation}")).await?;
-        let id = ledger["comment_id"].as_u64()?;
-        let comment = self
-            .get(format!("repos/{}/issues/comments/{id}", p.repo))
+        let (receipt, comment) = self
+            .published_comment(command, record.receipt.as_ref()?)
             .await?;
-        let receipt = publication::verified(command, &ledger, &comment)?;
-        if record.receipt.as_ref() != Some(&receipt) {
-            return None;
-        }
         let b = &task.target.binding;
         let binding = db
             .by_request(owner, &db.bound_request(owner, task).ok()?)
@@ -130,7 +143,14 @@ impl Trial {
         let db = state.store.development_tasks();
         let target = self.registration.review_v1.as_ref()?;
         let b = &task.target.binding;
-        let saving = review.dispositions.is_some();
+        let promoting = review.ready.is_some();
+        if promoting
+            && (review.dispositions.is_some()
+                || !self.registration.claim_sandbox.as_ref()?.ready_pr)
+        {
+            return None;
+        }
+        let saving = review.dispositions.is_some() || promoting;
         let enabled = self.registration.claim_sandbox.as_ref()?.review_verdict;
         let confirm = input.action == Action::Confirm && !saving;
         if task.claim.as_ref()?.bound_request != review.bound_request

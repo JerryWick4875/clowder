@@ -891,7 +891,7 @@ fn claim_for_draft(
 #[test]
 fn proof_publication_reserves_one_revision_until_readback() {
     use clowder_protocol::{CheckReport, CheckResult, WorktreeVersion};
-    use serde_json::json;
+    use serde_json::{Value, json};
     let dir = tempfile::tempdir().unwrap();
     let path = fixture(dir.path());
     let store = Store::open_initialized(&path).unwrap();
@@ -1036,10 +1036,10 @@ fn proof_publication_reserves_one_revision_until_readback() {
     assert!(lookup()["answer"].is_null());
     let verdict = |id: &str| {
         json!({"operation":id, "review":"review","check_request":"check",
-        "proof_request":"saved","publication":"first","round":1})
+        "proof_request":"saved","publication":"first","round":1,"passed":true,"open":[],"draft_request":"draft"})
     };
     let reserve =
-        |id: &str| db.reserve_verdict(1, login, &current, &request.probe.target, &verdict(id));
+        |id: &str| db.reserve_review_write(1, login, &current, &request.probe.target, &verdict(id));
     assert!(reserve("early").is_err());
     db.finish_review(1, login, &current, "review", &request, "reply")
         .unwrap();
@@ -1056,13 +1056,13 @@ fn proof_publication_reserves_one_revision_until_readback() {
         let mut mismatch = verdict("mismatch");
         mismatch[field] = json!("other");
         assert!(
-            db.reserve_verdict(1, login, &current, &request.probe.target, &mismatch)
+            db.reserve_review_write(1, login, &current, &request.probe.target, &mismatch)
                 .is_err(),
             "{field}"
         );
     }
     assert!(
-        db.reserve_verdict(
+        db.reserve_review_write(
             1,
             login + 1,
             &current,
@@ -1075,12 +1075,39 @@ fn proof_publication_reserves_one_revision_until_readback() {
     assert!(reserve("race").is_err());
     assert!(save("during", Some("saved"), proof.clone()).is_err());
     let confirm =
-        |id: &str| db.confirm_verdict(1, login, &current, &request.probe.target, &verdict(id));
+        |id: &str| db.confirm_review_write(1, login, &current, &request.probe.target, &verdict(id));
     assert!(confirm("race").is_err());
+    let ready = |id: &str| json!({"operation":id,"verdict":verdict("once"),"ci":{"run":1}});
+    let promote = |command: &Value| {
+        db.reserve_review_write(1, login, &current, &request.probe.target, command)
+    };
+    assert!(promote(&ready("early")).is_err());
     confirm("once").unwrap();
     confirm("once").unwrap();
+    let mut changed = ready("changed");
+    changed["verdict"]["proof_request"] = json!("old");
+    assert!(promote(&changed).is_err());
+    promote(&ready("ready")).unwrap();
+    let recorded = db.ready(1, &current).unwrap().unwrap();
+    assert_eq!(recorded, ready("ready"));
+    let verify_history =
+        || db.check_ready_verdict(1, login, &current, &request.probe.target, &recorded);
+    assert!(verify_history().is_err());
+    assert!(promote(&ready("peer")).is_err());
+    assert!(save("during_ready", Some("saved"), proof.clone()).is_err());
+    let settle = |command: &Value| {
+        db.confirm_review_write(1, login, &current, &request.probe.target, command)
+    };
+    let mut changed = ready("ready");
+    changed["ci"]["run"] = json!(2);
+    assert!(settle(&changed).is_err());
+    settle(&ready("ready")).unwrap();
+    settle(&ready("ready")).unwrap();
+    verify_history().unwrap();
+    assert!(promote(&ready("duplicate")).is_err());
     assert!(reserve("replay").is_err());
     save("copy", Some("saved"), proof).unwrap();
+    assert!(verify_history().is_err());
     assert!(confirm("once").is_err());
     assert!(
         db.finish_review(1, login, &current, "review", &request, "late PASS")

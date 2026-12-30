@@ -110,7 +110,7 @@ export function CandidateCommit({ binding, csrfToken, revalidate, onSubmit }: {
   }
 
   const intent = preview?.intent
-  return <section className={css.binding} aria-label="本地候选提交">
+  return <section id="candidate-commit" className={css.binding} aria-label="本地候选提交">
     <h2>本地候选提交</h2>
     <p className={styles.note}>仅用于隔离试用。运行原钩子，只提交已暂存的登记文件，不推送。</p>
     {ready && <Input label="提交说明" value={message} disabled={busy} placeholder="feat(web): 支持恢复草稿"

@@ -537,3 +537,13 @@ Web 通过同源 HTTPS 本人登录和 CSRF 使用 `POST /api/github/draft`，�
 在原 `POST /api/github/review` 通过 `history` 查看审核号、轮次、证据修订、两维结果与发现。本人用 `inspect` 预览草稿全文，`review.original` 指向原审核号，`review.dispositions` 逐项传入 `action` 和 `reason`，无发现传空数组。处置限已修改、拒绝或暂不修改。BLOCKER 不能直接拒绝。逐项核对后以相同参数、写入请求号和一次性确认调用 `confirm`。审核实例和结论均不能由调用方指定。仅双维均通过、无阻塞且无已修改待复审项的轮次才可在核实写入后显示通过。
 
 替身在同一私有套接字接收一次 `POST /verdicts`。按 `operation` 记账，原子核对本次归属、发布人、唯一未关闭草稿、`draft_request`、`pull`、`target`、原文 `before`、证据发布号 `publication`、`proof_request` 和完整实际评论 `comment`（含附件），仅把草稿正文替换为 `body`，成功时原样返回命令。按 `GET /verdicts/{operation}` 返回原命令。建稿回执保持原文，实际草稿查询返回更新后的全文。只有账本、草稿、提交与证据回读一致才能确认。失联、回读不符时查原审核号，不重试写入。旧检查和证据的结论不能沿用。撤下试用前核实在途动作。见 [ADR-0042](../../docs/adr/0042-development-contract.md#本人核对独立审核结论564)。
+
+## 本人核对后转 Ready
+
+仅在[保存独立审核结论](#保存独立审核结论)的同一个无凭据 Linux 替身显式登记 `claim_sandbox.ready_pr: true`。部署者须核实替身能从实际隔离仓库和完整的最新运行记录提供下列事实，并能原子核对所有条件。无法保证时保持关闭。
+
+- `GET /repos/{repo}/pulls/{number}/ci` 按 PR 号返回 `pull`（建稿回执中的 `created`）、`target`、`title`、实际 `merge_tree` 和 `checks`。须从当前 main 和远端候选计算合并树。沿用单父限制，main 仍为候选的唯一父提交，合并树须等于候选树。冲突、主干前进或候选变化时暂停，须重新核对候选、检查、取证和评审。
+- 每项含 `workflow`、`job`、正整数运行号 `run` 和次数 `attempt`、`result`、实际验证的候选 `head`、主干 `base` 和合并树 `tree`。替身按同一个 PR、目标和标题返回各项最新一次，包含未完成、失败和取消的运行，禁止截断或只选成功项。运行中用 `pending`。按[本仓工作流](../../.github/workflows)，`ci / check` 和 `pr-title / title` 均须 `success`。同一主干只改标题或正文时，`ci-base-change / base-change-check` 可缺省或为 `skipped`。重名、未知、版本不符和任何失败都不放行。Server 逐项核实后按上述工作流顺序保存和复查，数组顺序变化不影响同一批运行的判定。
+- `POST /ready` 接收单次 `operation`、原已核实的完整 `verdict` 命令和上述 `ci`。替身须按号持久记账，原子核对实际发布人、任务与领取、唯一开放草稿及完整正文、审核记录、目标版本、实际报告与附件和 CI 快照，只把 `draft` 改为 `false`。成功时返回 200 和原命令，`GET /ready/{operation}` 只读返回同一命令。建稿回执保持不变，实际 PR 查询返回最新状态。
+
+本人在原 `POST /api/github/review` 上用 `inspect`，除原绑定与检查号外传 `review.original` 原审核号和 `review.ready` 已保存结论的写入号，不传实例或处置。仅全部通过才返回两分钟有效的一次确认。`confirm` 带相同参数、请求号和确认。CI 未通过时返回 `ready.status=blocked` 和可核实的运行，版本或证据无法核实时返回 409。结果不明用 `history` 只传原审核定位，不传 `ready`，按原操作核对账本与实际 PR。仅回读一致才标 `ready`，否则待核对，不重发。转 Ready 后，草稿与发布的 `history` 只在原号、已确认的转换、当前 PR、报告和 CI 仍可核实时返回原回执。历史查询不能确认待核对的转换，也不会重新开放写入。撤下登记前核对在途操作。没有真实外写、数据库迁移或合并授权。见 [ADR-0042](../../docs/adr/0042-development-contract.md#仅在隔离替身确认转为正式-pr567)。

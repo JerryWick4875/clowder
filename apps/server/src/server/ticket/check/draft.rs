@@ -257,6 +257,19 @@ impl Trial {
             if reply.is_some() && generation != b.generation {
                 return None;
             }
+            if input.action == Action::History
+                && let Some(ready) = tasks.ready(owner, &record).ok()?
+            {
+                let verdict = &ready["verdict"];
+                if verdict["draft_request"] != prior.request_id
+                    || prior.report.as_ref()? != &verdict["pull"]
+                {
+                    return None;
+                }
+                self.confirmed_transition(state, login, &record, p, generation, &ready)
+                    .await?;
+                return prior.report;
+            }
             let receipt = self.get(format!("drafts/{}", prior.request_id)).await?;
             if reply.is_some_and(|r| r != receipt) {
                 return None;
