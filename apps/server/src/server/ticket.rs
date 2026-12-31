@@ -59,6 +59,7 @@ struct Sandbox {
     ticket_acceptance: bool,
     #[serde(default)]
     squash_merge: bool,
+    spec_acceptance: Option<check::spec::Permit>,
     socket: String,
     actor: String,
     actor_id: u64,
@@ -216,6 +217,10 @@ impl Registration {
                 cfg!(target_os = "linux")
                     && record.binding.is_some()
                     && (!mock.handoff || record.candidate_push_v1.is_some())
+                    && mock
+                        .spec_acceptance
+                        .as_ref()
+                        .is_none_or(|spec| mock.squash_merge && spec.valid(mock))
                     && (!mock.squash_merge || mock.ticket_acceptance)
                     && (!mock.ticket_acceptance || mock.ready_pr)
                     && (!mock.ready_pr || mock.review_verdict)
@@ -286,6 +291,15 @@ impl Registration {
         } else {
             None
         };
+        self.read_issue(number, sandbox_ticket, get).await
+    }
+
+    async fn read_issue<F: Future<Output = Option<Value>>>(
+        &self,
+        number: u64,
+        sandbox_ticket: Option<i64>,
+        get: impl Fn(String) -> F,
+    ) -> Option<Preview> {
         self.check_identity(&get).await?;
         let repo = &self.repo;
         let issue =

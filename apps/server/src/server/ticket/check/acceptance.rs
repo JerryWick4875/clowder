@@ -97,7 +97,7 @@ pub(super) struct Input {
 
 // A valid ticket can be larger than the entire confirmation request budget.
 // Bind each compact ID to this one-shot preview and the reviewed evidence.
-fn approval_ids(confirmation: &str, rows: &[Value]) -> Vec<String> {
+pub(super) fn approval_ids(confirmation: &str, rows: &[Value]) -> Vec<String> {
     rows.iter()
         .enumerate()
         .map(|(index, row)| binding::digest(&json!([confirmation, index, row])))
@@ -151,38 +151,44 @@ impl Trial {
             comment = Some(id);
             previous.push(operation);
         }
-        if steps.len() >= 2 {
-            if preview.body_digest != plan["after"] {
-                return None;
-            }
-            preview.body = rewrite(&preview.body, plan["criteria"].as_array()?, true)?;
-            preview.body_digest = binding::digest(&json!(preview.body));
-            preview.ticket["acceptance"] = plan["criteria"].clone();
+        restore_accepted(first, steps.len(), preview)?;
+        comment
+    }
+}
+
+pub(super) fn restore_accepted(first: &Value, count: usize, preview: &mut Preview) -> Option<()> {
+    let plan = &first["plan"];
+    if count >= 2 {
+        if preview.body_digest != plan["after"] {
+            return None;
         }
-        if steps.len() == 3 {
-            let ticket = &mut preview.ticket;
-            if ticket["reasons"] != json!(["assigned", "missing_ready_label", "claim_found"])
-                || ticket["labels"]
-                    .as_array()?
-                    .iter()
-                    .any(|l| l == "in-progress")
-            {
-                return None;
-            }
-            let labels = ticket["labels"].as_array_mut()?;
-            labels.push(json!("in-progress"));
-            labels.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-            ticket["reasons"]
-                .as_array_mut()?
-                .insert(2, json!("conflicting_labels"));
-        }
-        if preview.body_digest != plan["before"]
-            || first["ready"]["verdict"]["ticket_digest"] != preview.proof_digest()
+        preview.body = rewrite(&preview.body, plan["criteria"].as_array()?, true)?;
+        preview.body_digest = binding::digest(&json!(preview.body));
+        preview.ticket["acceptance"] = plan["criteria"].clone();
+    }
+    if count == 3 {
+        let ticket = &mut preview.ticket;
+        if ticket["reasons"] != json!(["assigned", "missing_ready_label", "claim_found"])
+            || ticket["labels"]
+                .as_array()?
+                .iter()
+                .any(|l| l == "in-progress")
         {
             return None;
         }
-        comment
+        let labels = ticket["labels"].as_array_mut()?;
+        labels.push(json!("in-progress"));
+        labels.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        ticket["reasons"]
+            .as_array_mut()?
+            .insert(2, json!("conflicting_labels"));
     }
+    if preview.body_digest != plan["before"]
+        || first["ready"]["verdict"]["ticket_digest"] != preview.proof_digest()
+    {
+        return None;
+    }
+    Some(())
 }
 
 pub(super) fn acceptance_comment(

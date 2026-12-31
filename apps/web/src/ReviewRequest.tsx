@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Button } from '@clowder/ui'
 import { ResourceQueue, useResourceStatus } from './ResourceQueue'
+import { SpecAcceptance, type Spec } from './SpecAcceptance'
 import { ReviewDelivery, type Implementation } from './ReviewDelivery'
 import { newRequestId } from './requestId'
 import styles from './App.module.css'
@@ -40,6 +41,7 @@ type Squash = {
 
 type View = {
   head: string
+  spec?: Spec
   squash?: Squash
   acceptance?: Acceptance
   operation: string
@@ -84,8 +86,9 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
   useLayoutEffect(() => () => pending.current?.abort(), [])
   useLayoutEffect(() => { if (view || error) result.current?.focus() }, [view, error])
 
-  async function send(action: 'inspect' | 'confirm' | 'history', dispositions?: Row[] | 'ready' | 'accept' | 'squash') {
+  async function send(action: 'inspect' | 'confirm' | 'history', dispositions?: Row[] | 'ready' | 'accept' | 'squash' | 'spec') {
     if (archived && action !== 'history') return
+    const spec = dispositions === 'spec'
     const merging = dispositions === 'squash'
     const accepting = dispositions === 'accept'
     const ready = dispositions === 'ready'
@@ -100,7 +103,10 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
       (confirm && view.acceptance?.status !== 'preview'))) return
     if (merging && (!original || view?.acceptance?.status !== 'complete' || view.ready?.status !== 'ready' ||
       view.squash?.status !== (confirm ? 'preview' : 'available'))) return
+    if (spec && (!original || !view?.spec || !view.squash?.operation ||
+      (confirm && view.spec.status !== 'preview'))) return
     const request = !confirm ? newRequestId()
+      : spec ? view?.spec?.operation
       : merging ? view?.squash?.operation
       : accepting ? view?.acceptance?.operation
       : ready ? view?.ready?.operation
@@ -127,6 +133,8 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
         body: JSON.stringify({ repo, number, task_id: task, revision, request_id: request, action,
           confirmation: confirm ? view?.confirmation : undefined,
           review: { bound_request: bound, check_request: check.request_id,
+            spec: spec ? { merge: view?.squash?.operation,
+              approved: confirm ? view?.spec?.rows?.map(r => r.id) : undefined } : undefined,
             squash: merging ? view?.ready?.operation : undefined,
             acceptance: accepting ? { ready: view?.ready?.operation,
               approved: confirm ? view?.acceptance?.rows?.map(r => r.id) : undefined } : undefined,
@@ -161,7 +169,8 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
           (confirm && data.verdict?.body !== view?.verdict?.body) ||
           (inspect ? data.status !== 'preview' : !['saved', 'unknown'].includes(data.status)))) ||
         ((confirm || followup) && JSON.stringify(target) !== JSON.stringify(view!.target)) ||
-        (merging ? !matchesSquash(data, view!, request, inspect) :
+        (spec ? !matchesSpec(data, view!, request, inspect) :
+          merging ? !matchesSquash(data, view!, request, inspect) :
           accepting ? !matchesAcceptance(data, view!, request, inspect) :
           ready ? !matchesReady(data, view!, request, inspect) :
           inspect ? !data.confirmation || !(saving ? data.verdict?.body : data.prompt) : data.confirmation || typeof data.completed !== 'boolean') ||
@@ -177,7 +186,8 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
       if (controller.signal.aborted) return
       setResource(undefined, action)
       setView(undefined)
-      setError(merging ? (confirm ? '压缩合并待核对。请查询审核请求，不要补发。'
+      setError(spec ? (confirm ? '父规格验收待核对。请查询审核请求，不要补发。'
+        : '无法核实父规格、子票或合入记录。请查询审核请求后重新核对。') : merging ? (confirm ? '压缩合并待核对。请查询审核请求，不要补发。'
         : '无法核实合并条件。请查询审核请求，重新核对版本和权限。') : accepting ? (confirm ? '本票回写待核对。请查询审核请求，不要补发。'
         : '无法核实本票、候选或报告。请查询审核请求，重新核对。') : ready ? (confirm ? '转 Ready 待核对。请查询审核请求，不要补发。'
         : '当前候选、主干、CI、证据或评审无法核实。请查询审核请求，版本变化后须重新检查。') : saving ? (confirm
@@ -246,6 +256,8 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
           send={action => void send(action, 'accept')} />}
         {!archived && view.squash && <SquashMerge value={view.squash} view={view} repo={repo} number={number}
           send={action => void send(action, 'squash')} />}
+        {!archived && view.spec && <SpecAcceptance key={view.spec.operation} value={view.spec} repo={repo}
+          actor={view.ready?.actor} send={action => void send(action, 'spec')} />}
       </>}
     </div>
   </section>
@@ -480,4 +492,19 @@ function SquashMerge({ value, view, repo, number, send }: {
       <strong role="status">{complete ? '交付完成' : mismatch || failed ? '已合入，后续检查未通过。' : '已合入，后续结果待核对。'}</strong>
     </>}
   </section>
+}
+
+function matchesSpec(data: View, prior: View, request: string, inspect: boolean) {
+  const value = data.spec
+  if (!value || value.operation !== request || value.number !== prior.spec?.number ||
+    data.current_check !== prior.check_request || data.publication !== prior.publication ||
+    data.proof_request !== prior.proof_request || data.round !== prior.round ||
+    JSON.stringify(data.verdict) !== JSON.stringify(prior.verdict) ||
+    JSON.stringify(data.squash) !== JSON.stringify(prior.squash) ||
+    JSON.stringify(data.ready) !== JSON.stringify(prior.ready)) return false
+  if (!inspect) return !data.confirmation && ['unknown', 'partial', 'complete'].includes(value.status)
+  if (value.status === 'blocked') return !data.confirmation
+  return value.status === 'preview' && !!data.confirmation && !!value.rows?.length && !!value.comment &&
+    !!value.children?.length && value.rows.every(row => /^[0-9a-f]{64}$/.test(row.id)) &&
+    new Set(value.rows.map(row => row.id)).size === value.rows.length
 }

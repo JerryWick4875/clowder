@@ -330,12 +330,23 @@ impl verdict::Round<'_> {
                 view["squash"] = json!({"status":"available"});
             } else if steps.iter().all(|s| s["comment_id"].is_number()) {
                 let generation = self.state.presence.current_generation(env);
-                self.observe_squash(&mut view, command, &steps, saved.as_ref(), None, || {
+                let current = || {
                     generation.is_some_and(|gen_id| {
                         self.state.targets.is_generation_current_locked(env, gen_id)
                     })
-                })
-                .await?;
+                };
+                self.observe_squash(&mut view, command, &steps, saved.as_ref(), None, current)
+                    .await?;
+                if t.registration
+                    .claim_sandbox
+                    .as_ref()?
+                    .spec_acceptance
+                    .is_some()
+                    && let Some(anchor) = saved
+                    && anchor["sha"].is_string()
+                {
+                    self.observe_spec(&mut view, &anchor, current).await?;
+                }
             }
         }
         db.review(

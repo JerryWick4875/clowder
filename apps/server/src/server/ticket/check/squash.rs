@@ -1,7 +1,7 @@
 //! One confirmed squash on the credential-free single-ticket sandbox.
 use super::*;
 
-fn allowed(rules: &Value, verdict: &Value) -> bool {
+pub(super) fn allowed(rules: &Value, verdict: &Value) -> bool {
     rules["revision"].as_u64().is_some_and(|r| r > 0)
         && rules
             == &json!({"actor":verdict["actor"],"actor_id":verdict["actor_id"],
@@ -9,7 +9,7 @@ fn allowed(rules: &Value, verdict: &Value) -> bool {
             "maintainer":true,"allowed":true,"atomic":true,"squash":true,"delete_branch":false})
 }
 
-fn object_id(value: &Value, target: &Value) -> bool {
+pub(super) fn object_id(value: &Value, target: &Value) -> bool {
     value.as_str().is_some_and(|s| {
         matches!(s.len(), 40 | 64)
             && target["head"]
@@ -45,9 +45,32 @@ impl verdict::Round<'_> {
     async fn ticket_state(&self, steps: &[Value]) -> Option<Value> {
         let t = self.trial;
         let number = self.task.target.ticket.number;
-        let mut preview = t
-            .registration
-            .preview(number as u64, |path| t.get(path))
+        let r = &t.registration;
+        let parent = r
+            .claim_sandbox
+            .as_ref()?
+            .spec_acceptance
+            .as_ref()
+            .map(|s| format!("repos/{}/issues/{}", r.repo, s.number));
+        let mut preview = r
+            .preview(number as u64, |path| {
+                let historical = parent.as_ref() == Some(&path);
+                async move {
+                    let mut value = t.get(path).await?;
+                    if historical {
+                        let progress = self
+                            .state
+                            .store
+                            .development_tasks()
+                            .spec_steps(r.account_id, self.task)
+                            .ok()?;
+                        if progress.len() >= 2 && progress[1]["comment_id"].is_number() {
+                            spec::original_parent(&mut value, &progress)?;
+                        }
+                    }
+                    Some(value)
+                }
+            })
             .await?;
         let state = preview.ticket["state"].clone();
         if state == "closed" {
@@ -271,6 +294,14 @@ impl verdict::Round<'_> {
             current,
         )
         .await?;
+        if t.registration
+            .claim_sandbox
+            .as_ref()?
+            .spec_acceptance
+            .is_some()
+        {
+            spec::available(&mut view, t, task)?;
+        }
         Some(view)
     }
 
@@ -373,7 +404,7 @@ fn release_commit(
     .then_some(ci)
 }
 
-fn operation(v: &Value) -> Option<&str> {
+pub(super) fn operation(v: &Value) -> Option<&str> {
     v.as_str().filter(|id| {
         clowder_protocol::is_valid_chat_request_id(id) && !clowder_github::contains_secret(id)
     })
@@ -433,7 +464,6 @@ impl Trial {
         version: &WorktreeVersion,
     ) -> Option<Value> {
         let r = &self.registration;
-        let actor = r.claim_sandbox.as_ref()?;
         let repo = &r.repo;
         let b = &task.target.binding;
         let ticket = &task.target.ticket;
@@ -443,6 +473,52 @@ impl Trial {
         let current_path = format!("repos/{repo}/draft-target/{number}");
         r.check_identity(&|path| self.get(path)).await?;
         let current = self.get(current_path.clone()).await?;
+        let (ready, draft, ci, job) = self
+            .merged_ticket(&current, &target, &task.task_id, &task.attempt_id, true)
+            .await?;
+        let merge = &current["pulls"][0]["merge"];
+        let sha = &merge["sha"];
+        let release = operation(&merge["release"])?;
+        let path = format!("repos/{repo}/commits/{}", sha.as_str()?);
+        let preview = r.preview(number as u64, |path| self.get(path)).await?;
+        if preview.ticket["state"] != "closed"
+            || preview.ticket["parent"]["issue_id"] != draft["parent_id"]
+            || preview.ticket["parent"]["number"] != draft["parent"]
+        {
+            return None;
+        }
+        let archive = self
+            .release_archive(
+                &ready,
+                release,
+                preview,
+                version,
+                Some(&task.creation.as_ref()?.digest),
+            )
+            .await
+            .map(|archive| archive["digest"].clone());
+        if self.get(current_path).await? != current || self.get(format!("{path}/ci")).await? != job
+        {
+            return None;
+        }
+        r.check_identity(&|path| self.get(path)).await?;
+        Some(
+            json!({"pull":draft["created"]["number"],"sha":sha,"ci":ci,"main":current["target"]["base_sha"],
+            "record":binding::digest(&current),"archive":archive}),
+        )
+    }
+
+    pub(super) async fn merged_ticket(
+        &self,
+        current: &Value,
+        target: &Value,
+        task_id: &str,
+        attempt_id: &str,
+        external: bool,
+    ) -> Option<(Value, Value, Value, Value)> {
+        let r = &self.registration;
+        let actor = r.claim_sandbox.as_ref()?;
+        let repo = &r.repo;
         let [pull] = current["pulls"].as_array()?.as_slice() else {
             return None;
         };
@@ -465,26 +541,26 @@ impl Trial {
         *original.get_mut("target")?.get_mut("base_sha")? = target["base_sha"].clone();
         let mut intent = draft.clone();
         intent.as_object_mut()?.remove("created")?;
-        let pr = draft::verified(&intent, &draft, &original, &target)?;
-        if !object_id(sha, &target)
-            || !object_id(main, &target)
-            || version.head == b.base
+        let pr = draft::verified(&intent, &draft, &original, target)?;
+        if !object_id(sha, target)
+            || !object_id(main, target)
+            || target["head"] == target["base_sha"]
             || merge
                 != &json!({"method":"squash","actor":actor.actor,"actor_id":actor.actor_id,
-            "operation":operation(&merge["operation"])?,"sha":sha,"ready":ready_id,"release":release,"external":true})
+            "operation":operation(&merge["operation"])?,"sha":sha,"ready":ready_id,"release":release,"external":external})
             || pull["state"] != "merged"
             || pull["draft"] != false
             || pull["body"] != verdict["body"]
             || pull["body"].as_str()?.trim().is_empty()
             || draft["operation"] != draft_id
             || draft["draft"] != true
-            || verdict["before"] != draft["body"]
-            || verdict["target"] != target
-            || !object_id(&draft["target"]["head"], &target)
-            || !object_id(&draft["target"]["tree"], &target)
+            || (external && verdict["before"] != draft["body"])
+            || verdict["target"] != *target
+            || !object_id(&draft["target"]["head"], target)
+            || !object_id(&draft["target"]["tree"], target)
             || [&draft, verdict].iter().any(|v| {
-                v["task_id"] != task.task_id
-                    || v["attempt_id"] != task.attempt_id
+                v["task_id"] != task_id
+                    || v["attempt_id"] != attempt_id
                     || v["actor"] != actor.actor
                     || v["actor_id"] != actor.actor_id
             })
@@ -493,7 +569,7 @@ impl Trial {
             || verdict["passed"] != true
             || verdict["open"] != json!([])
             || self.get(format!("verdicts/{verdict_id}")).await? != *verdict
-            || !ready::checks(ready["ci"].clone(), &target, &pr, draft["title"].as_str()?)?.1
+            || !ready::checks(ready["ci"].clone(), target, &pr, draft["title"].as_str()?)?.1
         {
             return None;
         }
@@ -501,39 +577,17 @@ impl Trial {
         let commit = self.get(path.clone()).await?;
         let job = self.get(format!("{path}/ci")).await?;
         let ci = release_commit(&ready, sha, main, &commit, &job)?;
-        let preview = r.preview(number as u64, |path| self.get(path)).await?;
-        if preview.ticket["state"] != "closed"
-            || preview.ticket["parent"]["issue_id"] != draft["parent_id"]
-            || preview.ticket["parent"]["number"] != draft["parent"]
-        {
-            return None;
-        }
-        let archive = self
-            .release_archive(
-                &ready,
-                release,
-                preview,
-                version,
-                &task.creation.as_ref()?.digest,
-            )
-            .await;
-        if self.get(current_path).await? != current || self.get(format!("{path}/ci")).await? != job
-        {
-            return None;
-        }
-        r.check_identity(&|path| self.get(path)).await?;
-        Some(json!({"pull":pr["number"],"sha":sha,"ci":ci,"main":main,
-            "record":binding::digest(&current),"archive":archive}))
+        Some((ready, draft, ci, job))
     }
 
-    async fn release_archive(
+    pub(super) async fn release_archive(
         &self,
         ready: &Value,
         release: &str,
-        preview: Preview,
+        mut preview: Preview,
         version: &WorktreeVersion,
-        selection: &str,
-    ) -> Option<String> {
+        selection: Option<&str>,
+    ) -> Option<Value> {
         let verdict = &ready["verdict"];
         let target = &verdict["target"];
         let repo = &self.registration.repo;
@@ -562,7 +616,20 @@ impl Trial {
         {
             return None;
         }
-        release_selection(preview.ticket, selection, verdict, criteria, &comments)?;
+        if let Some(selection) = selection {
+            release_selection(preview.ticket, selection, verdict, criteria, &comments)?;
+        } else {
+            if preview.ticket["state"] != "closed" {
+                return None;
+            }
+            let reasons = preview.ticket["reasons"].as_array_mut()?;
+            if reasons.first()? != "closed" {
+                return None;
+            }
+            reasons.remove(0);
+            preview.ticket["state"] = json!("open");
+            acceptance::restore_accepted(command, 3, &mut preview)?;
+        }
         let comment_id = acceptance::verify_comment(command, &receipt, &comments)?;
         let prior = command["previous"].as_array()?;
         for (i, action) in ["comment", "check"].into_iter().enumerate() {
@@ -593,6 +660,10 @@ impl Trial {
         operation(&verdict["check_request"])?;
         if verdict["comment"] != actual
             || published["operation"] != publication
+            || (selection.is_none()
+                && ["claim_request", "push_request", "ticket_digest"]
+                    .iter()
+                    .any(|k| published[*k] != verdict[*k] || verdict[*k].is_null()))
             || [
                 "task_id",
                 "attempt_id",
@@ -610,11 +681,15 @@ impl Trial {
             return None;
         }
         let report = proof::archived(published, version, &plan["criteria"])?;
-        let (expected, _) = acceptance::acceptance_comment(verdict, &version.head, &report)?;
+        let (expected, rows) = acceptance::acceptance_comment(verdict, &version.head, &report)?;
         if plan["comment"] != expected {
             return None;
         }
-        Some(binding::digest(&json!([receipt, ledger, actual])))
+        Some(
+            json!({"digest":binding::digest(&json!([receipt, ledger, actual])),
+            "rows":rows,"acceptance":format!("https://github.com/{repo}/issues/{number}#issuecomment-{comment_id}"),
+            "report":actual["url"],"pull":verdict["pull"]["url"]}),
+        )
     }
 }
 

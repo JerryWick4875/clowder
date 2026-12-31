@@ -175,6 +175,17 @@ fn write_path(
         )?.exists(params![owner,task.task_id,ready["operation"].as_str(),task.attempt_id,task.revision as i64,encode(ready)?])? {
             return Err(StoreError::RequestConflict);
         }
+        if let Some(merge) = command.get("merge") {
+            if !tx.prepare(
+                "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=? AND request_id=?
+                 AND NOT current AND phase='Confirmed' AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=?
+                 AND snapshot->>'$.squash.ready'=json(?) AND snapshot->>'$.merged_sha'=?"
+            )?.exists(params![owner,task.task_id,merge.as_str(),task.attempt_id,task.revision as i64,
+                encode(ready)?,command["sha"].as_str()])? {
+                return Err(StoreError::RequestConflict);
+            }
+            return Ok("$.spec");
+        }
         if command.get("rules").is_some() {
             // The release can only follow a confirmed comment and check in
             // this attempt. Recheck that final receipt in the write transaction.
@@ -453,13 +464,30 @@ impl DevelopmentTasks<'_> {
         owner: i64,
         task: &DevelopmentTask,
     ) -> Result<Vec<Value>, StoreError> {
+        self.issue_steps(owner, task, "$.acceptance")
+    }
+
+    pub(crate) fn spec_steps(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+    ) -> Result<Vec<Value>, StoreError> {
+        self.issue_steps(owner, task, "$.spec")
+    }
+
+    fn issue_steps(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+        path: &str,
+    ) -> Result<Vec<Value>, StoreError> {
         let conn = self.connection();
-        let mut stmt=conn.prepare(
-            "SELECT snapshot->>'$.acceptance', snapshot->>'$.accepted_comment' FROM development_requests
-             WHERE account_id=? AND task_id=? AND snapshot->>'$.attempt_id'=? AND NOT current
-             AND snapshot->>'$.acceptance' IS NOT NULL ORDER BY rowid"
+        let mut stmt = conn.prepare(
+            "SELECT snapshot->>?1, snapshot->>'$.accepted_comment' FROM development_requests
+             WHERE account_id=?2 AND task_id=?3 AND snapshot->>'$.attempt_id'=?4 AND NOT current
+             AND snapshot->>?1 IS NOT NULL ORDER BY rowid",
         )?;
-        stmt.query_map(params![owner, task.task_id, task.attempt_id], |row| {
+        stmt.query_map(params![path, owner, task.task_id, task.attempt_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
         })?
         .map(|row| {
@@ -508,12 +536,22 @@ impl DevelopmentTasks<'_> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         authorize(&tx, owner, login, task, target)?;
         let path = write_path(&tx, owner, task, target, command)?;
-        if matches!(path, "$.acceptance" | "$.squash") {
-            let previous=tx.prepare(
-                "SELECT request_id FROM development_requests WHERE account_id=? AND task_id=?
-                 AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.acceptance' IS NOT NULL ORDER BY rowid"
-            )?.query_map(params![owner,task.task_id,task.attempt_id], |row|row.get::<_,String>(0))?
-              .collect::<Result<Vec<_>,_>>()?;
+        if matches!(path, "$.acceptance" | "$.squash" | "$.spec") {
+            let prior_path = if path == "$.spec" {
+                path
+            } else {
+                "$.acceptance"
+            };
+            let previous = tx
+                .prepare(
+                    "SELECT request_id FROM development_requests WHERE account_id=? AND task_id=?
+                 AND snapshot->>'$.attempt_id'=? AND snapshot->>? IS NOT NULL ORDER BY rowid",
+                )?
+                .query_map(
+                    params![owner, task.task_id, task.attempt_id, prior_path],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
             if command["previous"] != serde_json::json!(previous) {
                 return Err(StoreError::RequestConflict);
             }
@@ -531,10 +569,10 @@ impl DevelopmentTasks<'_> {
              SELECT ?,?,?,0,json_set(?,?,json(?),'$.login',?,'$.started',?)
              WHERE NOT EXISTS (SELECT 1 FROM development_requests WHERE account_id=? AND task_id=?
                AND snapshot->>? IS NOT NULL AND snapshot->>'$.attempt_id'=?
-               AND (? IN ('$.ready','$.squash') OR snapshot->>'$.verdict.review'=? OR snapshot->>'$.delivery.message.review'=? OR snapshot->>'$.acceptance.action'=?))
+               AND (? IN ('$.ready','$.squash') OR snapshot->>'$.verdict.review'=? OR snapshot->>'$.delivery.message.review'=? OR snapshot->>'$.acceptance.action'=? OR snapshot->>'$.spec.action'=?))
              ON CONFLICT DO NOTHING",
             params![owner,request,&hash[..],encode(record)?,path,body,login,crate::auth::now_unix_secs(),
-                owner,task.task_id,path,task.attempt_id,path,command["review"].as_str(),command["message"]["review"].as_str(),command["action"].as_str()]
+                owner,task.task_id,path,task.attempt_id,path,command["review"].as_str(),command["message"]["review"].as_str(),command["action"].as_str(),command["action"].as_str()]
         )? != 1 {
             return Err(StoreError::RequestConflict);
         }
@@ -572,7 +610,8 @@ impl DevelopmentTasks<'_> {
             .map(i64::try_from)
             .transpose()
             .map_err(|_| StoreError::InvalidSchema)?;
-        if (path == "$.acceptance") != comment_id.is_some() || (path == "$.squash") != sha.is_some()
+        if matches!(path, "$.acceptance" | "$.spec") != comment_id.is_some()
+            || (path == "$.squash") != sha.is_some()
         {
             return Err(StoreError::RequestConflict);
         }

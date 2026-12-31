@@ -634,6 +634,22 @@ Web 通过同源 HTTPS 本人登录和 CSRF 使用 `POST /api/github/draft`，�
 
 `history` 只传原审核定位。结果不明保留原意图，不补发。已合入、代码树、本票和主干 CI 分开显示。后续失败或待核对不撤销合入事实。回退前停写并核实在途请求，保留工作树、分支和记录。无数据库迁移、配对协议变更或真实 GitHub 合并。
 
+### 核对父规格（隔离试用）
+
+在已开启 `squash_merge` 的单票 `claim_sandbox` 中另行登记 `spec_acceptance`。例如下列登记只允许在本票 42 的本地合并已核实后验收父规格 3。子票 41 已拆分，由 42 实际交付。
+
+```json
+{"number":3,"issue_id":543,"children":[{"number":41,"issue_id":581,"replacements":[42]},{"number":42,"issue_id":582}]}
+```
+
+无凭据替身须提供同仓库 GitHub 原生子项短页和完整计数、真实票面与评论、#568、#569 的原号账本、实际 PR、主干提交和对应推送 CI。每张票按「父 spec」声明关联一个父 AC，沿用审核时的语法。仅有一个父 AC 时可只写父票号。拆分票不计作通过，登记人须在原票留一条「已拆分，替代票 #42」格式的评论，多票用「、」分隔。替代票须属于同一父 AC 且有完整交付。无法证明清单完整、替代关系或实际验收时不能关闭。
+
+核对各子票的历史评审时，沿用原评审账本中的审核号、轮次和逐项处置。每张子票须有独立审核号，评审正文须能从创稿模板、当轮候选、报告地址、公开发现和处置逐字重建，与原号账本、实际 PR 及合入提交一致。任一维度不通过、仍有阻塞、已修改待复审、记录缺失或相互冲突均不能确认。私有审核答复仍只留在原 Server。
+
+本人在 `POST /api/github/review` 沿用原绑定、检查和审核号。先以 `inspect` 传 `review.spec.merge`（原合并号），查 `spec.rows` 与 `spec.children`。仅 `preview` 允许确认，须在两分钟内用原请求号带上 `confirmation` 和按顺序排列的 `review.spec.approved`（各父 AC 的 `id`）发送 `confirm`。未知时以 `history` 只传原审核定位，`partial` 可重新预览，`complete` 表示三步均核实。
+
+从 `GET /repos/{repo}/issues/{number}/spec-revision` 取得父项和仓库标识（`number`、`issue_id`、`repo_id`）、登记人（`actor`、`actor_id`）、正整数版本 `revision` 和 `atomic: true`。版本须覆盖整个验收范围，原生关系、票面、交付、证据、权限或账本任一变化均须更新。替身在同一版本内原子复核授权、身份、原生清单、全部交付和原操作链后，才可对 `POST /spec-acceptance` 的单步请求追加证据评论、仅勾选指定行或关闭指定父项。按 `GET /spec-acceptance/{operation}` 回读原命令和评论号，另查实际效果。无此保证不要启用。未知结果只查询原审核，未派发的后续步骤重新确认。停用前先核实在途操作，不改旧登记或数据库结构。
+
 ### 把选中的审核发现送回原实现线程
 
 只在已开启 `review_verdict` 的 HTTPS 单票替身试用中使用。部署者另行核实 [Daemon 的原线程登记](../daemon/README.md#原实现线程只读投递)，在 `--ticket-trial` 顶层提供 `review_delivery_v1` 对象，填入原生记录的初始字节数 `bytes` 和对应的 `sha256`。本人直聊根会话两端的模型均须为 `offline`、`gpt-5.4`、`default`。登记只适用于这次尝试绑定的专用实现实例。原绑定和普通聊天入口保持不变。

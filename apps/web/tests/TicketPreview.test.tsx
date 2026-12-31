@@ -1329,3 +1329,48 @@ test('worktree release shows the exact delivery and loses write authority after 
   await screen.findByText(/回收结果待核对/)
   expect(requests).toEqual(['inspect_release', 'release_worktree', 'inspect_release'])
 })
+
+test('spec acceptance needs a separate approval for each AC and only queries a lost receipt', async () => {
+  const check = { request_id: 'check', head: 'candidate', tree: 'tree', manifest: 'manifest' }
+  const actions: { action: string; request_id: string }[] = []
+  const rows = ['a', 'b'].map((letter, i) => ({ id: letter.repeat(64), criterion: `- [ ] AC0${i + 1} 编辑` }))
+  vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    actions.push(input)
+    if (input.action === 'confirm') throw new Error('lost')
+    const inspect = input.action === 'inspect'
+    return Response.json({ ...check, ...input, bound_request: 'bound', operation: 'review',
+      check_request: 'check', current_check: 'check', completed: true, round: 1,
+      target: { environment_id: 'remote', instance_id: 'audit', system_account: 'tester' },
+      proof_request: 'proof', publication: 'published', status: 'saved', passed: true,
+      assessment: { spec: 'PASS', quality: 'PASS', findings: [] },
+      verdict: { operation: 'edit', pull: { number: 73 }, rows: [], open: [], body: '评审' },
+      ready: { operation: 'ready', status: 'ready', actor: 'worker' },
+      squash: { operation: 'merged', status: 'merged', sha: 'commit', tree: 'tree', ticket: 'closed', ci: { result: 'success' } },
+      ...(inspect && { confirmation: 'once' }),
+      spec: { number: 3, steps: [], ...(inspect ? { operation: input.request_id, status: 'preview', rows, comment: '验收评论',
+        children: [42, 43].map((number, i) => ({ number, ac: i + 1, state: 'closed',
+          delivery: { rows: [{ criterion: '保存', actual: '恢复', evidence: '实测' }], sha: 'merge', report: 'report' } })) }
+        : { status: actions.length === 1 ? 'available' : 'unknown' }) } })
+  })
+  render(<ReviewRequest repo="demo/client" number={42} task="task" revision="trial" bound="bound" check={check}
+    canReview={false} csrfToken="session" revalidate={async () => true} />)
+  fireEvent.click(screen.getByText('查询审核请求'))
+  fireEvent.click(await screen.findByText('核对父规格'))
+  const submit = await screen.findByText('确认验收并关闭父规格') as HTMLButtonElement
+  expect(screen.getAllByText(/实测/)).toHaveLength(2)
+  const boxes = screen.getAllByRole('checkbox')
+  fireEvent.click(boxes[0]!)
+  fireEvent.click(boxes[2]!)
+  expect(submit.disabled).toBe(true)
+  fireEvent.click(boxes[1]!)
+  fireEvent.click(submit)
+  fireEvent.click(submit)
+  await screen.findByRole('alert')
+  fireEvent.click(screen.getByText('查询审核请求'))
+  await screen.findByText(/父规格验收待核对/)
+  expect(screen.queryByText('核对父规格')).toBeNull()
+  expect(actions.map(a => a.action)).toEqual(['history', 'inspect', 'confirm', 'history'])
+  expect(actions[2]).toMatchObject({ request_id: actions[1]?.request_id, confirmation: 'once',
+    review: { original: 'review', spec: { merge: 'merged', approved: rows.map(r => r.id) } } })
+})

@@ -54,6 +54,13 @@ fn plain(text: &str) -> bool {
         })
 }
 
+struct PublicFinding<'a> {
+    axis: &'a str,
+    severity: &'a str,
+    position: &'a str,
+    problem: &'a str,
+}
+
 impl Assessment {
     fn parse(raw: &str) -> Option<Self> {
         // Serde also permits positional struct values. Check the wire shape
@@ -104,22 +111,38 @@ impl Assessment {
     }
 
     fn section(&self, round: u64, rows: &[Disposition]) -> Option<(String, bool, Vec<usize>)> {
-        if round == 0 || self.findings.len() != rows.len() {
+        let findings = self.findings.iter().map(|f| PublicFinding {
+            axis: if f.axis == "spec" { "规格" } else { "工程" },
+            severity: &f.severity,
+            position: &f.position,
+            problem: &f.problem,
+        });
+        Self::render_section(&self.spec, &self.quality, round, rows, findings)
+    }
+
+    fn render_section<'a>(
+        spec: &str,
+        quality: &str,
+        round: u64,
+        rows: &[Disposition],
+        findings: impl ExactSizeIterator<Item = PublicFinding<'a>>,
+    ) -> Option<(String, bool, Vec<usize>)> {
+        if round == 0 || findings.len() != rows.len() {
             return None;
         }
         let label = if round == 1 { "首轮" } else { "复审" };
         let mut text = format!(
             "第 {round} 轮（{label}） · 独立只读审核\n\n- 规格符合度 {}\n- 工程质量 {}\n",
-            self.spec, self.quality
+            spec, quality
         );
         let mut open = Vec::new();
-        let mut pass = self.spec == "PASS" && self.quality == "PASS";
+        let mut pass = spec == "PASS" && quality == "PASS";
         if !rows.is_empty() {
             text.push_str(
                 "\n| # | 级别 | 问题摘要 | 处理 | 理由 / 修订说明 |\n|---|---|---|---|---|\n",
             );
         }
-        for (i, (f, d)) in self.findings.iter().zip(rows).enumerate() {
+        for (i, (f, d)) in findings.zip(rows).enumerate() {
             if !matches!(d.action.as_str(), "已修改" | "拒绝" | "暂不修改") || !plain(&d.reason)
             {
                 return None;
@@ -134,13 +157,13 @@ impl Assessment {
             if d.action == "已修改" {
                 pass = false;
             }
-            let axis = if f.axis == "spec" { "规格" } else { "工程" };
+
             writeln!(
                 text,
                 "| {} | {} | {} · {} · {} | {} | {} |",
                 i + 1,
                 f.severity,
-                axis,
+                f.axis,
                 f.position,
                 f.problem,
                 d.action,
@@ -168,6 +191,73 @@ impl Assessment {
         .ok()?;
         Some((text, pass, open))
     }
+}
+
+const REVISION: &str = "本轮核对修订版。概述中的提交为创稿时版本。\n\n";
+
+// The original private reply stays on the reviewing Server. Rebuild the
+// only passing public text from the archived rows and the visible findings.
+// An exact match checks the axes, round, row numbers and summaries together.
+pub(super) fn archived_pass<'a>(v: &'a Value, draft: &Value) -> Option<&'a str> {
+    let review = squash::operation(&v["review"])?;
+    let round = u64::try_from(v["round"].as_i64()?).ok()?;
+    let raw = v["rows"].as_array()?;
+    if raw.len() > 32
+        || !raw.iter().all(Value::is_object)
+        || [
+            "operation",
+            "draft_request",
+            "proof_request",
+            "check_request",
+            "publication",
+            "push_request",
+            "claim_request",
+        ]
+        .iter()
+        .any(|key| v[*key] == review)
+        || v["before"].as_str()?.trim().is_empty()
+        || (round == 1 && v["before"] != draft["body"])
+    {
+        return None;
+    }
+    let rows = serde_json::from_value::<Vec<Disposition>>(v["rows"].clone()).ok()?;
+    let (_, section) = v["body"].as_str()?.split_once("## 评审\n\n")?;
+    let mut findings = Vec::new();
+    for line in section
+        .lines()
+        .filter_map(|line| line.strip_prefix("| "))
+        .skip(1)
+    {
+        let mut cells = line.split(" | ");
+        let severity = cells.nth(1)?;
+        let (axis, detail) = cells.next()?.split_once(" · ")?;
+        let (position, problem) = detail.split_once(" · ")?;
+        if !matches!(axis, "规格" | "工程")
+            || !matches!(severity, "BLOCKER" | "SUGGESTION" | "NITPICK")
+            || !plain(position)
+            || !plain(problem)
+            || findings.len() == rows.len()
+        {
+            return None;
+        }
+        findings.push(PublicFinding {
+            axis,
+            severity,
+            position,
+            problem,
+        });
+    }
+    let (mut expected, passed, _) =
+        Assessment::render_section("PASS", "PASS", round, &rows, findings.into_iter())?;
+    if !passed {
+        return None;
+    }
+    if draft["target"] != v["target"] {
+        expected.insert_str(0, REVISION);
+    }
+    let mut template = v.clone();
+    template["before"] = draft["body"].clone();
+    (v["body"] == draft::reviewed_body(&template, &expected)?).then_some(review)
 }
 
 pub(super) struct Round<'a> {
@@ -246,7 +336,7 @@ impl Round<'_> {
         let owner = self.trial.registration.account_id;
         let draft = db.draft(owner, self.task).ok()??;
         if draft.intent["target"] != command["target"] {
-            section.insert_str(0, "本轮核对修订版。概述中的提交为创稿时版本。\n\n");
+            section.insert_str(0, REVISION);
         }
         // Render from the immutable template. The compare-and-set precondition
         // is the last verified full text preceding this round.
@@ -347,6 +437,13 @@ impl Round<'_> {
                     return None;
                 }
                 return self.promote(input, view, stored, preview, current).await;
+            }
+            if let Some(spec) = &input.review.as_ref()?.spec {
+                let command = pending?;
+                if Some(&command["verdict"]) != stored.as_ref() {
+                    return None;
+                }
+                return self.spec(input, view, &command, spec, current).await;
             }
             if let Some(id) = &input.review.as_ref()?.squash {
                 let command = pending?;
@@ -541,4 +638,59 @@ fn review_delivery_previews_only_selected_numbered_findings() {
     for invalid in [&[][..], &[0], &[3], &[1, 1], &[2, 1]] {
         assert!(select(invalid).is_none());
     }
+}
+
+#[test]
+fn spec_acceptance_rechecks_the_review_body_against_the_dispositions() {
+    let draft =
+        json!({"body": draft::body(43, 3, &"a".repeat(40), 1).unwrap(), "target":{"head":"a"}});
+    let mut v = json!({"review":"original-review-43","round":1,"rows":[{"action":"暂不修改","reason":"保持一致"}],
+        "target":draft["target"],"before":draft["body"],"comment":{"url":"report"}});
+    let assessment = Assessment::parse(r#"{"spec":"PASS","quality":"PASS","findings":[{"axis":"quality","severity":"SUGGESTION","position":"note.txt:1","problem":"精简措辞","basis":"可读性","suggestion":"简化"}]}"#).unwrap();
+    let rows: Vec<Disposition> = serde_json::from_value(v["rows"].clone()).unwrap();
+    let (section, _, _) = assessment.section(1, &rows).unwrap();
+    let body = draft::reviewed_body(&v, &section).unwrap();
+    v["body"] = json!(body);
+    assert!(archived_pass(&v, &draft).is_some());
+    for field in ["review", "round", "rows", "before"] {
+        let mut missing = v.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(archived_pass(&missing, &draft).is_none());
+    }
+    for (from, to) in [
+        ("规格符合度 PASS", "规格符合度 BLOCKED"),
+        ("工程质量 PASS", "工程质量 FAIL"),
+        ("SUGGESTION", "BLOCKER"),
+        ("保持一致", "另行处理"),
+        ("本轮通过", "本轮未通过"),
+        ("Closes #43", "Closes #3"),
+    ] {
+        v["body"] = json!(body.replace(from, to));
+        assert!(archived_pass(&v, &draft).is_none());
+    }
+    v["body"] = json!(body);
+    for (field, value) in [
+        ("review", json!("bad")),
+        ("round", json!(2)),
+        ("rows", json!([])),
+        ("rows", json!([["暂不修改", "保持一致"]])),
+    ] {
+        let mut invalid = v.clone();
+        invalid[field] = value;
+        assert!(archived_pass(&invalid, &draft).is_none());
+    }
+    v["target"]["head"] = json!("b");
+    v["round"] = json!(2);
+    v["before"] = json!(body);
+    let (section, _, _) = assessment.section(2, &rows).unwrap();
+    let mut template = v.clone();
+    template["before"] = draft["body"].clone();
+    v["body"] = json!(
+        draft::reviewed_body(
+            &template,
+            &format!("本轮核对修订版。概述中的提交为创稿时版本。\n\n{section}")
+        )
+        .unwrap()
+    );
+    assert!(archived_pass(&v, &draft).is_some());
 }
