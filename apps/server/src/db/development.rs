@@ -9,6 +9,7 @@ pub(crate) mod batch;
 mod checks;
 mod patches;
 mod proof;
+mod release;
 pub(crate) mod reports;
 mod resources;
 pub(crate) use resources::ResourceReceipt;
@@ -181,9 +182,7 @@ impl DevelopmentTasks<'_> {
         }
         let mut task = operation.clone();
         let creation = task.creation.as_mut().ok_or(StoreError::RequestConflict)?;
-        if creation.batch.is_some() && creation.login != login
-            || creation.result.is_some() && creation.result != result
-        {
+        if creation.batch.is_some() && creation.login != login || creation.result.is_some() {
             return Err(StoreError::RequestConflict);
         }
         creation.result = result;

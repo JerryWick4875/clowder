@@ -535,6 +535,7 @@ mod linux_git {
     mod commit;
     mod create;
     mod push;
+    mod release;
     mod resources;
     use super::*;
     use std::ffi::{CStr, CString, OsString};
@@ -3356,6 +3357,8 @@ pub struct GitService {
     max_status_entries: usize,
     request_timeout: Duration,
     #[cfg(test)]
+    proc_root: PathBuf,
+    #[cfg(test)]
     after_validate_hook: Option<TestHook>,
     #[cfg(test)]
     after_reverify_hook: Option<TestHook>,
@@ -3404,6 +3407,8 @@ impl GitService {
             max_diff_bytes: GIT_DIFF_MAX_BYTES,
             max_status_entries: GIT_STATUS_MAX_ENTRIES,
             request_timeout: Duration::from_secs(GIT_REQUEST_TIMEOUT_SECS),
+            #[cfg(test)]
+            proc_root: "/proc".into(),
             #[cfg(test)]
             after_validate_hook: None,
             #[cfg(test)]
@@ -4957,6 +4962,113 @@ mod unit_tests {
                 assert!(!offline.exists());
                 assert!(!common.join("refs/heads/clowder-99-586").exists());
                 assert_eq!(std::fs::read_to_string(pointer).unwrap(), relative);
+                {
+                    use clowder_protocol::{
+                        ReleaseAction, ReleaseIntent, ReleaseRequest, ReleaseStatus,
+                    };
+                    use std::fs;
+                    let name = "clowder-99-583";
+                    let path = project.join(name);
+                    let metadata = common.join("worktrees").join(name);
+                    let lookup = request(43, WorktreeAction::Lookup);
+                    let Some(WorktreeResult::Created { worktree, git_dir }) = send(lookup.clone())
+                    else {
+                        panic!()
+                    };
+                    let mut git = fx.service();
+                    let processes = state.path().join("proc");
+                    fs::create_dir(&processes).unwrap();
+                    git.proc_root = processes.clone();
+                    let release = |action| ReleaseRequest {
+                        creation: lookup.clone(),
+                        worktree,
+                        git_dir,
+                        action,
+                    };
+                    let run = |r| {
+                        git.release_worktree(
+                            &local,
+                            &grant,
+                            r,
+                            Some(1),
+                            state.path(),
+                            cancel.clone(),
+                        )
+                        .status
+                    };
+                    let inspect = || run(release(ReleaseAction::Inspect));
+                    fs::write(path.join("file"), "candidate").unwrap();
+                    assert!(matches!(inspect(), ReleaseStatus::Changed));
+                    clean_git(&path, &["add", "file"]);
+                    let index = clean_git_stdout(&path, &["write-tree"]);
+                    let tip = clean_git_stdout(
+                        &path,
+                        &[
+                            "-c",
+                            "user.name=Test",
+                            "-c",
+                            "user.email=test@example.com",
+                            "commit-tree",
+                            &index,
+                            "-p",
+                            &original.head,
+                            "-m",
+                            "candidate",
+                        ],
+                    );
+                    clean_git(
+                        &path,
+                        &[
+                            "-c",
+                            "core.logAllRefUpdates=false",
+                            "update-ref",
+                            "refs/heads/clowder-99-583",
+                            &tip,
+                        ],
+                    );
+                    let ReleaseStatus::Clean(version) = inspect() else {
+                        panic!("clean linked worktree")
+                    };
+                    assert_eq!(version.head, tip);
+                    let intent = ReleaseIntent {
+                        operation: "approved_release_43".into(),
+                        generation: 1,
+                        authority: 3,
+                        revision: 3,
+                        version,
+                        delivery: "c".repeat(64),
+                    };
+                    let remove = || release(ReleaseAction::Remove(intent.clone()));
+                    let mut other = remove();
+                    other.worktree = permit.directories[1];
+                    assert!(!matches!(run(other), ReleaseStatus::Removed));
+                    fs::write(path.join("trace.tmp"), "evidence").unwrap();
+                    assert!(matches!(inspect(), ReleaseStatus::Changed));
+                    fs::remove_file(path.join("trace.tmp")).unwrap();
+                    fs::write(metadata.join("locked"), "personal").unwrap();
+                    assert!(!matches!(inspect(), ReleaseStatus::Clean(_)));
+                    fs::remove_file(metadata.join("locked")).unwrap();
+                    let pid = processes.join("77777777");
+                    fs::create_dir(&pid).unwrap();
+                    std::os::unix::fs::symlink(&path, pid.join("cwd")).unwrap();
+                    assert!(matches!(inspect(), ReleaseStatus::Busy));
+                    fs::remove_file(pid.join("cwd")).unwrap();
+                    assert!(!matches!(inspect(), ReleaseStatus::Clean(_)));
+                    fs::remove_dir(pid).unwrap();
+                    let old = project.join("old");
+                    fs::rename(&path, &old).unwrap();
+                    fs::create_dir(&path).unwrap();
+                    assert!(!matches!(inspect(), ReleaseStatus::Clean(_)));
+                    fs::remove_dir(&path).unwrap();
+                    fs::rename(old, &path).unwrap();
+                    assert!(matches!(run(remove()), ReleaseStatus::Removed));
+                    assert!(!path.exists() && !metadata.exists());
+                    assert_eq!(clean_git_stdout(&main, &["rev-parse", name]), tip);
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("file"), "replacement").unwrap();
+                    assert!(matches!(run(remove()), ReleaseStatus::Removed));
+                    assert_eq!(fs::read(path.join("file")).unwrap(), b"replacement");
+                }
                 assert!(!project.join("clowder-99-585").exists());
                 assert!(!common.join("refs/heads/clowder-99-584").exists());
             }

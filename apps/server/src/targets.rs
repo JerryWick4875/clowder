@@ -415,6 +415,7 @@ enum RepositoryAction {
     Delivery,
     Review,
     Creation,
+    Release,
     Patch,
     Development,
     Push,
@@ -430,6 +431,7 @@ enum RepositoryReply {
     Delivery(Box<clowder_protocol::DeliveryReply>),
     Review(Box<clowder_protocol::ReviewReply>),
     Creation(Box<clowder_protocol::WorktreeReply>),
+    Release(Box<clowder_protocol::ReleaseReply>),
     Patch(Box<clowder_protocol::PatchReply>),
     Development(Box<clowder_protocol::DevelopmentInspection>),
     Push(Box<clowder_protocol::PushReply>),
@@ -994,6 +996,7 @@ pub struct DaemonCapabilities {
     pub review_delivery: bool,
     pub review_lookup: bool,
     pub creation: bool,
+    pub release: bool,
     pub development: bool,
     pub patch: bool,
     pub candidate_diff: bool,
@@ -5313,6 +5316,7 @@ impl TargetBroker {
         let id = match &response {
             RepositoryReply::Delivery(r) => &r.request.probe.request_id,
             RepositoryReply::Review(r) => &r.request.request_id,
+            RepositoryReply::Release(r) => &r.request.creation.probe.request_id,
             RepositoryReply::Creation(r) => &r.request.probe.request_id,
             RepositoryReply::Push(r) => &r.request.probe.request_id,
             RepositoryReply::Commit(r) => &r.request.target.probe.request_id,
@@ -5535,6 +5539,41 @@ impl TargetBroker {
                 probe.generation,
                 payload,
                 RepositoryAction::Creation,
+            )
+            .await
+            .ok()?
+        else {
+            return None;
+        };
+        (reply.request == request
+            && self.is_generation_current(&probe.permit.environment_id, probe.generation))
+        .then_some(*reply)
+    }
+
+    pub(crate) fn complete_release(
+        &self,
+        pending: &GitPendingMap,
+        response: Box<clowder_protocol::ReleaseReply>,
+    ) -> bool {
+        self.complete_read(pending, RepositoryReply::Release(response))
+    }
+
+    pub(crate) async fn release_worktree(
+        &self,
+        request: clowder_protocol::ReleaseRequest,
+    ) -> Option<clowder_protocol::ReleaseReply> {
+        let probe = &request.creation.probe;
+        let payload =
+            serde_json::to_string(&WorktreeFrame::ReleaseWorktree(Box::new(request.clone())))
+                .ok()?;
+        let RepositoryReply::Release(reply) = self
+            .exchange_repository(
+                probe.request_id.clone(),
+                probe.permit.environment_id.clone(),
+                probe.permit.session_id.clone(),
+                probe.generation,
+                payload,
+                RepositoryAction::Release,
             )
             .await
             .ok()?
@@ -5787,7 +5826,11 @@ impl TargetBroker {
                 || action == RepositoryAction::Delivery
                     && !entry.daemon_capabilities.review_delivery
                 || action == RepositoryAction::Review && !entry.daemon_capabilities.review
-                || (action == RepositoryAction::Creation) != entry.daemon_capabilities.creation
+                || matches!(
+                    action,
+                    RepositoryAction::Creation | RepositoryAction::Release
+                ) != entry.daemon_capabilities.creation
+                || action == RepositoryAction::Release && !entry.daemon_capabilities.release
                 || action == RepositoryAction::Patch && !entry.daemon_capabilities.patch
                 || matches!(
                     action,
@@ -5800,6 +5843,7 @@ impl TargetBroker {
                         | RepositoryAction::Patch
                         | RepositoryAction::Review
                         | RepositoryAction::Creation
+                        | RepositoryAction::Release
                 ) && !entry.daemon_capabilities.worktree_inspection
                 || action == RepositoryAction::Sample && !entry.daemon_capabilities.resource_sample
                 || action == RepositoryAction::Push && !entry.daemon_capabilities.candidate_push

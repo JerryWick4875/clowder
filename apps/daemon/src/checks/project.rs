@@ -538,6 +538,45 @@ pub(crate) fn record_worktree(
     execute: impl FnOnce(&mut dyn FnMut() -> Option<()>) -> Option<clowder_protocol::WorktreeResult>,
 ) -> Option<clowder_protocol::WorktreeResult> {
     use clowder_protocol::{WorktreeAction, WorktreeResult};
+    let check = worktree_check(request, state)?;
+    if request.action == WorktreeAction::Lookup {
+        // A running writer has already recorded a possible partial result.
+        // Wait for a later lookup before treating that marker as durable.
+        let reader = directory(&pin(state).ok()?).ok()?;
+        reader.try_lock_shared().ok()?;
+        return recorded(state, &check)?.creation;
+    }
+    if request.action != WorktreeAction::Create {
+        return None;
+    }
+    let checks = LocalChecks::open(state, &check).ok()?;
+    checks
+        .run_with(&check, |receipt| {
+            receipt.started_ms = Some(now());
+            let result = execute(&mut || {
+                // From here on a crash may leave resources. Keep the slot.
+                receipt.creation = Some(WorktreeResult::Partial);
+                receipt.outcome = Outcome::Running;
+                checks.store(receipt).ok()
+            })
+            .ok_or(Error::Unverified)?;
+            receipt.ended_ms = Some(now());
+            receipt.creation = Some(result);
+            if matches!(result, WorktreeResult::Created { .. }) {
+                receipt.birthmarks = birthmarks(&check);
+            }
+            receipt.outcome = match result {
+                WorktreeResult::Created { .. } => Outcome::Exited(0),
+                WorktreeResult::Conflict => Outcome::NotRun,
+                WorktreeResult::Partial => Outcome::NeedsVerification,
+            };
+            Ok(())
+        })
+        .ok()?
+        .creation
+}
+
+fn worktree_check(request: &clowder_protocol::WorktreeRequest, state: &Path) -> Option<Check> {
     let intent = request.intent.as_ref()?;
     let local = &request.probe.permit;
     if state.starts_with(&local.project) || Path::new(&local.project).starts_with(state) {
@@ -576,36 +615,104 @@ pub(crate) fn record_worktree(
         },
         recipe: Recipe::WorktreeV1,
     };
-    if request.action == WorktreeAction::Lookup {
-        // A running writer has already recorded a possible partial result.
-        // Wait for a later lookup before treating that marker as durable.
-        let reader = directory(&pin(state).ok()?).ok()?;
-        reader.try_lock_shared().ok()?;
-        return recorded(state, &check)?.creation;
-    }
-    if request.action != WorktreeAction::Create {
+    Some(check)
+}
+
+// Device/inode pairs alone can be reused after the owner removes a directory.
+// Old receipts or filesystems without birth times cannot authorize removal.
+fn birthmarks(check: &Check) -> Option<[SystemTime; 3]> {
+    let work = Path::new(&check.binding.root);
+    let meta = check
+        .candidate
+        .common
+        .join("worktrees")
+        .join(&check.candidate.branch);
+    let work = directory(&pin(work).ok()?).ok()?;
+    let meta = directory(&pin(&meta).ok()?).ok()?;
+    let pointer = format!("/proc/self/fd/{}/.git", work.as_raw_fd());
+    Some([
+        work.metadata().ok()?.created().ok()?,
+        meta.metadata().ok()?.created().ok()?,
+        std::fs::symlink_metadata(pointer).ok()?.created().ok()?,
+    ])
+}
+
+pub(crate) fn release_worktree(
+    request: &clowder_protocol::ReleaseRequest,
+    state: &Path,
+    inspect: impl FnOnce() -> Option<(clowder_protocol::ReleaseStatus, Option<u64>)>,
+) -> Option<(clowder_protocol::ReleaseStatus, Option<u64>)> {
+    use clowder_protocol::{ReleaseAction, ReleaseStatus, WorktreeResult};
+    let create = worktree_check(&request.creation, state)?;
+    let owned = || {
+        let record = recorded(state, &create)?;
+        if record.creation
+            != Some(WorktreeResult::Created {
+                worktree: request.worktree,
+                git_dir: request.git_dir,
+            })
+            || record.outcome != Outcome::Exited(0)
+            || record.birthmarks? != birthmarks(&create)?
+        {
+            return None;
+        }
+        Some(())
+    };
+    let read = || {
+        let root = directory(&pin(state).ok()?).ok()?;
+        root.try_lock_shared().ok()?;
+        Some(root)
+    };
+    let intent = match &request.action {
+        ReleaseAction::Inspect => {
+            let _lock = read()?;
+            owned()?;
+            return inspect();
+        }
+        ReleaseAction::Remove(intent) | ReleaseAction::Lookup(intent) => intent,
+    };
+    if !intent.version.valid()
+        || intent.version.head == create.candidate.head
+        || !clowder_protocol::is_valid_sha256_hex(&intent.delivery)
+        || intent.authority != create.authorization_revision
+        || intent.generation != create.binding.connection_generation
+        || intent.revision <= 1
+    {
         return None;
     }
-    let checks = LocalChecks::open(state, &check).ok()?;
-    checks
-        .run_with(&check, |receipt| {
-            receipt.started_ms = Some(now());
-            let result = execute(&mut || {
-                // From here on a crash may leave resources. Keep the slot.
-                receipt.creation = Some(WorktreeResult::Partial);
-                receipt.outcome = Outcome::Running;
-                checks.store(receipt).ok()
+    let mut check = create.clone();
+    check.recipe = Recipe::ReleaseV1;
+    check.operation_id.clone_from(&intent.operation);
+    check.revision = intent.revision;
+    check.candidate.directories[0] = request.worktree;
+    check.candidate.directories[1] = request.git_dir;
+    check.candidate.head.clone_from(&intent.version.head);
+    check.candidate.tree.clone_from(&intent.version.tree);
+    check.candidate.manifest = Some(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(&create, intent)).ok()?)
+    ));
+    let receipt = if matches!(request.action, ReleaseAction::Lookup(_)) {
+        let _lock = read()?;
+        recorded(state, &check)?
+    } else {
+        let checks = LocalChecks::open(state, &check).ok()?;
+        if checks.lookup(&check).ok()?.is_none() {
+            owned()?
+        }
+        checks
+            .run_with(&check, |receipt| {
+                receipt.started_ms = Some(now());
+                owned().ok_or(Error::Unverified)?;
+                if !matches!(inspect(), Some((ReleaseStatus::Removed, _))) {
+                    return Err(Error::Unverified);
+                }
+                receipt.ended_ms = Some(now());
+                receipt.outcome = Outcome::Exited(0);
+                Ok(())
             })
-            .ok_or(Error::Unverified)?;
-            receipt.ended_ms = Some(now());
-            receipt.creation = Some(result);
-            receipt.outcome = match result {
-                WorktreeResult::Created { .. } => Outcome::Exited(0),
-                WorktreeResult::Conflict => Outcome::NotRun,
-                WorktreeResult::Partial => Outcome::NeedsVerification,
-            };
-            Ok(())
-        })
-        .ok()?
-        .creation
+            .ok()?
+    };
+    (receipt.outcome == Outcome::Exited(0) && receipt.ended_ms.is_some())
+        .then_some((ReleaseStatus::Removed, None))
 }

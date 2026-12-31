@@ -139,6 +139,41 @@ impl Trial {
         Some(Json(response).into_response())
     }
 
+    pub(super) fn creation_request(
+        &self,
+        task: &DevelopmentTask,
+        generation: u64,
+        action: WorktreeAction,
+    ) -> Option<WorktreeRequest> {
+        let b = &task.target.binding;
+        let mut permit = self.registration.binding.clone()?;
+        permit.session_id.clone_from(&b.session_id);
+        let probe = WorktreeProbe {
+            request_id: auth::generate_token(),
+            generation,
+            permit,
+        };
+        let intent = WorktreeIntent {
+            operation_id: task.request_id.clone(),
+            task_id: task.task_id.clone(),
+            attempt_id: task.attempt_id.clone(),
+            generation: b.generation,
+            authority: b.authority_revision,
+            base: WorktreeVersion {
+                head: b.base.clone(),
+                tree: b.tree.clone(),
+                manifest: b.manifest.clone(),
+            },
+        };
+        Some(WorktreeRequest {
+            probe,
+            grant: self.registration.task_worktree_v1.clone()?,
+            number: task.target.ticket.number,
+            action,
+            intent: Some(intent),
+        })
+    }
+
     pub(super) async fn worktree_result(
         &self,
         state: &AppState,
@@ -154,9 +189,8 @@ impl Trial {
         let tasks = state.store.development_tasks();
         let p = self.registration.binding.as_ref()?;
         let b = &task.target.binding;
-        let mut permit = p.clone();
-        permit.session_id.clone_from(&b.session_id);
-        let mut bound = permit.clone();
+        let mut bound = p.clone();
+        bound.session_id.clone_from(&b.session_id);
         bound.directory.clone_from(&b.directory);
         let current = state.presence.current_generation(&b.environment_id);
         let mut verified = false;
@@ -166,32 +200,9 @@ impl Trial {
             && (action == WorktreeAction::Lookup
                 || generation == b.generation && b.authority_revision == self.authority)
         {
-            let probe = WorktreeProbe {
-                request_id: auth::generate_token(),
-                generation,
-                permit,
-            };
-            let intent = WorktreeIntent {
-                operation_id: task.request_id.clone(),
-                task_id: task.task_id.clone(),
-                attempt_id: task.attempt_id.clone(),
-                generation: b.generation,
-                authority: b.authority_revision,
-                base: WorktreeVersion {
-                    head: b.base.clone(),
-                    tree: b.tree.clone(),
-                    manifest: b.manifest.clone(),
-                },
-            };
             let result = state
                 .targets
-                .task_worktree(WorktreeRequest {
-                    probe,
-                    grant: self.registration.task_worktree_v1.clone()?,
-                    number: task.target.ticket.number,
-                    action,
-                    intent: Some(intent),
-                })
+                .task_worktree(self.creation_request(&task, generation, action)?)
                 .await
                 .filter(|r| r.preview.is_none())
                 .and_then(|r| {

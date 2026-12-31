@@ -18,7 +18,7 @@ import styles from './App.module.css'
 
 interface Account {
   username: string
-  trial?: { batch?: number[]; repo: string; revision: string; binding: boolean; creation: boolean; sandbox: boolean; development: boolean; patch: boolean }
+  trial?: { batch?: number[]; repo: string; revision: string; binding: boolean; creation: boolean; release: boolean; sandbox: boolean; development: boolean; patch: boolean }
 }
 
 function ticketTrial(value: unknown) {
@@ -28,6 +28,7 @@ function ticketTrial(value: unknown) {
       ? value.batch_v1 as number[] : undefined
     return { batch, repo: value.repo, revision: value.revision, development: value.development_v1 === true,
       patch: value.development_patch_v1 === true && value.development_v1 === true,
+      release: value.worktree_release_v1 === true && value.task_worktree_v1 === true,
       creation: value.task_worktree_v1 === true, binding: value.binding === true, sandbox: value.sandbox === true }
   }
 }
@@ -610,7 +611,7 @@ function Workbench({ location, pairingServer, initialNotice, endLogin, dark, set
     }
     const current = ticketTrial(session.account.ticket_trial)
     return !expected || (current?.repo === expected.repo && current.revision === expected.revision &&
-      JSON.stringify(current.batch) === JSON.stringify(expected.batch) && current.creation === expected.creation && current.binding === expected.binding && current.sandbox === expected.sandbox && current.development === expected.development && current.patch === expected.patch)
+      JSON.stringify(current.batch) === JSON.stringify(expected.batch) && current.creation === expected.creation && current.release === expected.release && current.binding === expected.binding && current.sandbox === expected.sandbox && current.development === expected.development && current.patch === expected.patch)
   }, [account, csrfToken, expireSession])
 
   const verifyTrial = useCallback((signal: AbortSignal) => verifyLogin(signal, trial), [verifyLogin, trial])
