@@ -467,6 +467,12 @@ Server 集成测试需要可写的本地临时目录，文件系统须支持硬�
 
 重启后不派发旧等待项。已取得执行权但结束不明时保留名额。按原票查询时，历史和名额来自同一数据库快照。按原身份、操作与版本核对执行记录。检查结果未知须核实内层退出和原工作树，推送结果未知须同时核实候选、钩子退出、Git 退出和实际远端。独立审核按原号向专用审核端核对。旧的 `review_lookup_v1` 只核实结束。不会自动重试或把待核对的任务改为成功。无法核实的请求请保留现场，停止后续派发。切换登记或回退版本前先停用试用并核实所有在途动作。
 
+### 取消未取得执行权的请求
+
+本人使用原 HTTPS Web 登录、Origin 和 CSRF 校验，向原 `POST /api/github/check`、`/api/github/push` 或 `/api/github/review` 提交 `action: "cancel"`。保留 `repo`、`number`、`task_id`、登记 `revision`，`request_id` 填排队时的原请求号。推送另附 `push.bound_request`，审核另附 `review.bound_request` 和 `review.check_request`。不传确认码、命令或其他动作。
+
+仅原请求仍在排队时才写入取消回执，和取得执行权互斥。响应中的 `cancellation` 为 `cancelled` 时可按原号重读。已取得执行权返回 `acquired`，结束待核对返回 `uncertain`，已结束返回 `ended`，其他未派发返回 `not_dispatched`。不会向 Daemon 发送停止请求。响应丢失只用 `history` 查询检查、推送记录或按 `review.original` 查原审核。
+
 ### 查看开发设备资源
 
 仅限上述隔离试用。在需要查看的单票登记中，已有 `check_recipe` 或 `candidate_push_v1` 时，另加 `"resource_sample_v1":true`，并在对应的[开发设备](../daemon/README.md#同一设备上的重任务)上单独开启。默认关闭。登记只对该工作树有效，另一张票单独授权。

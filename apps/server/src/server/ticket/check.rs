@@ -12,7 +12,7 @@ mod review;
 pub(super) mod spec;
 mod squash;
 mod verdict;
-use crate::db::development::{DevelopmentTask, ResourceReceipt};
+use crate::db::development::{CancelTarget, DevelopmentTask, ResourceReceipt};
 use clowder_protocol::{
     PROJECT_CHECK, ProjectCheck, WorktreePermit, WorktreeProbe, WorktreeVersion,
 };
@@ -27,6 +27,7 @@ enum Action {
     Inspect,
     Confirm,
     History,
+    Cancel,
 }
 
 #[derive(serde::Deserialize)]
@@ -113,6 +114,12 @@ pub(in crate::server) async fn handle(
     }
     if input.revision != trial.revision
         || input.repo != registration.repo
+        || (input.action == Action::Cancel
+            && (uri.query().is_some()
+                || !matches!(
+                    uri.path(),
+                    "/api/github/check" | "/api/github/push" | "/api/github/review"
+                )))
         || (uri.path() == "/api/github/commit") != input.commit.is_some()
         || (uri.path() == "/api/github/push") != input.push.is_some()
         || (uri.path() == "/api/github/handoff") != input.handoff.is_some()
@@ -269,7 +276,8 @@ impl Trial {
         };
         let admitted = async {
             while !db.at_front(owner, request).ok()? {
-                if !state.targets.with_generation_gate(current)
+                if !db.resource_waiting(owner, request).ok()?
+                    || !state.targets.with_generation_gate(current)
                     || !state
                         .store
                         .is_login_session_valid(login, auth::now_unix_secs())
@@ -291,7 +299,10 @@ impl Trial {
             })
         }
         .await;
-        if admitted.is_none() && db.skip_resource(owner, request).is_err() {
+        if admitted.is_none()
+            && !matches!(db.resource_waiting(owner, request), Ok(false))
+            && db.skip_resource(owner, request).is_err()
+        {
             tracing::warn!("resource queue request needs verification");
         }
         admitted.is_some()
@@ -318,6 +329,11 @@ impl Trial {
         task: &DevelopmentTask,
         p: &WorktreePermit,
     ) -> Option<Value> {
+        if input.action == Action::Cancel
+            && self.authority != task.target.binding.authority_revision
+        {
+            return None;
+        }
         if let Some(handoff) = &input.handoff {
             return self.handoff(state, login, input, task, p, handoff).await;
         }
@@ -357,7 +373,13 @@ impl Trial {
         };
         let mut response = json!({"repo":input.repo,"number":input.number,"task_id":task.task_id,
             "revision":input.revision,"request_id":input.request_id,"recipe":PROJECT_CHECK,"can_run":can_run});
-        if input.action != Action::History {
+        if input.action == Action::Cancel {
+            response["cancellation"] = json!(
+                tasks
+                    .cancel_resource(owner, login, task, &input.request_id, CancelTarget::Check)
+                    .ok()?
+            );
+        } else if input.action != Action::History {
             if !can_run || tasks.by_request(owner, &input.request_id).ok()?.is_some() {
                 return None;
             }

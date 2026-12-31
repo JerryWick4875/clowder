@@ -23,7 +23,7 @@ interface Report {
   }
 }
 type SavedReview = { operation: string; round: number; check: string }
-type Entry = Version & { request_id: string; phase: string; report: Report | null }
+type Entry = Version & { request_id: string; phase: string; report: Report | null; cancelled?: boolean }
 interface Props {
   implementation: Implementation
   bound: string
@@ -36,7 +36,7 @@ interface Props {
   csrfToken: string
   revalidate: (signal: AbortSignal) => Promise<boolean>
 }
-type Action = 'inspect' | 'confirm' | 'history'
+type Action = 'inspect' | 'confirm' | 'history' | 'cancel'
 type Preview = { request_id: string; version: Version; confirmation: string }
 
 function validVersion(value: Version) {
@@ -74,6 +74,7 @@ function outcome(entry: Entry) {
   if (report?.result === 'incomplete') return '检查未完成，待核对'
   if (report?.result === 'unknown' && report.exit_code !== null) return '无法复核工作树，结果未知，待核对'
   if (entry.phase === 'Unknown' || !report) return '结果未知，待核对'
+  if (entry.cancelled === true && report.result === 'not_run') return '检查已取消，未派发'
   if (report.result === 'not_run') return '未执行，请重新核对候选和配方'
   if (report.result === 'finished' && report.exit_code !== null) {
     return report.exit_code === 0 ? '检查命令正常退出' : '检查失败'
@@ -106,7 +107,7 @@ export function ProjectChecks({ implementation, bound, task, number, repo, revis
   const [saved, setSaved] = useState(0)
   const [preview, setPreview] = useState<Preview>()
   const [canRun, setCanRun] = useState(!review)
-  const [error, setError] = useState(false)
+  const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [submitted, setSubmitted] = useState('')
   const pending = useRef<AbortController | null>(null)
@@ -114,17 +115,20 @@ export function ProjectChecks({ implementation, bound, task, number, repo, revis
 
   async function send(action: Action) {
     if (pending.current || (action === 'confirm' && !preview)) return
-    const request = action === 'confirm' && preview ? preview.request_id : newRequestId()
+    const request = action === 'cancel' ? resource?.latest?.request_id :
+      action === 'confirm' && preview ? preview.request_id : newRequestId()
+    if (!request) return
     const controller = new AbortController()
     pending.current = controller
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)])
+    if (action === 'cancel') setSubmitted(request)
     if (action === 'confirm') {
       onCheck()
       setSubmitted(request)
     }
     setPreview(undefined)
     setBusy(true)
-    setError(false)
+    setError('')
     try {
       const response = await fetch('/api/github/check', {
         method: 'POST', credentials: 'same-origin', redirect: 'error', signal,
@@ -148,11 +152,12 @@ export function ProjectChecks({ implementation, bound, task, number, repo, revis
         review: data.review_v1 === true, available: data.review_available === true } : undefined)
       setPrevious(Array.isArray(data.review_history) ? data.review_history : [])
       setHistory(data.history)
-      setResource(data.resource, action)
+      setResource(data.resource, action, data.cancellation, request)
     } catch {
       if (!controller.signal.aborted) {
         setResource(undefined, action)
-        setError(true)
+        setError(action === 'cancel' ? '取消结果待核对。请查询检查记录，不要重发。' :
+          '检查待核对。请查询原请求，确认连接、配方与工作树状态。')
         if (action === 'confirm') setCanRun(false)
       }
     } finally {
@@ -184,8 +189,9 @@ export function ProjectChecks({ implementation, bound, task, number, repo, revis
         首次失败 · {first.head.slice(0, 12)} · {first.report?.summary.first_failure ?? '未识别失败步骤'}
       </p>}
     </div>
-    {error && <p className={styles.error} role="alert">检查待核对。请查询原请求，确认连接、配方与工作树状态。</p>}
-    {!error && !busy && <ResourceQueue value={resource} />}
+    {error && <p className={styles.error} role="alert">{error}</p>}
+    {!error && !busy && <ResourceQueue value={resource} onCancel={latest?.phase === 'Sent' &&
+      latest.request_id === resource?.latest?.request_id ? () => void send('cancel') : undefined} />}
     <div className={css.actions}>
       {canRun && (preview
         ? <Button variant="primary" disabled={busy} onClick={() => void send('confirm')}>确认运行 just check</Button>

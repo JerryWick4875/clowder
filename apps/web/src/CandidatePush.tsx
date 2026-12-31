@@ -16,6 +16,7 @@ type Intent = {
   permit: { number: number; pre_push: string }
 }
 type Entry = {
+  cancelled?: boolean
   intent: Intent
   request_id: string
   phase: string
@@ -30,7 +31,8 @@ function valid(intent: Intent, binding: Binding, request: string) {
     oid(intent.version.head) && oid(intent.version.tree) && intent.version.head !== binding.base &&
     (intent.expected === null || (oid(intent.expected) && intent.expected !== intent.version.head))
 }
-function result({ report, phase, intent }: Entry) {
+function result({ report, phase, intent, cancelled }: Entry) {
+  if (cancelled === true && !report && (phase === 'Waiting' || phase === 'Confirmed')) return '推送已取消，未派发'
   if (phase === 'Sent') return '尚未完成，请查询原请求'
   if (phase === 'Waiting' || phase === 'Confirmed') {
     if (!report) return '未派发，请重新核对推送目标'
@@ -59,14 +61,16 @@ export function CandidatePush({ binding, csrfToken, revalidate, onSubmit }: {
   const pending = useRef<AbortController | null>(null)
   useLayoutEffect(() => () => pending.current?.abort(), [])
 
-  async function send(action: 'inspect' | 'confirm' | 'history') {
+  async function send(action: 'inspect' | 'confirm' | 'history' | 'cancel') {
     if (pending.current || (action === 'confirm' && !preview)) return
+    const confirm = action === 'confirm' ? preview : undefined
+    const request = action === 'cancel' ? resource?.latest?.request_id : confirm?.intent.operation_id ?? newRequestId()
+    if (!request) return
     const controller = new AbortController()
     pending.current = controller
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)])
-    const confirm = action === 'confirm' ? preview : undefined
-    const request = confirm?.intent.operation_id ?? newRequestId()
     const { repo, number, task_id, revision, bound_request } = binding
+    if (action === 'cancel') setOriginal(request)
     if (confirm) {
       setOriginal(request)
       setReady(false)
@@ -100,12 +104,12 @@ export function CandidatePush({ binding, csrfToken, revalidate, onSubmit }: {
       const unsettled = data.history.some((e: Entry) => e.phase === 'Sent' || e.phase === 'Unknown')
       setReady(!confirm && data.can_run === true && !missing && !unsettled)
       setHistory(data.history)
-      setResource(data.resource, action)
+      setResource(data.resource, action, data.cancellation, request)
       setObserved(data.observed)
     } catch {
       if (controller.signal.aborted) return
       setResource(undefined, action)
-      setError(action === 'inspect'
+      setError(action === 'cancel' ? '取消结果待核对。请查询推送记录，不要重发。' : action === 'inspect'
         ? '无法核对推送目标。请先核实本次提交、独占分支、原钩子和远端旧值。'
         : '无法确认结果，请查询原推送请求，不要重发。')
     } finally {
@@ -130,7 +134,9 @@ export function CandidatePush({ binding, csrfToken, revalidate, onSubmit }: {
       <dt>原钩子摘要</dt><dd>{intent.permit.pre_push}</dd>
     </dl>}
     {error && <p role="alert" className={styles.error}>{error}</p>}
-    {!error && !busy && <ResourceQueue value={resource} />}
+    {!error && !busy && <ResourceQueue value={resource}
+      onCancel={history?.at(-1)?.phase === 'Sent' && history.at(-1)?.request_id === resource?.latest?.request_id
+        ? () => void send('cancel') : undefined} />}
     <div className={css.actions}>
       {ready && (intent
         ? <Button variant="primary" disabled={busy} onClick={() => void send('confirm')}>确认推送到隔离裸仓</Button>
@@ -146,9 +152,11 @@ export function CandidatePush({ binding, csrfToken, revalidate, onSubmit }: {
       <p>{entry.request_id}</p>
       <dl>
         <dt>候选提交</dt><dd>{entry.intent.version.head}</dd>
-        <dt>pre-push 退出码</dt><dd>{entry.report?.hook_exit ?? '无已核实回执'}</dd>
-        <dt>Git 退出码</dt><dd>{entry.report?.git_exit ?? '无已核实回执'}</dd>
-        <dt>完成时远端</dt><dd>{entry.report?.remote ? entry.report.remote.head ?? '分支不存在' : '待核对'}</dd>
+        {!entry.cancelled && <>
+          <dt>pre-push 退出码</dt><dd>{entry.report?.hook_exit ?? '无已核实回执'}</dd>
+          <dt>Git 退出码</dt><dd>{entry.report?.git_exit ?? '无已核实回执'}</dd>
+          <dt>完成时远端</dt><dd>{entry.report?.remote ? entry.report.remote.head ?? '分支不存在' : '待核对'}</dd>
+        </>}
       </dl>
     </article>)}
   </section>

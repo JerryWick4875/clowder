@@ -13,7 +13,7 @@ mod proof;
 mod release;
 pub(crate) mod reports;
 mod resources;
-pub(crate) use resources::ResourceReceipt;
+pub(crate) use resources::{CancelTarget, ResourceReceipt};
 mod reviews;
 #[cfg(test)]
 mod tests;

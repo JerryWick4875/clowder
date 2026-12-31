@@ -51,7 +51,7 @@ type View = {
   confirmation?: string
   prompt?: string
   completed?: boolean
-  outcome?: 'ended' | 'interrupted' | 'skipped'
+  outcome?: 'ended' | 'interrupted' | 'skipped' | 'cancelled'
   round?: number
   proof_request?: string
   publication?: string
@@ -86,7 +86,7 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
   useLayoutEffect(() => () => pending.current?.abort(), [])
   useLayoutEffect(() => { if (view || error) result.current?.focus() }, [view, error])
 
-  async function send(action: 'inspect' | 'confirm' | 'history', dispositions?: Row[] | 'ready' | 'accept' | 'squash' | 'spec') {
+  async function send(action: 'inspect' | 'confirm' | 'history' | 'cancel', dispositions?: Row[] | 'ready' | 'accept' | 'squash' | 'spec') {
     if (archived && action !== 'history') return
     const spec = dispositions === 'spec'
     const merging = dispositions === 'squash'
@@ -95,6 +95,7 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
     const saving = Array.isArray(dispositions)
     const followup = dispositions !== undefined
     const confirm = action === 'confirm'
+    const cancel = action === 'cancel'
     const inspect = action === 'inspect'
     if (pending.current || (confirm && (!view?.confirmation || (!followup && (!selected || !approved))))) return
     if (saving && (!original || (confirm && !view?.verdict))) return
@@ -105,7 +106,7 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
       view.squash?.status !== (confirm ? 'preview' : 'available'))) return
     if (spec && (!original || !view?.spec || !view.squash?.operation ||
       (confirm && view.spec.status !== 'preview'))) return
-    const request = !confirm ? newRequestId()
+    const request = cancel ? original : !confirm ? newRequestId()
       : spec ? view?.spec?.operation
       : merging ? view?.squash?.operation
       : accepting ? view?.acceptance?.operation
@@ -139,7 +140,7 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
             acceptance: accepting ? { ready: view?.ready?.operation,
               approved: confirm ? view?.acceptance?.rows?.map(r => r.id) : undefined } : undefined,
             dispositions: saving ? dispositions : undefined, ready: ready ? view?.verdict?.operation : undefined,
-            instance_id: confirm && !followup ? view?.target.instance_id : undefined, original: original || undefined } }),
+            instance_id: confirm && !followup ? view?.target.instance_id : undefined, original: cancel ? undefined : original || undefined } }),
       })
       if (editing && saving && response.status === 409 && await revalidate(signal)) {
         signal.throwIfAborted()
@@ -161,14 +162,14 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
           (target.environment_id !== originalTarget.current.environment_id || target.instance_id !== originalTarget.current.instance_id ||
             target.system_account !== originalTarget.current.system_account)) ||
         (data.outcome != null && (data.completed !== false || data.status || data.assessment || data.verdict ||
-          !['ended', 'skipped', 'interrupted'].includes(data.outcome))) ||
+          !['ended', 'skipped', 'interrupted', 'cancelled'].includes(data.outcome))) ||
         (saving && (data.verdict?.operation !== request || data.current_check !== check.request_id ||
           !data.completed || data.round !== view?.round || data.proof_request !== view?.proof_request ||
           data.publication !== view?.publication || JSON.stringify(data.assessment) !== JSON.stringify(view?.assessment) ||
           JSON.stringify(data.verdict?.rows) !== JSON.stringify(dispositions) ||
           (confirm && data.verdict?.body !== view?.verdict?.body) ||
           (inspect ? data.status !== 'preview' : !['saved', 'unknown'].includes(data.status)))) ||
-        ((confirm || followup) && JSON.stringify(target) !== JSON.stringify(view!.target)) ||
+        ((confirm || followup || cancel) && JSON.stringify(target) !== JSON.stringify(view!.target)) ||
         (spec ? !matchesSpec(data, view!, request, inspect) :
           merging ? !matchesSquash(data, view!, request, inspect) :
           accepting ? !matchesAcceptance(data, view!, request, inspect) :
@@ -180,13 +181,13 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
         setOriginal(data.operation)
         originalTarget.current = target
       }
-      setResource(data.resource, action)
+      setResource(data.resource, action, data.cancellation, request)
       setView(data)
     } catch {
       if (controller.signal.aborted) return
       setResource(undefined, action)
       setView(undefined)
-      setError(spec ? (confirm ? '父规格验收待核对。请查询审核请求，不要补发。'
+      setError(cancel ? '取消结果待核对。请查询审核请求，不要重发。' : spec ? (confirm ? '父规格验收待核对。请查询审核请求，不要补发。'
         : '无法核实父规格、子票或合入记录。请查询审核请求后重新核对。') : merging ? (confirm ? '压缩合并待核对。请查询审核请求，不要补发。'
         : '无法核实合并条件。请查询审核请求，重新核对版本和权限。') : accepting ? (confirm ? '本票回写待核对。请查询审核请求，不要补发。'
         : '无法核实本票、候选或报告。请查询审核请求，重新核对。') : ready ? (confirm ? '转 Ready 待核对。请查询审核请求，不要补发。'
@@ -216,7 +217,9 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
       {busy && <p role="status">正在核对审核请求…</p>}
       {original && <div>审核请求 {original}</div>}
       {error && <p role="alert" className={styles.error}>{error}</p>}
-      {view && <ResourceQueue value={resource} />}
+      {view && <ResourceQueue value={resource} onCancel={!archived && !busy && !view.completed &&
+        view.operation === original && original === resource?.latest?.request_id && view.check_request === check.request_id
+        ? () => void send('cancel') : undefined} />}
       {view && <>
         {!archived && view.current_check && <>
           <div>原审核检查 {view.check_request}</div>
@@ -239,6 +242,7 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
           <Button variant="primary" disabled={!selected || !approved} onClick={() => void send('confirm')}>确认发起一次审核</Button>
         </> : <p role="status">{view.completed ? '已收到本次审核回复，尚未判定结论。' :
           view.outcome === 'interrupted' ? '本次审核已中止，没有可用结论。' :
+          view.outcome === 'cancelled' ? '审核已取消，未派发' :
           view.outcome === 'skipped' ? '本次审核已中止，未派发到审核实例。' :
           view.outcome === 'ended' ? '已核实执行结束，审核结果仍待核对。请勿重复发起。' :
           '审核结果待核对。请查询原请求，不要重复发起。'}</p>}

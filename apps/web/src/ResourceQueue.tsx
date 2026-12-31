@@ -1,7 +1,16 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useState, type ReactNode } from 'react'
+import { Button } from '@clowder/ui'
 import styles from './App.module.css'
 
 const actions = { just_check_v1: '检查', candidate_push_v1: '推送', review_v1: '独立审核' }
+
+const outcomes = {
+  cancelled: '已取消排队，未派发',
+  acquired: '已取得执行权，无法取消。任务将继续运行。',
+  uncertain: '已取得执行权，无法取消。结束待核对，名额保留。',
+  ended: '已取得过执行权并已结束，无法取消。',
+  not_dispatched: '请求已失效，未派发。',
+}
 
 interface Sample {
   sampled_ms: number
@@ -14,7 +23,8 @@ export interface ResourceStatus {
   sample?: Sample | null
   active: number
   holder: { number: number; kind: keyof typeof actions; elapsed_ms: number; uncertain: boolean } | null
-  latest: { request_id: string; wait_ms: number; elapsed_ms: number | null; ended: boolean } | null
+  latest: { request_id: string; wait_ms: number; elapsed_ms: number | null; ended: boolean; cancelled?: boolean } | null
+  cancellation?: keyof typeof outcomes
 }
 
 // All queues under one binding invalidate samples together. Keep their receipts independent.
@@ -39,7 +49,13 @@ export function useResourceStatus() {
   const [saved, setSaved] = useState<{ epoch: number | null; value?: ResourceStatus }>()
   // Capture the epoch at request start. Even a successful reply arriving after
   // reconnection may only update the queue, never revive the old observation.
-  function record(value: ResourceStatus | undefined, action: 'history' | 'confirm' | 'inspect') {
+  function record(value: ResourceStatus | undefined, action: 'history' | 'confirm' | 'inspect' | 'cancel',
+    cancellation?: keyof typeof outcomes, request?: string) {
+    if (action === 'cancel' && request !== undefined) {
+      if (!value || !cancellation || !Object.hasOwn(outcomes, cancellation) || !request ||
+        value.latest?.request_id !== request || (cancellation === 'cancelled') !== (value.latest.cancelled === true)) throw new Error()
+      value = { ...value, cancellation }
+    }
     if (!value || (action === 'history' && !value.sample)) access?.invalidate()
     setSaved({ value, epoch: access?.epoch ?? null })
   }
@@ -77,19 +93,22 @@ function DeviceSample({ sample }: { sample: Sample | null }) {
   </div>
 }
 
-export function ResourceQueue({ value }: { value?: ResourceStatus }) {
+export function ResourceQueue({ value, onCancel }: { value?: ResourceStatus; onCancel?: () => void }) {
   if (!value) return null
   const { active, holder, latest, sample } = value
-  return <div role="status" className={styles.panel}>
+  return <div className={styles.panel}>
     {sample !== undefined && <DeviceSample key={sample?.sampled_ms} sample={sample} />}
     <strong>开发任务 {active} · 设备重任务 {holder ? 1 : 0}/1</strong>
     {holder && <div>#{holder.number} · {actions[holder.kind]} · 已占用 {elapsed(holder.elapsed_ms)}
       {holder.uncertain && ' · 结束待核对，名额保留'}</div>}
-    {latest && <div>最近请求 {latest.request_id}
+    {latest && <div role="status">最近请求 {latest.request_id}
       <div>{latest.elapsed_ms === null
-        ? latest.ended ? '未派发，请重新核对' : '排队中'
+        ? latest.cancelled ? '已取消' : latest.ended ? '未派发，请重新核对' : '排队中'
         : latest.ended ? '已释放名额' : '占用中'} · 等待 {elapsed(latest.wait_ms)}
         {latest.elapsed_ms !== null && ' · 占用 ' + elapsed(latest.elapsed_ms)}</div>
+      {value.cancellation && <strong>{outcomes[value.cancellation]}</strong>}
     </div>}
+    {onCancel && !value.cancellation && latest?.elapsed_ms === null && latest.ended === false && !latest.cancelled &&
+      <div><Button onClick={onCancel}>取消排队</Button></div>}
   </div>
 }
