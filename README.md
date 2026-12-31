@@ -44,7 +44,7 @@ flock -n "$slot" env CARGO_BUILD_BUILD_DIR="$slot/target" cargo clean --target-d
 
 ## Rust 后端
 
-[单仓选票试用](apps/server/README.md#单仓选票试用)默认关闭。独立 HTTPS 试用实例的本人可从 Web 按号查看 GitHub 票据、父规格约束和依赖。公开仓库可单独登记匿名只读，无需 GitHub App 或 gh 登录，不能与工作树或领取替身混用。Server 与 CLI 共用 [packages/github](packages/github) 的解析规则，读取身份各自独立。
+[单仓选票试用](apps/server/README.md#单仓选票试用)默认关闭。独立 HTTPS 试用实例的本人可从 Web 按号查看 GitHub 票据、父规格约束和依赖。公开仓库可单独登记匿名只读，核对前置的交付 PR、合入提交和当次 main 版本，无需 GitHub App 或 gh 登录，不能与工作树或领取替身混用。Server 与 CLI 共用 [packages/github](packages/github) 的解析规则，读取身份各自独立。
 
 独立 HTTPS 试用中，本人可为[新开发会话](apps/server/README.md#本人核准新开发会话)核准专用 Linux 工作树、Codex 版本和可申请修改的源文件清单。已有会话的权限不变，确认不会启动工具会话或修改文件。双方另行登记后，原登录可启动一轮离线 Codex，从[待办逐次核对文件补丁](apps/web/README.md#逐次审批补丁)并查询回执。
 

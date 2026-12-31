@@ -44,6 +44,50 @@ test('checks the selected ticket before showing its confirmation, without dispat
   }
 })
 
+test('public read shows verified delivery and rejects a different main at confirmation', async () => {
+  const merge = 'a'.repeat(40)
+  let main = 'b'.repeat(40)
+  const fetch = vi.fn(async (_url: string, options: RequestInit) => Response.json({
+    ...result(options), dependencies: [{ number: 41, issue_id: '1201', state: 'closed', delivery: { pull: 58, merge, main } }],
+  }))
+  vi.stubGlobal('fetch', fetch)
+  render(<TicketPreview publicRead repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  lookup('42')
+  await screen.findByText('合入已核实 · PR #58')
+  expect(screen.getByText(merge)).toBeTruthy()
+  expect(screen.getByText(main)).toBeTruthy()
+  main = 'c'.repeat(40)
+  fireEvent.click(screen.getByText('进入确认页'))
+  await screen.findByRole('alert')
+  expect(screen.queryByText(merge)).toBeNull()
+  lookup('42')
+  fireEvent.click(await screen.findByText('进入确认页'))
+  await screen.findByRole('heading', { name: '确认票据' })
+  expect(screen.getByText(main)).toBeTruthy()
+  expect(screen.queryByText(/确认领取/)).toBeNull()
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual(Array(4).fill('/api/github/ticket'))
+})
+
+test('a candidate flag cannot bypass incomplete or conflicting delivery proofs', async () => {
+  const dep = { number: 41, state: 'closed', issue_id: '1212' }
+  const delivery = { pull: 58, merge: 'a'.repeat(40), main: 'b'.repeat(40) }
+  const fetch = vi.fn(async (_url: string, options: RequestInit) => Response.json({
+    ...result(options), dependencies: [{ ...dep, delivery }, {
+      ...dep, number: 40, issue_id: '1211', delivery: { ...delivery, main: 'c'.repeat(40) },
+    }],
+  })).mockImplementationOnce(async (_url, options) => Response.json({
+    ...result(options), dependencies: [dep],
+  }))
+  vi.stubGlobal('fetch', fetch)
+  render(<TicketPreview publicRead repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  lookup('42')
+  await screen.findByText('#41 · 已关闭')
+  expect(screen.queryByText('进入确认页')).toBeNull()
+  lookup('43')
+  await screen.findByRole('alert')
+  expect(screen.queryByRole('article')).toBeNull()
+})
+
 test('public read explains the blocked ticket and drops it on a failed lookup', async () => {
   const fetch = vi.fn(async (_url: string, _options: RequestInit) => Response.error())
     .mockImplementationOnce(async (_url: string, options: RequestInit) => Response.json({

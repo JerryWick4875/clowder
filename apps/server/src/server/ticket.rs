@@ -3,6 +3,7 @@ use super::*;
 pub(super) mod binding;
 pub(super) mod candidate;
 pub(super) mod check;
+mod delivery;
 pub(super) mod proof;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -357,35 +358,18 @@ impl Registration {
     ) -> Option<Preview> {
         self.check_identity(&get).await?;
         let repo = &self.repo;
-        let issue = |id: u64, suffix: &'static str| {
-            let read = get(format!("repos/{repo}/issues/{id}{suffix}"));
-            async move {
-                let response = read.await?;
-                if self.public_read {
-                    match suffix {
-                        "" => {
-                            public_issue_id(repo, &response)?;
-                        }
-                        "/dependencies/blocked_by?per_page=100" => {
-                            let mut ids = HashSet::new();
-                            for item in response.as_array()? {
-                                if !ids.insert(public_issue_id(repo, item)?) {
-                                    return None;
-                                }
-                            }
-                        }
-                        "/comments?per_page=100" => {}
-                        _ => return None,
-                    }
-                }
-                Some(response)
-            }
-        };
+        let issue =
+            |id: u64, suffix: &'static str| get(format!("repos/{repo}/issues/{id}{suffix}"));
         let root = issue(number, "").await?;
-        let id = root["id"].as_u64().filter(|id| *id > 0)?;
-        let (mut ticket, parent) = clowder_github::read(repo, number, &root, issue)
-            .await
-            .ok()?;
+        let id = if self.public_read {
+            public_issue_id(repo, &root)?
+        } else {
+            root["id"].as_u64().filter(|id| *id > 0)?
+        };
+        let (mut ticket, parent, dependencies) =
+            clowder_github::read_with_dependencies(repo, number, &root, issue)
+                .await
+                .ok()?;
         if ticket["reasons"].as_array()?.iter().any(|reason| {
             !matches!(
                 reason.as_str().unwrap_or_default(),
@@ -407,8 +391,11 @@ impl Registration {
         let parent_sections = constraints(parent["body"].as_str()?)?;
         ticket["parent"]["constraints"] = json!(parent_sections.join("\n\n"));
         ticket["issue_id"] = json!(id.to_string());
-        if self.public_read && issue(number, "").await? != root {
-            return None;
+        if self.public_read {
+            delivery::inspect(self, &mut ticket, &root, &parent, &dependencies?, &get).await?;
+            if issue(number, "").await? != root {
+                return None;
+            }
         }
         if self.batch_v1.is_some() || self.public_read {
             ticket["body_digest"] = json!(binding::digest(&root["body"]));
@@ -628,12 +615,23 @@ impl Trial {
                 request.bearer_auth(&self.registration.token)
             }
         };
-        Self::read_json(request).await
+        let summary = self.registration.public_read
+            && path.starts_with(&format!("repos/{}/compare/", self.registration.repo));
+        Self::read_response(request, summary).await
     }
 
     async fn read_json(request: reqwest::RequestBuilder) -> Option<Value> {
+        Self::read_response(request, false).await
+    }
+
+    async fn read_response(
+        request: reqwest::RequestBuilder,
+        comparison_summary: bool,
+    ) -> Option<Value> {
         let mut response = request.send().await.ok()?;
-        if response.status() != StatusCode::OK || response.headers().contains_key(header::LINK) {
+        if response.status() != StatusCode::OK
+            || (!comparison_summary && response.headers().contains_key(header::LINK))
+        {
             return None;
         }
         let mut bytes = Vec::new();
@@ -838,6 +836,391 @@ mod tests {
         })
     }
 
+    fn delivery() -> HashMap<String, Value> {
+        predecessor(41, 58, 89, ["a", "b", "d"], 3)
+    }
+
+    fn predecessor(
+        n: u64,
+        pr: u64,
+        id: u64,
+        versions: [&str; 3],
+        ahead: u64,
+    ) -> HashMap<String, Value> {
+        let api = "https://api.github.com/repos/demo/client";
+        let html = "https://github.com/demo/client";
+        let repo = json!({"full_name":"demo/client","id":99,"visibility":"public","private":false});
+        let [base, merge, head] = versions.map(|prefix| prefix.repeat(40));
+        let main = "c".repeat(40);
+        let mut root = issue(42);
+        root["body"] = json!(root["body"].as_str().unwrap().replace("None", "#41"));
+        root["issue_dependencies_summary"]["total_blocked_by"] = json!(1);
+        let mut parent = issue(3);
+        parent["labels"] = json!([{"name":"type:spec"}]);
+        parent["body"] = json!(
+            "## 验收标准\n验收\n## 实现决策\n只读\n## 不在本次范围\n写入\n## 待确认问题\nNone"
+        );
+        let mut prior = issue(n);
+        prior["state"] = json!("closed");
+        prior["state_reason"] = json!("completed");
+        prior["closed_at"] = json!("2026-01-01T12:00:02Z");
+        let merged = "2026-01-01T12:00:01Z";
+        let body = format!("## 关联 spec / ticket\n\n- Closes #{n}");
+        let pull = json!({"id":id,"number":pr,"state":"closed","merged":true,"merged_at":merged,
+            "merge_commit_sha":merge,"url":format!("{api}/pulls/{pr}"),"html_url":format!("{html}/pull/{pr}"),
+            "issue_url":format!("{api}/issues/{pr}"),"title":"交付","body":body,
+            "base":{"ref":"main","sha":base,"repo":repo},"head":{"ref":"feature","sha":head,"repo":repo}});
+        let timeline = json!([{"event":"cross-referenced","source":{"type":"issue","issue":{
+            "number":pr,"id":1000+pr,"url":pull["issue_url"],"html_url":pull["html_url"],"repository_url":api,
+            "state":"closed","title":"交付","body":body,
+            "pull_request":{"url":pull["url"],"merged_at":merged,"html_url":pull["html_url"]}}}},
+            {"event":"closed","id":82+n,"created_at":"2026-01-01T12:00:03Z","commit_id":null,"commit_url":null}]);
+        let comparison = format!("compare/{merge}...{main}");
+        HashMap::from([
+            ("".into(), repo),
+            ("issues/42".into(), root),
+            ("issues/42/comments?per_page=100".into(), json!([])),
+            ("issues/3".into(), parent),
+            (format!("issues/{n}"), prior.clone()),
+            (
+                "issues/42/dependencies/blocked_by?per_page=100".into(),
+                json!([prior]),
+            ),
+            (format!("issues/{n}/timeline?per_page=100"), timeline),
+            (format!("pulls/{pr}"), pull.clone()),
+            (format!("commits/{merge}/pulls?per_page=100"), json!([pull])),
+            (
+                "git/ref/heads/main".into(),
+                json!({"ref":"refs/heads/main","url":format!("{api}/git/refs/heads/main"),
+                "object":{"type":"commit","sha":main,"url":format!("{api}/git/commits/{main}")}}),
+            ),
+            (
+                format!("git/commits/{merge}"),
+                json!({"sha":merge,"url":format!("{api}/git/commits/{merge}"),
+                "html_url":format!("{html}/commit/{merge}"),"message":format!("交付\n\n{body}"),"parents":[{"sha":base}]}),
+            ),
+            (
+                format!("{comparison}?per_page=1&page=2"),
+                json!({"url":format!("{api}/{comparison}"),
+                "html_url":format!("{html}/{comparison}"),"base_commit":{"sha":merge},"merge_base_commit":{"sha":merge},
+                "status":"ahead","total_commits":ahead,"ahead_by":ahead,"behind_by":0}),
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn public_read_rejects_conflicting_pull_and_commit_identities_across_predecessors() {
+        let registration = Registration::parse(public_enrollment().to_string().as_bytes()).unwrap();
+        let mut data = delivery();
+        let root = data.get_mut("issues/42").unwrap();
+        root["body"] = json!(root["body"].as_str().unwrap().replace("#41", "#41、#40"));
+        root["issue_dependencies_summary"]["total_blocked_by"] = json!(2);
+        for (case, id, commits, ahead) in [
+            ("consecutive", 90, ["b", "f", "e"], 2),
+            ("pull_id", 89, ["b", "f", "e"], 2),
+            ("merge", 90, ["a", "b", "e"], 3),
+            ("head", 90, ["b", "f", "d"], 2),
+            ("cycle", 90, ["b", "a", "e"], 2),
+            ("distance", 90, ["b", "f", "e"], 1),
+        ] {
+            let next = predecessor(40, 59, id, commits, ahead);
+            let second = std::cell::Cell::new(false);
+            let preview = registration
+                .preview(42, |path| {
+                    let key = path
+                        .strip_prefix("repos/demo/client")
+                        .unwrap()
+                        .trim_start_matches('/');
+                    if key == "issues/40" {
+                        second.set(true);
+                    }
+                    let response = match key {
+                        "issues/42/dependencies/blocked_by?per_page=100" => {
+                            json!([data["issues/41"], next["issues/40"]])
+                        }
+                        "issues/42" => data[key].clone(),
+                        _ if second.get() => next[key].clone(),
+                        _ => data[key].clone(),
+                    };
+                    std::future::ready(Some(response))
+                })
+                .await
+                .unwrap();
+            let valid = case == "consecutive";
+            assert_eq!(preview.ticket["candidate"], valid, "{case}");
+            assert_eq!(
+                preview.ticket["reasons"],
+                if valid {
+                    json!([])
+                } else {
+                    json!(["merge_unverified"])
+                },
+                "{case}"
+            );
+            let items = preview.ticket["dependencies"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            assert!(
+                items
+                    .iter()
+                    .all(|item| item.get("delivery").is_some() == valid),
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn public_read_verifies_delivery_before_unblocking_each_predecessor() {
+        let registration = Registration::parse(public_enrollment().to_string().as_bytes()).unwrap();
+        let mut data = delivery();
+        let get = |path: String| {
+            let key = path
+                .strip_prefix("repos/demo/client")
+                .unwrap()
+                .trim_start_matches('/');
+            std::future::ready(Some(data[key].clone()))
+        };
+        let preview = registration.preview(42, get).await.unwrap();
+        assert_eq!(preview.ticket["candidate"], true);
+        assert_eq!(preview.ticket["reasons"], json!([]));
+        assert_eq!(
+            preview.ticket["dependencies"],
+            json!([{"number":41,"issue_id":"1041","state":"closed",
+            "delivery":{"pull":58,"merge":"b".repeat(40),"main":"c".repeat(40)}}])
+        );
+
+        let app = Registration::parse(enrollment().to_string().as_bytes()).unwrap();
+        let original = app
+            .preview(42, |path| match path.as_str() {
+                "installation/repositories?per_page=1" => {
+                    std::future::ready(Some(json!({"total_count":1, "repositories":[data[""]]})))
+                }
+                "repos/demo/client/issues/42"
+                | "repos/demo/client/issues/3"
+                | "repos/demo/client/issues/42/comments?per_page=100"
+                | "repos/demo/client/issues/42/dependencies/blocked_by?per_page=100" => get(path),
+                _ => panic!("unexpected installation request {path}"),
+            })
+            .await
+            .unwrap();
+        assert_eq!(original.ticket["candidate"], false);
+        assert_eq!(original.ticket["reasons"], json!(["merge_unverified"]));
+        assert_eq!(
+            original.ticket["dependencies"],
+            json!([{"number":41,"state":"closed"}])
+        );
+
+        let item = data.get_mut("issues/42").unwrap();
+        item["body"] = json!(item["body"].as_str().unwrap().replace("#41", "#41、#40"));
+        item["issue_dependencies_summary"] = json!({"total_blocked_by":2,"blocked_by":1});
+        data.get_mut("issues/42/dependencies/blocked_by?per_page=100")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(issue(40));
+        let mixed = registration
+            .preview(42, |path| {
+                let key = path
+                    .strip_prefix("repos/demo/client")
+                    .unwrap()
+                    .trim_start_matches('/');
+                std::future::ready(Some(data[key].clone()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(mixed.ticket["candidate"], false);
+        assert_eq!(mixed.ticket["reasons"], json!(["open_dependency"]));
+        assert_eq!(
+            mixed.ticket["dependencies"][0],
+            preview.ticket["dependencies"][0]
+        );
+        assert_eq!(
+            mixed.ticket["dependencies"][1],
+            json!({"number":40,"state":"open","issue_id":"1040"})
+        );
+    }
+
+    #[tokio::test]
+    async fn public_read_preserves_unrelated_blocks_and_rejects_partial_or_changing_delivery() {
+        let registration = Registration::parse(public_enrollment().to_string().as_bytes()).unwrap();
+        let mut data = delivery();
+        let timeline = "issues/41/timeline?per_page=100";
+        let deps = "issues/42/dependencies/blocked_by?per_page=100";
+        let mut root = data["issues/42"].clone();
+        root["state"] = json!("closed");
+        root["assignees"] = json!([{"login":"alice"}]);
+        data.insert("issues/42".into(), root);
+        for scenario in [
+            "ok",
+            "open",
+            "fallback",
+            "fallback_collision",
+            "other_number",
+            "direct_id",
+            "wrong_id",
+            "duplicate_id",
+            "parent_id",
+            "duplicate_ref",
+            "missing_ref",
+            "old_close",
+            "wrong_close",
+            "branch",
+            "repo",
+            "unmerged",
+            "wrong_pull",
+            "bad_parent",
+            "base_is_main",
+            "head_is_base",
+            "head_is_main",
+            "bad_commit",
+            "prose",
+            "wrong_issue",
+            "links",
+            "comparison",
+            "unreachable",
+            "main",
+            "parent",
+            "prior",
+            "timeline",
+        ] {
+            let calls = std::cell::RefCell::new(HashSet::new());
+            let preview = registration
+                .preview(42, |path| {
+                    let key = path
+                        .strip_prefix("repos/demo/client")
+                        .unwrap()
+                        .trim_start_matches('/');
+                    let again = !calls.borrow_mut().insert(key.to_owned());
+                    let mut value = data[key].clone();
+                    match (scenario, key) {
+                        ("open", "issues/42") => {
+                            value["issue_dependencies_summary"]["blocked_by"] = json!(1)
+                        }
+                        ("open", p) if p == deps => value[0]["state"] = json!("open"),
+                        ("fallback" | "fallback_collision", "issues/42") => {
+                            value["issue_dependencies_summary"]["total_blocked_by"] = json!(0)
+                        }
+                        ("fallback" | "fallback_collision", p) if p == deps => value = json!([]),
+                        ("fallback_collision", "issues/41") => value["id"] = json!(1042),
+                        ("other_number", "issues/42") => {
+                            value["body"] =
+                                json!(value["body"].as_str().unwrap().replace("#41", "#3"))
+                        }
+                        ("other_number", p) if p == deps => {
+                            let mut duplicate = issue(3);
+                            duplicate["state"] = json!("closed");
+                            duplicate["id"] = json!(1041);
+                            value[0] = duplicate;
+                        }
+                        ("direct_id", "issues/41") => value["id"] = json!(777),
+                        ("parent_id", "issues/3") if again => value["id"] = json!(888),
+                        ("prior", p) if p == deps && again => value[0]["id"] = json!(888),
+                        ("wrong_id", p) if p == timeline => {
+                            value[0]["source"]["issue"]["id"] = json!(1041)
+                        }
+                        ("duplicate_id", p) if p == timeline => {
+                            value[0]["source"]["issue"]["id"] = json!(1042)
+                        }
+                        ("duplicate_ref", p) if p == timeline => {
+                            value = json!([value[0], value[0], value[1]])
+                        }
+                        ("missing_ref", p) if p == timeline => value = json!([value[1]]),
+                        ("old_close", p) if p == timeline => {
+                            value[1]["created_at"] = json!("2026-02-01T12:00:00Z")
+                        }
+                        ("wrong_close", p) if p == timeline => {
+                            value[1]["commit_id"] = json!("e".repeat(40))
+                        }
+                        ("timeline", p) if p == timeline && again => value[1]["id"] = json!(456),
+                        ("branch", "pulls/58") => value["base"]["ref"] = json!("release"),
+                        ("repo", "pulls/58") => value["head"]["repo"]["id"] = json!(88),
+                        ("unmerged", "pulls/58") => value["merged"] = json!(false),
+                        ("wrong_pull", "pulls/58") => value["number"] = json!(59),
+                        ("base_is_main" | "head_is_base" | "head_is_main", path) => {
+                            let mut pull = data["pulls/58"].clone();
+                            let main = &data["git/ref/heads/main"]["object"]["sha"];
+                            match scenario {
+                                "base_is_main" => pull["base"]["sha"] = main.clone(),
+                                "head_is_base" => pull["head"]["sha"] = pull["base"]["sha"].clone(),
+                                _ => pull["head"]["sha"] = main.clone(),
+                            }
+                            if path == "pulls/58" {
+                                value = pull;
+                            } else if path.starts_with("git/commits/") {
+                                value["parents"][0]["sha"] = pull["base"]["sha"].clone();
+                            } else if path.starts_with("commits/") {
+                                value[0] = pull;
+                            }
+                        }
+                        ("bad_parent", p) if p.starts_with("git/commits/") => {
+                            value["parents"][0]["sha"] = json!("f".repeat(40))
+                        }
+                        ("bad_commit", p) if p.starts_with("git/commits/") => {
+                            value["sha"] = json!("f".repeat(40))
+                        }
+                        ("prose" | "wrong_issue", p) => {
+                            let body = if scenario == "prose" {
+                                "## 关联 spec / ticket\n\nCloses #41"
+                            } else {
+                                "## 关联 spec / ticket\n\n- Closes #410"
+                            };
+                            if p == timeline {
+                                value[0]["source"]["issue"]["body"] = json!(body);
+                            }
+                            if p == "pulls/58" {
+                                value["body"] = json!(body);
+                            }
+                            if p.starts_with("commits/") {
+                                value[0]["body"] = json!(body);
+                            }
+                            if p.starts_with("git/commits/") {
+                                value["message"] = json!(format!("交付\n\n{body}"));
+                            }
+                        }
+                        ("links", p) if p.starts_with("commits/") => {
+                            value = json!([value[0], value[0]])
+                        }
+                        ("comparison", p) if p.starts_with("compare/") => {
+                            value["url"] =
+                                json!("https://api.github.com/repos/demo/other/compare/other")
+                        }
+                        ("unreachable", p) if p.starts_with("compare/") => {
+                            value["merge_base_commit"]["sha"] = json!("f".repeat(40))
+                        }
+                        ("main", "git/ref/heads/main") if again => {
+                            value["object"]["sha"] = json!("e".repeat(40))
+                        }
+                        ("parent", "issues/3") if again => value["title"] = json!("新标题"),
+                        _ => {}
+                    }
+                    std::future::ready(Some(value))
+                })
+                .await;
+            if matches!(
+                scenario,
+                "fallback_collision" | "other_number" | "parent" | "parent_id" | "prior"
+            ) {
+                assert!(preview.is_none(), "{scenario}");
+                continue;
+            }
+            let ticket = preview.unwrap().ticket;
+            assert_eq!(ticket["candidate"], false, "{scenario}");
+            assert_eq!(
+                ticket["dependencies"][0].get("delivery").is_some(),
+                scenario == "ok",
+                "{scenario}"
+            );
+            let mut expected = vec!["closed", "assigned"];
+            if scenario != "ok" {
+                expected.push(if scenario == "open" {
+                    "open_dependency"
+                } else {
+                    "merge_unverified"
+                });
+            }
+            assert_eq!(ticket["reasons"], json!(expected), "{scenario}");
+        }
+    }
+
     #[tokio::test]
     async fn public_read_rechecks_repository_and_keeps_closed_dependencies_unverified() {
         let record = public_enrollment();
@@ -858,6 +1241,8 @@ mod tests {
                 json!("https://api.github.com/repos/demo/Client"),
             ),
             ("dependency", "id", Value::Null),
+            ("dependency", "id", json!(1042)),
+            ("dependency", "id", json!(1003)),
         ] {
             let checks = &std::cell::Cell::new(0);
             let reads = &std::cell::Cell::new(0);
@@ -890,6 +1275,7 @@ mod tests {
                         }
                         parent
                     }
+                    "repos/demo/client/git/ref/heads/main" => return None,
                     "repos/demo/client/issues/42/dependencies/blocked_by?per_page=100" => {
                         let mut prior = issue(41);
                         prior["state"] = json!("closed");
