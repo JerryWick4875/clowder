@@ -62,6 +62,29 @@ pub(super) fn finish(
     Ok(())
 }
 
+// The original request owns its occupation interval. Another login may
+// already have proved its end, without authority to recover the answer.
+pub(super) fn finish_review_slot(
+    tx: &rusqlite::Transaction<'_>,
+    owner: i64,
+    operation: &str,
+) -> Result<(), StoreError> {
+    let ended = tx
+        .query_row(
+            "SELECT snapshot->>'$.resource.ended' IS NOT NULL FROM development_requests
+         WHERE account_id=? AND request_id=? AND NOT current
+         AND snapshot->>'$.resource.kind'=? AND snapshot->>'$.resource.started' IS NOT NULL",
+            params![owner, operation, clowder_protocol::REVIEW_CAPABILITY],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .ok_or(StoreError::RequestConflict)?;
+    if !ended {
+        finish(tx, owner, operation, true)?;
+    }
+    Ok(())
+}
+
 impl DevelopmentTasks<'_> {
     pub(crate) fn resource_waiting(&self, owner: i64, request: &str) -> Result<bool, StoreError> {
         Ok(self.connection().prepare(
@@ -229,6 +252,7 @@ impl DevelopmentTasks<'_> {
         task: &DevelopmentTask,
         operation: &str,
         request: &clowder_protocol::ReviewRequest,
+        interrupted: bool,
     ) -> Result<(), StoreError> {
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -241,11 +265,29 @@ impl DevelopmentTasks<'_> {
         if !tx.prepare(
             "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=? AND request_id=?
             AND NOT current AND phase='Unknown' AND snapshot->>'$.attempt_id'=? AND fingerprint=?
-            AND snapshot->>'$.resource.uncertain'=1 AND snapshot->>'$.review.request'=json(?)"
+            AND (snapshot->>'$.resource.uncertain'=1 OR snapshot->>'$.resource.ended' IS NOT NULL)
+            AND snapshot->>'$.review.request'=json(?)"
         )?.exists(params![owner,task.task_id,operation,task.attempt_id,fingerprint.as_bytes(),encode(json!(request))?])? {
             return Err(StoreError::RequestConflict);
         }
-        finish(&tx, owner, operation, true)?;
+        if interrupted
+            && tx.execute(
+                "UPDATE development_requests SET snapshot=json_set(snapshot,
+            '$.review.outcome','interrupted','$.review.ended',?,'$.phase','Confirmed')
+            WHERE account_id=? AND request_id=? AND snapshot->>'$.review.login'=?
+            AND snapshot->>'$.revision'=?",
+                params![
+                    crate::auth::now_unix_secs(),
+                    owner,
+                    operation,
+                    login,
+                    task.revision as i64
+                ],
+            )? != 1
+        {
+            return Err(StoreError::RequestConflict);
+        }
+        finish_review_slot(&tx, owner, operation)?;
         tx.commit()?;
         Ok(())
     }

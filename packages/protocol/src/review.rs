@@ -3,6 +3,7 @@
 use crate::{DelegationSubmit, WorktreeVersion};
 use serde::{Deserialize, Serialize};
 
+pub const REVIEW_RECEIPT: &str = "review_receipt_v1";
 pub const REVIEW_LOOKUP: &str = "review_lookup_v1";
 pub const REVIEW_CAPABILITY: &str = "review_v1";
 
@@ -129,11 +130,12 @@ pub struct ReviewReply {
     pub result: Option<ReviewResult>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewResult {
     ReadOnly,
     Ended,
+    Interrupted,
     Completed(String),
 }
 
@@ -144,6 +146,11 @@ pub enum ReviewFrame {
     LookupReview {
         request: Box<ReviewRequest>,
         generation: u64,
+    },
+    RecoverReview {
+        request: Box<ReviewRequest>,
+        generation: u64,
+        lookup_id: String,
     },
     ReviewReply(Box<ReviewReply>),
 }

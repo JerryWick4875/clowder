@@ -766,10 +766,11 @@ test('restricted worktree mode needs a fresh choice for this Codex session befor
   expect(requests[5]).toMatchObject({ request_id: original, patch: { task_id: 'task', attempt_id: 'attempt', revision: 1 } })
 })
 
-test('review requires selecting the probed read-only instance and only looks up the original after response loss', async () => {
+test.each(['ended', 'interrupted', 'skipped', 'reply'])('review requires selecting the probed read-only instance and only looks up the original after response loss (%s)', async result => {
   const entry = { request_id: 'check', phase: 'Confirmed', head: 'a'.repeat(40), tree: 'b'.repeat(40), manifest: 'c'.repeat(64),
     report: { result: 'finished', started_ms: 1, elapsed_ms: 2, exit_code: 0,
       summary: { suites: [], first_failure: null, incomplete: false } } }
+  let outcome: string | undefined
   let rerun = false
   const actions: { action: string; request_id: string }[] = []
   vi.stubGlobal('fetch', async (path: string, options: RequestInit) => {
@@ -784,7 +785,7 @@ test('review requires selecting the probed read-only instance and only looks up 
     return Response.json({ ...input, bound_request: 'bound', operation: actions[0]?.request_id,
       check_request: entry.request_id, head: entry.head, tree: entry.tree, manifest: entry.manifest,
       target: { environment_id: 'remote', instance_id: 'codex-audit', system_account: 'tester' },
-      ...(input.action === 'inspect' ? { prompt: 'AC01 差异和证据', confirmation: 'once' } : { completed: rerun, current_check: rerun ? 'repeat' : 'check' }) })
+      ...(input.action === 'inspect' ? { prompt: 'AC01 差异和证据', confirmation: 'once' } : { outcome, completed: rerun, current_check: rerun ? 'repeat' : 'check' }) })
   })
   render(<TicketPreview sandbox binding repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
   fireEvent.change(screen.getByLabelText('票号'), { target: { value: '42' } })
@@ -806,6 +807,15 @@ test('review requires selecting the probed read-only instance and only looks up 
   expect(actions.map(a => a.action)).toEqual(['inspect', 'confirm', 'history'])
   expect(actions[1]).toMatchObject({ request_id: actions[0]?.request_id, confirmation: 'once', review: { instance_id: 'codex-audit' } })
   expect(actions[2]).toMatchObject({ review: { original: actions[0]?.request_id } })
+  if (result !== 'reply') {
+    outcome = result
+    fireEvent.click(screen.getByText('查询审核请求'))
+    await screen.findByText(result === 'ended' ? /已核实执行结束，审核结果仍待核对/ :
+      result === 'interrupted' ? /本次审核已中止，没有可用结论/ : /本次审核已中止，未派发到审核实例/)
+    expect(actions.map(a => a.action)).toEqual(['inspect', 'confirm', 'history', 'history'])
+    expect(screen.queryByText('确认发起一次审核')).toBeNull()
+    return
+  }
   for (const repeated of [false, true]) {
     rerun = repeated
     fireEvent.click(screen.getByText('查询检查记录'))
@@ -818,6 +828,7 @@ test('review requires selecting the probed read-only instance and only looks up 
   await screen.findByText('原审核检查 check')
   await screen.findByText('历史审核 · 检查已重跑，原回复不适用于当前检查。')
   expect(screen.queryByText('探测只读审核实例')).toBeNull()
+  expect(actions).toHaveLength(4)
   expect(actions[3]).toMatchObject({ action: 'history', review: { check_request: 'repeat' } })
 })
 

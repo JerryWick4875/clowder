@@ -5,8 +5,8 @@
 //! seam, maps adapter events onto negotiated Daemon delegation event variants,
 //! owns a bounded per-connection outbox with exact single-row acknowledgement
 //! cleanup, implements conservative bounded sync recovery, and drops all
-//! unconfirmed state on disconnect. Cancellation belongs to a later S5 lane
-//! and is intentionally not implemented here.
+//! unconfirmed outbox rows on disconnect. Only native terminal receipts
+//! can outlive a connection, without replaying prompts or progress.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -17,10 +17,10 @@ use clowder_protocol::{
     DELEGATION_EVENT_ACK_TYPE, DELEGATION_EVENT_TYPE, DELEGATION_SUBMIT_ACK_TYPE,
     DELEGATION_SUBMIT_TYPE, DELEGATION_SYNC_DONE_TYPE, DELEGATION_SYNC_REQUEST_TYPE,
     DelegationCancel, DelegationCancelAck, DelegationCancelAckOutcome, DelegationDaemonStatus,
-    DelegationEventAck, DelegationEventData, DelegationEventFrame, DelegationResultSummary,
-    DelegationSubmit, DelegationSubmitAck, DelegationSyncCursor, DelegationSyncDone,
-    DelegationSyncRequest, DelegationSyncState, DelegationSyncStatus, DelegationTerminalState,
-    DelegationVerificationReason, MAX_ACTIVE_CHILDREN_PER_PARENT,
+    DelegationEventAck, DelegationEventData, DelegationEventFrame, DelegationReceipt,
+    DelegationResultSummary, DelegationSubmit, DelegationSubmitAck, DelegationSyncCursor,
+    DelegationSyncDone, DelegationSyncRequest, DelegationSyncState, DelegationSyncStatus,
+    DelegationTerminalState, DelegationVerificationReason, MAX_ACTIVE_CHILDREN_PER_PARENT,
     MAX_DELEGATION_EVENT_PAYLOAD_BYTES, MAX_DELEGATION_EVENTS_PER_DELEGATION,
     MAX_DELEGATION_PROGRESS_SUMMARY_BYTES, MAX_DELEGATION_RESULT_SUMMARY_BYTES,
     MAX_DELEGATION_SYNC_CURSORS, StrictValue, canonical_delegation_references,
@@ -194,7 +194,98 @@ pub struct DelegationOutboxRowSnapshot {
     pub payload_bytes: usize,
 }
 
+/// Memory-only terminal evidence shared by reconnects. A single weak timer
+/// evicts expired content even when nobody asks for it, without keeping the
+/// owning service or a copy of a sensitive answer alive.
+pub struct ReceiptCache<T, const LIMIT: usize>(Mutex<VecDeque<(tokio::time::Instant, T)>>);
+
+impl<T, const LIMIT: usize> Default for ReceiptCache<T, LIMIT> {
+    fn default() -> Self {
+        const { assert!(LIMIT > 0) };
+        Self(Mutex::default())
+    }
+}
+
+impl<T: Send + 'static, const LIMIT: usize> ReceiptCache<T, LIMIT> {
+    pub fn insert(self: &Arc<Self>, receipt: T) {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.is_empty() {
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                while let Some(expiry) = weak.upgrade().and_then(|cache| cache.next_expiry()) {
+                    tokio::time::sleep_until(expiry).await;
+                }
+            });
+        }
+        if entries.len() == LIMIT {
+            entries.pop_front();
+        }
+        entries.push_back((
+            tokio::time::Instant::now() + Duration::from_secs(600),
+            receipt,
+        ));
+    }
+
+    fn next_expiry(&self) -> Option<tokio::time::Instant> {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = tokio::time::Instant::now();
+        entries.retain(|(expiry, _)| *expiry > now);
+        entries.front().map(|(expiry, _)| *expiry)
+    }
+
+    pub fn find<R>(&self, select: impl Fn(&T) -> Option<R>) -> Option<R> {
+        let entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = tokio::time::Instant::now();
+        entries
+            .iter()
+            .rev()
+            .filter(|(expiry, _)| *expiry > now)
+            .find_map(|(_, value)| select(value))
+    }
+}
+
+pub(crate) type Receipts = Arc<ReceiptCache<ChildReceipt, 32>>;
+
+pub(crate) struct ChildReceipt {
+    generation: u64,
+    delegation_id: String,
+    terminal: DelegationReceipt,
+}
+
+impl ReceiptCache<ChildReceipt, 32> {
+    fn record(
+        self: &Arc<Self>,
+        submit: &DelegationSubmit,
+        state: DelegationTerminalState,
+        summary: Option<DelegationResultSummary>,
+    ) {
+        self.insert(ChildReceipt {
+            generation: submit.connection_generation,
+            delegation_id: submit.delegation_id.clone(),
+            terminal: DelegationReceipt {
+                child_request_id: submit.child_request_id.clone(),
+                child_session_id: submit.child_session_id.clone(),
+                parent_session_id: submit.parent_session_id.clone(),
+                instance_id: submit.instance_id.clone(),
+                state,
+                summary,
+            },
+        });
+    }
+
+    fn lookup(&self, cursor: &DelegationSyncCursor, generation: u64) -> Option<DelegationReceipt> {
+        self.find(|entry| {
+            (entry.generation < generation
+                && entry.delegation_id == cursor.delegation_id
+                && entry.terminal.child_request_id == cursor.child_request_id
+                && entry.terminal.child_session_id == cursor.child_session_id)
+                .then(|| entry.terminal.clone())
+        })
+    }
+}
+
 struct SyncRoundContext {
+    receipts: bool,
     round_id: String,
     chunk_count: u32,
     next_chunk: u32,
@@ -764,15 +855,16 @@ impl DelegationService {
             .chat
             .run_delegation_child_turn_with_guard(child_turn, active_guard, sink, interaction_sink)
             .await;
-        self.complete_child_turn(&submit.child_request_id, result)
-            .await;
+        self.complete_child_turn(&submit, result).await;
     }
 
     async fn complete_child_turn(
         &self,
-        child_request_id: &str,
+        submit: &DelegationSubmit,
         result: Result<TurnResult, ChatError>,
     ) {
+        let child_request_id = &submit.child_request_id;
+        let receipts = &self.chat.delegation_receipts;
         match result {
             Ok(turn_result) => {
                 if matches!(turn_result.status, TurnStatus::Succeeded) {
@@ -786,6 +878,11 @@ impl DelegationService {
                             self.emit_limit_exceeded_terminal(child_request_id).await;
                             return;
                         }
+                        receipts.record(
+                            submit,
+                            DelegationTerminalState::Succeeded,
+                            Some(summary.clone()),
+                        );
                         match self
                             .enqueue_event(
                                 child_request_id,
@@ -802,6 +899,8 @@ impl DelegationService {
                                 return;
                             }
                         }
+                    } else {
+                        receipts.record(submit, DelegationTerminalState::Succeeded, None);
                     }
                     let _ = self
                         .emit_terminal(
@@ -814,6 +913,7 @@ impl DelegationService {
                         )
                         .await;
                 } else if matches!(turn_result.status, TurnStatus::Interrupted { .. }) {
+                    receipts.record(submit, DelegationTerminalState::Cancelled, None);
                     let _ = self
                         .emit_terminal(
                             child_request_id,
@@ -825,6 +925,9 @@ impl DelegationService {
                         )
                         .await;
                 } else {
+                    if matches!(turn_result.status, TurnStatus::Failed { .. }) {
+                        receipts.record(submit, DelegationTerminalState::Failed, None);
+                    }
                     let _ = self
                         .emit_terminal(
                             child_request_id,
@@ -1240,13 +1343,7 @@ impl DelegationService {
         }
     }
 
-    /// Conservative #108 sync handler. Production never emits
-    /// `delegation_sync_batch`, ResultSummary, authoritative_state or fabricated
-    /// contiguous daemon sequences; after the complete bounded request round it
-    /// emits at most one `delegation_sync_done` with per-cursor
-    /// `needs_verification` and a wire-six reason derived only from locally
-    /// provable mapping facts. Unknown/malformed/stale/second-round requests
-    /// produce zero output and zero side effects.
+    /// One bounded sync round. A missing receipt never implies cancellation.
     pub async fn handle_sync_request(&self, request: DelegationSyncRequest) {
         let finalized = {
             let mut state = self
@@ -1282,6 +1379,7 @@ impl DelegationService {
                     }
                 }
                 state.sync_round = Some(SyncRoundContext {
+                    receipts: request.receipts,
                     round_id: request.sync_round_id.clone(),
                     chunk_count: request.chunk_count,
                     next_chunk: 1,
@@ -1294,7 +1392,8 @@ impl DelegationService {
                         .sync_round
                         .as_mut()
                         .expect("checked sync round present");
-                    ctx.round_id == request.sync_round_id
+                    ctx.receipts == request.receipts
+                        && ctx.round_id == request.sync_round_id
                         && ctx.chunk_count == request.chunk_count
                         && ctx.next_chunk == request.chunk_index
                         && ctx.cursors.len() + request.delegations.len()
@@ -1369,10 +1468,22 @@ impl DelegationService {
                     false,
                 ),
             };
+            let receipt = if request.receipts && child_confirmed {
+                self.chat
+                    .delegation_receipts
+                    .lookup(&cursor, connection_generation)
+            } else {
+                None
+            };
             statuses.push(DelegationSyncStatus {
+                sync_state: if receipt.is_some() {
+                    DelegationSyncState::Synced
+                } else {
+                    DelegationSyncState::NeedsVerification
+                },
+                reason: receipt.is_none().then_some(reason),
+                receipt,
                 delegation_id: cursor.delegation_id,
-                sync_state: DelegationSyncState::NeedsVerification,
-                reason: Some(reason),
                 authoritative_state: None,
                 child_confirmed,
                 supports_delegation,
@@ -1696,6 +1807,24 @@ fn compact_limit_terminal() -> DelegationEventData {
 mod tests {
     use super::*;
     use crate::targets::current_system_account;
+
+    #[tokio::test(start_paused = true)]
+    async fn terminal_cache_drops_replaced_and_expired_answers_even_when_idle() {
+        let cache = Arc::new(ReceiptCache::<Arc<()>, 1>::default());
+        let first = Arc::new(());
+        let last = Arc::new(());
+        cache.insert(first.clone());
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        cache.insert(last.clone());
+        assert_eq!(Arc::strong_count(&first), 1);
+        tokio::time::advance(Duration::from_secs(540)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(Arc::strong_count(&last), 2);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(Arc::strong_count(&last), 1);
+    }
 
     #[test]
     fn delegation_cancel_rejects_duplicate_keys_before_dispatch() {

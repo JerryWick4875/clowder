@@ -7220,6 +7220,7 @@ pub(crate) struct DelegationSyncRound {
     pub(crate) round_id: String,
     pub(crate) expected: Vec<DelegationSyncCursor>,
     expected_ids: HashSet<String>,
+    pub(crate) receipts: bool,
     pub(crate) final_request_sent: bool,
     active: bool,
     deadline: tokio::time::Instant,
@@ -7254,6 +7255,7 @@ impl DelegationSyncRound {
             round_id,
             expected,
             expected_ids,
+            receipts: false,
             final_request_sent: false,
             active: true,
             deadline: tokio::time::Instant::now() + timeout,
@@ -7287,6 +7289,7 @@ impl DelegationSyncRound {
             .chunks(MAX_DELEGATION_SYNC_CURSORS)
             .enumerate()
             .map(|(chunk_index, chunk)| DelegationSyncRequest {
+                receipts: self.receipts,
                 message_type: DELEGATION_SYNC_REQUEST_TYPE.to_owned(),
                 environment_id: self.environment_id.clone(),
                 connection_generation: self.generation,
@@ -7437,8 +7440,8 @@ pub(crate) fn handle_delegation_sync_batch(
 }
 
 /// Process a Daemon `delegation_sync_done` frame.
-/// Only the exact current-round expected set with `needs_verification` is
-/// accepted once; `done(synced)` and any extra/missing delegation are rejected.
+/// Only the exact expected set is accepted once. A synced entry requires
+/// a separately negotiated receipt for the same child.
 /// A new generation advances atomically with lifecycle convergence inside the
 /// same IMMEDIATE transaction; old-generation frames have zero side effects.
 pub(crate) fn handle_delegation_sync_done(
@@ -7472,6 +7475,10 @@ pub(crate) fn handle_delegation_sync_done(
     if !active.is_active() {
         return;
     }
+    if active.is_timed_out_at(tokio::time::Instant::now()) {
+        handle_delegation_sync_timeout(state, conn_environment_id, conn_generation, round);
+        return;
+    }
     if active.environment_id != conn_environment_id
         || active.generation != conn_generation
         || !active.final_request_sent
@@ -7486,6 +7493,9 @@ pub(crate) fn handle_delegation_sync_done(
         return;
     }
     for status in &done.delegations {
+        if active.receipts && status.receipt.is_some() {
+            continue;
+        }
         if status.sync_state != DelegationSyncState::NeedsVerification
             || status.reason.is_none()
             || status.authoritative_state.is_some()
@@ -7514,7 +7524,7 @@ pub(crate) fn handle_delegation_sync_done(
         state
             .targets
             .with_generation_current(conn_environment_id, conn_generation, || {
-                state.store.apply_delegation_sync_done(
+                state.store.apply_delegation_sync_with_events(
                     conn_environment_id,
                     conn_generation,
                     &done,
@@ -7527,7 +7537,13 @@ pub(crate) fn handle_delegation_sync_done(
             // Merge duplicate updates for the same instance fail-closed (any
             // `false` wins) so capability state never depends on status order.
             let mut merged: BTreeMap<String, bool> = BTreeMap::new();
-            for (instance_id, supports_delegation) in updates {
+            for (owner, event) in updates.events {
+                broadcast_chat_record(state, owner, event);
+            }
+            for id in updates.recovered {
+                let _ = converge_delegation_result_delivery(state, &id, now);
+            }
+            for (instance_id, supports_delegation) in updates.capabilities {
                 merged
                     .entry(instance_id)
                     .and_modify(|supports| *supports = *supports && supports_delegation)
@@ -7548,7 +7564,7 @@ pub(crate) fn handle_delegation_sync_done(
                 environment_id = %conn_environment_id,
                 connection_generation = conn_generation,
                 delegation_count = done.delegations.len(),
-                "delegation sync round converged conservatively"
+                "delegation sync round converged"
             );
         }
         Some(Err(_)) => {

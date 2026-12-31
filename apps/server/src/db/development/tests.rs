@@ -890,6 +890,25 @@ fn claim_for_draft(
 
 #[test]
 fn proof_publication_reserves_one_revision_until_readback() {
+    exercise_review(false, false);
+}
+
+#[test]
+fn interrupted_review_releases_the_device_without_authorizing_a_verdict() {
+    exercise_review(true, false);
+}
+
+#[test]
+fn review_after_release_recovers_original_answer_without_touching_next_holder() {
+    exercise_review(false, true);
+}
+
+#[test]
+fn review_after_release_recovers_original_interruption_without_touching_next_holder() {
+    exercise_review(true, true);
+}
+
+fn exercise_review(interrupted: bool, released: bool) {
     use clowder_protocol::{CheckReport, CheckResult, WorktreeVersion};
     use serde_json::{Value, json};
     let dir = tempfile::tempdir().unwrap();
@@ -1059,6 +1078,82 @@ fn proof_publication_reserves_one_revision_until_readback() {
     let reserve =
         |id: &str| db.reserve_review_write(1, login, &current, &request.probe.target, &verdict(id));
     assert!(reserve("early").is_err());
+    if released {
+        let peer = store
+            .create_login_session(1, &[2; 32], "peer", 0, i64::MAX)
+            .unwrap();
+        db.review_stopped(1, "review", false).unwrap();
+        db.confirm_review_end(1, peer, &current, "review", &request, false)
+            .unwrap();
+        assert_eq!(lookup()["outcome"], "ended");
+        assert!(lookup()["answer"].is_null());
+        let resource = || {
+            db.connection().query_row(
+            "SELECT snapshot->>'$.resource' FROM development_requests WHERE request_id='review'",
+            [], |r| r.get::<_, String>(0)).unwrap()
+        };
+        let released_slot = resource();
+        // Another task already owns the device when the original login returns.
+        db.connection().execute(
+            "INSERT INTO development_requests (account_id,request_id,fingerprint,current,snapshot)
+              SELECT account_id,'other',X'01',0,json_set(snapshot,'$.task_id','other','$.phase','Sent',
+                '$.resource',json_object('kind','other','queued',1,'started',2))
+              FROM development_requests WHERE account_id=1 AND current", []).unwrap();
+        assert!(
+            db.finish_review(1, peer, &current, "review", &request, "forged")
+                .is_err()
+        );
+        assert!(
+            db.confirm_review_end(1, peer, &current, "review", &request, true)
+                .is_err()
+        );
+        assert!(
+            db.finish_review(1, login, &current, "review", &newer, "late PASS")
+                .is_err()
+        );
+        if interrupted {
+            db.confirm_review_end(1, login, &current, "review", &request, true)
+                .unwrap();
+            assert_eq!(lookup()["outcome"], "interrupted");
+            assert!(lookup()["answer"].is_null());
+        } else {
+            db.finish_review(1, login, &current, "review", &request, "original")
+                .unwrap();
+            assert_eq!(lookup()["answer"], "original");
+        }
+        assert_eq!(resource(), released_slot);
+        let (_, status) = db
+            .review_snapshot(1, login, &current, &request.probe.target, None)
+            .unwrap();
+        assert_eq!(status["holder"]["kind"], "other");
+        assert_eq!(status["latest"]["ended"], true);
+        assert!(
+            db.finish_review(1, login, &current, "review", &request, "overwrite")
+                .is_err()
+        );
+        return;
+    }
+    if interrupted {
+        let end = |original| db.confirm_review_end(1, login, &current, "review", original, true);
+        assert!(end(&request).is_err());
+        db.review_stopped(1, "review", false).unwrap();
+        assert!(end(&newer).is_err());
+        end(&request).unwrap();
+        assert_eq!(lookup()["outcome"], "interrupted");
+        assert!(lookup()["answer"].is_null());
+        assert!(reserve("cannot_pass").is_err());
+        assert!(review("cannot_repeat").is_err());
+        assert!(
+            db.finish_review(1, login, &current, "review", &request, "late PASS")
+                .is_err()
+        );
+        let (_, status) = db
+            .review_snapshot(1, login, &current, &request.probe.target, None)
+            .unwrap();
+        assert_eq!(status["latest"]["ended"], true);
+        assert!(status["holder"].is_null());
+        return;
+    }
     db.finish_review(1, login, &current, "review", &request, "reply")
         .unwrap();
     assert_eq!(lookup()["answer"], "reply");

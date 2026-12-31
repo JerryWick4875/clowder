@@ -40,7 +40,12 @@ fn find(
     original: Option<&str>,
 ) -> Result<Option<Value>, StoreError> {
     let text=db.query_row(
-        "SELECT snapshot->>'$.review' FROM development_requests WHERE account_id=? AND task_id=?
+        "SELECT CASE
+            WHEN phase='Terminated' THEN json_set(snapshot->>'$.review','$.outcome','skipped')
+            WHEN phase='Unknown' AND snapshot->>'$.resource.ended' IS NOT NULL
+                THEN json_set(snapshot->>'$.review','$.outcome','ended')
+            ELSE snapshot->>'$.review' END
+        FROM development_requests WHERE account_id=? AND task_id=?
         AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.review' IS NOT NULL
         AND ((?5 IS NULL AND phase!='Terminated' AND snapshot->>'$.target.binding.head'=?4) OR request_id=?5)",
         params![owner,task.task_id,task.attempt_id,task.target.binding.head,original],
@@ -370,7 +375,7 @@ impl DevelopmentTasks<'_> {
         if updated != 1 {
             return Err(StoreError::RequestConflict);
         }
-        resources::finish(&tx, owner, operation, true)?;
+        resources::finish_review_slot(&tx, owner, operation)?;
         tx.commit()?;
         Ok(())
     }

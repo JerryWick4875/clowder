@@ -1,8 +1,9 @@
 //! A trusted local binary, kept separate from all ordinary adapter registries.
 use super::*;
 use clowder_daemon::codex::patch::Session;
+use clowder_daemon::delegation::ReceiptCache;
 use clowder_protocol::{
-    DevelopmentProbe, DevelopmentScope, PatchProgress, PatchRequest, WorktreeVersion,
+    DevelopmentProbe, DevelopmentScope, PatchProgress, PatchRequest, ReviewResult, WorktreeVersion,
 };
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -89,7 +90,13 @@ impl Delivery {
     }
 }
 
+struct Receipt {
+    request_digest: [u8; 32],
+    result: ReviewResult,
+}
+
 pub(super) struct Instance {
+    receipt: Arc<ReceiptCache<Receipt, 1>>,
     scope: Option<DevelopmentScope>,
     path: PathBuf,
     binary: File,
@@ -171,6 +178,7 @@ impl Instance {
             return None;
         }
         Some(Self {
+            receipt: Default::default(),
             path: path.to_path_buf(),
             binary,
             stamp: registered,
@@ -191,14 +199,18 @@ impl Instance {
         local: &WorktreePermit,
         request: &clowder_protocol::ReviewRequest,
         generation: Option<u64>,
-        lookup: Option<u64>,
-    ) -> Option<clowder_protocol::ReviewResult> {
+        lookup: Option<(u64, bool)>,
+    ) -> Option<ReviewResult> {
         if !self.reviewer() || !clowder_protocol::is_valid_chat_request_id(&request.request_id) {
             return None;
         }
         let _slot = self.slot.try_acquire().ok()?;
         self.check_binary().await?;
-        if let Some(current) = lookup {
+        let request_digest = clowder_protocol::sha256_bytes(&serde_json::to_vec(request).ok()?);
+        if let Some((current, recover)) = lookup {
+            let cached = self.receipt.find(|r| {
+                (recover && r.request_digest == request_digest).then(|| r.result.clone())
+            });
             return clowder_daemon::codex::patch::review_end(
                 git,
                 local,
@@ -206,9 +218,10 @@ impl Instance {
                 generation,
                 current,
                 &self.state,
+                cached,
             );
         }
-        clowder_daemon::codex::patch::review(
+        let result = clowder_daemon::codex::patch::review(
             git,
             local,
             request,
@@ -217,7 +230,18 @@ impl Instance {
             &self.state,
             self.offline_model_port?,
         )
-        .await
+        .await?;
+        if matches!(
+            result,
+            ReviewResult::Completed(_) | ReviewResult::Interrupted
+        ) {
+            self.receipt.insert(Receipt {
+                request_digest,
+                result: result.clone(),
+            });
+        }
+        // Interrupted is only understood by the negotiated recovery exchange.
+        (!matches!(result, ReviewResult::Interrupted)).then_some(result)
     }
 
     pub(super) async fn inspect(

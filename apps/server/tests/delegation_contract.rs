@@ -752,6 +752,7 @@ fn delegation_protocol_all_11_frames_and_nested_dtos_roundtrip_and_bounds() {
     assert!(validate_delegation_event_ack(&event_ack));
 
     let sync_req = DelegationSyncRequest {
+        receipts: false,
         message_type: DELEGATION_SYNC_REQUEST_TYPE.into(),
         environment_id: submit.environment_id.clone(),
         connection_generation: 4,
@@ -801,6 +802,7 @@ fn delegation_protocol_all_11_frames_and_nested_dtos_roundtrip_and_bounds() {
         connection_generation: 4,
         expected_system_account: "devuser".into(),
         delegations: vec![DelegationSyncStatus {
+            receipt: None,
             delegation_id: submit.delegation_id.clone(),
             sync_state: DelegationSyncState::NeedsVerification,
             reason: Some(DelegationVerificationReason::DaemonRestarted),
@@ -4565,6 +4567,7 @@ fn delegation_stale_generation_and_late_events_do_not_regress_terminal() {
         connection_generation: 4,
         expected_system_account: "dev_os".into(),
         delegations: vec![DelegationSyncStatus {
+            receipt: None,
             delegation_id: dlg_id.into(),
             sync_state: DelegationSyncState::Synced,
             reason: None,
@@ -4586,6 +4589,7 @@ fn delegation_stale_generation_and_late_events_do_not_regress_terminal() {
         connection_generation: 4,
         expected_system_account: "dev_os".into(),
         delegations: vec![DelegationSyncStatus {
+            receipt: None,
             delegation_id: dlg_id.into(),
             sync_state: DelegationSyncState::NeedsVerification,
             reason: Some(DelegationVerificationReason::DaemonRestarted),
@@ -8100,6 +8104,7 @@ fn late_event_no_regression() {
             connection_generation: generation,
             expected_system_account: "dev_os".into(),
             delegations: vec![DelegationSyncStatus {
+                receipt: None,
                 delegation_id: dlg_apply.into(),
                 sync_state: DelegationSyncState::NeedsVerification,
                 reason: Some(reason),
@@ -8269,6 +8274,7 @@ fn late_event_no_regression() {
         connection_generation: 6,
         expected_system_account: "dev_os".into(),
         delegations: vec![DelegationSyncStatus {
+            receipt: None,
             delegation_id: dlg_apply.into(),
             sync_state: DelegationSyncState::Synced,
             reason: None,
@@ -8314,6 +8320,7 @@ fn late_event_no_regression() {
         connection_generation: 4,
         expected_system_account: "dev_os".into(),
         delegations: vec![DelegationSyncStatus {
+            receipt: None,
             delegation_id: dlg_fail.into(),
             sync_state: DelegationSyncState::NeedsVerification,
             reason: Some(DelegationVerificationReason::SessionMappingMissing),
@@ -8551,6 +8558,7 @@ async fn delegation_sync_round_ws_conservative_generation_and_empty_expected() {
 
     // Old generation done frame has zero side effects on the current round.
     let done_status = vec![DelegationSyncStatus {
+        receipt: None,
         delegation_id: dlg_id.into(),
         sync_state: DelegationSyncState::NeedsVerification,
         reason: Some(DelegationVerificationReason::DaemonRestarted),
@@ -8762,6 +8770,7 @@ fn delegation_sync_expected_cursors_rotates_after_512_without_starvation() {
         delegations: first
             .iter()
             .map(|cursor| DelegationSyncStatus {
+                receipt: None,
                 delegation_id: cursor.delegation_id.clone(),
                 sync_state: DelegationSyncState::NeedsVerification,
                 reason: Some(DelegationVerificationReason::DaemonRestarted),
@@ -14252,6 +14261,7 @@ impl CancelFakeDaemon {
                                         .delegations
                                         .into_iter()
                                         .map(|c| DelegationSyncStatus {
+                                            receipt: None,
                                             delegation_id: c.delegation_id,
                                             child_confirmed: c.child_confirmed,
                                             sync_state: DelegationSyncState::NeedsVerification,
@@ -20115,6 +20125,7 @@ impl QueueFakeDaemon {
                                         .delegations
                                         .into_iter()
                                         .map(|c| DelegationSyncStatus {
+                                            receipt: None,
                                             delegation_id: c.delegation_id,
                                             child_confirmed: c.child_confirmed,
                                             sync_state: DelegationSyncState::NeedsVerification,

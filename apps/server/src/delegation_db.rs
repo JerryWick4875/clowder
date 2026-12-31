@@ -3258,6 +3258,13 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+#[derive(Default)]
+pub(crate) struct DelegationSyncOutcome {
+    pub capabilities: Vec<(String, bool)>,
+    pub events: Vec<(i64, ChatEventRecord)>,
+    pub recovered: Vec<String>,
+}
+
 impl Store {
     /// Read-only upper bound of persisted delegation connection generations.
     /// Returns 0 when no delegations exist so an empty database still starts at
@@ -4557,10 +4564,32 @@ impl Store {
             return Err(DelegationDbError::InvalidStateTransition);
         }
 
+        Self::append_first_turn_tx(
+            tx,
+            delegation,
+            &frame.event,
+            kind,
+            &payload_json,
+            Some((daemon_seq, &frame.event_id)),
+            now,
+        )
+    }
+
+    // Reconciliation records a server observation with no daemon sequence.
+    // Live events must pass the original continuity and duplicate checks.
+    fn append_first_turn_tx(
+        tx: &rusqlite::Transaction<'_>,
+        delegation: DelegationRecord,
+        data: &DelegationEventData,
+        kind: &str,
+        payload_json: &str,
+        identity: Option<(i64, &str)>,
+        now: i64,
+    ) -> Result<(AppendDelegationEventResult, Vec<(i64, ChatEventRecord)>), DelegationDbError> {
         let mut chat_events = Vec::new();
         let mut became_terminal = false;
         let mut terminal_state_reached: Option<DelegationTerminalState> = None;
-        match &frame.event {
+        match data {
             DelegationEventData::Status { state } => {
                 let target_state = match state {
                     clowder_protocol::DelegationDaemonStatus::Running => "running",
@@ -4570,7 +4599,7 @@ impl Store {
                     "UPDATE delegations
                      SET state = ?1, uncertain_reason = NULL, needs_verification = 0, updated_at = ?2
                      WHERE id = ?3 AND state IN ('running', 'waiting')",
-                    params![target_state, now, frame.delegation_id],
+                    params![target_state, now, delegation.id],
                 )?;
             }
             DelegationEventData::Interaction { interaction } => {
@@ -4600,7 +4629,7 @@ impl Store {
                 tx.execute(
                     "UPDATE delegations SET result_summary_json = ?1, updated_at = ?2
                      WHERE id = ?3 AND state IN ('running', 'waiting')",
-                    params![summary_json, now, frame.delegation_id],
+                    params![summary_json, now, delegation.id],
                 )?;
             }
             DelegationEventData::Terminal {
@@ -4619,7 +4648,7 @@ impl Store {
                     }
                     None => delegation.result_summary_json.clone(),
                 };
-                let result_event_id = format!("{}:result", frame.delegation_id);
+                let result_event_id = format!("{}:result", delegation.id);
                 tx.execute(
                     "UPDATE delegations
                      SET state = ?1,
@@ -4638,7 +4667,7 @@ impl Store {
                         summary_json,
                         now,
                         result_event_id,
-                        frame.delegation_id
+                        delegation.id
                     ],
                 )?;
                 became_terminal = true;
@@ -4648,14 +4677,14 @@ impl Store {
 
         let event = append_delegation_event_fifo_tx(
             tx,
-            &frame.delegation_id,
-            Some(daemon_seq),
-            Some(&frame.event_id),
+            &delegation.id,
+            identity.map(|(seq, _)| seq),
+            identity.map(|(_, id)| id),
             kind,
-            &payload_json,
+            payload_json,
             now,
         )?;
-        let mut updated = read_delegation_tx(tx, &frame.delegation_id)?
+        let mut updated = read_delegation_tx(tx, &delegation.id)?
             .ok_or_else(|| DelegationDbError::Internal("delegation missing after event".into()))?;
         if let Some(term_state) = terminal_state_reached {
             if term_state == DelegationTerminalState::Cancelled {
@@ -4671,7 +4700,7 @@ impl Store {
             let projected: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE session_id=?1 AND request_id=?2 AND attempt_id=?3)
                   AND NOT EXISTS(SELECT 1 FROM chat_events WHERE session_id=?1 AND request_id=?2 AND kind='terminal')",
-                params![frame.child_session_id,frame.child_request_id,updated.id], |row| row.get(0))?;
+                params![delegation.reserved_child_session_id,delegation.child_request_id,updated.id], |row| row.get(0))?;
             if projected {
                 let status = if term_state == DelegationTerminalState::Cancelled {
                     "interrupted"
@@ -4680,8 +4709,8 @@ impl Store {
                 };
                 let terminal = Self::append_event_with_identity_tx(
                     tx,
-                    &frame.child_session_id,
-                    &frame.child_request_id,
+                    &delegation.reserved_child_session_id,
+                    &delegation.child_request_id,
                     None,
                     None,
                     "terminal",
@@ -4691,14 +4720,14 @@ impl Store {
                 chat_events.push((updated.account_id, terminal));
                 for event in Self::expire_open_interactions_tx(
                     tx,
-                    &frame.child_session_id,
-                    &frame.child_request_id,
+                    &delegation.reserved_child_session_id,
+                    &delegation.child_request_id,
                     now,
                 )? {
                     chat_events.push((updated.account_id, event));
                 }
             }
-            updated = read_delegation_tx(tx, &frame.delegation_id)?.ok_or_else(|| {
+            updated = read_delegation_tx(tx, &delegation.id)?.ok_or_else(|| {
                 DelegationDbError::Internal("delegation missing after cancel convergence".into())
             })?;
         }
@@ -5417,12 +5446,6 @@ impl Store {
         })
     }
 
-    /// Apply a validated `delegation_sync_done` from the current target connection generation.
-    /// Conservative profile only accepts `needs_verification` (wire six reasons
-    /// only), never writes parent results, and advances generation atomically in
-    /// the same transaction as lifecycle convergence. A new generation is only
-    /// accepted for a current-round `done(needs_verification)` validated by the
-    /// Server round coordinator before this transaction.
     pub fn apply_delegation_sync_done(
         &self,
         environment_id: &str,
@@ -5430,10 +5453,27 @@ impl Store {
         done: &DelegationSyncDone,
         now: i64,
     ) -> Result<Vec<(String, bool)>, DelegationDbError> {
-        if !validate_delegation_sync_done(done) {
+        self.apply_delegation_sync_with_events(environment_id, generation, done, now)
+            .map(|result| result.capabilities)
+    }
+
+    pub(crate) fn apply_delegation_sync_with_events(
+        &self,
+        environment_id: &str,
+        generation: u64,
+        done: &DelegationSyncDone,
+        now: i64,
+    ) -> Result<DelegationSyncOutcome, DelegationDbError> {
+        if !validate_delegation_sync_done(done)
+            || done.environment_id != environment_id
+            || done.connection_generation != generation
+        {
             return Err(DelegationDbError::InvalidRequest);
         }
         for status in &done.delegations {
+            if status.receipt.is_some() {
+                continue;
+            }
             if status.sync_state != DelegationSyncState::NeedsVerification
                 || status.reason.is_none()
                 || status.authoritative_state.is_some()
@@ -5456,7 +5496,7 @@ impl Store {
         let gen_i64 = i64::try_from(generation).map_err(|_| DelegationDbError::InvalidRequest)?;
         let mut conn = self.conn.lock().expect("database mutex poisoned");
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut capability_updates = Vec::new();
+        let mut outcome = DelegationSyncOutcome::default();
         for status in &done.delegations {
             let Some(delegation) = read_delegation_tx(&tx, &status.delegation_id)? else {
                 continue;
@@ -5470,7 +5510,7 @@ impl Store {
                 // Old generation frame: zero side effects.
                 continue;
             }
-            capability_updates.push((
+            outcome.capabilities.push((
                 delegation.target_instance_id.clone(),
                 status.supports_delegation,
             ));
@@ -5479,15 +5519,56 @@ impl Store {
                 // rewrite delivery here.
                 continue;
             }
-            let Some(reason) = status.reason else {
-                continue;
-            };
             // A replacement can finish sync before the old connection tears
             // down. Seal its outstanding stops before advancing the fence,
             // including on delegations that were already uncertain.
             if generation > delegation.target_connection_generation {
                 converge_or_seal_unsettled_cancel_targets_tx(&tx, Some(&delegation.id), now)?;
             }
+            if let Some(receipt) = &status.receipt {
+                if generation <= delegation.target_connection_generation
+                    || receipt.parent_session_id != delegation.parent_session_id
+                    || receipt.child_session_id != delegation.reserved_child_session_id
+                    || receipt.child_request_id != delegation.child_request_id
+                    || receipt.instance_id != delegation.target_instance_id
+                {
+                    return Err(DelegationDbError::BindingMismatch);
+                }
+                let data = DelegationEventData::Terminal {
+                    state: receipt.state,
+                    error_code: (receipt.state == DelegationTerminalState::Failed)
+                        .then(|| "query_failed".into()),
+                    summary: receipt.summary.clone(),
+                };
+                validate_delegation_event_data(&data)
+                    .map_err(|_| DelegationDbError::InvalidRequest)?;
+                if let Some(summary) = &delegation.result_summary_json
+                    && Some(
+                        &serde_json::from_str(summary)
+                            .map_err(|_| DelegationDbError::EventConflict)?,
+                    ) != receipt.summary.as_ref()
+                {
+                    return Err(DelegationDbError::EventConflict);
+                }
+                if delegation.child_session_id.is_none() {
+                    Self::materialize_child_session_tx(&tx, &delegation, now)?;
+                }
+                tx.execute("UPDATE delegations SET target_connection_generation=?1,
+                    child_session_id=reserved_child_session_id, child_confirmed_at=coalesce(child_confirmed_at,?2),
+                    state='running',uncertain_reason=NULL,needs_verification=0 WHERE id=?3",
+                    params![gen_i64,now,delegation.id])?;
+                let payload =
+                    serde_json::to_string(&data).map_err(|_| DelegationDbError::InvalidRequest)?;
+                let (_, events) = Self::append_first_turn_tx(
+                    &tx, delegation, &data, "terminal", &payload, None, now,
+                )?;
+                outcome.events.extend(events);
+                outcome.recovered.push(status.delegation_id.clone());
+                continue;
+            }
+            let Some(reason) = status.reason else {
+                continue;
+            };
             if delegation.state == DelegationState::Uncertain {
                 // Preserve a more specific existing uncertain reason and never
                 // append a duplicate verification_required event; only advance
@@ -5558,7 +5639,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(capability_updates)
+        Ok(outcome)
     }
 
     /// Bounded event pagination with exact v0.6 §5.5 B `cursor_expired` formula:
@@ -9785,6 +9866,45 @@ mod tests {
         let after = store.chat_session_detail(child, 1).unwrap().unwrap();
         assert_eq!(after.active_request_id, None);
         assert_eq!(after.interactions[0].state, "expired");
+    }
+
+    #[test]
+    fn reconnect_only_settles_the_original_first_turn_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = open_test_store(&dir.path().join("db"));
+        let (id, parent, child, request, env) = (
+            "dlg_sync_0123456789",
+            "ses_parent_0123456789",
+            "ses_child_0123456789",
+            "creq_sync_0123456789",
+            "env_sync",
+        );
+        seed_running_delegation_for_queue(&store, id, parent, child, request, env);
+        store
+            .converge_delegations_on_connection_teardown(env, 1, 13)
+            .unwrap();
+        let row = || store.find_delegation_by_id_internal(id).unwrap().unwrap();
+        let apply = |req: &str, generation: u64, state: &str| {
+            let done = serde_json::from_value(serde_json::json!({
+                "type":"delegation_sync_done","environment_id":env,
+                "connection_generation":generation,"expected_system_account":"alice_os",
+                "delegations":[{"delegation_id":id, "child_confirmed":true, "sync_state":"synced",
+                    "receipt":{"child_request_id":req,"child_session_id":child,"parent_session_id":parent,
+                    "instance_id":"opencode-work","state":state}}]
+            })).unwrap();
+            store.apply_delegation_sync_done(env, generation, &done, 14)
+        };
+        assert!(apply("other_child_request", 2, "succeeded").is_err());
+        assert!(apply(request, 1, "succeeded").is_err());
+        assert!(row().needs_verification);
+        apply(request, 2, "cancelled").unwrap();
+        let after = row();
+        assert_eq!(after.state, clowder_protocol::DelegationState::Cancelled);
+        assert_eq!(after.last_daemon_seq, 0);
+        assert!(!after.needs_verification);
+        apply(request, 3, "succeeded").unwrap();
+        assert_eq!(row().last_event_seq, after.last_event_seq);
+        assert_eq!(row().state, after.state);
     }
 
     fn seed_running_delegation_for_queue(

@@ -333,6 +333,24 @@ test.each([
   expect(requests()[1]![1]?.headers).toEqual(requests()[0]![1]?.headers)
 })
 
+test('a known first turn is checked by original key until the same delegation returns a terminal', async () => {
+  let attempt = 0
+  const { user, edit, confirm, requests } = await prepare(async url => url === create
+    ? Response.json({ ...receipt, state: 'uncertain' }, { status: 202 })
+    : Response.json({ ...lookupReceipt, state: 'cancelled', ...(attempt++ === 0 ? { delegation_id: 'dlg_other_0123456789' } : {}) }))
+  edit('recover')
+  await user.click(confirm)
+  await screen.findByText(/派发时状态.*待核对/)
+  await user.click(screen.getByRole('button', { name: '核对派发结果' }))
+  await screen.findByText(/派发结果待核对/)
+  expect(screen.queryByText(/已取消/)).toBeNull()
+  await user.click(screen.getByRole('button', { name: '核对派发结果' }))
+  await screen.findByText(/核对时状态.*已取消/)
+  expect(requests().map(([url]) => url)).toEqual([create, create + '/lookup', create + '/lookup'])
+  for (const [, query] of requests().slice(1)) expect(query?.headers).toEqual(requests()[0]![1]?.headers)
+  expect(screen.queryByText('核对派发结果')).toBeNull()
+})
+
 test('missing_lookup_stays_uncertain', async () => {
   const { user, edit, confirm, requests } = await prepare(async url => url === create
     ? Response.json({ error: 'internal_error' }, { status: 500 })
