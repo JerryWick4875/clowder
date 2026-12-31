@@ -965,11 +965,11 @@ test('batch controls use the observed revision and require a new query after a l
   const fetch = vi.fn(async (_url: string, options: RequestInit) => {
     const request = JSON.parse(String(options.body))
     if (request.action === 'resume_batch') throw new Error('disconnected')
-    const paused = request.action === 'pause_batch'
+    const paused = request.action === 'pause_batch' || fetch.mock.calls.length > 3
     const batch = {
       id: 'selected', slots: 1, used: 1, control: { paused, enabled: true, revision: paused ? 5 : 4 },
       items: [42, 43].map(number => ({
-        number, reason: number === 42 ? '正在创建工作树' : '等待开发名额', occupied: number === 42,
+        number, stage: number === 42 ? 'running' : 'queued', reason: number === 42 ? '正在创建工作树' : '等待开发名额', occupied: number === 42,
         branch: 'feat/' + number, task: 'task-' + number, request: 'req-' + number, revision: 2, attempt: 'one',
       })),
     }
@@ -985,9 +985,9 @@ test('batch controls use the observed revision and require a new query after a l
   await screen.findByRole('alert')
   expect(screen.queryByRole('button', { name: '恢复领取' })).toBeNull()
   const calls = fetch.mock.calls.map(([, options]) => JSON.parse(String(options.body)))
-  expect(calls.map(c => c.action)).toEqual(['batch_status', 'pause_batch', 'resume_batch'])
-  expect(calls[1].approvals).toEqual({ id: 'selected', revision: 4 })
-  expect(calls[2].approvals).toEqual({ id: 'selected', revision: 5 })
+  expect(calls.map(c => c.action)).toEqual(['batch_status', 'batch_status', 'pause_batch', 'batch_status', 'resume_batch'])
+  expect(calls[2].approvals).toEqual({ id: 'selected', revision: 4 })
+  expect(calls[4].approvals).toEqual({ id: 'selected', revision: 5 })
 })
 
 test('review verdict previews every disposition and never submits an approval or retries a lost write', async () => {
@@ -1437,4 +1437,76 @@ test('spec acceptance needs a separate approval for each AC and only queries a l
   expect(actions.map(a => a.action)).toEqual(['history', 'inspect', 'confirm', 'history'])
   expect(actions[2]).toMatchObject({ request_id: actions[1]?.request_id, confirmation: 'once',
     review: { original: 'review', spec: { merge: 'merged', approved: rows.map(r => r.id) } } })
+})
+
+test('批次汇总占用与待办，开关已被其他端切换时只刷新', async () => {
+  const actions: string[] = []
+  vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    actions.push(input.action)
+    const paused = actions.length > 1
+    const batch = {
+      id: 'selected', slots: 2, used: 2, control: { paused, enabled: true, revision: paused ? 1 : 0 },
+      items: ['rework', 'running', 'queued'].map((stage, i) => ({
+        number: i + 42, stage, reason: ['返修中，保留原绑定', '正在创建工作树', '等待开发名额'][i],
+        occupied: i < 2, task: 'task-' + i, request: 'req-' + i, revision: 2, attempt: 'first', branch: 'feat/' + i,
+      })),
+    }
+    return Response.json({ ...input, batch })
+  })
+  const trial = { batch: [42, 43, 44], repo, revision: 'trial', csrfToken: 'session', revalidate: async () => true }
+  const { rerender } = render(<TicketPreview {...trial} live={[online]} />)
+  fireEvent.click(screen.getByText('查询批次'))
+  await screen.findByText('运行中 1')
+  expect(screen.getByText('排队 1')).toBeTruthy()
+  expect(screen.getByText('返修 1')).toBeTruthy()
+  expect(screen.getByText('待本人动作 1')).toBeTruthy()
+  fireEvent.click(screen.getByText('暂停领取'))
+  await screen.findByText('恢复领取')
+  expect(actions).toEqual(['batch_status', 'batch_status'])
+  rerender(<TicketPreview {...trial} live={[{ ...online, connection_generation: 3 }]} />)
+  expect(screen.queryByText('恢复领取')).toBeNull()
+  fireEvent.click(screen.getByText('查询批次'))
+  await screen.findByText('恢复领取')
+  fireEvent(window, new Event('blur'))
+  expect(screen.queryByText('恢复领取')).toBeNull()
+  fireEvent(window, new Event('focus'))
+  expect(actions).toEqual(['batch_status', 'batch_status', 'batch_status'])
+})
+
+test('并行开发按原号定位检查、评审和 PR，换了尝试时不打开操作入口', async () => {
+  const past = { head: 'c'.repeat(40), tree: 'd'.repeat(40) }
+  const task = {
+    number: 42, task_id: 'one', bound_request: 'bound', attempt_id: 'first', request: 'check-1',
+    pending: [{ step: 'publication', request: 'publish-1' }, { step: 'report', request: 'report-1' }],
+    session_id: 'root', environment_id: 'env', system_account: 'alice', generation: 2,
+    instance_id: 'tool', directory: '/trial', branch: 'feat/42', base: 'a'.repeat(40),
+    head: 'b'.repeat(40), tree: 'e'.repeat(40), stage: 'unknown', step: 'claim', needs_review: true,
+    versions: [
+      { ...past, kind: 'check', request: 'check-1' },
+      { ...past, kind: 'review', request: 'audit-1', round: 1, check: 'check-1', interrupted: true },
+      { ...past, kind: 'draft', request: 'draft-1', pull: 73 },
+    ],
+  }
+  const actions: string[] = []
+  vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    actions.push(input.action)
+    return Response.json(input.action === 'oversight' ? { ...input, tasks: [task] }
+      : { ...input, ...task, attempt_id: 'other', bound_request: 'different', check_recipe: 'just_check_v1' })
+  })
+  render(<TicketPreview binding live={[online]} repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  fireEvent.click(screen.getByText('查看并行开发'))
+  fireEvent.click(await screen.findByText('版本与原请求'))
+  expect(screen.getByText('证据发布待核对 · publish-1')).toBeTruthy()
+  expect(screen.getByText('范围外问题登记待核对 · report-1')).toBeTruthy()
+  expect(screen.getByText('主任务记录 · check-1')).toBeTruthy()
+  expect(screen.getByText('审核已中止，没有可用结论')).toBeTruthy()
+  for (const label of ['检查 · check-1', '第 1 轮评审 · audit-1', 'PR #73 创建时 · draft-1']) {
+    expect(screen.getByText(label).nextElementSibling?.textContent).toContain(past.head)
+  }
+  fireEvent.click(screen.getByText('打开 #42 的原入口'))
+  await screen.findByRole('alert')
+  expect(screen.queryByText('核对候选版本')).toBeNull()
+  expect(actions).toEqual(['oversight', 'lookup'])
 })

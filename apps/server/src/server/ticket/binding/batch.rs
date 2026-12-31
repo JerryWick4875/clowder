@@ -524,38 +524,64 @@ impl Trial {
             if e.status.occupies() {
                 used += 1
             }
-            let reason = match &e.status {
-                Merged { commit, .. } => format!("已验收并合入主干 · {}", commit),
-                BaseChanged => "主干已变化，未派发。请重新核对并批准新基线".into(),
-                Released => "已正式释放，尚未核实合入".into(),
-                Blocked => "候选、前置或工作树已变化，未派发，请本人核对".into(),
-                Queued if stale => "授权失效，未派发".into(),
-                Queued if stopped => "调度已停止，未派发，待核对".into(),
-                Queued if e.control.paused => "已暂停领取，未派发".into(),
-                _ if verified.contains(task) => verified_reason(task)?.into(),
-                _ if stale => "授权失效，待核对".into(),
-                Review | Rework if stopped => "调度已停止，交付待核对，保留名额".into(),
-                Review | Rework if exit.is_some() => "交付待核对，保留名额".into(),
-                Queued => task.wait_reason(&rows).unwrap_or_else(|| {
-                    if matches!(exit, Some(SchedulerExit::Idle)) {
-                        "本轮调度已结束，未派发，请本人核对".into()
-                    } else {
-                        "等待派发".into()
+            let (stage, reason): (_, String) = match &e.status {
+                Merged { commit, .. } => ("done", format!("已验收并合入主干 · {}", commit)),
+                BaseChanged => (
+                    "action",
+                    "主干已变化，未派发。请重新核对并批准新基线".into(),
+                ),
+                Released => ("done", "已正式释放，尚未核实合入".into()),
+                Blocked => (
+                    "action",
+                    "候选、前置或工作树已变化，未派发，请本人核对".into(),
+                ),
+                Queued if stale => ("action", "授权失效，未派发".into()),
+                Queued if stopped => ("unknown", "调度已停止，未派发，待核对".into()),
+                Queued if e.control.paused => ("queued", "已暂停领取，未派发".into()),
+                _ if verified.contains(task) => {
+                    let stage = match e.status {
+                        Review => "review",
+                        Rework => "rework",
+                        _ if task.step == Step::Implement => "action",
+                        _ => "unknown",
+                    };
+                    (stage, verified_reason(task)?.into())
+                }
+                _ if stale => ("unknown", "授权失效，待核对".into()),
+                Review | Rework if stopped => {
+                    ("unknown", "调度已停止，交付待核对，保留名额".into())
+                }
+                Review | Rework if exit.is_some() => ("unknown", "交付待核对，保留名额".into()),
+                Queued => match task.wait_reason(&rows) {
+                    Some(reason) => ("queued", reason),
+                    None if matches!(exit, Some(SchedulerExit::Idle)) => {
+                        ("action", "本轮调度已结束，未派发，请本人核对".into())
                     }
-                }),
-                Unverified => "结果待核对，保留名额".into(),
-                Review => "已领取，等待评审".into(),
-                Rework => "返修中，保留原绑定".into(),
-                Active => active_reason(
-                    task.step,
-                    task.phase,
-                    task.creation.as_ref()?.result.is_some(),
-                    stopped,
-                )
-                .into(),
+                    None => ("queued", "等待派发".into()),
+                },
+                Unverified => ("unknown", "结果待核对，保留名额".into()),
+                Review => ("review", "已领取，等待评审".into()),
+                Rework => ("rework", "返修中，保留原绑定".into()),
+                Active => {
+                    let stage = match (task.step, task.phase) {
+                        (Step::Claim(Comment), Phase::Confirmed) => "action",
+                        _ if stopped || task.phase == Phase::Unknown => "unknown",
+                        _ => "running",
+                    };
+                    (
+                        stage,
+                        active_reason(
+                            task.step,
+                            task.phase,
+                            task.creation.as_ref()?.result.is_some(),
+                            stopped,
+                        )
+                        .into(),
+                    )
+                }
             };
             items.push(json!({"number":task.target.ticket.number,"task":task.task_id,"attempt":task.attempt_id,
-                "branch":b.branch,"request":task.request_id,"revision":task.revision,"reason":reason,"occupied":e.status.occupies()}));
+                "branch":b.branch,"request":task.request_id,"revision":task.revision,"stage":stage,"reason":reason,"occupied":e.status.occupies()}));
         }
         let control =
             control.map(|c| json!({"revision":c.revision,"paused":c.paused,"enabled":enabled}));

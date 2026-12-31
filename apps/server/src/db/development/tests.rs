@@ -943,8 +943,12 @@ fn exercise_review(interrupted: bool, released: bool) {
     let check = db
         .begin_check(1, login, "check", &current(), &version)
         .unwrap();
+    let state = || db.oversight_state(1, source.ticket.repository_id).unwrap();
+    let queued = state();
     db.acquire_resource(1, login, &current(), "check", None)
         .unwrap();
+    assert_ne!(queued, state());
+    assert!(!queued.is_empty());
     db.finish_check(
         1,
         &check,
@@ -976,6 +980,11 @@ fn exercise_review(interrupted: bool, released: bool) {
     assert!(send(login, "stale", "old").is_err());
     assert!(send(login + 1, "wrong", "saved").is_err());
     let pending = send(login, "first", "saved").unwrap();
+    assert_eq!(
+        db.pending_effects(1, &current).unwrap(),
+        [json!({"step":"publication","request":"first"})]
+    );
+    assert!(db.pending_effects(2, &current).unwrap().is_empty());
     assert!(send(login, "race", "saved").is_err());
     assert!(save("other", Some("saved"), proof.clone()).is_err());
     assert!(
@@ -1184,7 +1193,12 @@ fn exercise_review(interrupted: bool, released: bool) {
         )
         .is_err()
     );
+    assert!(db.pending_effects(1, &current).unwrap().is_empty());
     reserve("once").unwrap();
+    assert_eq!(
+        db.pending_effects(1, &current).unwrap(),
+        [json!({"step":"verdict","request":"once"})]
+    );
     assert!(reserve("race").is_err());
     assert!(save("during", Some("saved"), proof.clone()).is_err());
     assert!(db.verdict_history(1, &current).unwrap().is_empty());

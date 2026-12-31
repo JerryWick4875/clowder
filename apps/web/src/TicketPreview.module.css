@@ -94,3 +94,17 @@
 .ready a {
   color: var(--accent);
 }
+
+.versions summary {
+  padding: var(--space-2) 0;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.versions dl {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.versions dd {
+  font: var(--size-caption) / 1.6 var(--font-code);
+}

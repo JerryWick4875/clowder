@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { Badge, Button } from '@clowder/ui'
 import { GitBranch } from 'lucide-react'
 import { newRequestId } from './requestId'
+import { stages, TaskSummary, type Stage } from './TaskSummary'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
 
@@ -26,7 +27,7 @@ type Preview = {
 type Status = {
   id: string; used: number; slots: number
   control?: { revision: number; paused: boolean; enabled: boolean } | null
-  items: { number: number; occupied: boolean; reason: string; branch: string; request: string; revision: number; task: string; attempt: string }[]
+  items: { number: number; occupied: boolean; reason: string; stage: Stage; branch: string; request: string; revision: number; task: string; attempt: string }[]
 }
 
 const text = (s: unknown) => typeof s === 'string' && !!s.trim()
@@ -38,6 +39,18 @@ function matches(plan: Preview, selected: number[], slots: number) {
       [item.title, item.issue_id, item.constraints, item.directory, item.session].every(text) &&
       [item.acceptance, item.files].every(list => Array.isArray(list) && list.length && list.every(text)) &&
       Array.isArray(item.dependencies) && item.dependencies.every(Number.isSafeInteger))
+}
+
+function valid(batch: Status, numbers: number[]) {
+  const control = batch?.control
+  return batch && text(batch.id) && (control == null || (Number.isSafeInteger(control.revision) &&
+    control.revision >= 0 && typeof control.paused === 'boolean' && typeof control.enabled === 'boolean')) &&
+    Array.isArray(batch.items) && batch.items.length > 0 && batch.items.every(item => numbers.includes(item.number) &&
+      Object.hasOwn(stages, item.stage) && typeof item.occupied === 'boolean' &&
+      [item.reason, item.branch, item.task, item.request, item.attempt].every(text)) &&
+    new Set(batch.items.map(item => item.number)).size === batch.items.length &&
+    Number.isSafeInteger(batch.slots) && batch.slots > 0 && batch.slots <= batch.items.length &&
+    batch.used === batch.items.filter(item => item.occupied).length && batch.used <= batch.slots
 }
 
 export function DevelopmentBatch({ numbers, repo, revision, csrfToken, revalidate }: Trial) {
@@ -72,16 +85,31 @@ export function DevelopmentBatch({ numbers, repo, revision, csrfToken, revalidat
         ? { approvals: { id: status.id, revision: status.control.revision } }
         : inspect ? { approvals: { numbers: selected, slots } } : start && plan
         ? { confirmation: plan.confirmation, approvals: { slots, actions: plan.items.map(item => item.actions) } } : {}
-      if (!await revalidate(signal)) throw new Error()
-      const response = await fetch('/api/github/binding', {
-        method: 'POST', credentials: 'same-origin', redirect: 'error', signal,
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
-        body: JSON.stringify({ repo, revision, request_id: request, action, ...details }),
-      })
-      if (!response.ok) throw new Error()
-      const data = await response.json()
-      if (data.request_id !== request || data.repo !== repo || data.revision !== revision || !await revalidate(signal)) throw new Error()
-      signal.throwIfAborted()
+      const submit = async (payload: { request_id: string; action: string }) => {
+        if (!await revalidate(signal)) throw new Error()
+        signal.throwIfAborted()
+        const response = await fetch('/api/github/binding', {
+          method: 'POST', credentials: 'same-origin', redirect: 'error', signal,
+          headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+          body: JSON.stringify({ repo, revision, ...payload }),
+        })
+        if (!response.ok) throw new Error()
+        const data = await response.json()
+        if (data.request_id !== payload.request_id || data.repo !== repo || data.revision !== revision || !await revalidate(signal)) throw new Error()
+        signal.throwIfAborted()
+        return data
+      }
+      if (switching && status?.control) {
+        const current = (await submit({ request_id: newRequestId(), action: 'batch_status' })).batch
+        if (!valid(current, numbers) || current.id !== status.id) throw new Error()
+        if (!current.control?.enabled || current.control.revision !== status.control.revision ||
+            current.control.paused !== status.control.paused) {
+          setStatus(current)
+          setError('领取状态已变化。已重新读取，请核对后再操作。')
+          return
+        }
+      }
+      const data = await submit({ request_id: request, action, ...details })
       if (inspect) {
         if (!matches(data.batch, selected, slots)) throw new Error()
         id.current = request
@@ -89,12 +117,7 @@ export function DevelopmentBatch({ numbers, repo, revision, csrfToken, revalidat
       } else {
         const batch: Status | null = data.batch
         if (switching && batch?.id !== status?.id) throw new Error()
-        const control = batch?.control
-        if (control != null && (!Number.isSafeInteger(control.revision) || control.revision < 0 ||
-          typeof control.paused !== 'boolean' || typeof control.enabled !== 'boolean')) throw new Error()
-        if ((start && batch?.id !== request) || (batch !== null &&
-          (!text(batch.id) || !Array.isArray(batch.items) || !batch.items.every(item => numbers.includes(item.number) &&
-            [item.reason, item.branch, item.task, item.request, item.attempt].every(text))))) throw new Error()
+        if ((start && batch?.id !== request) || (batch !== null && !valid(batch, numbers))) throw new Error()
         setStatus(batch)
       }
     } catch {
@@ -171,6 +194,7 @@ export function DevelopmentBatch({ numbers, repo, revision, csrfToken, revalidat
     </section>}
     {status && <section className={css.binding}>
       <h2>开发名额已用 {status.used} / {status.slots}</h2>
+      <TaskSummary items={status.items.map(item => item.stage)} />
       <div className={styles.note}>批次 {status.id} · 查询时的状态</div>
       {control && <div role="status">
         {control.paused ? '已暂停领取。' : '未暂停领取。'}
@@ -183,7 +207,7 @@ export function DevelopmentBatch({ numbers, repo, revision, csrfToken, revalidat
         {query}
       </div>
       {status.items.map(item => <article key={item.number} className={styles.panel}>
-        <div className={css.actions}><Badge tone={item.occupied ? 'accent' : 'neutral'}>#{item.number}</Badge>{item.reason}</div>
+        <div className={css.actions}><Badge tone={item.occupied ? 'accent' : 'neutral'}>#{item.number}</Badge><strong>{stages[item.stage]}</strong>{item.reason}</div>
         <details><summary>{item.branch} · 修订 {item.revision}</summary>
           <dl><dt>任务</dt><dd>{item.task}</dd><dt>尝试</dt><dd>{item.attempt}</dd><dt>请求</dt><dd>{item.request}</dd></dl>
         </details>

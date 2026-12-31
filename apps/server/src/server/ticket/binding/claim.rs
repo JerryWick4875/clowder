@@ -222,9 +222,7 @@ impl Trial {
         if let Some(recipe) = &self.registration.check_recipe {
             response["check_recipe"] = json!(recipe);
         }
-        if self.registration.review_delivery_v1.is_some() {
-            response["attempt_id"] = json!(task.attempt_id);
-        }
+        response["attempt_id"] = json!(task.attempt_id);
         response["claim_request"] = json!(plan.request_id);
         response["effect"] = json!(effect);
         response["actor"] = json!(plan.actor);

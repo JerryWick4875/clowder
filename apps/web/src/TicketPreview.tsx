@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { Badge, Button, Input } from '@clowder/ui'
 import { BookOpenCheck, GitBranch } from 'lucide-react'
 import { DevelopmentPatch, validPatches, type Patches, type PatchIndex } from './DevelopmentPatch'
+import { ParallelTasks, type TaskCard } from './TaskSummary'
 import { ResourceScope } from './ResourceQueue'
 import { ProjectChecks } from './ProjectChecks'
 import { newRequestId } from './requestId'
@@ -87,7 +88,7 @@ type LiveEnvironment = {
   connection_generation: number | null
 }
 
-type Trial = {
+export type Trial = {
   batch?: number[]
   live?: LiveEnvironment[] | null
   index?: PatchIndex
@@ -105,11 +106,35 @@ type Trial = {
 }
 
 export function TicketPreview(props: Trial) {
-  return props.batch ? <DevelopmentBatch key={props.revision} {...props} numbers={props.batch} /> : <SingleTicket key={props.revision} {...props} />
+  return props.batch ? <Supervision {...props} /> : <SingleTicket key={props.revision} {...props} />
+}
+
+function Supervision(props: Trial & { close?: () => void }) {
+  const [suspended, setSuspended] = useState(document.hidden || !navigator.onLine)
+  useLayoutEffect(() => {
+    const suspend = () => setSuspended(true)
+    const resume = () => setSuspended(document.hidden || !navigator.onLine)
+    const events = { blur: suspend, focus: resume, offline: suspend, online: resume, pagehide: suspend, pageshow: resume }
+    for (const [name, handler] of Object.entries(events)) window.addEventListener(name, handler)
+    document.addEventListener('visibilitychange', resume)
+    return () => {
+      for (const [name, handler] of Object.entries(events)) window.removeEventListener(name, handler)
+      document.removeEventListener('visibilitychange', resume)
+    }
+  }, [])
+  if (suspended || props.live === null) return <main className={styles.content}>
+    <p role="status">连接或焦点已变化，恢复后请重新查询原记录。</p>
+  </main>
+  const key = JSON.stringify([props.repo, props.revision, props.batch, props.csrfToken,
+    props.live?.map(e => [e.id, e.system_account, e.status, e.schedulable, e.connection_generation])])
+  return props.batch ? <DevelopmentBatch key={key} {...props} numbers={props.batch} />
+    : <ParallelTasks key={key} {...props} open={task =>
+      <WorktreeBinding {...props} number={task.number} selected={task} />} />
 }
 
 function SingleTicket(props: Trial) {
   const { repo, revision, csrfToken, revalidate } = props
+  const [overview, setOverview] = useState(false)
   const [input, setInput] = useState(props.index ? String(props.index.number) : '')
   const [ticket, setTicket] = useState<Ticket | null>(null)
   const [confirming, setConfirming] = useState(false)
@@ -175,6 +200,7 @@ function SingleTicket(props: Trial) {
     }
   }
 
+  if (overview && props.binding) return <Supervision {...props} close={() => setOverview(false)} />
   const candidate = ticket?.candidate && !ticket.reasons.length && !ticket.dependencies.length &&
     ready(ticket)
   const canConfirm = candidate || (props.publicRead && verifiedCandidate(ticket))
@@ -185,6 +211,7 @@ function SingleTicket(props: Trial) {
     <p>{props.publicRead ? '公开仓库 · 匿名只读。不会领取票据。可换号查看同仓其他票据。' :
       props.sandbox ? '隔离替身 · 票据仅展示读取时的状态。领取需另行确认，不会写入真实 GitHub 或启动实现。' :
       '仅查看当前仓库的内容。不会领取票据或向会话发送指令。'}</p>
+    {props.binding && <Button disabled={busy} onClick={() => { reset(''); setOverview(true) }}>查看并行开发</Button>}
     {!confirming && <form className={css.lookup} onSubmit={event => { event.preventDefault(); void read() }}>
       <Input label="票号" inputMode="numeric" autoComplete="off" value={input}
         onChange={event => reset(event.target.value)} placeholder="例如 42" />
@@ -309,8 +336,9 @@ function sessionMode(view: Binding) {
   return view.patches.phase === 'Confirmed' ? '受限工作树写入 · 本轮已结束' : '受限工作树写入 · 等待本次审批'
 }
 
-function WorktreeBinding({ release, creation, index, number, repo, revision, digest, csrfToken, revalidate, sandbox, development, patch, live }: Trial & {
+function WorktreeBinding({ selected, release, creation, index, number, repo, revision, digest, csrfToken, revalidate, sandbox, development, patch, live }: Trial & {
   number: number
+  selected?: TaskCard
   digest?: string
 }) {
   const [view, setView] = useState<Binding>()
@@ -339,7 +367,13 @@ function WorktreeBinding({ release, creation, index, number, repo, revision, dig
       setError('专用连接已变化，请重新核对新开发会话。')
     }
   }, [development, live, view])
-  useLayoutEffect(() => () => pending.current?.abort(), [])
+  useLayoutEffect(() => {
+    if (selected) void run('lookup')
+    return () => {
+      pending.current?.abort()
+      pending.current = null
+    }
+  }, [selected])
   useLayoutEffect(() => { if (view || error) result.current?.focus() }, [view, error])
 
   async function run(action: Action, answer?: Patches['receipts'][number]['answer']) {
@@ -370,6 +404,8 @@ function WorktreeBinding({ release, creation, index, number, repo, revision, dig
     setError('')
     setView(undefined)
     try {
+      if (selected && !await revalidate(signal)) throw new Error()
+      signal.throwIfAborted()
       const response = await fetch('/api/github/binding', {
         method: 'POST', credentials: 'same-origin', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
@@ -397,6 +433,8 @@ function WorktreeBinding({ release, creation, index, number, repo, revision, dig
       if (![data.session_id, data.environment_id, data.instance_id, data.system_account,
         data.directory, data.branch].every(text) || !Number.isSafeInteger(data.generation) || data.generation < 1 ||
         !/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(data.base)) throw new Error()
+      if (selected && (['task_id', 'attempt_id', 'bound_request', 'environment_id', 'system_account', 'instance_id',
+        'directory', 'branch', 'session_id', 'generation', 'base'] as const).some(key => data[key] !== selected[key])) throw new Error()
       if (releasing) {
         const r = data.release
         if (!r || !Object.hasOwn(retention, r.status) || !text(data.task_id) || !text(data.attempt_id) ||
