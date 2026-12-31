@@ -97,7 +97,8 @@ pub(super) fn pending(
         .prepare(
             "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=?
         AND (snapshot->>'$.publication' IS NOT NULL OR snapshot->>'$.review' IS NOT NULL
-             OR snapshot->>'$.verdict' IS NOT NULL OR snapshot->>'$.ready' IS NOT NULL) AND phase='Unknown'",
+             OR snapshot->>'$.verdict' IS NOT NULL OR snapshot->>'$.ready' IS NOT NULL
+             OR snapshot->>'$.acceptance' IS NOT NULL) AND phase='Unknown'",
         )?
         .exists(params![owner, task.task_id])?)
 }

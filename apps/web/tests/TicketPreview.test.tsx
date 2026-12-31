@@ -935,3 +935,55 @@ test('Ready needs a new confirmation and only reads the original operation after
     review: { original: 'review', ready: 'edit' } })
   expect(screen.queryByText('确认转为 Ready')).toBeNull()
 })
+
+test('ticket acceptance confirms each AC and recovers a partial write without replaying the comment', async () => {
+  const check = { request_id: 'check', head: 'candidate', tree: 'tree', manifest: 'manifest' }
+  const actions: { action: string; request_id: string }[] = []
+  const rows = Array.from({ length: 10 }, (_, i) => ({
+    id: String(i + 1).padStart(64, '0'),
+    criterion: `- [ ] AC${String(i + 1).padStart(2, '0')} ${'切回对话后，保留原文。'.repeat(27)}`,
+    actual: '保留原文', evidence: `截图 ${i + 1}`,
+  }))
+  expect(new TextEncoder().encode(rows[0]!.criterion)).toHaveLength(902)
+  vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    actions.push(input)
+    if (input.action === 'confirm') throw new Error('lost')
+    const inspect = input.action === 'inspect'
+    return Response.json({ ...check, ...input, bound_request: 'bound', operation: 'review',
+      check_request: 'check', current_check: 'check', completed: true, round: 1,
+      target: { environment_id: 'remote', instance_id: 'audit', system_account: 'tester' },
+      proof_request: 'proof', publication: 'published', status: 'saved', passed: true,
+      assessment: { spec: 'PASS', quality: 'PASS', findings: [] },
+      verdict: { operation: 'edit', pull: { number: 73 }, rows: [], open: [], body: '评审' },
+      ready_pr: true, ready: { operation: 'ready', status: 'ready', actor: 'worker',
+        ci: { target: { base_sha: 'base', branch: 'feat/42-demo' }, merge_tree: 'tree', checks: [] },
+        comment: { url: 'report', body: '验收报告', attachments: [] } },
+      ...(inspect && { confirmation: 'once' }),
+      acceptance: { status: inspect ? 'preview' : actions.length > 1 ? 'partial' : 'available',
+        steps: actions.length > 1 && !inspect ? [{ operation: actions[1]?.request_id, action: 'comment', confirmed: true }] : [],
+        ...(inspect && { operation: input.request_id, rows, comment: '证据链接' }) } })
+  })
+  render(<ReviewRequest repo="demo/client" number={42} task="task" revision="trial" bound="bound" check={check}
+    canReview={false} csrfToken="session" revalidate={async () => true} />)
+  fireEvent.click(screen.getByText('查询审核请求'))
+  fireEvent.click(await screen.findByText('预览本票验收'))
+  const submit = await screen.findByText('确认回写本票') as HTMLButtonElement
+  expect(screen.getByText(/截图 2/)).toBeTruthy()
+  const boxes = screen.getAllByRole('checkbox')
+  expect(boxes).toHaveLength(11)
+  expect(screen.getByText(/AC10 切回对话后/)).toBeTruthy()
+  for (const box of [...boxes].reverse()) if (box !== boxes[1]) fireEvent.click(box)
+  expect(submit.disabled).toBe(true)
+  fireEvent.click(boxes[1]!)
+  fireEvent.click(submit)
+  fireEvent.click(submit)
+  await screen.findByRole('alert')
+  fireEvent.click(screen.getByText('查询审核请求'))
+  await screen.findByText(/证据评论 · 已核实/)
+  expect(actions.map(a => a.action)).toEqual(['history', 'inspect', 'confirm', 'history'])
+  expect(new TextEncoder().encode(JSON.stringify(actions[2])).length).toBeLessThan(8192)
+  expect(actions[2]).toMatchObject({ request_id: actions[1]?.request_id, confirmation: 'once',
+    review: { original: 'review', acceptance: { ready: 'ready', approved: rows.map(r => r.id) } } })
+  expect(screen.queryByText('确认回写本票')).toBeNull()
+})

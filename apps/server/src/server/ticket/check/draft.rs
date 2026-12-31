@@ -55,6 +55,21 @@ impl Trial {
         generation: u64,
         operation: &str,
     ) -> Option<(Value, Value)> {
+        let (command, current, _, _) = self
+            .draft_snapshot(state, task, p, generation, operation, &[])
+            .await?;
+        Some((command, current))
+    }
+
+    pub(super) async fn draft_snapshot(
+        &self,
+        state: &AppState,
+        task: &DevelopmentTask,
+        p: &WorktreePermit,
+        generation: u64,
+        operation: &str,
+        steps: &[Value],
+    ) -> Option<(Value, Value, Preview, Option<u64>)> {
         let claim = task.claim.as_ref()?;
         let b = &task.target.binding;
         let t = &task.target.ticket;
@@ -96,7 +111,7 @@ impl Trial {
         if remote.report != push.report || remote.observed?.head.as_ref() != Some(&b.head) {
             return None;
         }
-        let preview = self.claim_readback(task).await?.1;
+        let (_, preview, accepted) = self.claim_snapshot(task, steps).await?;
         let parent = &preview.ticket["parent"];
         if parent["state"] != "open" {
             return None;
@@ -133,7 +148,7 @@ impl Trial {
             }
             current["pulls"][0]["body"] = command["body"].clone();
         }
-        Some((command, current))
+        Some((command, current, preview, accepted))
     }
 
     pub(super) async fn draft(

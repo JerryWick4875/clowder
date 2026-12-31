@@ -14,6 +14,7 @@ pub(super) struct Input {
     original: Option<String>,
     dispositions: Option<Vec<verdict::Disposition>>,
     pub(super) ready: Option<String>,
+    pub(super) acceptance: Option<acceptance::Input>,
 }
 
 impl Trial {
@@ -150,7 +151,15 @@ impl Trial {
         {
             return None;
         }
-        let saving = review.dispositions.is_some() || promoting;
+        if let Some(accept) = &review.acceptance
+            && (promoting
+                || review.dispositions.is_some()
+                || !self.registration.claim_sandbox.as_ref()?.ticket_acceptance
+                || (input.action == Action::Confirm) != accept.approved.is_some())
+        {
+            return None;
+        }
+        let saving = review.dispositions.is_some() || promoting || review.acceptance.is_some();
         let enabled = self.registration.claim_sandbox.as_ref()?.review_verdict;
         let confirm = input.action == Action::Confirm && !saving;
         if task.claim.as_ref()?.bound_request != review.bound_request

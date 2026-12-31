@@ -121,13 +121,22 @@ impl Trial {
         &self,
         task: &DevelopmentTask,
     ) -> Option<(Value, Preview)> {
+        let (command, preview, _) = self.claim_snapshot(task, &[]).await?;
+        Some((command, preview))
+    }
+
+    pub(in crate::server::ticket) async fn claim_snapshot(
+        &self,
+        task: &DevelopmentTask,
+        steps: &[Value],
+    ) -> Option<(Value, Preview, Option<u64>)> {
         let plan = task.claim.as_ref()?;
         let Step::Claim(effect) = task.step else {
             return None;
         };
         let mut command = self.command(task, plan, effect)?;
         let receipt = self.get(format!("claims/{}", plan.operation(effect))).await;
-        let preview = self
+        let mut preview = self
             .registration
             .preview(task.target.ticket.number as u64, |path| self.get(path))
             .await?;
@@ -154,8 +163,14 @@ impl Trial {
         } else {
             Value::Null
         };
-        (receipt.as_ref() == Some(&command) && matches(plan, effect, ticket.clone(), &comments))
-            .then_some((command, preview))
+        let accepted = if steps.is_empty() {
+            None
+        } else {
+            Some(self.original_ticket(steps, &mut preview, &comments).await?)
+        };
+        (receipt.as_ref() == Some(&command)
+            && matches(plan, effect, preview.ticket.clone(), &comments))
+        .then_some((command, preview, accepted))
     }
 
     pub(super) async fn claim_view(

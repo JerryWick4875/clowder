@@ -17,7 +17,16 @@ type Props = {
   revalidate: (signal: AbortSignal) => Promise<boolean>
 }
 
+type Acceptance = {
+  status: 'available' | 'preview' | 'unknown' | 'partial' | 'complete'
+  operation?: string
+  comment?: string
+  rows?: { id: string; criterion: string; actual: string; evidence: string }[]
+  steps: { operation: string; action: 'comment' | 'check' | 'release'; confirmed: boolean }[]
+}
+
 type View = {
+  acceptance?: Acceptance
   resource?: ResourceStatus
   operation: string
   check_request: string
@@ -56,19 +65,26 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
   useLayoutEffect(() => () => pending.current?.abort(), [])
   useLayoutEffect(() => { if (view || error) result.current?.focus() }, [view, error])
 
-  async function send(action: 'inspect' | 'confirm' | 'history', dispositions?: Row[] | 'ready') {
+  async function send(action: 'inspect' | 'confirm' | 'history', dispositions?: Row[] | 'ready' | 'accept') {
+    const accepting = dispositions === 'accept'
     const ready = dispositions === 'ready'
     const saving = Array.isArray(dispositions)
     const confirm = action === 'confirm'
     const inspect = action === 'inspect'
-    if (pending.current || (confirm && (!view?.confirmation || (!ready && !saving && (!selected || !approved))))) return
+    if (pending.current || (confirm && (!view?.confirmation || (!accepting && !ready && !saving && (!selected || !approved))))) return
     if (saving && (!original || (confirm && !view?.verdict))) return
     if (ready && (!original || !view?.passed || !view.verdict || (confirm && view.ready?.status !== 'preview'))) return
-    const request = !confirm ? newRequestId() : ready ? view!.ready!.operation : saving ? view!.verdict!.operation : view!.operation
+    if (accepting && (!original || view?.ready?.status !== 'ready' ||
+      (confirm && view.acceptance?.status !== 'preview'))) return
+    const request = !confirm ? newRequestId()
+      : accepting ? view?.acceptance?.operation
+      : ready ? view?.ready?.operation
+      : saving ? view?.verdict?.operation : view?.operation
+    if (!request) return
     const controller = new AbortController()
     pending.current = controller
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(45_000)])
-    if (confirm && !saving && !ready) setOriginal(request)
+    if (confirm && !saving && !ready && !accepting) setOriginal(request)
     setError('')
     // A refused preview must not discard the owner's other dispositions.
     const editing = view?.status === 'draft' && (action === 'history' || (saving && inspect))
@@ -83,8 +99,10 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
         body: JSON.stringify({ repo, number, task_id: task, revision, request_id: request, action,
           confirmation: confirm ? view?.confirmation : undefined,
           review: { bound_request: bound, check_request: check.request_id,
+            acceptance: accepting ? { ready: view?.ready?.operation,
+              approved: confirm ? view?.acceptance?.rows?.map(r => r.id) : undefined } : undefined,
             dispositions: saving ? dispositions : undefined, ready: ready ? view?.verdict?.operation : undefined,
-            instance_id: confirm && !saving && !ready ? view?.target.instance_id : undefined, original: original || undefined } }),
+            instance_id: confirm && !saving && !ready && !accepting ? view?.target.instance_id : undefined, original: original || undefined } }),
       })
       if (editing && saving && response.status === 409 && await revalidate(signal)) {
         signal.throwIfAborted()
@@ -100,15 +118,16 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
         (action === 'history' ? data.current_check : data.check_request) !== check.request_id ||
         data.head !== check.head || data.tree !== check.tree || data.manifest !== check.manifest ||
         !target?.instance_id || !target.system_account || !target.environment_id || !data.operation ||
-        (action === 'history' || saving || ready ? original && data.operation !== original : data.operation !== request) ||
+        (action === 'history' || saving || ready || accepting ? original && data.operation !== original : data.operation !== request) ||
         (saving && (data.verdict?.operation !== request || data.current_check !== check.request_id ||
           !data.completed || data.round !== view?.round || data.proof_request !== view?.proof_request ||
           data.publication !== view?.publication || JSON.stringify(data.assessment) !== JSON.stringify(view?.assessment) ||
           JSON.stringify(data.verdict?.rows) !== JSON.stringify(dispositions) ||
           (confirm && data.verdict?.body !== view?.verdict?.body) ||
           (inspect ? data.status !== 'preview' : !['saved', 'unknown'].includes(data.status)))) ||
-        ((confirm || saving || ready) && JSON.stringify(target) !== JSON.stringify(view!.target)) ||
-        (ready ? !matchesReady(data, view!, request, inspect) :
+        ((confirm || saving || ready || accepting) && JSON.stringify(target) !== JSON.stringify(view!.target)) ||
+        (accepting ? !matchesAcceptance(data, view!, request, inspect) :
+          ready ? !matchesReady(data, view!, request, inspect) :
           inspect ? !data.confirmation || !(saving ? data.verdict?.body : data.prompt) : data.confirmation || typeof data.completed !== 'boolean') ||
         !await revalidate(signal)) throw new Error()
       signal.throwIfAborted()
@@ -117,7 +136,8 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
     } catch {
       if (controller.signal.aborted) return
       setView(undefined)
-      setError(ready ? (confirm ? '转 Ready 待核对。请查询审核请求，不要补发。'
+      setError(accepting ? (confirm ? '本票回写待核对。请查询审核请求，不要补发。'
+        : '无法核实本票、候选或报告。请查询审核请求，重新核对。') : ready ? (confirm ? '转 Ready 待核对。请查询审核请求，不要补发。'
         : '当前候选、主干、CI、证据或评审无法核实。请查询审核请求，版本变化后须重新检查。') : saving ? (confirm
         ? '正文写入待核对。请查询审核请求，不要补发。'
         : '无法核实候选、证据或逐项处置。请查询审核请求后重新核对。') : inspect
@@ -166,6 +186,8 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
         </> : <p role="status">{view.completed ? '已收到本次审核回复，尚未判定结论。' : '审核结果待核对。请查询原请求，不要重复发起。'}</p>}
         {view.ready_pr && view.verdict && (view.ready || view.passed) && <ReadyGate
           key={view.ready?.operation} view={view} repo={repo} head={check.head} send={action => void send(action, 'ready')} />}
+        {view.acceptance && <TicketAcceptance value={view.acceptance} number={number}
+          send={action => void send(action, 'accept')} />}
       </>}
     </div>
   </section>
@@ -296,5 +318,53 @@ function ReadyGate({ view, repo, head, send }: {
           <Button variant="primary" disabled={!approved} onClick={() => send('confirm')}>确认转为 Ready</Button>
         </> : <Button onClick={() => send('inspect')}>核对转 Ready 条件</Button>}
     </>}
+  </section>
+}
+
+function matchesAcceptance(data: View, prior: View, request: string, inspect: boolean) {
+  const value = data.acceptance
+  if (!value || value.operation !== request || data.current_check !== prior.check_request ||
+    data.ready?.operation !== prior.ready?.operation || data.publication !== prior.publication ||
+    data.proof_request !== prior.proof_request || JSON.stringify(data.verdict) !== JSON.stringify(prior.verdict)) return false
+  if (!inspect && value.status === 'unknown') return !data.confirmation
+  if (!data.passed || JSON.stringify(data.ready) !== JSON.stringify(prior.ready)) return false
+  return inspect ? value.status === 'preview' && !!value.rows?.length && !!value.comment && !!data.confirmation &&
+    value.rows.every(row => /^[0-9a-f]{64}$/.test(row.id)) && new Set(value.rows.map(row => row.id)).size === value.rows.length
+    : !data.confirmation && (value.status === 'partial' || (value.status === 'complete' &&
+      value.steps.length === 3 && value.steps.every(step => step.confirmed)))
+}
+
+const effects = { comment: '证据评论', check: '勾选通过项', release: '摘除 in-progress' } as const
+
+function TicketAcceptance({ value, number, send }: {
+  value: Acceptance
+  number: number
+  send: (action: 'inspect' | 'confirm') => void
+}) {
+  const [checked, setChecked] = useState<string[]>([])
+  const [approved, setApproved] = useState(false)
+  const { status, rows, steps } = value
+  return <section aria-label="本票验收" className={css.approvals}>
+    <h3>隔离替身 · 验收 #{number}</h3>
+    {steps.map(step => <div key={step.operation}>
+      {effects[step.action]} · {step.confirmed ? (status === 'unknown' ? '曾核实' : '已核实') : '待核对'} · {step.operation}
+    </div>)}
+    {status === 'complete' ? <strong role="status">本票验收已回写，尚未合并。</strong>
+      : status === 'unknown' ? <p role="status">本票回写待核对。请查询审核请求，不要补发。</p>
+      : status === 'preview' && rows ? <>
+        {rows.map(({ id, criterion, actual, evidence }) => <label key={id}>
+          <input type="checkbox" checked={checked.includes(id)} onChange={e =>
+            setChecked(e.target.checked ? [...checked, id] : checked.filter(c => c !== id))} />
+          {criterion.slice(6)} · PASS<br />实际 · {actual}<br />证据 · {evidence}
+        </label>)}
+        <pre>{value.comment}</pre>
+        <label><input type="checkbox" checked={approved} onChange={e => setApproved(e.target.checked)} />
+          已核对目标和报告，同意{['追加证据评论', '勾选通过项', '摘除 in-progress'].slice(steps.length).join('、')}。保留负责人，不关票。</label>
+        <Button variant="primary" disabled={!approved || checked.length !== rows.length}
+          onClick={() => send('confirm')}>确认回写本票</Button>
+      </> : <>
+        {status === 'partial' && <p role="status">尚有未写入的步骤。请重新核对后确认剩余操作。</p>}
+        <Button onClick={() => send('inspect')}>预览本票验收</Button>
+      </>}
   </section>
 }
