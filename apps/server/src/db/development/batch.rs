@@ -19,12 +19,20 @@ pub(crate) enum Status {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Entry {
+    #[serde(default)]
+    pub control: Control,
     pub id: String,
     pub slots: usize,
     pub files: Vec<String>,
     pub dependencies: Vec<i64>,
     pub claim: Claim,
     pub status: Status,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Control {
+    pub paused: bool,
+    pub revision: u32,
 }
 
 impl Status {
@@ -36,6 +44,14 @@ impl Status {
 impl DevelopmentTask {
     pub(crate) fn entry(&self) -> Option<&Entry> {
         self.creation.as_ref()?.batch.as_ref()
+    }
+
+    pub(crate) fn queued(&self) -> Option<&Entry> {
+        self.entry().filter(|entry| entry.status == Queued)
+    }
+
+    pub(crate) fn can_dispatch(&self, rows: &[Self]) -> bool {
+        self.queued().is_some_and(|entry| !entry.control.paused) && self.wait_reason(rows).is_none()
     }
 
     pub(crate) fn wait_reason(&self, rows: &[Self]) -> Option<String> {
@@ -66,10 +82,28 @@ fn read(db: &Connection, owner: i64, repo: i64) -> Result<Vec<DevelopmentTask>, 
     let mut statement=db.prepare("SELECT snapshot FROM development_requests WHERE current AND account_id=?
         AND snapshot->>'$.target.ticket.repository_id'=? AND snapshot->>'$.creation.batch' IS NOT NULL
         ORDER BY snapshot->>'$.target.ticket.number'")?;
-    statement
+    let rows = statement
         .query_map(params![owner, repo], |row| row.get::<_, String>(0))?
         .map(|s| decode(&s?))
-        .collect()
+        .collect::<Result<Vec<_>, StoreError>>()?;
+    let mut queue = rows.iter().filter_map(DevelopmentTask::queued);
+    if let Some(first) = queue.next()
+        && queue.any(|entry| entry.control != first.control || entry.id != first.id)
+    {
+        return Err(StoreError::InvalidSchema);
+    }
+    Ok(rows)
+}
+
+fn save(db: &Connection, owner: i64, task: &DevelopmentTask) -> Result<(), StoreError> {
+    if db.execute(
+        "UPDATE development_requests SET snapshot=? WHERE current AND account_id=? AND task_id=?",
+        params![encode(task)?, owner, task.task_id],
+    )? != 1
+    {
+        return Err(StoreError::InvalidSchema);
+    }
+    Ok(())
 }
 
 impl DevelopmentTasks<'_> {
@@ -94,6 +128,7 @@ impl DevelopmentTasks<'_> {
         for (target, creation) in queue {
             let e = creation.batch.as_ref().ok_or(RequestConflict)?;
             if e.status != Queued
+                || e.control != Control::default()
                 || e.id != batch.id
                 || e.slots != batch.slots
                 || creation.login != approval.login
@@ -117,6 +152,57 @@ impl DevelopmentTasks<'_> {
         Ok(())
     }
 
+    // Only queued snapshots share the switch. Mutating an occupied row would
+    // invalidate the in-flight dispatch's exact snapshot and lose its receipt.
+    pub(crate) fn set_batch_paused(
+        &self,
+        owner: i64,
+        login: i64,
+        expected: &DevelopmentTask,
+        paused: bool,
+    ) -> Result<(), StoreError> {
+        let prior = expected.queued().ok_or(RequestConflict)?;
+        let approval = expected.creation.as_ref().ok_or(RequestConflict)?;
+        let binding = &expected.target.binding;
+        if prior.control.paused == paused || approval.login != login {
+            return Err(RequestConflict);
+        }
+        let control = Control {
+            paused,
+            revision: prior
+                .control
+                .revision
+                .checked_add(1)
+                .ok_or(RequestConflict)?,
+        };
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let rows = read(&tx, owner, expected.target.ticket.repository_id)?;
+        let mut changed = false;
+        for mut task in rows.into_iter().filter(|task| task.queued().is_some()) {
+            reports::authorize(&tx, owner, login, &task)?;
+            let creation = task.creation.as_mut().ok_or(RequestConflict)?;
+            let entry = creation.batch.as_mut().ok_or(RequestConflict)?;
+            if entry.id != prior.id
+                || entry.control != prior.control
+                || creation.login != login
+                || creation.registration != approval.registration
+                || task.target.binding.generation != binding.generation
+                || task.target.binding.authority_revision != binding.authority_revision
+            {
+                return Err(RequestConflict);
+            }
+            entry.control = control;
+            save(&tx, owner, &task)?;
+            changed = true;
+        }
+        if !changed {
+            return Err(RequestConflict);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn batch_transition(
         &self,
         owner: i64,
@@ -135,9 +221,7 @@ impl DevelopmentTasks<'_> {
         let e = creation.batch.as_mut().ok_or(RequestConflict)?;
         match (&e.status, &next) {
             (Queued, Active | Blocked | BaseChanged)
-                if rows.iter().find(|t| {
-                    t.entry().is_some_and(|e| e.status == Queued) && t.wait_reason(&rows).is_none()
-                }) == Some(prior) =>
+                if rows.iter().find(|t| t.can_dispatch(&rows)) == Some(prior) =>
             {
                 if next == Active {
                     task.phase = Phase::Sent
@@ -152,8 +236,7 @@ impl DevelopmentTasks<'_> {
         }
         e.status = next;
         task.revision += 1;
-        tx.execute("UPDATE development_requests SET snapshot=? WHERE current AND account_id=? AND task_id=?",
-            params![encode(&task)?,owner,task.task_id])?;
+        save(&tx, owner, &task)?;
         tx.commit()?;
         Ok(task)
     }

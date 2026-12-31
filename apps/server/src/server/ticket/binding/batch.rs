@@ -1,6 +1,7 @@
 //! The browser authorizes a fixed set of effects. A Server worker owns the
 //! loop after confirmation. Only the database awards dispatch rights.
 use super::*;
+use crate::db::StoreError;
 use crate::db::development::{
     ClaimEffect::*,
     Creation, Step,
@@ -10,6 +11,7 @@ use crate::db::development::{
     },
 };
 use clowder_protocol::WorktreeAction;
+use std::sync::atomic::Ordering;
 use tokio::time::timeout;
 
 #[derive(serde::Deserialize)]
@@ -19,10 +21,49 @@ struct Choice {
     slots: usize,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Switch {
+    id: String,
+    revision: u32,
+}
+
 pub(in crate::server::ticket) struct Pending {
     queue: Vec<(Target, Creation)>,
     approvals: Value,
     expires: Instant,
+}
+
+fn active_reason(step: Step, phase: Phase, created: bool, stopped: bool) -> &'static str {
+    match (step, phase) {
+        (Step::Claim(Comment), Phase::Confirmed) => "已领取，下一步请本人确认",
+        _ if stopped || phase == Phase::Unknown => "结果待核对，保留名额",
+        _ if created => "工作树已创建，正在核对领取",
+        _ => "正在创建工作树",
+    }
+}
+
+#[test]
+fn stopped_batch_preserves_confirmed_claims_and_marks_unsettled_work_for_verification() {
+    use Phase::{Confirmed, Sent};
+    assert_eq!(
+        active_reason(Step::Claim(Comment), Confirmed, true, true),
+        "已领取，下一步请本人确认"
+    );
+    assert_eq!(
+        active_reason(Step::Claim(Assign), Sent, true, false),
+        "工作树已创建，正在核对领取"
+    );
+    for (step, phase, created) in [
+        (Step::Claim(Assign), Sent, true),
+        (Step::Claim(Assign), Confirmed, true),
+        (Step::Implement, Sent, false),
+    ] {
+        assert_eq!(
+            active_reason(step, phase, created, true),
+            "结果待核对，保留名额"
+        );
+    }
 }
 
 impl Trial {
@@ -82,7 +123,21 @@ impl Trial {
                                 .ok()
                         },
                     )??;
-                    tokio::spawn(self.clone().schedule(state.clone(), login, generation));
+                    let trial = self.clone();
+                    let state = state.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = trial.schedule(state, login, generation).await {
+                            trial.batch_stopped.store(true, Ordering::Relaxed);
+                            match error {
+                                StoreError::RequestConflict => {
+                                    tracing::warn!("batch authorization or task changed")
+                                }
+                                _ => tracing::error!(
+                                    "batch scheduler storage error; verify original operations"
+                                ),
+                            }
+                        }
+                    });
                 } else {
                     let prior = state
                         .store
@@ -98,10 +153,38 @@ impl Trial {
                         return None;
                     }
                 }
-                self.batch_view(state, p)?
+                self.batch_view(state, login, p)?
+            }
+            Action::PauseBatch | Action::ResumeBatch if input.confirmation.is_none() => {
+                let switch: Switch = serde_json::from_value(input.approvals.clone()?).ok()?;
+                let tasks = state.store.development_tasks();
+                let rows = tasks.batch(owner, p.repo_id).ok()?;
+                let task = rows.iter().find(|t| t.queued().is_some())?;
+                let e = task.queued()?;
+                let b = &task.target.binding;
+                if switch.id != e.id
+                    || switch.revision != e.control.revision
+                    || task.creation.as_ref()?.registration != self.batch_registration()?
+                    || b.authority_revision != self.authority
+                    || self.batch_stopped.load(Ordering::Relaxed)
+                {
+                    return None;
+                }
+                state
+                    .targets
+                    .with_generation_current(&p.environment_id, b.generation, || {
+                        tasks.set_batch_paused(
+                            owner,
+                            login,
+                            task,
+                            input.action == Action::PauseBatch,
+                        )
+                    })?
+                    .ok()?;
+                self.batch_view(state, login, p)?
             }
             Action::BatchStatus if input.approvals.is_none() && input.confirmation.is_none() => {
-                self.batch_view(state, p)?
+                self.batch_view(state, login, p)?
             }
             _ => return None,
         };
@@ -184,6 +267,7 @@ impl Trial {
                 "acceptance":ticket["acceptance"],"constraints":ticket["parent"]["constraints"],
                 "files":item.files,"dependencies":item.dependencies,"session":b.session_id,"directory":b.directory,"actions":approval}));
             let entry = Entry {
+                control: Default::default(),
                 id: input.request_id.clone(),
                 slots: choice.slots,
                 files: item.files.clone(),
@@ -235,7 +319,7 @@ impl Trial {
         Some(preview)
     }
 
-    fn batch_view(&self, state: &AppState, p: &WorktreePermit) -> Option<Value> {
+    fn batch_view(&self, state: &AppState, login: i64, p: &WorktreePermit) -> Option<Value> {
         let rows = state
             .store
             .development_tasks()
@@ -246,6 +330,9 @@ impl Trial {
         };
         let registration = self.batch_registration()?;
         let mut used = 0;
+        let mut control = None;
+        let stopped = self.batch_stopped.load(Ordering::Relaxed);
+        let mut enabled = !stopped;
         let mut items = vec![];
         for task in &rows {
             let e = task.entry()?;
@@ -261,6 +348,10 @@ impl Trial {
                     .store
                     .is_login_session_valid(task.creation.as_ref()?.login, auth::now_unix_secs())
                     .ok()?;
+            if e.status == Queued {
+                control = Some(e.control);
+                enabled &= !stale && task.creation.as_ref()?.login == login;
+            }
             if e.status.occupies() {
                 used += 1
             }
@@ -269,75 +360,104 @@ impl Trial {
                 BaseChanged => "主干已变化，未派发。请重新核对并批准新基线".into(),
                 Released => "已正式释放，尚未核实合入".into(),
                 Blocked => "候选、前置或工作树已变化，未派发，请本人核对".into(),
+                Queued if stale => "授权失效，未派发".into(),
+                Queued if stopped => "调度已停止，未派发，待核对".into(),
+                Queued if e.control.paused => "已暂停领取，未派发".into(),
                 _ if stale => "授权失效，待核对".into(),
                 Queued => task.wait_reason(&rows).unwrap_or_else(|| "等待派发".into()),
                 Unverified => "结果待核对，保留名额".into(),
                 Review => "已领取，等待评审".into(),
                 Rework => "返修中，保留原绑定".into(),
-                Active if task.phase == Phase::Unknown => "结果待核对，保留名额".into(),
-                Active if task.step == Step::Claim(Comment) && task.phase == Phase::Confirmed => {
-                    "已领取，下一步请本人确认".into()
-                }
-                Active if task.creation.as_ref()?.result.is_some() => {
-                    "工作树已创建，正在核对领取".into()
-                }
-                Active => "正在创建工作树".into(),
+                Active => active_reason(
+                    task.step,
+                    task.phase,
+                    task.creation.as_ref()?.result.is_some(),
+                    stopped,
+                )
+                .into(),
             };
             items.push(json!({"number":task.target.ticket.number,"task":task.task_id,"attempt":task.attempt_id,
                 "branch":b.branch,"request":task.request_id,"revision":task.revision,"reason":reason,"occupied":e.status.occupies()}));
         }
-        Some(json!({"id":first.entry()?.id,"slots":first.entry()?.slots,"used":used,"items":items}))
+        let control =
+            control.map(|c| json!({"revision":c.revision,"paused":c.paused,"enabled":enabled}));
+        Some(
+            json!({"id":first.entry()?.id,"slots":first.entry()?.slots,"used":used,"items":items,"control":control}),
+        )
     }
 
-    async fn schedule(self: Arc<Self>, state: AppState, login: i64, generation: u64) -> Option<()> {
-        let p = self.registration.binding.as_ref()?;
+    async fn schedule(
+        &self,
+        state: AppState,
+        login: i64,
+        generation: u64,
+    ) -> Result<(), StoreError> {
+        let p = self
+            .registration
+            .binding
+            .as_ref()
+            .ok_or(StoreError::InvalidSchema)?;
         let owner = self.registration.account_id;
         let tasks = state.store.development_tasks();
         let change = |task: &DevelopmentTask, status| {
             state
                 .targets
                 .with_generation_current(&p.environment_id, generation, || {
-                    tasks.batch_transition(owner, task, status).ok()
+                    tasks.batch_transition(owner, task, status)
                 })
-                .flatten()
+                .ok_or(StoreError::RequestConflict)?
         };
         while state
             .targets
             .is_generation_current(&p.environment_id, generation)
             && state
                 .store
-                .is_login_session_valid(login, auth::now_unix_secs())
-                .ok()?
+                .is_login_session_valid(login, auth::now_unix_secs())?
         {
-            let rows = tasks.batch(owner, p.repo_id).ok()?;
-            if let Some(task) = rows.iter().find(|t| {
-                t.entry().is_some_and(|e| e.status == Queued) && t.wait_reason(&rows).is_none()
-            }) {
+            let rows = tasks.batch(owner, p.repo_id)?;
+            if let Some(task) = rows.iter().find(|t| t.can_dispatch(&rows)) {
                 let ready = timeout(
                     Duration::from_secs(60),
                     self.preflight(&state, p, task, &rows),
                 )
                 .await;
                 let next = ready.ok().flatten().unwrap_or(Blocked);
-                if next != Active {
-                    change(task, next)?;
-                    continue;
-                }
-                let active = change(task, Active)?;
+                let active = match change(task, next) {
+                    Ok(updated) if updated.entry().is_some_and(|e| e.status == Active) => updated,
+                    Ok(_) => continue,
+                    // A switch invalidates even a successful preflight. Only
+                    // re-read the queue if no dispatch right was acquired.
+                    Err(StoreError::RequestConflict)
+                        if tasks
+                            .current(owner, &task.task_id)?
+                            .as_ref()
+                            .and_then(DevelopmentTask::queued)
+                            .is_some_and(|e| {
+                                Some(e.control) != task.queued().map(|prior| prior.control)
+                            }) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let result = timeout(
                     Duration::from_secs(90),
                     self.dispatch_batch(&state, login, active),
                 )
                 .await;
                 if !matches!(result, Ok(Some(()))) {
-                    let current = tasks.current(owner, &task.task_id).ok()??;
+                    let current = tasks
+                        .current(owner, &task.task_id)?
+                        .ok_or(StoreError::InvalidSchema)?;
                     change(&current, Unverified)?;
                 }
                 continue;
             }
-            let mut waiting = false;
+            let mut waiting = rows
+                .iter()
+                .any(|t| t.queued().is_some_and(|e| e.control.paused));
             for task in &rows {
-                let e = task.entry()?;
+                let e = task.entry().ok_or(StoreError::InvalidSchema)?;
                 if !e.status.occupies()
                     || task.phase != Phase::Confirmed
                     || task.step != Step::Claim(Comment)
@@ -359,7 +479,7 @@ impl Trial {
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
-        Some(())
+        Ok(())
     }
 
     async fn preflight(
