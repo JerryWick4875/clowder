@@ -151,7 +151,7 @@ impl verdict::Round<'_> {
         pull["draft"] = json!(true);
         pull["body"] = draft.intent["body"].clone();
         *current.get_mut("target")?.get_mut("base_sha")? = target["base_sha"].clone();
-        if draft::verified(&draft.intent, &receipt, &current)? != verdict["pull"]
+        if draft::verified(&draft.intent, &receipt, &current, target)? != verdict["pull"]
             || t.get(format!("ready/{}", ready["operation"].as_str()?))
                 .await?
                 != *ready

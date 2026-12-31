@@ -573,6 +573,15 @@ Web 通过同源 HTTPS 本人登录和 CSRF 使用 `POST /api/github/draft`，�
 
 替身在同一私有套接字接收一次 `POST /verdicts`。按 `operation` 记账，原子核对本次归属、发布人、唯一未关闭草稿、`draft_request`、`pull`、`target`、原文 `before`、证据发布号 `publication`、`proof_request` 和完整实际评论 `comment`（含附件），仅把草稿正文替换为 `body`，成功时原样返回命令。按 `GET /verdicts/{operation}` 返回原命令。建稿回执保持原文，实际草稿查询返回更新后的全文。只有账本、草稿、提交与证据回读一致才能确认。失联、回读不符时查原审核号，不重试写入。旧检查和证据的结论不能沿用。撤下试用前核实在途动作。见 [ADR-0042](../../docs/adr/0042-development-contract.md#本人核对独立审核结论564)。
 
+## 在原草稿 PR 复审修订版
+
+同一任务、同一次尝试在原独占分支[推送修订版](#本人确认离线推送)后，沿用原草稿。本人按原入口依次确认新版检查、保存报告、发布和独立审核。新的审核副本必须与本次提交、树和清单相符。仍须本人核对本轮处置并单独确认保存。新结论通过前不能转 Ready。
+
+- 替身的 `GET /drafts/{operation}` 必须保留首版回执。查询 `draft-target` 时，顶层 `target` 和唯一实际 PR 的 `target` 必须同时指向最新远端提交与树。实际 PR 的 `operation` 和 `push_request` 保留创稿时原号。仓库、票、分支、主干、父提交、PR 身份及归属保持不变。替身只返回首版目标时不能复审。
+- 发布命令保留 `draft_request`，使用新 `push_request`、版本、检查号和保存号。替身写入前须同时核对实际 PR、远端、原创建和历次评审账本，拒绝额外改动。复审保存命令的 `before` 是刚核实的完整正文，只替换评审小节。概述中的提交保留创稿时版本。当前复审以评审小节所列提交、报告和结论为准。
+- 每次发布使用独立的评论。Server 在确认回执时核对评论地址。若已由另一次发布占用，本轮保持待核对，不能复审。替身恢复独立评论后按原号重新核对，不补发。旧记录有重复地址时只认最早的发布，仍须核对实际评论。
+- 按原号使用 `history`。草稿查询的 `creation` 是原创建回执。以 `publication.original` 查已确认的旧版发布时，核对原账本和实际评论，`historical: true` 表示历史证据。以 `review.original` 查旧版审核，`status: historical` 仅供查阅双维结论和已保存处置，无当前通过标记。两种查询可用原检查号或最新检查号。写入结果不明时只查原号，不补发、不另建 PR。
+
 ## 本人核对后转 Ready
 
 仅在[保存独立审核结论](#保存独立审核结论)的同一个无凭据 Linux 替身显式登记 `claim_sandbox.ready_pr: true`。部署者须核实替身能从实际隔离仓库和完整的最新运行记录提供下列事实，并能原子核对所有条件。无法保证时保持关闭。
@@ -581,7 +590,7 @@ Web 通过同源 HTTPS 本人登录和 CSRF 使用 `POST /api/github/draft`，�
 - 每项含 `workflow`、`job`、正整数运行号 `run` 和次数 `attempt`、`result`、实际验证的候选 `head`、主干 `base` 和合并树 `tree`。替身按同一个 PR、目标和标题返回各项最新一次，包含未完成、失败和取消的运行，禁止截断或只选成功项。运行中用 `pending`。按[本仓工作流](../../.github/workflows)，`ci / check` 和 `pr-title / title` 均须 `success`。同一主干只改标题或正文时，`ci-base-change / base-change-check` 可缺省或为 `skipped`。重名、未知、版本不符和任何失败都不放行。Server 逐项核实后按上述工作流顺序保存和复查，数组顺序变化不影响同一批运行的判定。
 - `POST /ready` 接收单次 `operation`、原已核实的完整 `verdict` 命令和上述 `ci`。替身须按号持久记账，原子核对实际发布人、任务与领取、唯一开放草稿及完整正文、审核记录、目标版本、实际报告与附件和 CI 快照，只把 `draft` 改为 `false`。成功时返回 200 和原命令，`GET /ready/{operation}` 只读返回同一命令。建稿回执保持不变，实际 PR 查询返回最新状态。
 
-本人在原 `POST /api/github/review` 上用 `inspect`，除原绑定与检查号外传 `review.original` 原审核号和 `review.ready` 已保存结论的写入号，不传实例或处置。仅全部通过才返回两分钟有效的一次确认。`confirm` 带相同参数、请求号和确认。CI 未通过时返回 `ready.status=blocked` 和可核实的运行，版本或证据无法核实时返回 409。结果不明用 `history` 只传原审核定位，不传 `ready`，按原操作核对账本与实际 PR。仅回读一致才标 `ready`，否则待核对，不重发。转 Ready 后，草稿与发布的 `history` 只在原号、已确认的转换、当前 PR、报告和 CI 仍可核实时返回原回执。历史查询不能确认待核对的转换，也不会重新开放写入。撤下登记前核对在途操作。没有真实外写、数据库迁移或合并授权。见 [ADR-0042](../../docs/adr/0042-development-contract.md#仅在隔离替身确认转为正式-pr567)。
+本人在原 `POST /api/github/review` 上用 `inspect`，除原绑定与检查号外传 `review.original` 原审核号和 `review.ready` 已保存结论的写入号，不传实例或处置。仅全部通过才返回两分钟有效的一次确认。`confirm` 带相同参数、请求号和确认。CI 未通过时返回 `ready.status=blocked` 和可核实的运行，版本或证据无法核实时返回 409。结果不明用 `history` 只传原审核定位，不传 `ready`，按原操作核对账本与实际 PR。仅回读一致才标 `ready`，否则待核对，不重发。转 Ready 后，草稿与当前版本发布的 `history` 只在原号、已确认的转换、当前 PR、报告和 CI 仍可核实时返回原回执。旧版发布仍按原账本和实际评论核对，不要求当前 PR 和 CI 与旧版一致。历史查询不能确认待核对的转换，也不会重新开放写入。撤下登记前核对在途操作。没有真实外写、数据库迁移或合并授权。见 [ADR-0042](../../docs/adr/0042-development-contract.md#仅在隔离替身确认转为正式-pr567)。
 
 ## 回写本票验收
 

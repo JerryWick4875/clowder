@@ -968,13 +968,25 @@ fn proof_publication_reserves_one_revision_until_readback() {
         db.publication(1, &current, Some("first")).unwrap().unwrap(),
         pending
     );
-    db.confirm_publication(1, login, &current, &pending, &json!({"id":123}))
+    let receipt = |id: i64| {
+        json!({
+            "url": format!("https://github.com/demo/client/pull/73#issuecomment-{id}"),
+            "attachments": []
+        })
+    };
+    let mut reconnected = current.clone();
+    reconnected.target.binding.generation += 1;
+    assert!(
+        db.confirm_publication(1, login, &reconnected, &pending, &receipt(123))
+            .is_err()
+    );
+    db.confirm_publication(1, login, &current, &pending, &receipt(123))
         .unwrap();
     // Two readers can both have fetched the same pending record before either verifies it.
-    db.confirm_publication(1, login, &current, &pending, &json!({"id":123}))
+    db.confirm_publication(1, login, &current, &pending, &receipt(123))
         .unwrap();
     assert!(
-        db.confirm_publication(1, login, &current, &pending, &json!({"id":124}))
+        db.confirm_publication(1, login, &current, &pending, &receipt(124))
             .is_err()
     );
     assert!(send(login, "retry", "saved").is_err());
@@ -1019,6 +1031,12 @@ fn proof_publication_reserves_one_revision_until_readback() {
     assert!(save("blocked", Some("saved"), proof.clone()).is_err());
     assert!(
         db.finish_review(1, login, &current, "review", &wrong, "reply")
+            .is_err()
+    );
+    let mut newer = request.clone();
+    newer.probe.generation += 1;
+    assert!(
+        db.finish_review(1, login, &current, "review", &newer, "late PASS")
             .is_err()
     );
     let lookup = || {
@@ -1074,6 +1092,7 @@ fn proof_publication_reserves_one_revision_until_readback() {
     reserve("once").unwrap();
     assert!(reserve("race").is_err());
     assert!(save("during", Some("saved"), proof.clone()).is_err());
+    assert!(db.verdict_history(1, &current).unwrap().is_empty());
     let confirm =
         |id: &str| db.confirm_review_write(1, login, &current, &request.probe.target, &verdict(id));
     assert!(confirm("race").is_err());
@@ -1116,6 +1135,12 @@ fn proof_publication_reserves_one_revision_until_readback() {
     let mut changed = ready("changed");
     changed["verdict"]["proof_request"] = json!("old");
     assert!(promote(&changed).is_err());
+    let mut revised = current.clone();
+    revised.target.binding.head = "d".repeat(40);
+    assert!(db.verdict(1, &revised).unwrap().is_none());
+    assert_eq!(db.verdict_history(1, &revised).unwrap(), [verdict("once")]);
+    revised.attempt_id = "another".into();
+    assert!(db.verdict_history(1, &revised).unwrap().is_empty());
     promote(&ready("ready")).unwrap();
     let recorded = db.ready(1, &current).unwrap().unwrap();
     assert_eq!(recorded, ready("ready"));
@@ -1152,13 +1177,35 @@ fn proof_publication_reserves_one_revision_until_readback() {
         json!({"complete":true,"summary":"edited"}),
     )
     .unwrap();
-    send(login, "updated", "amended").unwrap();
+    let updated = send(login, "updated", "amended").unwrap();
+    let settle = |id| db.confirm_publication(1, login, &current, &updated, &receipt(id));
+    assert!(settle(123).is_err());
+    assert_eq!(
+        db.publication(1, &current, None).unwrap().as_ref(),
+        Some(&updated)
+    );
+    assert!(send(login, "replacement", "amended").is_err());
+    settle(124).unwrap();
+    settle(124).unwrap();
+    assert_eq!(
+        db.publication(1, &current, None).unwrap().unwrap().receipt,
+        Some(receipt(124))
+    );
+    // Simulate receipts already stored by a version that allowed comment reuse.
+    db.connection()
+        .execute(
+            "UPDATE development_requests SET snapshot=json_set(snapshot,'$.receipt',json(?))
+         WHERE account_id=1 AND request_id='updated'",
+            [receipt(123).to_string()],
+        )
+        .unwrap();
+    assert!(db.publication(1, &current, None).is_err());
     assert_eq!(
         db.publication(1, &current, Some("first"))
             .unwrap()
             .unwrap()
             .receipt,
-        Some(json!({"id":123}))
+        Some(receipt(123))
     );
 }
 
