@@ -969,6 +969,11 @@ async fn connect_rejects_invalid_credentials_and_insecure_identity_files() {
         stderr.contains("证书") || stderr.contains("主机名"),
         "actionable certificate error expected, got: {stderr}"
     );
+    assert_eq!(
+        read_reconnect_notice(output.stderr.as_slice()),
+        Err("TLS verification failed"),
+        "a terminal TLS failure must never satisfy the signal test's reconnect gate"
+    );
     assert_eq!(stub.state.ws_connections.load(Ordering::SeqCst), 0);
     assert_eq!(
         stub.state.request_paths.lock().unwrap().len(),
@@ -1416,49 +1421,76 @@ fn cli_help_documents_pair_and_connect_without_echoing_secret_inputs() {
     assert!(stderr.contains("--help"));
 }
 
+fn read_reconnect_notice(stderr: impl std::io::BufRead) -> Result<(), &'static str> {
+    // Report only known categories. Never echo arbitrary child output on failure.
+    let mut reason = "stderr closed without a reconnect notice";
+    for line in stderr.lines() {
+        let line = line.map_err(|_| "stderr read failed")?;
+        if line == "中心服务暂时不可用，正在重连…" {
+            return Ok(());
+        }
+        if line.contains("正在重连") {
+            return Err("unexpected reconnect reason");
+        }
+        if line.contains("无法验证服务器证书") {
+            reason = "TLS verification failed";
+        } else if line.contains("拒绝了当前运行环境凭据") {
+            reason = "credential rejected";
+        } else if line.contains("chat_state_") {
+            reason = "local state error";
+        }
+    }
+    Err(reason)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_exits_on_single_sigterm_during_reconnect_wait() {
     let dir = tempfile::tempdir().unwrap();
-    let (ca_pem, _cert, _key) = generate_server_cert(&["127.0.0.1"]);
-    let ca_path = dir.path().join("ca.pem");
-    std::fs::write(&ca_path, ca_pem).unwrap();
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let server_url = format!("https://127.0.0.1:{port}");
+    // Keep ownership of the endpoint. A released port can become an unrelated TLS peer.
+    let stub = StubServer::start(dir.path(), &random_token("inv-")).await;
+    stub.state.ws_unavailable.store(1, Ordering::SeqCst);
     let state_dir = dir.path().join("signal-state");
-    write_identity(&state_dir, &server_url, &random_token("daemon-credential-"));
+    write_identity(&state_dir, &stub.url(), &stub.state.credential);
 
-    let (mut child, _stdin) = spawn_daemon(&connect_args(&server_url, &ca_path, &state_dir), &[]);
-    let pid = child.id() as i32;
-    let stderr = child.stderr.take().unwrap();
+    let (mut child, _stdin) =
+        spawn_daemon(&connect_args(&stub.url(), &stub.ca_path, &state_dir), &[]);
+    let guard = ReapOnDrop(&mut child);
+    let stderr = guard.0.stderr.take().unwrap();
     let (line_tx, line_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        use std::io::BufRead;
         let mut reader = std::io::BufReader::new(stderr);
-        for line in (&mut reader).lines().map_while(Result::ok) {
-            if line.contains("正在重连") {
-                let _ = line_tx.send(());
-                break;
-            }
-        }
+        let _ = line_tx.send(read_reconnect_notice(&mut reader));
         // Keep draining so the child never blocks on a full stderr pipe.
-        for _ in reader.lines() {}
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
     });
-    line_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("daemon should report reconnect wait");
+    let notice = match line_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("no notice within 5s"),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("stderr reader stopped"),
+    };
+    let status = guard.0.try_wait().unwrap();
+    let rejections = stub.state.ws_rejections.load(Ordering::SeqCst);
+    assert!(
+        notice.is_ok() && status.is_none() && rejections == 1,
+        "expected live daemon in first 503 reconnect wait: notice={notice:?} child={} {}",
+        status.map_or_else(|| "running".to_owned(), |status| status.to_string()),
+        stub.state.diagnostics()
+    );
+
     // The signal arrives during the reconnect sleep, outside the connection select.
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
-    let output = wait_child(child, Duration::from_secs(2)).await;
+    assert_eq!(unsafe { libc::kill(guard.0.id() as i32, libc::SIGTERM) }, 0);
+    wait_until(
+        &stub,
+        Duration::from_secs(2),
+        || guard.0.try_wait().unwrap().is_some(),
+        "daemon exit after a single SIGTERM during reconnect wait",
+    )
+    .await;
+    assert_eq!(guard.0.wait().unwrap().code(), Some(0));
     assert_eq!(
-        output.status.code(),
-        Some(0),
-        "single SIGTERM during reconnect wait must exit cleanly: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        stub.state.ws_rejections.load(Ordering::SeqCst),
+        1,
+        "daemon must exit before another reconnect attempt"
     );
 }
 
