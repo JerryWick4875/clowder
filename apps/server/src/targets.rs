@@ -412,6 +412,7 @@ type FilePendingMap = FilePendingResponses;
 
 #[derive(PartialEq)]
 enum RepositoryAction {
+    Delivery,
     Review,
     Creation,
     Patch,
@@ -426,6 +427,7 @@ enum RepositoryAction {
 }
 
 enum RepositoryReply {
+    Delivery(Box<clowder_protocol::DeliveryReply>),
     Review(Box<clowder_protocol::ReviewReply>),
     Creation(Box<clowder_protocol::WorktreeReply>),
     Patch(Box<clowder_protocol::PatchReply>),
@@ -989,6 +991,7 @@ fn validated_projection(
 #[derive(Default, Clone, Copy)]
 pub struct DaemonCapabilities {
     pub review: bool,
+    pub review_delivery: bool,
     pub review_lookup: bool,
     pub creation: bool,
     pub development: bool,
@@ -5134,6 +5137,41 @@ impl TargetBroker {
         self.complete_read(pending, RepositoryReply::Git(response))
     }
 
+    pub(crate) fn complete_delivery(
+        &self,
+        pending: &GitPendingMap,
+        reply: Box<clowder_protocol::DeliveryReply>,
+    ) -> bool {
+        self.complete_read(pending, RepositoryReply::Delivery(reply))
+    }
+
+    pub(crate) async fn delivery(&self, request: clowder_protocol::DeliveryRequest) -> Option<()> {
+        let probe = &request.probe;
+        let target = &probe.permit;
+        if !request.valid_generation() {
+            return None;
+        }
+        let frame = clowder_protocol::DeliveryFrame::ReviewDelivery(Box::new(request.clone()));
+        let RepositoryReply::Delivery(reply) = self
+            .exchange_repository(
+                probe.request_id.clone(),
+                target.environment_id.clone(),
+                target.session_id.clone(),
+                probe.generation,
+                serde_json::to_string(&frame).ok()?,
+                RepositoryAction::Delivery,
+            )
+            .await
+            .ok()?
+        else {
+            return None;
+        };
+        (reply.verified
+            && reply.request == request
+            && self.is_generation_current(&target.environment_id, probe.generation))
+        .then_some(())
+    }
+
     pub(crate) fn complete_review(
         &self,
         pending: &GitPendingMap,
@@ -5273,6 +5311,7 @@ impl TargetBroker {
 
     fn complete_read(&self, pending: &GitPendingMap, response: RepositoryReply) -> bool {
         let id = match &response {
+            RepositoryReply::Delivery(r) => &r.request.probe.request_id,
             RepositoryReply::Review(r) => &r.request.request_id,
             RepositoryReply::Creation(r) => &r.request.probe.request_id,
             RepositoryReply::Push(r) => &r.request.probe.request_id,
@@ -5745,6 +5784,8 @@ impl TargetBroker {
                 return Err(TargetError::GenerationMismatch);
             }
             if entry.daemon_capabilities.windows_direct_chat
+                || action == RepositoryAction::Delivery
+                    && !entry.daemon_capabilities.review_delivery
                 || action == RepositoryAction::Review && !entry.daemon_capabilities.review
                 || (action == RepositoryAction::Creation) != entry.daemon_capabilities.creation
                 || action == RepositoryAction::Patch && !entry.daemon_capabilities.patch
@@ -5853,7 +5894,10 @@ impl TargetBroker {
             Duration::from_secs(6 * 3600)
         } else if action == RepositoryAction::Sample {
             Duration::from_secs(2)
-        } else if matches!(action, RepositoryAction::Patch | RepositoryAction::Review) {
+        } else if matches!(
+            action,
+            RepositoryAction::Patch | RepositoryAction::Review | RepositoryAction::Delivery
+        ) {
             Duration::from_secs(100)
         } else {
             self.git_timeout
@@ -6756,6 +6800,108 @@ mod file_broker_tests {
         }
     }
 
+    fn worktree_probe(generation: u64) -> WorktreeProbe {
+        WorktreeProbe {
+            request_id: "development_request_001".into(),
+            generation,
+            permit: clowder_protocol::WorktreePermit {
+                isolated_linux: true,
+                username: "alice".into(),
+                repo: "demo/client".into(),
+                repo_id: 1,
+                session_id: format!("dev_{}", "a".repeat(32)),
+                environment_id: "env_git".into(),
+                instance_id: "codex-work".into(),
+                system_account: "trial".into(),
+                uid: 1000,
+                project: "/trial".into(),
+                directory: "/trial/work".into(),
+                common_dir: "/trial/work/.git".into(),
+                directories: [(1, 1), (1, 2), (1, 3), (1, 3)],
+                config_sha256: "a".repeat(64),
+                branch: "feat/demo".into(),
+            },
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_delivery_requires_registration_and_only_lookup_can_cross_generations() {
+        use clowder_protocol::{
+            DeliveryAction, DeliveryReply, DeliveryRequest, ReviewDelivery, ThreadOrigin,
+        };
+        let broker = Arc::new(TargetBroker::new(Arc::new(Presence::new())));
+        let connect = |review_delivery| {
+            broker
+                .connect_with_capabilities(
+                    "env_git",
+                    DaemonCapabilities {
+                        worktree_inspection: true,
+                        review_delivery,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let mut old = connect(false);
+        let mut probe = worktree_probe(old.generation);
+        probe.permit.session_id = "implementation_001".into();
+        let mut request = DeliveryRequest {
+            action: DeliveryAction::Send,
+            delivery: ReviewDelivery {
+                origin: ThreadOrigin {
+                    bytes: 100,
+                    sha256: "a".repeat(64),
+                },
+                task_id: "task".into(),
+                attempt_id: "attempt".into(),
+                revision: 7,
+                authority: 3,
+                generation: old.generation,
+                review: "review_operation_001".into(),
+                round: 1,
+                version: WorktreeVersion {
+                    head: "a".repeat(40),
+                    tree: "b".repeat(40),
+                    manifest: "c".repeat(64),
+                },
+                submit: ReviewDelivery::continuation(
+                    &probe.permit,
+                    "delivery_operation_001",
+                    "finding",
+                ),
+            },
+            probe,
+        };
+        assert!(broker.delivery(request.clone()).await.is_none());
+        assert!(old.git_outbound.try_recv().is_err());
+        let mut active = connect(true);
+        request.delivery.generation = active.generation;
+        request.probe.generation = active.generation;
+        let dispatch = |request| {
+            let broker = broker.clone();
+            tokio::spawn(async move { broker.delivery(request).await })
+        };
+        let sent = dispatch(request.clone());
+        active.git_outbound.recv().await.unwrap();
+        let mut next = connect(true);
+        let reply = |request| {
+            Box::new(DeliveryReply {
+                request,
+                verified: true,
+            })
+        };
+        assert!(!broker.complete_delivery(&active.git_pending, reply(request.clone())));
+        assert!(sent.await.unwrap().is_none());
+        request.probe.generation = next.generation;
+        assert!(broker.delivery(request.clone()).await.is_none());
+        assert!(next.git_outbound.try_recv().is_err());
+        request.action = DeliveryAction::Lookup;
+        let lookup = dispatch(request.clone());
+        next.git_outbound.recv().await.unwrap();
+        assert!(broker.complete_delivery(&next.git_pending, reply(request)));
+        assert!(lookup.await.unwrap().is_some());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn development_requires_a_dedicated_connection_and_fences_late_replies() {
         let broker = Arc::new(TargetBroker::new(Arc::new(Presence::new())));
@@ -6769,27 +6915,7 @@ mod file_broker_tests {
             )
             .unwrap();
         let mut request = clowder_protocol::DevelopmentProbe {
-            probe: WorktreeProbe {
-                request_id: "development_request_001".into(),
-                generation: old.generation,
-                permit: clowder_protocol::WorktreePermit {
-                    isolated_linux: true,
-                    username: "alice".into(),
-                    repo: "demo/client".into(),
-                    repo_id: 1,
-                    session_id: format!("dev_{}", "a".repeat(32)),
-                    environment_id: "env_git".into(),
-                    instance_id: "codex-work".into(),
-                    system_account: "trial".into(),
-                    uid: 1000,
-                    project: "/trial".into(),
-                    directory: "/trial/work".into(),
-                    common_dir: "/trial/work/.git".into(),
-                    directories: [(1, 1), (1, 2), (1, 3), (1, 3)],
-                    config_sha256: "a".repeat(64),
-                    branch: "feat/demo".into(),
-                },
-            },
+            probe: worktree_probe(old.generation),
             scope: clowder_protocol::DevelopmentScope {
                 codex_version: "0.179.0".into(),
                 files: vec!["main.rs".into()],

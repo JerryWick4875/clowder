@@ -82,6 +82,8 @@
 
 仅声明 `review_v1` 的专用审核端可另行协商 `review_lookup_v1`。`lookup_review` 携带当前连接代次和原 `request`。按原身份、子请求号、委派号和指纹只读核实结束。仅接受原请求完全匹配且当前代次有效的 `review_reply` 中的 `ended`。无此能力或无完整记录时保留占用，不启动新审核或取回正文。
 
+协议 1 的 [review_delivery_v1](src/review.rs) 仅限另行登记的实现端，与工作树核对同时协商。专用 `review_delivery` 帧包含当前探测号与代次、动作 `inspect/send/lookup` 和绑定任务、尝试、修订、授权、原代次、候选、审核号与轮次的续发消息。仅接受现存根会话的 `ChatSubmit`，不允许新建、引用、Bot 或父工具权限。探测不启动回合，查询只读原号记录。仅当前代次中完整回显原请求且 `verified` 为真的 `delivery_reply` 可证明相应动作。缺能力、迟到或缺证不改用聊天帧。
+
 ## 开发设备资源采样
 
 协议 1 另行协商 [resource_sample_v1](src/worktree.rs)。仅限两端显式登记的 Linux 工作树。Server 发送 `sample_resources`，包含新的请求号、原连接代次和完整工作树许可。`resource_sample` 回显原 `probe`，附 `sample` 或 `null`。样本只含四个非负整数，包括 Unix 毫秒 `sampled_ms`、CPU 空闲百分比 `cpu_idle_percent`（0 到 100）、可用内存 `memory_kib` 和工作树可用磁盘 `disk_kib`（均为 KiB）。回显不符、与接收时间相差至少 30 秒或数值越界时丢弃。无此能力时不发探测，不回退为检查命令。

@@ -29,6 +29,14 @@ impl GitService {
         Some(version)
     }
 
+    pub(crate) fn implementation_thread(
+        &self,
+        request: &clowder_protocol::DeliveryRequest,
+    ) -> Option<String> {
+        self.chat
+            .implementation_thread(&request.delivery.submit, request.probe.generation)
+    }
+
     pub(crate) fn verify_probe(
         &self,
         local: &WorktreePermit,

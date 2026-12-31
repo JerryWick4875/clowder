@@ -604,3 +604,16 @@ Web 通过同源 HTTPS 本人登录和 CSRF 使用 `POST /api/github/draft`，�
 - `GET /repos/{repo}/commits/{sha}` 从实际提交读取 `repo_id`、`sha`、`tree`、`parents`、`title`、`body`，给出当前 `main` 及该提交是否在其历史中 `on_main`。同一路径加 `/ci` 返回该合入版本的最新主干运行，含 `repo_id`、`sha`、`tree`、`branch: main`、`event: push`、`workflow: ci`、`job: check`、`run`、`attempt` 和 `result`，不得只选择成功结果。本票按原号独立读取。
 
 `history` 只传原审核定位。结果不明保留原意图，不补发。已合入、代码树、本票和主干 CI 分开显示。后续失败或待核对不撤销合入事实。回退前停写并核实在途请求，保留工作树、分支和记录。无数据库迁移、配对协议变更或真实 GitHub 合并。
+
+### 把选中的审核发现送回原实现线程
+
+只在已开启 `review_verdict` 的 HTTPS 单票替身试用中使用。部署者另行核实 [Daemon 的原线程登记](../daemon/README.md#原实现线程只读投递)，在 `--ticket-trial` 顶层提供 `review_delivery_v1` 对象，填入原生记录的初始字节数 `bytes` 和对应的 `sha256`。本人直聊根会话两端的模型均须为 `offline`、`gpt-5.4`、`default`。登记只适用于这次尝试绑定的专用实现实例。原绑定和普通聊天入口保持不变。
+
+在工作台同源、本人登录且带 CSRF 的 `POST /api/github/review` 上扩展以下步骤。这里提供浏览器接口，选取和复审界面由 #565 串联。
+
+1. 查本轮已保存结论，`review_delivery_v1: true` 表示 Server 已登记。保留 `repo`、票号 `number`、`revision`、`task_id`，以及 `review` 的 `bound_request`、`check_request` 和原审核号 `original`。
+2. 生成并保存新 `request_id`，用 `action: "inspect"`，在 `review` 内增加 `"delivery":{"selected":[1,3]}`，编号从 1 开始，非空且严格递增。不可夹带其他动作或自填正文。仅在 `status: "preview"` 时展示预览。核对任务、版本 `head/tree/manifest`、轮次 `round`、审核号 `operation` 与 `delivery` 中的尝试 `attempt_id`、环境 `environment_id`、实例 `instance_id`、实现会话 `session_id`、所选编号 `selected`、完整消息 `text` 和投递号 `operation`。
+3. 本人单次确认后，带上返回的 `confirmation`，仅改 `action` 为 `"confirm"`。同一审核轮次最多投递一次。投递不批准任何命令、补丁或后续动作。
+4. 响应丢失、断线或 `unknown` 时只查原号。用 `action: "history"` 和新的查询号，保留原审核号，将 `review.delivery` 整体换为 `{"original":"原投递号"}`。仅 `delivered` 表示核实已送达。查无记录、409 和其他未核实结果都应标为待核对，禁止自行重发。待核对时须由实现端同时证明本机回执、原目录身份与原候选版本。已核实送达后，即使版本变更也可按原审核号与投递号只读核对历史。
+
+停用前先核对在途操作。两端撤去登记并停止试用，保留同批记录。没有数据库迁移或真实平台写入。

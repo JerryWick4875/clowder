@@ -132,12 +132,32 @@ fn write_path(
         return Ok("$.verdict");
     };
     current_review(tx, owner, task, target, verdict)?;
-    if verdict["passed"] != true || verdict["open"].as_array().is_none_or(|rows| !rows.is_empty()) ||
-        !tx.prepare(
+    if !tx.prepare(
             "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=? AND request_id=?
              AND NOT current AND phase='Confirmed' AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=?
              AND snapshot->>'$.verdict'=json(?)"
         )?.exists(params![owner,task.task_id,verdict["operation"].as_str(),task.attempt_id, task.revision as i64,encode(verdict)?])? {
+        return Err(StoreError::RequestConflict);
+    }
+    if let Some(delivery) = command.get("message") {
+        implementation(tx, task)?;
+        if delivery["review"] != verdict["review"]
+            || tx
+                .prepare(
+                    "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=?
+                 AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.ready' IS NOT NULL",
+                )?
+                .exists(params![owner, task.task_id, task.attempt_id])?
+        {
+            return Err(StoreError::RequestConflict);
+        }
+        return Ok("$.delivery");
+    }
+    if verdict["passed"] != true
+        || verdict["open"]
+            .as_array()
+            .is_none_or(|rows| !rows.is_empty())
+    {
         return Err(StoreError::RequestConflict);
     }
     if command.get("ready").is_some() {
@@ -167,7 +187,59 @@ fn write_path(
     Ok("$.ready")
 }
 
+fn implementation(db: &Connection, task: &DevelopmentTask) -> Result<(), StoreError> {
+    if !db
+        .prepare(
+            "SELECT 1 FROM chat_sessions WHERE id=? AND provider_id='offline'
+         AND model_id='gpt-5.4' AND variant='default' AND directory=canonical_directory",
+        )?
+        .exists([&task.target.binding.session_id])?
+    {
+        return Err(StoreError::RequestConflict);
+    }
+    Ok(())
+}
+
 impl DevelopmentTasks<'_> {
+    pub(crate) fn delivery_record(
+        &self,
+        owner: i64,
+        login: i64,
+        task: &DevelopmentTask,
+        target: &ReviewTarget,
+        review: &str,
+    ) -> Result<Option<(Value, bool)>, StoreError> {
+        let mut db = self.connection();
+        let tx = db.transaction()?;
+        authorize(&tx, owner, login, task, target)?;
+        implementation(&tx, task)?;
+        if !tx
+            .prepare(
+                "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=?
+             AND snapshot->>'$.attempt_id'=? AND NOT current AND phase='Confirmed'
+             AND snapshot->>'$.verdict.review'=?",
+            )?
+            .exists(params![owner, task.task_id, task.attempt_id, review])?
+        {
+            return Err(StoreError::RequestConflict);
+        }
+        tx.query_row(
+            "SELECT snapshot->>'$.delivery', phase='Confirmed' FROM development_requests
+             WHERE account_id=? AND task_id=? AND snapshot->>'$.attempt_id'=? AND NOT current
+             AND snapshot->>'$.delivery.message.review'=?",
+            params![owner, task.task_id, task.attempt_id, review],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()?
+        .map(|(text, confirmed)| {
+            Ok((
+                serde_json::from_str(&text).map_err(|_| StoreError::InvalidSchema)?,
+                confirmed,
+            ))
+        })
+        .transpose()
+    }
+
     pub(crate) fn review(
         &self,
         owner: i64,
@@ -432,10 +504,10 @@ impl DevelopmentTasks<'_> {
              SELECT ?,?,?,0,json_set(?,?,json(?),'$.login',?,'$.started',?)
              WHERE NOT EXISTS (SELECT 1 FROM development_requests WHERE account_id=? AND task_id=?
                AND snapshot->>? IS NOT NULL AND snapshot->>'$.attempt_id'=?
-               AND (? IN ('$.ready','$.squash') OR snapshot->>'$.verdict.review'=? OR snapshot->>'$.acceptance.action'=?))
+               AND (? IN ('$.ready','$.squash') OR snapshot->>'$.verdict.review'=? OR snapshot->>'$.delivery.message.review'=? OR snapshot->>'$.acceptance.action'=?))
              ON CONFLICT DO NOTHING",
             params![owner,request,&hash[..],encode(record)?,path,body,login,crate::auth::now_unix_secs(),
-                owner,task.task_id,path,task.attempt_id,path,command["review"].as_str(),command["action"].as_str()]
+                owner,task.task_id,path,task.attempt_id,path,command["review"].as_str(),command["message"]["review"].as_str(),command["action"].as_str()]
         )? != 1 {
             return Err(StoreError::RequestConflict);
         }
