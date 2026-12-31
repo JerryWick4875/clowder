@@ -217,12 +217,7 @@ impl Round<'_> {
     ) -> Option<Value> {
         let (section, pass, open) = a.section(self.prior["round"].as_u64()?, rows)?;
         let mut command = self.current(request).await?;
-        let body = command["before"]
-            .as_str()?
-            .replace("待独立评审规格符合度和工程质量。", &section);
-        if body.len() > 65536 || body == command["before"] {
-            return None;
-        }
+        let body = draft::reviewed_body(&command, &section)?;
         command["operation"] = json!(operation);
         command["body"] = json!(body);
         command["rows"] = json!(rows);
