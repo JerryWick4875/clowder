@@ -16,6 +16,10 @@ import { DevelopmentBatch } from './DevelopmentBatch'
 import { ReportIssue } from './ReportIssue'
 
 interface Issue { number: number; state: 'open' | 'closed' }
+interface Dependency extends Issue {
+  issue_id?: string
+  delivery?: { pull: number; merge: string; main: string }
+}
 interface Ticket extends Issue {
   repo: string
   revision: string
@@ -29,7 +33,7 @@ interface Ticket extends Issue {
   comments_complete: boolean
   latest_claim: unknown
   dependencies_complete: boolean
-  dependencies: Issue[]
+  dependencies: Dependency[]
   reasons: string[]
   candidate: boolean
 }
@@ -39,13 +43,32 @@ const strings = (value: unknown) => Array.isArray(value) && value.every(text)
 const issue = (value: Issue) => Number.isSafeInteger(value?.number) && value.number > 0 &&
   (value.state === 'open' || value.state === 'closed')
 
-function complete(ticket: Ticket) {
+function verified(item: Dependency) {
+  const proof = item.delivery
+  const sha = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value) && !/^0+$/.test(value)
+  return item.state === 'closed' && text(item.issue_id) && !!proof &&
+    Number.isSafeInteger(proof.pull) && proof.pull > 0 && sha(proof.merge) && sha(proof.main)
+}
+
+function ready(ticket: Ticket) {
+  return ticket.state === 'open' && !ticket.assignees.length && ticket.latest_claim === null &&
+    ticket.labels.includes('type:ticket') && ticket.labels.includes('ready-for-agent')
+}
+
+function verifiedCandidate(ticket: Ticket | null) {
+  return ticket?.candidate && !ticket.reasons.length && ticket.dependencies.length > 0 &&
+    ticket.dependencies.every(verified) && ready(ticket)
+}
+
+function complete(ticket: Ticket, publicRead?: boolean) {
   return issue(ticket) && text(ticket.issue_id) && text(ticket.title) &&
     strings(ticket.labels) && strings(ticket.assignees) &&
     strings(ticket.acceptance) && ticket.acceptance.length > 0 &&
     issue(ticket.parent) && text(ticket.parent.issue_id) && text(ticket.parent.title) && text(ticket.parent.constraints) &&
     ticket.comments_complete === true && ticket.dependencies_complete === true &&
     Array.isArray(ticket.dependencies) && ticket.dependencies.every(issue) &&
+    ticket.dependencies.every(item => item.delivery === undefined || (publicRead && verified(item))) &&
+    new Set(ticket.dependencies.flatMap(item => item.delivery ? [item.delivery.main] : [])).size <= 1 &&
     strings(ticket.reasons) && typeof ticket.candidate === 'boolean'
 }
 
@@ -138,7 +161,7 @@ function SingleTicket(props: Trial) {
       const { request_id, ...current } = await response.json() as Ticket & { request_id: string }
       signal.throwIfAborted()
       if (request_id !== requestId || current.repo !== repo || current.revision !== revision ||
-          current.number !== number || !complete(current) ||
+          current.number !== number || !complete(current, props.publicRead) ||
           (previous && JSON.stringify(previous) !== JSON.stringify(current)) ||
           !await revalidate(signal) || Date.now() >= deadline) throw new Error()
       signal.throwIfAborted()
@@ -153,8 +176,8 @@ function SingleTicket(props: Trial) {
   }
 
   const candidate = ticket?.candidate && !ticket.reasons.length && !ticket.dependencies.length &&
-    ticket.state === 'open' && !ticket.assignees.length && ticket.latest_claim === null &&
-    ticket.labels.includes('type:ticket') && ticket.labels.includes('ready-for-agent')
+    ready(ticket)
+  const canConfirm = candidate || (props.publicRead && verifiedCandidate(ticket))
   const blocked = ticket && <div role="status">暂不能确认。{ticket.reasons.map(key => Object.hasOwn(reasons, key) ? reasons[key] : '信息待核对').join('。')}</div>
   return <main className={styles.content}>
     <div className={styles.eyebrow}><GitBranch aria-hidden />github.com/{repo}</div>
@@ -179,16 +202,23 @@ function SingleTicket(props: Trial) {
       </header>
       <section><h2>验收标准</h2><div className={css.text}>{ticket.acceptance.join('\n')}</div></section>
       <section><h2>前置项</h2>
-        {ticket.dependencies.map(item => <div key={item.number}>#{item.number} · {item.state === 'open' ? '开放' : '已关闭'}</div>)}
+        {ticket.dependencies.map(item => <div key={item.number} className={css.delivery}>
+          <div>#{item.number} · {item.state === 'open' ? '开放' : '已关闭'}</div>
+          {item.delivery && <>
+            <strong>合入已核实 · PR #{item.delivery.pull}</strong>
+            <div>合入提交 <code>{item.delivery.merge}</code></div>
+            <div>核对的 main <code>{item.delivery.main}</code></div>
+          </>}
+        </div>)}
         {!ticket.dependencies.length && '无依赖'}
       </section>
-      {props.publicRead && !candidate && blocked}
+      {props.publicRead && !canConfirm && blocked}
       <section><h2>父规格 #{ticket.parent.number} · {ticket.parent.title}</h2>
         <div className={css.text}>{ticket.parent.constraints}</div>
       </section>
       {confirming
         ? <Button onClick={() => reset(input)}>重新选票</Button>
-        : candidate
+        : canConfirm
           ? <Button variant="primary" onClick={() => void read(ticket)}>进入确认页</Button>
           : !props.publicRead && blocked}
     </article>}

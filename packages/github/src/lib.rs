@@ -88,6 +88,17 @@ pub async fn read<F: Future<Output = Option<Value>>>(
     root: &Value,
     get: impl Fn(u64, &'static str) -> F,
 ) -> Result<(Value, Option<Value>), &'static str> {
+    let (ticket, parent, _) = read_with_dependencies(repo, number, root, get).await?;
+    Ok((ticket, parent))
+}
+
+/// Keep raw relationship records server-side when checking stable identities.
+pub async fn read_with_dependencies<F: Future<Output = Option<Value>>>(
+    repo: &str,
+    number: u64,
+    root: &Value,
+    get: impl Fn(u64, &'static str) -> F,
+) -> Result<(Value, Option<Value>, Option<Vec<Value>>), &'static str> {
     let mut result = project(root, repo, number)?;
     let mut reasons = Vec::new();
     let body = root["body"].as_str().unwrap_or_default();
@@ -133,10 +144,15 @@ pub async fn read<F: Future<Output = Option<Value>>>(
     } else {
         reasons.push("dependencies_incomplete");
     }
-    result["dependencies"] = json!(deps);
+    result["dependencies"] = json!(deps.as_ref().map(|items| {
+        items
+            .iter()
+            .map(|item| json!({"number":item["number"], "state":item["state"]}))
+            .collect::<Vec<_>>()
+    }));
     result["candidate"] = json!(reasons.is_empty());
     result["reasons"] = json!(reasons);
-    Ok((result, parent))
+    Ok((result, parent, deps))
 }
 
 fn availability(issue: &Value, reasons: &mut Vec<&'static str>) {
@@ -370,7 +386,7 @@ async fn dependencies<F: Future<Output = Option<Value>>>(
             return None;
         }
         project(&item, repo, id).ok()?;
-        deps.push(json!({"number":id,"state":item["state"]}));
+        deps.push(item);
     }
     let open = deps.iter().filter(|item| item["state"] == "open").count();
     if summary["blocked_by"] != open {
@@ -383,8 +399,9 @@ async fn dependencies<F: Future<Output = Option<Value>>>(
                 return None;
             }
             for id in expected {
-                let issue = project(&get(id, "").await?, repo, id).ok()?;
-                deps.push(json!({"number":id,"state":issue["state"]}));
+                let issue = get(id, "").await?;
+                project(&issue, repo, id).ok()?;
+                deps.push(issue);
             }
         } else if expected != ids {
             reasons.push("dependency_conflict");
