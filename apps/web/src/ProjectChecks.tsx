@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Button } from '@clowder/ui'
 import { ProofPublication } from './ProofPublication'
+import type { Implementation } from './ReviewDelivery'
 import { ReviewRequest } from './ReviewRequest'
 import { ProofDraft } from './ProofDraft'
 import { ResourceQueue, useResourceStatus } from './ResourceQueue'
@@ -21,8 +22,10 @@ interface Report {
     suites: { unit: string; passed: number; failed: number; ignored: number }[]
   }
 }
+type SavedReview = { operation: string; round: number; check: string }
 type Entry = Version & { request_id: string; phase: string; report: Report | null }
 interface Props {
+  implementation: Implementation
   bound: string
   repo: string
   number: number
@@ -95,10 +98,11 @@ function Receipt({ entry, first }: { entry: Entry; first: boolean }) {
   </article>
 }
 
-export function ProjectChecks({ bound, task, number, repo, revision, review, onCheck, csrfToken, revalidate }: Props) {
+export function ProjectChecks({ implementation, bound, task, number, repo, revision, review, onCheck, csrfToken, revalidate }: Props) {
   const [resource, setResource] = useResourceStatus()
   const [history, setHistory] = useState<Entry[]>()
   const [proofs, setProofs] = useState<{ current?: string; publish: boolean; review: boolean; available: boolean }>()
+  const [previous, setPrevious] = useState<SavedReview[]>([])
   const [saved, setSaved] = useState(0)
   const [preview, setPreview] = useState<Preview>()
   const [canRun, setCanRun] = useState(!review)
@@ -142,6 +146,7 @@ export function ProjectChecks({ bound, task, number, repo, revision, review, onC
       setCanRun(data.can_run === true)
       setProofs(data.proof_drafts === true ? { current: data.proof_check, publish: data.proof_publication === true,
         review: data.review_v1 === true, available: data.review_available === true } : undefined)
+      setPrevious(Array.isArray(data.review_history) ? data.review_history : [])
       setHistory(data.history)
       setResource(data.resource, action)
     } catch {
@@ -159,6 +164,12 @@ export function ProjectChecks({ bound, task, number, repo, revision, review, onC
   }
 
   const latest = history?.at(-1)
+  // After a push the latest check can still belong to an archived review.
+  const archived = previous.flatMap(round => {
+    const check = history?.find(item => item.request_id === round.check)
+    return check ? [{ round, check }] : []
+  })
+  const latestArchived = archived.some(({ check }) => check.head === latest?.head)
   const first = history?.find(item => (item.report?.exit_code ?? 0) > 0)
   return <section className={css.binding}>
     <h2>候选检查 · just check v1</h2>
@@ -188,10 +199,14 @@ export function ProjectChecks({ bound, task, number, repo, revision, review, onC
     {proofs?.publish && !busy && !preview && !error && latest && <ProofPublication key={`publication-${saved}`}
       repo={repo} revision={revision} task={task} bound={bound} number={number} check={latest}
       canPublish={canRun && latest.report?.result === 'finished'} csrfToken={csrfToken} revalidate={revalidate} />}
-    {proofs?.review && !busy && !preview && !error && latest && <ReviewRequest key={`review-${saved}`}
+    {proofs?.review && !busy && !preview && !error && latest && !latestArchived && <ReviewRequest implementation={implementation} key={`review-${saved}`}
       repo={repo} revision={revision} task={task} bound={bound} number={number} check={latest}
       canReview={canRun && proofs.available && latest.report?.result === 'finished' && latest.report.exit_code === 0}
       csrfToken={csrfToken} revalidate={revalidate} />}
+    {proofs?.review && !busy && !preview && !error && latest && archived.map(({ round, check }) =>
+      <ReviewRequest key={round.operation} archived={{ operation: round.operation, round: round.round, current: latest.request_id }}
+        implementation={implementation} repo={repo} revision={revision} task={task} bound={bound}
+        number={number} check={check} canReview={false} csrfToken={csrfToken} revalidate={revalidate} />)}
     {history?.slice().reverse().map(entry => <Receipt key={entry.request_id} entry={entry} first={entry === first} />)}
   </section>
 }

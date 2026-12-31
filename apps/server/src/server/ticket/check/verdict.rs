@@ -328,9 +328,6 @@ impl Round<'_> {
             .filter(|v| v["review"] == prior["operation"]);
         if let Some(v) = &stored {
             show(&mut view, v);
-            if t.registration.review_delivery_v1.is_some() {
-                view["review_delivery_v1"] = json!(true);
-            }
         }
         if t.registration.claim_sandbox.as_ref()?.ready_pr {
             view["ready_pr"] = json!(true);

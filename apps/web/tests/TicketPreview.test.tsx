@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, test, vi } from 'vitest'
+import { ProjectChecks } from '../src/ProjectChecks'
 import { ProofPublication } from '../src/ProofPublication'
 import { ResourceQueue } from '../src/ResourceQueue'
 import { ReviewRequest } from '../src/ReviewRequest'
@@ -955,6 +956,106 @@ test('review verdict previews every disposition and never submits an approval or
   expect(actions.map(a => a.action)).toEqual(['history', 'inspect', 'confirm', 'history'])
   expect(actions[2]).toMatchObject({ request_id: actions[1]?.request_id, confirmation: 'once',
     review: { original: 'review', dispositions: [{ action: '暂不修改', reason: '交回修订' }] } })
+})
+
+test('review delivery binds the selected findings to the original root and only looks up a lost confirmation', async () => {
+  const check = { request_id: 'check', head: 'candidate', tree: 'source', manifest: 'manifest' }
+  const root = { attempt_id: 'attempt', session_id: 'root', environment_id: 'work', instance_id: 'codex-work' }
+  const finding = { axis: 'quality', severity: 'BLOCKER', position: 'lib.rs:1', basis: 'AC02', suggestion: '查原号' }
+  const requests: { action: string; request_id: string; review: { delivery?: unknown } }[] = []
+  let session = 'other'
+  let operation = ''
+  vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    requests.push(input)
+    const common = { ...check, ...input, bound_request: 'bound', operation: 'review', check_request: 'check',
+      current_check: 'check', completed: true, round: 1, proof_request: 'proof', publication: 'published',
+      target: { environment_id: 'remote', instance_id: 'codex-audit', system_account: 'tester' } }
+    if (!input.review.delivery) return Response.json({ ...common, status: 'saved', review_delivery_v1: true,
+      assessment: { spec: 'PASS', quality: 'FAIL', findings: ['重复', '漏报'].map(problem => ({ ...finding, problem })) },
+      verdict: { operation: 'save', rows: [], pull: { number: 73 } } })
+    if (input.action === 'confirm') throw new Error('lost')
+    if (input.action === 'inspect') operation = input.request_id
+    return Response.json({ ...common, delivery: { ...root, operation, attempt_id: 'attempt',
+      selected: [2], text: '第 1 轮 · 漏报', session_id: session },
+      ...(input.action === 'inspect' ? { status: 'preview', confirmation: 'once' } : { status: 'delivered' }) })
+  })
+  render(<ReviewRequest repo={repo} number={42} task="task" revision="trial" bound="bound" check={check}
+    implementation={root} canReview={false} csrfToken="session" revalidate={async () => true} />)
+  fireEvent.click(screen.getByText('查询审核请求'))
+  const preview = await screen.findByText('预览送回内容') as HTMLButtonElement
+  expect(preview.disabled).toBe(true)
+  fireEvent.click(screen.getByLabelText(/送回发现 2/))
+  fireEvent.click(preview)
+  await screen.findByRole('alert')
+  expect(screen.queryByText('确认送回原实现会话')).toBeNull()
+  session = 'root'
+  fireEvent.click(preview)
+  await screen.findByText('第 1 轮 · 漏报')
+  const confirm = screen.getByText('确认送回原实现会话') as HTMLButtonElement
+  expect(confirm.disabled).toBe(true)
+  fireEvent.click(screen.getByLabelText(/已核对原实现会话/))
+  fireEvent.click(confirm)
+  fireEvent.click(confirm)
+  await screen.findByText(/投递结果待核对/)
+  expect(screen.queryByText('确认送回原实现会话')).toBeNull()
+  fireEvent.click(screen.getByText('查询原投递'))
+  await screen.findByText(/已送达原实现会话/)
+  expect(screen.queryByText('预览送回内容')).toBeNull()
+  expect(requests.map(r => r.action)).toEqual(['history', 'inspect', 'inspect', 'confirm', 'history'])
+  expect(requests[3]).toMatchObject({ request_id: operation, confirmation: 'once',
+    review: { original: 'review', delivery: { selected: [2] } } })
+  expect(requests[4]?.review.delivery).toEqual({ original: operation })
+})
+
+test.each(['before check', 'after check', 'same head'])('review history keeps the old dispositions and delivery read-only (%s)', async stage => {
+  const sameHead = stage === 'same head'
+  const check = { request_id: 'first', head: 'a'.repeat(40), tree: 'b'.repeat(40), manifest: 'c'.repeat(64),
+    phase: 'Confirmed', report: { result: 'finished', started_ms: 1, elapsed_ms: 2, exit_code: 0,
+      summary: { suites: [], first_failure: null, incomplete: false } } }
+  const latest = { ...check, request_id: 'latest', head: sameHead ? check.head : 'd'.repeat(40) }
+  const history = stage === 'before check' ? [check] : [check, latest]
+  const current = history.at(-1)!.request_id
+  let stale = false
+  const root = { attempt_id: 'attempt', session_id: 'root', environment_id: 'work', instance_id: 'codex-work' }
+  const fetch = vi.fn(async (_url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    if (_url.endsWith('/check')) return Response.json({ ...input, recipe: 'just_check_v1', history, can_run: true,
+      proof_drafts: true, proof_publication: true, review_v1: true, review_available: false,
+      review_history: sameHead ? [] : [{ operation: 'review', round: 1, check: 'first' }] })
+    return Response.json({ ...check, ...input, bound_request: 'bound', operation: 'review', check_request: 'first',
+      current_check: stale ? 'other' : current, completed: true, round: 1, proof_request: 'proof', publication: 'published',
+      target: { environment_id: 'remote', instance_id: 'codex-audit', system_account: 'tester' },
+      status: input.review.delivery ? 'delivered' : 'historical', review_delivery_v1: true, delivery_operation: 'original',
+      delivery: input.review.delivery && { ...root, operation: 'original', selected: [1], text: '本轮原文' },
+      assessment: { spec: 'PASS', quality: 'FAIL', findings: [{ axis: 'spec', severity: 'BLOCKER', problem: '旧发现' }] },
+      verdict: { operation: 'save', rows: [{ action: '暂不修改', reason: '等待修订' }], pull: { number: 73 } } })
+  })
+  vi.stubGlobal('fetch', fetch)
+  render(<ProjectChecks repo={repo} number={42} task="task" revision="trial" bound="bound"
+    implementation={root} review={false} onCheck={() => {}} csrfToken="session" revalidate={async () => true} />)
+  fireEvent.click(screen.getByText('查询检查记录'))
+  fireEvent.click(await screen.findByText(sameHead ? '查询审核请求' : /查看第 1 轮历史审核/))
+  await screen.findByText(/等待修订/)
+  expect(screen.getByText('投递号 original')).toBeTruthy()
+  expect(screen.queryByText('预览送回内容')).toBeNull()
+  if (!sameHead) expect(JSON.parse(String(fetch.mock.calls[1]?.[1].body))).toMatchObject({
+    action: 'history', review: { original: 'review', check_request: 'first' } })
+  if (stage === 'before check') {
+    expect(screen.queryByText('查询审核请求')).toBeNull()
+    stale = true
+    fireEvent.click(screen.getByText('查询原投递'))
+    await screen.findByText(/投递结果待核对/)
+    expect(screen.queryByText('本轮原文')).toBeNull()
+    stale = false
+  }
+  fireEvent.click(screen.getByText('查询原投递'))
+  await screen.findByText(/已送达原实现会话/)
+  expect(screen.getByText('本轮原文')).toBeTruthy()
+  expect(screen.queryByText(/请在原工作树修订/)).toBeNull()
+  expect(screen.getByText(/历史投递/)).toBeTruthy()
+  expect(JSON.parse(String(fetch.mock.calls.at(-1)?.[1].body))).toMatchObject({
+    action: 'history', review: { original: 'review', check_request: 'first', delivery: { original: 'original' } } })
 })
 
 test('review dispositions survive a refused preview only for the same round and evidence', async () => {
