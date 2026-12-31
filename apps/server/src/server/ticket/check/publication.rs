@@ -28,7 +28,7 @@ impl Trial {
         let (source, current) = self
             .draft_state(state, task, p, generation, &draft.request_id)
             .await?;
-        if source != draft.intent || draft::verified(&source, &receipt, &current)? != pull {
+        if draft::verified(&draft.intent, &receipt, &current, &source["target"])? != pull {
             return None;
         }
         let b = &task.target.binding;
@@ -187,6 +187,10 @@ impl Trial {
         let command = &record.publication;
         let operation = command["operation"].as_str()?;
         view["command"] = command.clone();
+        let historical = input.action == Action::History && command["target"]["head"] != b.head;
+        if historical {
+            view["historical"] = json!(true);
+        }
         // Never infer completion from the write response. Fetch both the
         // persistent ledger and the actual comment, then recheck the draft.
         let observed = async {
@@ -203,6 +207,24 @@ impl Trial {
                 view["attachment_issues"] = attachment_issues(command, &ledger, &comment);
                 return None;
             };
+            if historical {
+                // Old evidence is read-only. Never settle or reissue a write
+                // for a different candidate, even if the comment still exists.
+                let draft = db.draft(owner, task).ok()??;
+                if record.receipt.as_ref()? != &result
+                    || command["draft_request"] != draft.request_id
+                    || command["pull"] != draft.report?
+                    || command["check_request"] != evidence.check_request
+                        && db.checks(owner, task).ok()?.last()?.request_id != evidence.check_request
+                {
+                    return None;
+                }
+                return state.targets.with_generation_current(
+                    &p.environment_id,
+                    generation,
+                    || result,
+                );
+            }
             if input.action == Action::History
                 && let Some(ready) = db.ready(owner, task).ok()?
             {

@@ -80,12 +80,37 @@ impl DevelopmentTasks<'_> {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Publication {
     #[serde(flatten)]
-    task: DevelopmentTask,
+    pub(super) task: DevelopmentTask,
     pub publication: Value,
     pub receipt: Option<Value>,
     login: i64,
     started: i64,
     ended: Option<i64>,
+}
+
+// A verified comment URL includes the repository, pull number and comment ID.
+// Older databases may already contain duplicates. Only the first publication
+// can use that receipt, subject to the usual live comment verification.
+fn verify_comment_owner(
+    db: &Connection,
+    owner: i64,
+    request: &str,
+    receipt: &Value,
+) -> Result<(), StoreError> {
+    let url = receipt["url"].as_str().ok_or(StoreError::RequestConflict)?;
+    let first = db
+        .query_row(
+            "SELECT request_id FROM development_requests WHERE account_id=?
+         AND NOT current AND phase='Confirmed' AND snapshot->>'$.publication' IS NOT NULL
+         AND snapshot->>'$.receipt.url'=? ORDER BY rowid LIMIT 1",
+            params![owner, url],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if first.is_some_and(|operation| operation != request) {
+        return Err(StoreError::RequestConflict);
+    }
+    Ok(())
 }
 
 pub(super) fn pending(
@@ -103,6 +128,31 @@ pub(super) fn pending(
         .exists(params![owner, task.task_id])?)
 }
 
+pub(super) fn read_publication(
+    db: &Connection,
+    owner: i64,
+    task: &DevelopmentTask,
+    request: Option<&str>,
+) -> Result<Option<Publication>, StoreError> {
+    let record: Option<Publication> = db
+        .query_row(
+            "SELECT snapshot FROM development_requests WHERE account_id=?1 AND task_id=?2
+            AND snapshot->>'$.attempt_id'=?3 AND snapshot->>'$.publication' IS NOT NULL
+            AND (?4 IS NULL OR request_id=?4) ORDER BY rowid DESC LIMIT 1",
+            params![owner, task.task_id, task.attempt_id, request],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|s| serde_json::from_str(&s).map_err(|_| StoreError::InvalidSchema))
+        .transpose()?;
+    if let Some(record) = &record
+        && let Some(receipt) = &record.receipt
+    {
+        verify_comment_owner(db, owner, &record.task.request_id, receipt)?;
+    }
+    Ok(record)
+}
+
 impl DevelopmentTasks<'_> {
     pub(crate) fn publication(
         &self,
@@ -110,17 +160,7 @@ impl DevelopmentTasks<'_> {
         task: &DevelopmentTask,
         request: Option<&str>,
     ) -> Result<Option<Publication>, StoreError> {
-        self.connection()
-            .query_row(
-                "SELECT snapshot FROM development_requests WHERE account_id=?1 AND task_id=?2
-            AND snapshot->>'$.attempt_id'=?3 AND snapshot->>'$.publication' IS NOT NULL
-            AND (?4 IS NULL OR request_id=?4) ORDER BY rowid DESC LIMIT 1",
-                params![owner, task.task_id, task.attempt_id, request],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .map(|s| serde_json::from_str(&s).map_err(|_| StoreError::InvalidSchema))
-            .transpose()
+        read_publication(&self.connection(), owner, task, request)
     }
 
     pub(crate) fn begin_publication(
@@ -206,6 +246,7 @@ impl DevelopmentTasks<'_> {
         {
             return Err(StoreError::RequestConflict);
         }
+        verify_comment_owner(&tx, owner, &prior.task.request_id, receipt)?;
         let updated = tx.execute(
             "UPDATE development_requests SET snapshot=json_set(snapshot,'$.phase','Confirmed',
              '$.receipt',json(?),'$.ended',?) WHERE account_id=? AND task_id=? AND request_id=?

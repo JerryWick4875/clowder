@@ -221,13 +221,11 @@ impl Round<'_> {
         {
             return None;
         }
-        let draft = db.draft(owner, self.task).ok()??;
         let mut context = evidence.publication;
         for key in ["body", "files"] {
             context.as_object_mut()?.remove(key)?;
         }
         context["publication"] = json!(publication);
-        context["before"] = draft.intent["body"].clone();
         context["comment"] = comment;
         context["review"] = self.prior["operation"].clone();
         context["round"] = self.prior["round"].clone();
@@ -242,9 +240,27 @@ impl Round<'_> {
         rows: &[Disposition],
         operation: &str,
     ) -> Option<Value> {
-        let (section, pass, open) = a.section(self.prior["round"].as_u64()?, rows)?;
+        let (mut section, pass, open) = a.section(self.prior["round"].as_u64()?, rows)?;
         let mut command = self.current(request).await?;
+        let db = self.state.store.development_tasks();
+        let owner = self.trial.registration.account_id;
+        let draft = db.draft(owner, self.task).ok()??;
+        if draft.intent["target"] != command["target"] {
+            section.insert_str(0, "本轮核对修订版。概述中的提交为创稿时版本。\n\n");
+        }
+        // Render from the immutable template. The compare-and-set precondition
+        // is the last verified full text preceding this round.
+        command["before"] = draft.intent["body"].clone();
         let body = draft::reviewed_body(&command, &section)?;
+        if let Some(previous) = db
+            .verdict_history(owner, self.task)
+            .ok()?
+            .into_iter()
+            .rev()
+            .find(|v| v["review"] != self.prior["operation"])
+        {
+            command["before"] = previous["body"].clone();
+        }
         command["operation"] = json!(operation);
         command["body"] = json!(body);
         command["rows"] = json!(rows);
@@ -291,6 +307,21 @@ impl Round<'_> {
             return self.deliver(input, selection, &request, &a, view).await;
         }
         view["assessment"] = json!(a);
+        if probe.version.head != task.target.binding.head {
+            if !history {
+                return None;
+            }
+            view["status"] = json!("historical");
+            if let Some(old) = db
+                .verdict_history(owner, task)
+                .ok()?
+                .into_iter()
+                .find(|v| v["review"] == prior["operation"])
+            {
+                show(&mut view, &old);
+            }
+            return Some(view);
+        }
         let stored = db
             .verdict(owner, task)
             .ok()?

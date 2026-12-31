@@ -245,11 +245,14 @@ impl verdict::Round<'_> {
                 steps,
             )
             .await?;
-        if source != draft.intent || now["pulls"][0]["draft"] != false {
+        if source["target"] != verdict["target"]
+            || source["push_request"] != verdict["push_request"]
+            || now["pulls"][0]["draft"] != false
+        {
             return None;
         }
         now["pulls"][0]["draft"] = json!(true);
-        if draft::verified(&source, &receipt, &now)? != verdict["pull"] {
+        if draft::verified(&draft.intent, &receipt, &now, &source["target"])? != verdict["pull"] {
             return None;
         }
         let (ci, passed) = self.ci(verdict).await?;

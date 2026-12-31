@@ -75,7 +75,8 @@ impl Trial {
         let t = &task.target.ticket;
         let owner = self.registration.account_id;
         let tasks = state.store.development_tasks();
-        let push = tasks.pushes(owner, task).ok()?.pop()?;
+        let pushes = tasks.pushes(owner, task).ok()?;
+        let push = pushes.last()?;
         let intent = &push.intent;
         if intent.permit != *self.registration.candidate_push_v1.as_ref()?
             || intent.task_id != task.task_id
@@ -103,7 +104,7 @@ impl Trial {
             .targets
             .candidate_push(PushRequest {
                 probe: probe(),
-                intent: push.intent,
+                intent: push.intent.clone(),
                 action: PushAction::Lookup,
             })
             .await
@@ -127,23 +128,68 @@ impl Trial {
         let count = preview.ticket["acceptance"].as_array()?.len();
         let (kind, _) = b.branch.split_once('/')?;
         let title = format!("{kind}: 提交第 {} 号任务的候选改动", t.number);
-        let body = body(t.number, parent["number"].as_u64()?, &b.head, count)?;
+        // Reconstruct creation from its own push, not the candidate now on
+        // the branch. Both pushes must belong to this task and attempt.
+        let draft = tasks.draft(owner, task).ok()?;
+        let pushed = |id: &Value| {
+            pushes.iter().find(|entry| {
+                id == &entry.request_id
+                    && entry
+                        .report
+                        .as_ref()
+                        .is_some_and(|r| r.result == PushResult::Pushed)
+            })
+        };
+        let initial = match &draft {
+            Some(record) => pushed(&record.intent["push_request"])?,
+            None => push,
+        };
+        let first = &initial.intent.version;
+        let body = body(t.number, parent["number"].as_u64()?, &first.head, count)?;
         let command = json!({"operation":operation,"actor":claim.actor,"actor_id":claim.actor_id,
             "task_id":task.task_id,"attempt_id":task.attempt_id,"claim_request":claim.request_id,
             "push_request":push.request_id,"target":target,"ticket_digest":preview.proof_digest(),
             "parent":parent["number"],"parent_id":parent["issue_id"],"draft":true,"title":title,"body":body});
-        // Keep the creation receipt immutable. Only normalize an exact,
-        // attributed review edit before the original full-object comparison.
-        if let Some(edit) = tasks.verdict(owner, task).ok()? {
+        if let Some(record) = draft {
+            let mut creation = command.clone();
+            creation["push_request"] = json!(initial.request_id);
+            creation["target"]["head"] = json!(first.head);
+            creation["target"]["tree"] = json!(first.tree);
+            if creation != record.intent {
+                return None;
+            }
+        }
+        // Replay only attributed edits, in order. An unconfirmed edit may
+        // be observed for this version but cannot unlock the next push.
+        let mut edits = tasks.verdict_history(owner, task).ok()?;
+        if let Some(latest) = tasks.verdict(owner, task).ok()?
+            && edits.last() != Some(&latest)
+        {
+            if latest["target"] != target || latest["push_request"] != push.request_id {
+                return None;
+            }
+            edits.push(latest);
+        }
+        let mut before = &command["body"];
+        for edit in &edits {
             let id = edit["operation"].as_str()?;
+            let version = &pushed(&edit["push_request"])?.intent.version;
+            let mut reviewed = target.clone();
+            reviewed["head"] = json!(version.head);
+            reviewed["tree"] = json!(version.tree);
             if !self.registration.claim_sandbox.as_ref()?.review_verdict
                 || edit["draft_request"] != operation
-                || edit["before"] != command["body"]
-                || edit["target"] != target
+                || edit["before"] != *before
+                || edit["target"] != reviewed
                 || edit["pull"] != current["pulls"][0]["created"]
-                || edit["body"] != current["pulls"][0]["body"]
-                || self.get(format!("verdicts/{id}")).await? != edit
+                || self.get(format!("verdicts/{id}")).await? != *edit
             {
+                return None;
+            }
+            before = &edit["body"];
+        }
+        if !edits.is_empty() {
+            if current["pulls"][0]["body"] != *before {
                 return None;
             }
             current["pulls"][0]["body"] = command["body"].clone();
@@ -292,10 +338,7 @@ impl Trial {
             let (command, current) = self
                 .draft_state(state, &record, p, generation, &prior.request_id)
                 .await?;
-            if command != prior.intent {
-                return None;
-            }
-            let created = verified(&command, &receipt, &current)?;
+            let created = verified(&prior.intent, &receipt, &current, &command["target"])?;
             state
                 .targets
                 .with_generation_current(&p.environment_id, generation, || {
@@ -316,6 +359,11 @@ impl Trial {
         .await;
         valid()?;
         if let Some(created) = observed {
+            if input.action == Action::History {
+                let mut creation = prior.intent;
+                creation["created"] = created.clone();
+                view["creation"] = creation;
+            }
             view["created"] = created;
         }
         Some(view)
@@ -324,7 +372,12 @@ impl Trial {
 
 // The ledger proves attribution. The complete PR set proves uniqueness,
 // current contents and draft state independently of that receipt.
-pub(super) fn verified(command: &Value, receipt: &Value, current: &Value) -> Option<Value> {
+pub(super) fn verified(
+    command: &Value,
+    receipt: &Value,
+    current: &Value,
+    live: &Value,
+) -> Option<Value> {
     let target = &command["target"];
     let repo = target["repo"].as_str()?;
     let created = &receipt["created"];
@@ -346,8 +399,16 @@ pub(super) fn verified(command: &Value, receipt: &Value, current: &Value) -> Opt
     if receipt != &expected {
         return None;
     }
+    // The caller independently verifies the live target against the push
+    // (or the delivered verdict). Only the two candidate fields can move.
+    if target["head"] != live["head"] {
+        for key in ["head", "tree"] {
+            expected["target"][key] = json!(live[key].as_str()?);
+        }
+    }
     expected["state"] = json!("open");
-    (current == &json!({"target":target,"pulls":[expected]})).then(|| created.clone())
+    (live == &expected["target"] && current == &json!({"target":live,"pulls":[expected]}))
+        .then(|| created.clone())
 }
 
 #[test]
@@ -361,7 +422,38 @@ fn draft_pr_requires_the_only_open_pull_and_exact_operation_before_returning_its
     let mut pull = receipt.clone();
     pull["state"] = json!("open");
     let current = json!({"target":command["target"],"pulls":[pull]});
-    assert_eq!(verified(&command, &receipt, &current), Some(created));
+    let original =
+        |receipt: &Value, pr: &Value| verified(&command, receipt, pr, &command["target"]);
+    assert_eq!(original(&receipt, &current), Some(created.clone()));
+    let mut revised = current.clone();
+    let mut pushed = command["target"].clone();
+    pushed["head"] = json!("d");
+    pushed["tree"] = json!("e");
+    revised["target"] = pushed.clone();
+    assert!(verified(&command, &receipt, &revised, &pushed).is_none());
+    revised["pulls"][0]["target"] = pushed.clone();
+    assert!(original(&receipt, &revised).is_none());
+    assert_eq!(
+        verified(&command, &receipt, &revised, &pushed),
+        Some(created)
+    );
+    for key in ["repo", "branch", "base_sha", "parents"] {
+        let mut other = revised.clone();
+        other["target"][key] = json!("elsewhere");
+        other["pulls"][0]["target"] = other["target"].clone();
+        assert!(
+            verified(&command, &receipt, &other, &other["target"]).is_none(),
+            "{key}"
+        );
+    }
+    for key in ["created", "attempt_id", "body", "target"] {
+        let mut other = revised.clone();
+        other["pulls"][0][key] = Value::Null;
+        assert!(
+            verified(&command, &receipt, &other, &pushed).is_none(),
+            "{key}"
+        );
+    }
     for key in [
         "operation",
         "body",
@@ -373,21 +465,21 @@ fn draft_pr_requires_the_only_open_pull_and_exact_operation_before_returning_its
     ] {
         let mut other = receipt.clone();
         other[key] = Value::Null;
-        assert!(verified(&command, &other, &current).is_none(), "{key}");
+        assert!(original(&other, &current).is_none(), "{key}");
     }
     for key in ["parents", "base_sha", "head", "tree"] {
         let mut other = current.clone();
         other["target"][key] = Value::Null;
-        assert!(verified(&command, &receipt, &other).is_none(), "{key}");
+        assert!(original(&receipt, &other).is_none(), "{key}");
     }
     for key in ["state", "actor_id", "operation", "draft", "target", "body"] {
         let mut other = current.clone();
         other["pulls"][0][key] = Value::Null;
-        assert!(verified(&command, &receipt, &other).is_none(), "{key}");
+        assert!(original(&receipt, &other).is_none(), "{key}");
     }
     let mut duplicate = current.clone();
     duplicate["pulls"] = json!([pull, pull]);
-    assert!(verified(&command, &receipt, &duplicate).is_none());
+    assert!(original(&receipt, &duplicate).is_none());
     for (key, bad) in [
         ("number", json!(3)),
         ("id", json!(542)),
@@ -398,7 +490,7 @@ fn draft_pr_requires_the_only_open_pull_and_exact_operation_before_returning_its
         let mut remote = current.clone();
         remote["pulls"][0]["created"][key] = bad.clone();
         changed["created"][key] = bad;
-        assert!(verified(&command, &changed, &remote).is_none(), "{key}");
+        assert!(original(&changed, &remote).is_none(), "{key}");
     }
 }
 

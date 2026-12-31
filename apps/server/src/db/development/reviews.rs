@@ -75,13 +75,15 @@ fn published(
         .ok_or(StoreError::RequestConflict)?;
     let checked = decode(&checked)?;
     let (saved, _) = proof::latest(tx, owner, &checked)?.ok_or(StoreError::RequestConflict)?;
-    let published=tx.prepare(
-            "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=? AND request_id=?
-            AND phase='Confirmed' AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.receipt' IS NOT NULL
-            AND snapshot->>'$.publication.check_request'=? AND snapshot->>'$.publication.proof_request'=?",
-        )?.exists(params![owner,task.task_id,publication,task.attempt_id,checked.request_id,saved])?;
-
-    if !published || !task.check_ready() || !checked.check_ready() || checked.target != task.target
+    let record = proof::read_publication(tx, owner, task, Some(publication))?
+        .ok_or(StoreError::RequestConflict)?;
+    if record.task.phase != Phase::Confirmed
+        || record.receipt.is_none()
+        || record.publication["check_request"] != checked.request_id
+        || record.publication["proof_request"] != saved
+        || !task.check_ready()
+        || !checked.check_ready()
+        || checked.target != task.target
     {
         return Err(StoreError::RequestConflict);
     }
@@ -386,6 +388,26 @@ impl DevelopmentTasks<'_> {
         ).optional()?;
         text.map(|s| serde_json::from_str(&s).map_err(|_| StoreError::InvalidSchema))
             .transpose()
+    }
+
+    // Confirmed edits are immutable. A pending edit can only be reconciled
+    // through the current candidate's own review, never as a historical pass.
+    pub(crate) fn verdict_history(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+    ) -> Result<Vec<Value>, StoreError> {
+        let conn = self.connection();
+        let mut stmt = conn.prepare(
+            "SELECT snapshot->>'$.verdict' FROM development_requests WHERE account_id=? AND task_id=?
+             AND snapshot->>'$.attempt_id'=? AND NOT current AND phase='Confirmed'
+             AND snapshot->>'$.verdict' IS NOT NULL ORDER BY rowid",
+        )?;
+        stmt.query_map(params![owner, task.task_id, task.attempt_id], |row| {
+            row.get::<_, String>(0)
+        })?
+        .map(|text| serde_json::from_str(&text?).map_err(|_| StoreError::InvalidSchema))
+        .collect()
     }
 
     pub(crate) fn check_ready_verdict(
