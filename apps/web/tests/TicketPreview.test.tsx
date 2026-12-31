@@ -1016,3 +1016,45 @@ test('ticket acceptance confirms each AC and recovers a partial write without re
     review: { original: 'review', acceptance: { ready: 'ready', approved: rows.map(r => r.id) } } })
   expect(screen.queryByText('确认回写本票')).toBeNull()
 })
+
+test('squash merge requires a new confirmation and recovers failed main CI without another write', async () => {
+  const check = { request_id: 'check', head: 'candidate', tree: 'tree', manifest: 'manifest' }
+  const actions: { action: string; request_id: string }[] = []
+  vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    actions.push(input)
+    if (input.action === 'confirm') throw new Error('lost')
+    const inspect = input.action === 'inspect'
+    return Response.json({ ...check, ...input, bound_request: 'bound', operation: 'review',
+      check_request: 'check', current_check: 'check', completed: true, round: 1,
+      target: { environment_id: 'remote', instance_id: 'audit', system_account: 'tester' },
+      proof_request: 'proof', publication: 'published', status: 'saved', passed: true,
+      assessment: { spec: 'PASS', quality: 'PASS', findings: [] },
+      verdict: { operation: 'edit', pull: { number: 73 }, rows: [], open: [], body: '评审' },
+      ready_pr: true, ready: { operation: 'ready', status: 'ready', actor: 'worker',
+        ci: { target: { base_sha: 'base', branch: 'feat/42-demo' }, merge_tree: 'tree', checks: [] },
+        comment: { url: 'report', body: '验收报告', attachments: [] } },
+      acceptance: { status: 'complete', steps: ['comment', 'check', 'release'].map(action => ({ action, operation: action, confirmed: true })) },
+      ...(inspect && { confirmation: 'once' }),
+      squash: inspect ? { operation: input.request_id, status: 'preview' }
+        : actions.length === 1 ? { status: 'available' }
+        : { status: 'merged', operation: actions[1]?.request_id, sha: 'merged', tree: 'tree', ticket: 'closed', ci: { result: 'failure', run: 10, attempt: 1 } } })
+  })
+  render(<ReviewRequest repo="demo/client" number={42} task="task" revision="trial" bound="bound" check={check}
+    canReview={false} csrfToken="session" revalidate={async () => true} />)
+  fireEvent.click(screen.getByText('查询审核请求'))
+  fireEvent.click(await screen.findByText('核对压缩合并条件'))
+  const submit = await screen.findByText('确认压缩合并') as HTMLButtonElement
+  expect(submit.disabled).toBe(true)
+  fireEvent.click(screen.getByRole('checkbox'))
+  fireEvent.click(submit)
+  fireEvent.click(submit)
+  await screen.findByRole('alert')
+  fireEvent.click(screen.getByText('查询审核请求'))
+  await screen.findByText(/主干 CI · failure/)
+  expect(screen.getByText(/已合入，后续检查未通过/)).toBeTruthy()
+  expect(screen.queryByText(/尚未合并|确认压缩合并|交付完成/)).toBeNull()
+  expect(actions.map(a => a.action)).toEqual(['history', 'inspect', 'confirm', 'history'])
+  expect(actions[2]).toMatchObject({ request_id: actions[1]?.request_id, confirmation: 'once',
+    review: { original: 'review', squash: 'ready' } })
+})

@@ -148,6 +148,20 @@ fn write_path(
         )?.exists(params![owner,task.task_id,ready["operation"].as_str(),task.attempt_id,task.revision as i64,encode(ready)?])? {
             return Err(StoreError::RequestConflict);
         }
+        if command.get("rules").is_some() {
+            // The release can only follow a confirmed comment and check in
+            // this attempt. Recheck that final receipt in the write transaction.
+            if !tx.prepare(
+                "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=? AND request_id=?
+                 AND NOT current AND phase='Confirmed' AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=?
+                 AND snapshot->>'$.acceptance.action'='release' AND snapshot->>'$.acceptance.ready'=json(?)
+                 AND snapshot->>'$.acceptance.plan'=json(?) AND snapshot->>'$.accepted_comment'=?"
+            )?.exists(params![owner,task.task_id,command["previous"][2].as_str(),task.attempt_id,task.revision as i64,
+                encode(ready)?,encode(&command["plan"])?,command["comment_id"].as_i64()])? {
+                return Err(StoreError::RequestConflict);
+            }
+            return Ok("$.squash");
+        }
         return Ok("$.acceptance");
     }
     Ok("$.ready")
@@ -358,6 +372,30 @@ impl DevelopmentTasks<'_> {
         .collect()
     }
 
+    pub(crate) fn squash(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+    ) -> Result<Option<Value>, StoreError> {
+        let entry = self
+            .connection()
+            .query_row(
+                "SELECT snapshot->>'$.squash',snapshot->>'$.merged_sha' FROM development_requests
+             WHERE account_id=? AND task_id=? AND snapshot->>'$.attempt_id'=? AND NOT current
+             AND snapshot->>'$.squash' IS NOT NULL",
+                params![owner, task.task_id, task.attempt_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        entry
+            .map(|(text, sha)| {
+                let command: Value =
+                    serde_json::from_str(&text).map_err(|_| StoreError::InvalidSchema)?;
+                Ok(serde_json::json!({"command":command,"sha":sha}))
+            })
+            .transpose()
+    }
+
     pub(crate) fn reserve_review_write(
         &self,
         owner: i64,
@@ -371,7 +409,7 @@ impl DevelopmentTasks<'_> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         authorize(&tx, owner, login, task, target)?;
         let path = write_path(&tx, owner, task, target, command)?;
-        if path == "$.acceptance" {
+        if matches!(path, "$.acceptance" | "$.squash") {
             let previous=tx.prepare(
                 "SELECT request_id FROM development_requests WHERE account_id=? AND task_id=?
                  AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.acceptance' IS NOT NULL ORDER BY rowid"
@@ -394,7 +432,7 @@ impl DevelopmentTasks<'_> {
              SELECT ?,?,?,0,json_set(?,?,json(?),'$.login',?,'$.started',?)
              WHERE NOT EXISTS (SELECT 1 FROM development_requests WHERE account_id=? AND task_id=?
                AND snapshot->>? IS NOT NULL AND snapshot->>'$.attempt_id'=?
-               AND (?='$.ready' OR snapshot->>'$.verdict.review'=? OR snapshot->>'$.acceptance.action'=?))
+               AND (? IN ('$.ready','$.squash') OR snapshot->>'$.verdict.review'=? OR snapshot->>'$.acceptance.action'=?))
              ON CONFLICT DO NOTHING",
             params![owner,request,&hash[..],encode(record)?,path,body,login,crate::auth::now_unix_secs(),
                 owner,task.task_id,path,task.attempt_id,path,command["review"].as_str(),command["action"].as_str()]
@@ -423,17 +461,20 @@ impl DevelopmentTasks<'_> {
         task: &DevelopmentTask,
         target: &ReviewTarget,
         command: &Value,
-        comment_id: Option<u64>,
+        effect: Option<&Value>,
     ) -> Result<(), StoreError> {
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         authorize(&tx, owner, login, task, target)?;
         let path = write_path(&tx, owner, task, target, command)?;
-        let comment_id = comment_id
+        let sha = effect.and_then(Value::as_str);
+        let comment_id = effect
+            .and_then(Value::as_u64)
             .map(i64::try_from)
             .transpose()
             .map_err(|_| StoreError::InvalidSchema)?;
-        if (path == "$.acceptance") != comment_id.is_some() {
+        if (path == "$.acceptance") != comment_id.is_some() || (path == "$.squash") != sha.is_some()
+        {
             return Err(StoreError::RequestConflict);
         }
         let id = command["operation"]
@@ -443,19 +484,20 @@ impl DevelopmentTasks<'_> {
         if tx.prepare(
             "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=? AND request_id=?
              AND NOT current AND phase='Confirmed' AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=?
-             AND snapshot->>?=json(?) AND snapshot->>'$.accepted_comment' IS ?"
-        )?.exists(params![owner,task.task_id,id,task.attempt_id,task.revision as i64,path,body,comment_id])? {
+             AND snapshot->>?=json(?) AND snapshot->>'$.accepted_comment' IS ? AND snapshot->>'$.merged_sha' IS ?"
+        )?.exists(params![owner,task.task_id,id,task.attempt_id,task.revision as i64,path,body,comment_id,sha])? {
             return Ok(());
         }
         if tx.execute(
             "UPDATE development_requests SET snapshot=json_set(snapshot,'$.phase','Confirmed',
-               '$.ended',?, '$.accepted_comment',?)
+               '$.ended',?, '$.accepted_comment',?, '$.merged_sha',?)
              WHERE account_id=? AND task_id=? AND request_id=? AND NOT current
              AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.revision'=? AND snapshot->>?=json(?)
              AND phase='Unknown'",
             params![
                 crate::auth::now_unix_secs(),
                 comment_id,
+                sha,
                 owner,
                 task.task_id,
                 id,

@@ -94,7 +94,31 @@ impl Trial {
             prior: &prior,
         };
         let steps = db.acceptance(owner, task).ok()?;
-        round.verified_ready(ready, generation, &steps).await?;
+        let saved = db.squash(owner, task).ok()?;
+        if saved.is_some()
+            || round
+                .verified_ready(ready, generation, &steps)
+                .await
+                .is_none()
+        {
+            // Draft and publication lookups must never settle a pending merge.
+            if saved.as_ref().is_some_and(|r| r["sha"].is_null()) {
+                return None;
+            }
+            let delivered = round.delivery(ready, &steps, saved.as_ref(), None).await?;
+            if !delivered["ticket"].is_string() {
+                return None;
+            }
+            let record = db.publication(owner, task, None).ok()??;
+            if self
+                .published_comment(&record.publication, record.receipt.as_ref()?)
+                .await?
+                .1
+                != ready["verdict"]["comment"]
+            {
+                return None;
+            }
+        }
         state
             .targets
             .with_generation_current(&permit.environment_id, generation, || {
@@ -250,7 +274,14 @@ impl verdict::Round<'_> {
         if enabled && !steps.is_empty() {
             acceptance::show(&mut view, &steps, "unknown");
         }
+        let squash = t.registration.claim_sandbox.as_ref()?.squash_merge && steps.len() == 3;
+        let saved = if squash {
+            db.squash(owner, self.task).ok()?
+        } else {
+            None
+        };
         if lookup
+            && saved.is_none()
             && let Some(generation) = self.state.presence.current_generation(env)
             && let Some((_, accepted)) = self.verified_ready(command, generation, &steps).await
             && self
@@ -266,7 +297,7 @@ impl verdict::Round<'_> {
                                 self.task,
                                 target,
                                 &step["command"],
-                                accepted,
+                                Some(&json!(accepted)),
                             )
                             .is_ok()
                         })
@@ -284,6 +315,19 @@ impl verdict::Round<'_> {
                         _ => "partial",
                     },
                 );
+            }
+        }
+        if squash && lookup {
+            if view["acceptance"]["status"] == "complete" {
+                view["squash"] = json!({"status":"available"});
+            } else if steps.iter().all(|s| s["comment_id"].is_number()) {
+                let generation = self.state.presence.current_generation(env);
+                self.observe_squash(&mut view, command, &steps, saved.as_ref(), None, || {
+                    generation.is_some_and(|gen_id| {
+                        self.state.targets.is_generation_current_locked(env, gen_id)
+                    })
+                })
+                .await?;
             }
         }
         db.review(

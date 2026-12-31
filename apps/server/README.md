@@ -585,3 +585,16 @@ Web 通过同源 HTTPS 本人登录和 CSRF 使用 `POST /api/github/draft`，�
 - 核对后用同一请求号、确认和 `confirm` 提交，另传 `review.acceptance.approved`，按预览顺序列出每一项的 `id`。每个标识为绑定本次确认、顺序、原文和证据的 64 位十六进制摘要。完整 `criterion` 留在预览中供本人核对，确认请求仍受 8 KiB 上限约束。缺项、重复、调序或跨预览使用均拒绝。不能代传评论或正文。每次 `POST /acceptance` 只授权一个 `action`，携带本步 `operation`、先前步骤号数组 `previous`、原 `ready` 命令和共同的 `plan`。替身须验证先前步骤的顺序、原号、内容及现场，防止并发与重复操作。
 - `comment` 仅追加尚不存在的 `plan.comment`。`check` 只把验收区 `plan.criteria` 中对应的勾选位改为小写 x。其余字节原样保留。前后正文须分别符合 `plan.before`、`plan.after`（正文字符串按 serde_json 编码后取 SHA-256 小写十六进制）。`release` 只移除 `in-progress`。各步成功返回 200 和 `{"command":原命令,"comment_id":证据评论号}`，`GET /acceptance/{operation}` 只读返回同一对象。
 - 结果不确定或票据变化就停止。`history` 只传原审核定位，核实各步账本、实际评论与当前票面。缺失或不一致时 `acceptance.status` 为 `unknown`。已核实部分为 `partial`，另行确认后可继续尚未发出的步骤。全部核实为 `complete`。查询不重发，未确认的步骤不视为完成。回退前先核对在途写入。没有数据库迁移、真实 GitHub 写入、关票或合并权限。
+
+## 核对压缩合并
+
+仅在[回写本票验收](#回写本票验收)的同一无凭据 Linux 单票替身另行登记 `claim_sandbox.squash_merge: true`。登记人须是本人维护者。资源组、真实平台和已有登记没有合并权限。见 [ADR-0042](../../docs/adr/0042-development-contract.md#在单票替身核对压缩合并569)。
+
+本人在 `POST /api/github/review` 使用原绑定、检查与审核号，`review.squash` 传 Ready 操作号。先 `inspect`，仅当最新检查、独立评审、证据、Ready、本票三项验收、仓库规则和实际版本全部符合时才允许 `confirm`。沿用同一请求号和两分钟内有效的一次确认。重新核对时发现变化返回 409。规则无法保证时只显示 `blocked`，由维护者在外部核对处理。只在替身的私有套接字提供以下契约。
+
+- `GET /repos/{repo}/pulls/{number}/squash` 返回原 `target`、`pull`、`actor`、`actor_id`、正整数规则修订 `revision`。须明确 `maintainer`、`allowed`、`squash`、`atomic` 全为真且 `delete_branch` 为假。涉及额外审批时，未经维护者批准必须拒绝。
+- `POST /squashes` 只发一次。命令含 `operation`、完整 `rules`、`ready`、验收操作号数组 `previous`、`plan` 与 `comment_id`。替身须按原号记账，在同一次条件更新中比对全部身份、规则、验收、证据、检查和 PR，锁定候选与 main，确认单父及实际待合并树。压缩提交沿用 `ready.ci.title` 和 `ready.verdict.body` 全文。草稿模板中的占位文字不授予权限，结论以回读的证据和验收为准。不得删除资源。不能保证时禁用写入。响应与 `GET /squashes/{operation}` 都为 `{command, sha}`。
+- `draft-target` 须保留唯一原 PR，外层 `target.base_sha` 更新为实际主干。PR 原目标保持不变，状态为 `merged`，另有 `merge` 包含 `method: squash`、`actor`、`actor_id`、`operation`、`sha`、原 `ready`、`release` 操作号和 `external`。仅没有本地请求时接受维护者的外部合并记录，不能凭相同代码树结算其他请求。
+- `GET /repos/{repo}/commits/{sha}` 从实际提交读取 `repo_id`、`sha`、`tree`、`parents`、`title`、`body`，给出当前 `main` 及该提交是否在其历史中 `on_main`。同一路径加 `/ci` 返回该合入版本的最新主干运行，含 `repo_id`、`sha`、`tree`、`branch: main`、`event: push`、`workflow: ci`、`job: check`、`run`、`attempt` 和 `result`，不得只选择成功结果。本票按原号独立读取。
+
+`history` 只传原审核定位。结果不明保留原意图，不补发。已合入、代码树、本票和主干 CI 分开显示。后续失败或待核对不撤销合入事实。回退前停写并核实在途请求，保留工作树、分支和记录。无数据库迁移、配对协议变更或真实 GitHub 合并。
