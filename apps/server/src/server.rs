@@ -7505,6 +7505,7 @@ async fn daemon_websocket(
                 && daemon_supports(&headers, clowder_protocol::WORKTREE_CAPABILITY)
                 && !daemon_supports(&headers, clowder_protocol::REVIEW_CAPABILITY)
                 && !daemon_supports(&headers, clowder_protocol::DEVELOPMENT_CAPABILITY),
+            review_receipt: daemon_supports(&headers, clowder_protocol::REVIEW_RECEIPT),
             review_lookup: daemon_supports(&headers, clowder_protocol::REVIEW_LOOKUP),
             review: https_only.is_some()
                 && daemon_supports(&headers, clowder_protocol::REVIEW_CAPABILITY)
@@ -7543,6 +7544,7 @@ async fn daemon_websocket(
             chat_references: daemon_supports(&headers, DAEMON_CAPABILITY_CHAT_REFERENCES),
             bot_memory: daemon_supports(&headers, clowder_protocol::DAEMON_CAPABILITY_BOT_MEMORY),
             bot_prompt: daemon_supports(&headers, clowder_protocol::DAEMON_CAPABILITY_BOT_PROMPT),
+            delegation_receipts: daemon_supports(&headers, clowder_protocol::DELEGATION_RECEIPT),
             delegation_interactions: https_only.is_some()
                 && daemon_supports(
                     &headers,
@@ -9931,7 +9933,8 @@ async fn handle_daemon_socket(
         delegation_cursors,
         crate::delegation::delegation_sync_wait_timeout(),
     );
-    if let Some(round) = delegation_sync_round.as_ref() {
+    if let Some(round) = delegation_sync_round.as_mut() {
+        round.receipts = daemon_capabilities.delegation_receipts;
         for request in round.requests(&system_account) {
             let Ok(payload) = serde_json::to_value(&request) else {
                 state
@@ -14251,6 +14254,7 @@ mod daemon_connection_tests {
             connection_generation: generation,
             expected_system_account: "alice".into(),
             delegations: vec![clowder_protocol::DelegationSyncStatus {
+                receipt: None,
                 delegation_id: delegation_id.into(),
                 sync_state: state,
                 reason,
@@ -14500,6 +14504,7 @@ mod daemon_connection_tests {
                 expected_system_account: "alice".into(),
                 delegations: vec![
                     clowder_protocol::DelegationSyncStatus {
+                        receipt: None,
                         delegation_id: first_id.into(),
                         sync_state: clowder_protocol::DelegationSyncState::NeedsVerification,
                         reason: Some(
@@ -14510,6 +14515,7 @@ mod daemon_connection_tests {
                         supports_delegation: first_supports,
                     },
                     clowder_protocol::DelegationSyncStatus {
+                        receipt: None,
                         delegation_id: if first_id == id_a { id_b } else { id_a }.into(),
                         sync_state: clowder_protocol::DelegationSyncState::NeedsVerification,
                         reason: Some(
@@ -14671,6 +14677,7 @@ mod daemon_connection_tests {
                 0 => done.delegations.clear(),
                 1 => {
                     done.delegations = vec![clowder_protocol::DelegationSyncStatus {
+                        receipt: None,
                         delegation_id: "dlg_sync_extra_0123456789ab".into(),
                         sync_state: clowder_protocol::DelegationSyncState::NeedsVerification,
                         reason: Some(
@@ -14684,6 +14691,7 @@ mod daemon_connection_tests {
                 2 => {
                     done.delegations
                         .push(clowder_protocol::DelegationSyncStatus {
+                            receipt: None,
                             delegation_id: "dlg_sync_extra2_0123456789a".into(),
                             sync_state: clowder_protocol::DelegationSyncState::NeedsVerification,
                             reason: Some(

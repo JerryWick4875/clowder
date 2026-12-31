@@ -995,6 +995,7 @@ pub struct DaemonCapabilities {
     pub review: bool,
     pub review_delivery: bool,
     pub review_lookup: bool,
+    pub review_receipt: bool,
     pub creation: bool,
     pub release: bool,
     pub development: bool,
@@ -1012,6 +1013,7 @@ pub struct DaemonCapabilities {
     pub bot_prompt: bool,
     pub bot_memory: bool,
     pub delegation_interactions: bool,
+    pub delegation_receipts: bool,
 }
 
 enum WindowsProbe {
@@ -5190,37 +5192,45 @@ impl TargetBroker {
         self.exchange_review(request, None).await
     }
 
-    pub(crate) async fn review_ended(
+    pub(crate) async fn recover_review(
         &self,
         request: &clowder_protocol::ReviewRequest,
         generation: u64,
-    ) -> bool {
-        matches!(
-            self.exchange_review(request.clone(), Some(generation))
-                .await,
-            Some(clowder_protocol::ReviewResult::Ended)
-        )
+        can_recover: bool,
+    ) -> Option<clowder_protocol::ReviewResult> {
+        self.exchange_review(request.clone(), Some((generation, can_recover)))
+            .await
     }
 
     async fn exchange_review(
         &self,
-        request: clowder_protocol::ReviewRequest,
-        lookup: Option<u64>,
+        mut request: clowder_protocol::ReviewRequest,
+        lookup: Option<(u64, bool)>,
     ) -> Option<clowder_protocol::ReviewResult> {
-        use clowder_protocol::ReviewFrame;
+        use clowder_protocol::{ReviewFrame, ReviewResult};
         let probe = &request.probe;
-        let generation = lookup.unwrap_or(probe.generation);
-        let frame = if lookup.is_some() {
-            if !self
+        let generation = lookup.map_or(probe.generation, |(generation, _)| generation);
+        let frame = if let Some((_, can_recover)) = lookup {
+            let caps = self
                 .daemon_capabilities(&probe.target.environment_id, generation)
-                .ok()?
-                .review_lookup
-            {
+                .ok()?;
+            if can_recover && caps.review_receipt {
+                // Correlate each lookup separately from the original execution
+                // and all other readers, even within the same generation.
+                let original = request.clone();
+                request.request_id = crate::auth::generate_token();
+                ReviewFrame::RecoverReview {
+                    request: Box::new(original),
+                    generation,
+                    lookup_id: request.request_id.clone(),
+                }
+            } else if caps.review_lookup {
+                ReviewFrame::LookupReview {
+                    request: Box::new(request.clone()),
+                    generation,
+                }
+            } else {
                 return None;
-            }
-            ReviewFrame::LookupReview {
-                request: Box::new(request.clone()),
-                generation,
             }
         } else {
             ReviewFrame::ReviewRequest(Box::new(request.clone()))
@@ -5245,7 +5255,18 @@ impl TargetBroker {
         {
             return None;
         }
-        reply.result
+        match (&frame, &reply.result) {
+            (ReviewFrame::LookupReview { .. }, Some(ReviewResult::Ended))
+            | (
+                ReviewFrame::RecoverReview { .. },
+                Some(ReviewResult::Completed(_) | ReviewResult::Interrupted | ReviewResult::Ended),
+            )
+            | (
+                ReviewFrame::ReviewRequest(_),
+                Some(ReviewResult::Completed(_) | ReviewResult::ReadOnly),
+            ) => reply.result,
+            _ => None,
+        }
     }
 
     pub(crate) fn complete_candidate(
@@ -6866,6 +6887,102 @@ mod file_broker_tests {
                 branch: "feat/demo".into(),
             },
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_review_lookup_cannot_run_a_turn_or_accept_the_original_reply() {
+        use clowder_protocol::{
+            ReviewProbe, ReviewReply, ReviewRequest, ReviewResult, ReviewTarget,
+        };
+        let broker = Arc::new(TargetBroker::new(Arc::new(Presence::new())));
+        let connect = |review_receipt| {
+            broker
+                .connect_with_capabilities(
+                    "env_git",
+                    DaemonCapabilities {
+                        review: true,
+                        review_lookup: true,
+                        review_receipt,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let mut old = connect(false);
+        let probe = ReviewProbe {
+            target: ReviewTarget {
+                environment_id: "env_git".into(),
+                system_account: "user".into(),
+                instance_id: "codex".into(),
+            },
+            generation: old.generation,
+            repo: "demo/client".into(),
+            repo_id: 7,
+            branch: "feat/demo".into(),
+            version: WorktreeVersion {
+                head: "a".repeat(40),
+                tree: "b".repeat(40),
+                manifest: "c".repeat(64),
+            },
+        };
+        let original = ReviewRequest {
+            request_id: "original_request_001".into(),
+            job: Some(
+                probe
+                    .delegate(
+                        "parent_000000001",
+                        "dlg_000000000001",
+                        "creq_000000000001",
+                        "ses_000000000001",
+                        "AC01".into(),
+                    )
+                    .unwrap(),
+            ),
+            probe,
+        };
+        let lookup = |generation, can_recover| {
+            let request = original.clone();
+            let b = broker.clone();
+            tokio::spawn(async move {
+                b.exchange_review(request, Some((generation, can_recover)))
+                    .await
+            })
+        };
+        let reply = |request| {
+            Box::new(ReviewReply {
+                request,
+                result: Some(ReviewResult::Completed("late".into())),
+            })
+        };
+        let legacy = lookup(old.generation, true);
+        let frame = old.git_outbound.recv().await.unwrap();
+        let value: serde_json::Value = serde_json::from_str(&frame.payload).unwrap();
+        assert_eq!(value["type"], "lookup_review");
+        assert!(broker.complete_review(&old.git_pending, reply(original.clone())));
+        assert!(legacy.await.unwrap().is_none());
+        let mut new = connect(true);
+        let other = lookup(new.generation, false);
+        let frame = new.git_outbound.recv().await.unwrap();
+        let value: serde_json::Value = serde_json::from_str(&frame.payload).unwrap();
+        assert_eq!(value["type"], "lookup_review");
+        assert!(broker.complete_review(&new.git_pending, reply(original.clone())));
+        assert!(other.await.unwrap().is_none());
+        let pending = lookup(new.generation, true);
+        let frame = new.git_outbound.recv().await.unwrap();
+        let value: serde_json::Value = serde_json::from_str(&frame.payload).unwrap();
+        assert_eq!(value["type"], "recover_review");
+        assert_eq!(value["generation"], new.generation);
+        assert_eq!(value["request"], serde_json::json!(original));
+        assert!(!broker.complete_review(&new.git_pending, reply(original.clone())));
+        let mut echoed = original.clone();
+        echoed.request_id = value["lookup_id"].as_str().unwrap().into();
+        assert_ne!(echoed.request_id, original.request_id);
+        assert!(broker.complete_review(&new.git_pending, reply(echoed)));
+        assert!(matches!(
+            pending.await.unwrap(),
+            Some(ReviewResult::Completed(_))
+        ));
+        assert!(new.git_outbound.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]

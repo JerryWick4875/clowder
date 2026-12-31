@@ -201,7 +201,7 @@ impl Trial {
             .ok()?;
         view["resource"] = resource;
         if input.action == Action::History || saving {
-            let prior = prior?;
+            let mut prior = prior?;
             if review
                 .original
                 .as_ref()
@@ -212,28 +212,57 @@ impl Trial {
             {
                 return None;
             }
-            let operation = prior["operation"].as_str()?;
-            if input.action == Action::History
-                && prior["answer"].is_null()
+            let operation = prior["operation"].as_str()?.to_owned();
+            let version = &prior["request"]["probe"]["version"];
+            let can_recover = prior["login"] == login
+                && prior["check"] == latest.request_id
+                && version["head"] == b.head
+                && version["tree"] == b.tree
+                && version["manifest"] == b.manifest;
+            let unresolved_slot = prior["outcome"].is_null()
                 && view["resource"]["latest"]["request_id"] == operation
                 && view["resource"]["latest"]["ended"] == false
-                && view["resource"]["holder"]["uncertain"] == true
+                && view["resource"]["holder"]["uncertain"] == true;
+            // A released slot no longer names this request. Only its original
+            // login may still ask for the result, independent of the new holder.
+            if input.action == Action::History
+                && prior["answer"].is_null()
+                && (unresolved_slot || (can_recover && prior["outcome"] == "ended"))
                 && let Some(current) = state.presence.current_generation(&target.environment_id)
                 && let Ok(request) =
                     serde_json::from_value::<ReviewRequest>(prior["request"].clone())
-                && state.targets.review_ended(&request, current).await
-                && matches!(
-                    state
-                        .targets
-                        .with_generation_current(&target.environment_id, current, || db
-                            .confirm_review_end(owner, login, task, operation, &request)),
-                    Some(Ok(()))
-                )
+                && let Some(result) = state
+                    .targets
+                    .recover_review(&request, current, can_recover)
+                    .await
             {
-                view["resource"] = db
-                    .review_snapshot(owner, login, task, target, Some(operation))
-                    .ok()?
-                    .1;
+                // The original request and its probe generation are immutable.
+                // Observing an answer cannot refresh an expired write grant.
+                state
+                    .targets
+                    .with_generation_current(&target.environment_id, current, || match result {
+                        ReviewResult::Completed(answer) => {
+                            db.finish_review(owner, login, task, &operation, &request, &answer)
+                        }
+                        ReviewResult::Interrupted | ReviewResult::Ended => db.confirm_review_end(
+                            owner,
+                            login,
+                            task,
+                            &operation,
+                            &request,
+                            matches!(result, ReviewResult::Interrupted),
+                        ),
+                        ReviewResult::ReadOnly => Err(crate::db::StoreError::RequestConflict),
+                    })?
+                    .ok()?;
+                let (record, resource) = db
+                    .review_snapshot(owner, login, task, target, Some(&operation))
+                    .ok()?;
+                prior = record?;
+                view["resource"] = resource;
+            }
+            if prior["outcome"].is_string() {
+                view["outcome"] = prior["outcome"].clone();
             }
             let version = &prior["request"]["probe"]["version"];
             view["head"] = version["head"].clone();
@@ -262,7 +291,7 @@ impl Trial {
                 // its confirmation response never reached the browser.
                 if self.registration.review_delivery_v1.is_some()
                     && result["verdict"].is_object()
-                    && let Ok(record) = db.delivery_record(owner, login, task, target, operation)
+                    && let Ok(record) = db.delivery_record(owner, login, task, target, &operation)
                 {
                     result["review_delivery_v1"] = json!(true);
                     if let Some((command, _)) = record {

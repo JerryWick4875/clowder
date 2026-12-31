@@ -668,6 +668,7 @@ pub fn review_end(
     generation: Option<u64>,
     current: u64,
     state: &Path,
+    cached: Option<clowder_protocol::ReviewResult>,
 ) -> Option<clowder_protocol::ReviewResult> {
     use std::io::Read;
     git.review_identity(local, request, generation, current)?;
@@ -685,8 +686,28 @@ pub fn review_end(
     }
     let mut record = String::new();
     file.take(513).read_to_string(&mut record).ok()?;
-    review_ended(&record, &job.submit.delegation_id, &job.fingerprint()?)
-        .then_some(clowder_protocol::ReviewResult::Ended)
+    if !review_ended(&record, &job.submit.delegation_id, &job.fingerprint()?) {
+        return None;
+    }
+    use clowder_protocol::ReviewResult;
+    let Some(result) = cached else {
+        return Some(ReviewResult::Ended);
+    };
+    let expected = review_digest(&result)?;
+    record
+        .lines()
+        .nth(1)?
+        .starts_with(&format!("{expected} "))
+        .then_some(result)
+}
+
+fn review_digest(result: &clowder_protocol::ReviewResult) -> Option<String> {
+    use clowder_protocol::ReviewResult;
+    Some(match result {
+        ReviewResult::Completed(answer) => digest(answer.as_bytes()),
+        ReviewResult::Interrupted => digest(b"clowder:review:interrupted"),
+        _ => return None,
+    })
 }
 
 fn review_ended(record: &str, id: &str, fingerprint: &str) -> bool {
@@ -775,16 +796,17 @@ pub async fn review(
                 answer = Some(text.to_owned());
             }
             "turn/completed" => {
-                if data["threadId"] != turn.thread
-                    || data["turn"]["id"] != turn.turn
-                    || data["turn"]["status"] != "completed"
-                {
+                if data["threadId"] != turn.thread || data["turn"]["id"] != turn.turn {
                     return None;
                 }
-                let result = answer?;
-                writeln!(record, "{} {}", digest(result.as_bytes()), now()).ok()?;
+                let result = match data["turn"]["status"].as_str()? {
+                    "completed" => ReviewResult::Completed(answer?),
+                    "interrupted" => ReviewResult::Interrupted,
+                    _ => return None,
+                };
+                writeln!(record, "{} {}", review_digest(&result)?, now()).ok()?;
                 record.sync_all().ok()?;
-                return Some(ReviewResult::Completed(result));
+                return Some(result);
             }
             _ => {}
         }

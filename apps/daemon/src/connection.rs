@@ -200,6 +200,10 @@ where
         Arc::clone(&chat),
     ));
     let mut request = daemon_upgrade_request(url, credential)?;
+    request.headers_mut().append(
+        clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+        HeaderValue::from_static(clowder_protocol::DELEGATION_RECEIPT),
+    );
     if commit_state.is_some() {
         request.headers_mut().append(
             clowder_protocol::DAEMON_CAPABILITIES_HEADER,
@@ -244,6 +248,10 @@ where
             request.headers_mut().append(
                 clowder_protocol::DAEMON_CAPABILITIES_HEADER,
                 HeaderValue::from_static(clowder_protocol::REVIEW_LOOKUP),
+            );
+            request.headers_mut().append(
+                clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+                HeaderValue::from_static(clowder_protocol::REVIEW_RECEIPT),
             );
         }
         request.headers_mut().append(
@@ -625,9 +633,13 @@ where
                         } else if let Some(local)=binding.as_ref()
                             && let Ok(StrictJson(frame))=serde_json::from_str::<StrictJson<clowder_protocol::ReviewFrame>>(text.as_str()){
                             use clowder_protocol::ReviewFrame;
-                            let (request,lookup)=match frame {
-                                ReviewFrame::ReviewRequest(request)=>(request,None),
-                                ReviewFrame::LookupReview{request,generation}=>(request,Some(generation)),
+                            let (request,lookup,lookup_id)=match frame {
+                                ReviewFrame::ReviewRequest(request)=>(request,None,None),
+                                ReviewFrame::LookupReview{request,generation}=>(request,Some((generation,false)),None),
+                                ReviewFrame::RecoverReview{request,generation,lookup_id}=>{
+                                    if !clowder_protocol::is_valid_chat_request_id(&lookup_id) || lookup_id == request.request_id {continue;}
+                                    (request,Some((generation,true)),Some(lookup_id))
+                                }
                                 ReviewFrame::ReviewReply(_)=>continue,
                             };
                             #[cfg(target_os="linux")]
@@ -641,14 +653,16 @@ where
                                         _=cancel.changed()=>return,
                                         r=tokio::time::timeout(Duration::from_secs(90),job)=>r.ok().flatten(),
                                     };
-                                    let frame=clowder_protocol::ReviewFrame::ReviewReply(Box::new(clowder_protocol::ReviewReply{request:*request,result}));
+                                    let mut request = *request;
+                                    if let Some(id) = lookup_id {request.request_id = id;}
+                                    let frame=clowder_protocol::ReviewFrame::ReviewReply(Box::new(clowder_protocol::ReviewReply{request,result}));
                                     if let Ok(text)=serde_json::to_string(&frame) && text.len()<=clowder_protocol::DAEMON_WS_MAX_MESSAGE_BYTES{
                                         let _=replies.send(Message::Text(text.into()));
                                     }
                                 });
                             }
                             #[cfg(not(target_os="linux"))]
-                            let _=(local,request,lookup);
+                            let _=(local,request,lookup,lookup_id);
                         } else if let Some(local)=binding.as_ref()
                             && let Ok(StrictJson(WorktreeFrame::RunPatch(request)))=serde_json::from_str::<StrictJson<WorktreeFrame>>(text.as_str()){
                             #[cfg(target_os="linux")]

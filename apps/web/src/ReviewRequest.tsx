@@ -49,6 +49,7 @@ type View = {
   confirmation?: string
   prompt?: string
   completed?: boolean
+  outcome?: 'ended' | 'interrupted' | 'skipped'
   round?: number
   proof_request?: string
   publication?: string
@@ -78,6 +79,7 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
   const [selected, setSelected] = useState(false)
   const [approved, setApproved] = useState(false)
   const pending = useRef<AbortController | null>(null)
+  const originalTarget = useRef<View['target']>(undefined)
   const result = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => () => pending.current?.abort(), [])
   useLayoutEffect(() => { if (view || error) result.current?.focus() }, [view, error])
@@ -107,7 +109,10 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
     const controller = new AbortController()
     pending.current = controller
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(45_000)])
-    if (confirm && !followup) setOriginal(request)
+    if (confirm && !followup) {
+      setOriginal(request)
+      originalTarget.current = view?.target
+    }
     setError('')
     // A refused preview must not discard the owner's other dispositions.
     const editing = view?.status === 'draft' && (action === 'history' || (saving && inspect))
@@ -144,6 +149,11 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
         data.head !== check.head || data.tree !== check.tree || data.manifest !== check.manifest ||
         !target?.instance_id || !target.system_account || !target.environment_id || !data.operation ||
         (action === 'history' || followup ? original && data.operation !== original : data.operation !== request) ||
+        (action === 'history' && originalTarget.current &&
+          (target.environment_id !== originalTarget.current.environment_id || target.instance_id !== originalTarget.current.instance_id ||
+            target.system_account !== originalTarget.current.system_account)) ||
+        (data.outcome != null && (data.completed !== false || data.status || data.assessment || data.verdict ||
+          !['ended', 'skipped', 'interrupted'].includes(data.outcome))) ||
         (saving && (data.verdict?.operation !== request || data.current_check !== check.request_id ||
           !data.completed || data.round !== view?.round || data.proof_request !== view?.proof_request ||
           data.publication !== view?.publication || JSON.stringify(data.assessment) !== JSON.stringify(view?.assessment) ||
@@ -157,7 +167,10 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
           inspect ? !data.confirmation || !(saving ? data.verdict?.body : data.prompt) : data.confirmation || typeof data.completed !== 'boolean') ||
         !await revalidate(signal)) throw new Error()
       signal.throwIfAborted()
-      if (!inspect) setOriginal(data.operation)
+      if (!inspect) {
+        setOriginal(data.operation)
+        originalTarget.current = target
+      }
       setResource(data.resource, action)
       setView(data)
     } catch {
@@ -214,7 +227,11 @@ export function ReviewRequest({ archived, implementation, repo, number, task, re
           <label><input type="checkbox" disabled={!selected} checked={approved} onChange={e => setApproved(e.target.checked)} />
             已核对审核输入、目标实例与同版副本</label>
           <Button variant="primary" disabled={!selected || !approved} onClick={() => void send('confirm')}>确认发起一次审核</Button>
-        </> : <p role="status">{view.completed ? '已收到本次审核回复，尚未判定结论。' : '审核结果待核对。请查询原请求，不要重复发起。'}</p>}
+        </> : <p role="status">{view.completed ? '已收到本次审核回复，尚未判定结论。' :
+          view.outcome === 'interrupted' ? '本次审核已中止，没有可用结论。' :
+          view.outcome === 'skipped' ? '本次审核已中止，未派发到审核实例。' :
+          view.outcome === 'ended' ? '已核实执行结束，审核结果仍待核对。请勿重复发起。' :
+          '审核结果待核对。请查询原请求，不要重复发起。'}</p>}
         {implementation && view.verdict && view.assessment?.findings.length && view.review_delivery_v1 === true &&
           (view.delivery_operation || (!archived && view.status === 'saved' && !view.ready)) ?
           <ReviewDelivery key={JSON.stringify([revision, task, bound, implementation.session_id,

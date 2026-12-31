@@ -1719,6 +1719,62 @@ async fn delegation_terminal_and_post_cleanup_replay_are_deterministic() {
 }
 
 #[tokio::test]
+async fn reconnect_recovers_only_the_completed_child_without_resubmission() {
+    let policy = ProcessLifecyclePolicy::LongLivedShared;
+    let mut h = Harness::new(policy, capability(policy)).await;
+    let submit = make_submit(&h, DLG_A, CREQ_A, CSES_A, "child task", Vec::new());
+    let sender = accept_child(&mut h, submit).await;
+    sender
+        .send(Ok(AdapterEvent::TextEnded {
+            session_id: "native-fake-session-1".into(),
+            assistant_message_id: "msg_1".into(),
+            ordinal: 0,
+            text: "child done".into(),
+        }))
+        .unwrap();
+    finish_child_success(&mut h, &sender).await;
+    h.service.disconnect().await;
+    let (tx, mut rx) = mpsc::channel(8);
+    let fresh = DelegationService::new(Arc::clone(&h.chat), Some(SERVER_GEN + 1), tx);
+    let cursor = |id: &str| {
+        json!({
+            "delegation_id":id,"child_request_id":CREQ_A,"child_session_id":CSES_A,
+            "child_confirmed":false,"last_daemon_seq":0,"state":"uncertain","needs_verification":true
+        })
+    };
+    let request = json!({
+        "type":DELEGATION_SYNC_REQUEST_TYPE,"environment_id":ENVIRONMENT,
+        "connection_generation":SERVER_GEN+1,"expected_system_account":h.account,
+        "sync_round_id":"dsync_1123456789abcdef012345","chunk_index":0,
+        "chunk_count":1,"final_chunk":true,"receipts":true,
+        "delegations":[cursor(DLG_B),cursor(DLG_A)]
+    });
+    fresh
+        .handle_sync_request(serde_json::from_value(request.clone()).unwrap())
+        .await;
+    let done = recv_type(&mut rx, DELEGATION_SYNC_DONE_TYPE).await;
+    let rows = &done["delegations"];
+    assert_eq!(rows[0]["sync_state"], "needs_verification");
+    assert!(rows[0].get("receipt").is_none());
+    assert_eq!(rows[1]["receipt"]["state"], "succeeded");
+    assert_eq!(rows[1]["receipt"]["summary"]["text"], "child done");
+    assert!(rx.try_recv().is_err());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(600)).await;
+    let (tx, mut rx) = mpsc::channel(8);
+    let later = DelegationService::new(Arc::clone(&h.chat), Some(SERVER_GEN + 2), tx);
+    let mut expired = request;
+    expired["connection_generation"] = json!(SERVER_GEN + 2);
+    later
+        .handle_sync_request(serde_json::from_value(expired).unwrap())
+        .await;
+    let done = recv_type(&mut rx, DELEGATION_SYNC_DONE_TYPE).await;
+    assert_eq!(done["delegations"][1]["sync_state"], "needs_verification");
+    assert!(done["delegations"][1].get("receipt").is_none());
+    assert_eq!(h.fake.lock().unwrap().open_count, 1);
+}
+
+#[tokio::test]
 async fn delegation_sync_request_is_ignored_without_response() {
     let policy = ProcessLifecyclePolicy::LongLivedShared;
     let mut h = Harness::new(policy, capability(policy)).await;

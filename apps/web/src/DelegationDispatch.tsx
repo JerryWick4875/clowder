@@ -13,8 +13,8 @@ type Props = Pick<ComponentProps<typeof DelegationPreview>,
 
 type Dispatch =
   | { kind: 'busy' | 'rejected'; message: string }
-  | { kind: 'unknown'; key: string; message: string }
-  | { kind: 'known'; id: string; message: string }
+  | { kind: 'unknown'; key: string; id?: string; message: string }
+  | { kind: 'known'; id: string; key?: string; message: string }
 
 const explicitRejections: Record<number, string[]> = {
   400: ['invalid_request', 'invalid_idempotency_key'],
@@ -59,6 +59,8 @@ export function DelegationDispatch({ parentSessionId, onLocate, ...props }: Prop
 
   async function submit(parent: string, key: string, task?: { target_handle: string; task_text: string }) {
     if (inFlight.current.has(parent)) return
+    const prior = entries.get(parent)
+    const expected = !task && prior && 'id' in prior ? prior.id : undefined
     inFlight.current.add(parent)
     const update = (entry: Dispatch) => setEntries(previous => new Map(previous).set(parent, entry))
     update({ kind: 'busy', message: task ? '正在派发…' : '正在核对派发结果…' })
@@ -71,7 +73,7 @@ export function DelegationDispatch({ parentSessionId, onLocate, ...props }: Prop
       })
       if (response.status === 401) return props.onSessionExpired()
       if (!task && response.status === 404) {
-        return update({ kind: 'unknown', key, message: '暂未查到委派，结果仍待核对。' })
+        return update({ kind: 'unknown', key, id: expected, message: '暂未查到委派，结果仍待核对。' })
       }
       const data: Record<string, unknown> = await response.json()
       const { state, delegation_id: id, error } = data
@@ -83,14 +85,16 @@ export function DelegationDispatch({ parentSessionId, onLocate, ...props }: Prop
       const matchesRequest = task
         ? data.parent_session_id === parent && data.caller_kind === 'http_browser' &&
           data.depth === 1 && data.parent_delegation_id === null && data.root_delegation_id === id
-        : Object.keys(data).length === 2
+        : Object.keys(data).length === 2 && (!expected || expected === id)
       if (matchesRequest && isLifecycleState(state) && typeof id === 'string' && /^[a-zA-Z0-9_-]{16,64}$/.test(id) &&
           error === undefined && response.status === (task && !Object.hasOwn(TERMINAL_LABEL, state) ? 202 : 200)) {
-        return update({ kind: 'known', id, message: (task ? '派发时状态：' : '核对时状态：') + LIFECYCLE_LABEL[state] })
+        const label = state === 'uncertain' ? '待核对，请勿重复派发。' : LIFECYCLE_LABEL[state]
+        return update({ kind: 'known', id, key: Object.hasOwn(TERMINAL_LABEL, state) ? undefined : key,
+          message: (task ? '派发时状态：' : '核对时状态：') + label })
       }
-      update({ kind: 'unknown', key, message: '派发结果待核对，请勿重复派发。' })
+      update({ kind: 'unknown', key, id: expected, message: '派发结果待核对，请勿重复派发。' })
     } catch {
-      update({ kind: 'unknown', key, message: '连接中断或响应异常，派发结果待核对。' })
+      update({ kind: 'unknown', key, id: expected, message: '连接中断或响应异常，派发结果待核对。' })
     } finally {
       inFlight.current.delete(parent)
     }
@@ -99,6 +103,7 @@ export function DelegationDispatch({ parentSessionId, onLocate, ...props }: Prop
   if (!parentSessionId) return null
   const parent = parentSessionId
   const entry = entries.get(parent)
+  const lookup = entry && 'key' in entry ? entry.key : undefined
   function confirm({ targetHandle }: DelegationPreviewSnapshot, task: string) {
     if (inFlight.current.has(parent)) return
     void submit(parent, newRequestId(), { target_handle: targetHandle, task_text: task })
@@ -107,8 +112,8 @@ export function DelegationDispatch({ parentSessionId, onLocate, ...props }: Prop
   return (
     <>
       {entry && <span role="status">{entry.message}</span>}
-      {entry?.kind === 'unknown' &&
-        <Button onClick={() => void submit(parent, entry.key)}>核对派发结果</Button>}
+      {lookup &&
+        <Button onClick={() => void submit(parent, lookup)}>核对派发结果</Button>}
       {entry?.kind === 'known' &&
         <Button onClick={() => onLocate(entry.id)}>定位本次委派</Button>}
       {(!entry || entry.kind === 'known' || entry.kind === 'rejected') &&

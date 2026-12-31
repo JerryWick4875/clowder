@@ -2302,6 +2302,7 @@ pub struct ChatService {
     #[cfg(windows)]
     _directory: crate::targets::ChatDirectory,
     // Verified child mappings remain available across adapter relaunches.
+    pub(crate) delegation_receipts: crate::delegation::Receipts,
     delegation_sessions: Mutex<HashMap<String, String>>,
     outbound: Mutex<OutboundChannel>,
     sync_lock: tokio::sync::Mutex<()>,
@@ -2357,6 +2358,7 @@ impl ChatService {
             definitions,
             adapter_registry: std::sync::Arc::new(AdapterRegistry::with_builtin_tools()),
             instance_capabilities: CapabilitiesCache::new(),
+            delegation_receipts: Default::default(),
             delegation_sessions: Mutex::new(HashMap::new()),
             store: ChatStore::open(state_dir)?,
             #[cfg(windows)]

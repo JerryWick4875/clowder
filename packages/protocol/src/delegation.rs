@@ -1301,10 +1301,26 @@ pub struct DelegationSyncEvent {
     pub event: DelegationEventData,
 }
 
+pub const DELEGATION_RECEIPT: &str = "delegation_receipt_v1";
+
+/// A first-turn outcome, never a sequence of events to replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationReceipt {
+    pub child_session_id: String,
+    pub child_request_id: String,
+    pub parent_session_id: String,
+    pub instance_id: String,
+    pub state: DelegationTerminalState,
+    pub summary: Option<DelegationResultSummary>,
+}
+
 /// Nested DTO 9: `delegation_sync_done.delegations` element.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DelegationSyncStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<DelegationReceipt>,
     pub delegation_id: String,
     pub sync_state: DelegationSyncState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1492,6 +1508,8 @@ pub struct DelegationEventAck {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DelegationSyncRequest {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receipts: bool,
     #[serde(rename = "type")]
     pub message_type: String,
     pub environment_id: String,
@@ -2275,6 +2293,28 @@ pub fn validate_delegation_sync_done(done: &DelegationSyncDone) -> bool {
         {
             return false;
         }
+        if let Some(r) = &status.receipt
+            && (status.sync_state != DelegationSyncState::Synced
+                || status.authoritative_state.is_some()
+                || !status.child_confirmed
+                || !is_valid_delegation_id(&r.child_session_id)
+                || !is_valid_chat_request_id(&r.child_request_id)
+                || !is_valid_delegation_id(&r.parent_session_id)
+                || !crate::is_valid_instance_id(&r.instance_id)
+                || !matches!(
+                    r.state,
+                    DelegationTerminalState::Succeeded
+                        | DelegationTerminalState::Cancelled
+                        | DelegationTerminalState::Failed
+                )
+                || r.summary.as_ref().is_some_and(|s| {
+                    r.state != DelegationTerminalState::Succeeded
+                        || s.error_code.is_some()
+                        || validate_delegation_result_summary(s).is_err()
+                }))
+        {
+            return false;
+        }
         match status.sync_state {
             DelegationSyncState::Synced => {
                 if status.reason.is_some() {
@@ -2675,6 +2715,7 @@ mod tests {
 
         // 7. delegation_sync_request
         let sync_req = DelegationSyncRequest {
+            receipts: false,
             message_type: DELEGATION_SYNC_REQUEST_TYPE.into(),
             environment_id: submit.environment_id.clone(),
             connection_generation: 4,
@@ -2734,6 +2775,7 @@ mod tests {
             connection_generation: 4,
             expected_system_account: "devuser".into(),
             delegations: vec![DelegationSyncStatus {
+                receipt: None,
                 delegation_id: submit.delegation_id.clone(),
                 sync_state: DelegationSyncState::Synced,
                 reason: None,
