@@ -44,6 +44,26 @@ test('checks the selected ticket before showing its confirmation, without dispat
   }
 })
 
+test('public read explains the blocked ticket and drops it on a failed lookup', async () => {
+  const fetch = vi.fn(async (_url: string, _options: RequestInit) => Response.error())
+    .mockImplementationOnce(async (_url: string, options: RequestInit) => Response.json({
+      ...result(options), dependencies: [{ number: 41, state: 'closed' }],
+      reasons: ['merge_unverified'], candidate: false,
+    }))
+  vi.stubGlobal('fetch', fetch)
+  render(<TicketPreview publicRead repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  expect(screen.getByText(/公开仓库.*只读/)).toBeTruthy()
+  lookup('42')
+  await screen.findByText('#41 · 已关闭')
+  expect(screen.getByText(/前置项已关闭，合入情况待核对/)).toBeTruthy()
+  expect(screen.getByText(/换号查看/)).toBeTruthy()
+  expect(screen.queryByText('进入确认页')).toBeNull()
+  lookup('43')
+  await screen.findByRole('alert')
+  expect(screen.queryByText('#41 · 已关闭')).toBeNull()
+  expect(fetch).toHaveBeenCalledTimes(2)
+})
+
 test('editing the number drops late responses, and incomplete or changed results cannot continue', async () => {
   let respond!: (value: Response) => void
   const first = new Promise<Response>(resolve => { respond = resolve })

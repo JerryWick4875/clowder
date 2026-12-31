@@ -8,9 +8,27 @@ Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](..
 
 仅适用于[独立纯 HTTPS 试用实例](../../docs/adr/0042-development-contract.md#单仓只读试用538)。默认关闭。请先在隔离机器或独立系统账号下准备私有的数据目录、独立域名和证书，用 `clowder-server init --database /private/trial.db --username alice` 新建账号，使用全新口令和独立配对。不要复用曾经开放 HTTP 的身份、数据库或配对。仅停掉 HTTP、换端口或换一份旧库副本都不满足隔离条件。Server 无法推断外部部署历史，部署者须核实并明确登记隔离条件。不能确认就不要开启。
 
+启动 `clowder-server serve --ticket-trial --database /private/trial.db --cert /private/trial.pem --key /private/trial.key --web-dir apps/web/dist` 时，从可信本机私有管道一次性输入一份登记 JSON 并关闭管道（最多 8192 字节，禁止终端明文输入）。以下两种登记只能选一种。示意值须换成已核实的登记。两者均不读取 gh 登录。
+
+### 公开仓库匿名只读
+
+只查看一个公开仓库时，先独立核对其准确全名与 GitHub 数字 ID，并核对本次隔离库的本人账号及 ID。
+
+```json
+{
+  "isolated_https": true, "public_read_v1": true,
+  "account_id": 1, "username": "alice",
+  "repo": "demo/client", "repo_id": 99
+}
+```
+
+只接受这六个字段。不能提供令牌、安装身份、工作树或替身配置。每次主动按号读取前后均匿名核对仓库的公开性、名称和 ID。读取父项和前置后，重读本票并比对完整响应。返回的 `body_digest` 是本票正文摘要，进入只读确认页时连同票面信息一起核对。只读查看验收标准、父规格和前置项。已关闭的前置仍须核对合入。限流、改名、转为私有或内容不完整时，请核对仓库并稍后重读。停止实例即可撤销登记。
+
+### GitHub App 单仓登记
+
 部署者在可信本机单独准备 [GitHub App 安装身份](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app)，仅该仓库，权限只有 Issues 和 Metadata 读取。由可信签发者核对安装、仓库和实际授权并提供本次短期令牌的身份摘要。Server 不负责签发或续期，不读取个人账号、gh 或 CLI 的配置。
 
-启动 `clowder-server serve --ticket-trial --database /private/trial.db --cert /private/trial.pem --key /private/trial.key --web-dir apps/web/dist` 时，从本机私有管道一次性输入以下 JSON 并关闭管道（最多 8192 字节，禁止终端明文输入）。示意值须换成已核实的登记，凭据不得进入命令行、环境变量、Web 根目录、会话或日志。
+凭据不得进入命令行、环境变量、Web 根目录、会话或日志。
 
 ```json
 {
@@ -23,13 +41,16 @@ Linux 从源码安装后，可用原系统账号运行 [systemd 用户服务](..
 ```
 
 - `account_id` 是该库内置账号的 ID，`repo_id` 和 `installation_id` 为 GitHub 数字 ID。摘要用十进制安装 ID、英文冒号、令牌依次拼接，无换行，取 UTF-8 字节的 SHA-256 小写十六进制。令牌与摘要要分别核对，不能从未核实的令牌现场推定身份和权限。[安装可见仓库接口](https://docs.github.com/en/rest/apps/installations#list-repositories-accessible-to-the-app-installation)用于在线核对该令牌和唯一仓库。安装 ID 与授权明细以可信签发登记为准。
-- 未指定试用参数时没有新权限。试用参数与 HTTP、双入口互斥。缺登记、用户不符或摘要不符将拒绝启动。停止实例即可撤销这次登记，并在 GitHub 侧撤销令牌。重启可沿用隔离库，须重新提供有效登记。重启前页面须刷新。
-- 本人登录后，登录响应和会话查询的 `account.ticket_trial` 包含 `repo` 与本次进程的随机 `revision`。浏览器以同源 Cookie 和 `X-CSRF-Token` 调用 `POST /api/github/ticket`，仅提交 `repo`、`revision`、正整数 `number` 和随机 `request_id`。不接受 Bearer。每次点选只向 `api.github.com` 发有限次 GET，单次请求限 5 秒和 512 KiB，整次读取限 15 秒。身份、仓库、内容或时效无法核实时停止。
+
+### 共同的读取限制
+
+- 未指定试用参数时没有新权限。试用参数与 HTTP、双入口互斥。缺登记、用户不符或摘要不符将拒绝启动。停止实例即可撤销这次登记。使用安装身份时还应在 GitHub 侧撤销令牌。重启可沿用隔离库，须重新提供有效登记。重启前页面须刷新。
+- 本人登录后，登录响应和会话查询的 `account.ticket_trial` 包含 `repo` 与本次进程的随机 `revision`。公开只读登记另含 `public_read_v1: true`。浏览器以同源 Cookie 和 `X-CSRF-Token` 调用 `POST /api/github/ticket`，仅提交 `repo`、`revision`、正整数 `number` 和随机 `request_id`。不接受 Bearer。每次点选只向 `api.github.com` 发有限次 GET，单次请求限 5 秒和 512 KiB，整次读取限 15 秒。身份、仓库、内容或时效无法核实时停止。
 - 成功返回同一请求号、登记修订、票据与父规格的稳定 ID 和核对摘要，沿用 [CLI 候选规则](../cli/README.md#只读核对-github-ticket-能否进入候选)。试用要求父规格有验收标准、实现决策、不在本次范围、待确认问题四节。进入确认页时再次读取并核对内容。单仓选票本身不建任务、不领取、不派发。
 
 ## 专用工作树绑定
 
-在上面的单仓登记中额外设置 `binding`，才允许本人预览、确认和查询一个占用。未设置时仍然只能选票。试用限同一台 Linux 主机、单一 Server 数据库和本地文件系统。先准备私有项目根（本人所有、0700）、独立仓库和已存在的专用工作树。普通仓库和关联工作树都可以，分支必须专用，不能是 main 或 master。先在独立试用环境中为这个工作树建立本人的普通直聊根会话，确认两端都已保存会话，结束正在运行的工具并停止该 Daemon。
+在上面的 GitHub App 单仓登记中额外设置 `binding`，才允许本人预览、确认和查询一个占用。未设置时仍然只能选票。试用限同一台 Linux 主机、单一 Server 数据库和本地文件系统。先准备私有项目根（本人所有、0700）、独立仓库和已存在的专用工作树。普通仓库和关联工作树都可以，分支必须专用，不能是 main 或 master。先在独立试用环境中为这个工作树建立本人的普通直聊根会话，确认两端都已保存会话，结束正在运行的工具并停止该 Daemon。
 
 部署者须核实仓库、系统账号、实例与本地 Git 元数据的对应关系。只允许已隔离的工作树和元数据，不得复用个人目录、共享分支、其他配对或仍可写入的工具。无法排除其他写者时不要登记。不要让运行工具的账号接触 Server 的私有输入。下面是单独的 `binding` 值示意。
 

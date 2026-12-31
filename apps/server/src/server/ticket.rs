@@ -10,7 +10,33 @@ use std::io::{IsTerminal, Read};
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PublicRead {
+    isolated_https: bool,
+    public_read_v1: bool,
+    account_id: i64,
+    username: String,
+    repo: String,
+    repo_id: u64,
+}
+
+// Public reads require the exact registered spelling, including in related issues.
+// The shared CLI projection also checks the requested number, state and issue kind.
+fn public_issue_id(repo: &str, issue: &Value) -> Option<u64> {
+    let number = issue["number"].as_u64()?;
+    let api = format!("https://api.github.com/repos/{repo}");
+    let id = issue["id"].as_u64()?;
+    (id > 0
+        && issue["repository_url"] == api
+        && issue["url"] == format!("{api}/issues/{number}")
+        && issue["html_url"] == format!("https://github.com/{repo}/issues/{number}"))
+    .then_some(id)
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Registration {
+    #[serde(skip)]
+    public_read: bool,
     isolated_https: bool,
     #[serde(default)]
     development_patch_v1: bool,
@@ -114,11 +140,28 @@ impl Preview {
 
 impl Registration {
     fn parse(data: &[u8]) -> Option<Self> {
-        let StrictJson(record) = serde_json::from_slice::<StrictJson<Self>>(data).ok()?;
+        let value = serde_json::from_slice::<StrictValue>(data)
+            .ok()?
+            .into_inner();
+        if value.get("public_read_v1").is_some() {
+            let public = serde_json::from_value::<PublicRead>(value).ok()?;
+            // A separate wire shape excludes every installation and sandbox field.
+            let record = Self {
+                public_read: public.public_read_v1,
+                isolated_https: public.isolated_https,
+                account_id: public.account_id,
+                username: public.username,
+                repo: public.repo,
+                repo_id: public.repo_id,
+                ..Self::default()
+            };
+            return (record.public_read && record.valid_target()).then_some(record);
+        }
+        let record = serde_json::from_value::<Self>(value).ok()?;
         // The trusted issuer pins this installation's exact short-lived grant.
         // GitHub's installation repository list does not name the installation.
         let identity = Sha256::digest(format!("{}:{}", record.installation_id, record.token));
-        (record.isolated_https
+        (record.valid_target()
             && record.review_delivery_v1.as_ref().is_none_or(|origin| {
                 origin.valid()
                     && record
@@ -207,11 +250,6 @@ impl Registration {
                     && p.repo_id as u64 == record.repo_id
                     && p.username == record.username
             })
-            && record.account_id > 0
-            && is_valid_username(&record.username)
-            && !clowder_github::contains_secret(&record.username)
-            && clowder_github::valid_repo(&record.repo)
-            && record.repo_id > 0
             && record.installation_id > 0
             && if let Some(mock) = &record.claim_sandbox {
                 cfg!(target_os = "linux")
@@ -245,6 +283,15 @@ impl Registration {
         .then_some(record)
     }
 
+    fn valid_target(&self) -> bool {
+        self.isolated_https
+            && self.account_id > 0
+            && is_valid_username(&self.username)
+            && !clowder_github::contains_secret(&self.username)
+            && clowder_github::valid_repo(&self.repo)
+            && self.repo_id > 0
+    }
+
     fn checked_repo(&self, response: Value) -> Option<()> {
         let [repo] = response["repositories"].as_array()?.as_slice() else {
             return None;
@@ -259,6 +306,14 @@ impl Registration {
         &self,
         get: &impl Fn(String) -> F,
     ) -> Option<()> {
+        if self.public_read {
+            let repo = get(format!("repos/{}", self.repo)).await?;
+            return (repo["id"] == self.repo_id
+                && repo["full_name"] == self.repo
+                && repo["private"] == false
+                && repo["visibility"] == "public")
+                .then_some(());
+        }
         const INSTALLATION: &str = "installation/repositories?per_page=1";
         self.checked_repo(get(INSTALLATION.into()).await?)?;
         if let Some(mock) = &self.claim_sandbox {
@@ -302,8 +357,30 @@ impl Registration {
     ) -> Option<Preview> {
         self.check_identity(&get).await?;
         let repo = &self.repo;
-        let issue =
-            |id: u64, suffix: &'static str| get(format!("repos/{repo}/issues/{id}{suffix}"));
+        let issue = |id: u64, suffix: &'static str| {
+            let read = get(format!("repos/{repo}/issues/{id}{suffix}"));
+            async move {
+                let response = read.await?;
+                if self.public_read {
+                    match suffix {
+                        "" => {
+                            public_issue_id(repo, &response)?;
+                        }
+                        "/dependencies/blocked_by?per_page=100" => {
+                            let mut ids = HashSet::new();
+                            for item in response.as_array()? {
+                                if !ids.insert(public_issue_id(repo, item)?) {
+                                    return None;
+                                }
+                            }
+                        }
+                        "/comments?per_page=100" => {}
+                        _ => return None,
+                    }
+                }
+                Some(response)
+            }
+        };
         let root = issue(number, "").await?;
         let id = root["id"].as_u64().filter(|id| *id > 0)?;
         let (mut ticket, parent) = clowder_github::read(repo, number, &root, issue)
@@ -330,7 +407,10 @@ impl Registration {
         let parent_sections = constraints(parent["body"].as_str()?)?;
         ticket["parent"]["constraints"] = json!(parent_sections.join("\n\n"));
         ticket["issue_id"] = json!(id.to_string());
-        if self.batch_v1.is_some() {
+        if self.public_read && issue(number, "").await? != root {
+            return None;
+        }
+        if self.batch_v1.is_some() || self.public_read {
             ticket["body_digest"] = json!(binding::digest(&root["body"]));
         }
         if let Some(issue_id) = sandbox_ticket {
@@ -347,7 +427,7 @@ impl Registration {
             ticket["labels"]
                 .as_array_mut()?
                 .sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-        } else if ticket.to_string().contains(&self.token) {
+        } else if !self.public_read && ticket.to_string().contains(&self.token) {
             return None;
         }
         self.check_identity(&get).await?;
@@ -541,9 +621,12 @@ impl Trial {
         let request = if self.registration.claim_sandbox.is_some() {
             self.client.get(format!("http://trial.invalid/{path}"))
         } else {
-            self.client
-                .get(format!("https://api.github.com/{path}"))
-                .bearer_auth(&self.registration.token)
+            let request = self.client.get(format!("https://api.github.com/{path}"));
+            if self.registration.public_read {
+                request
+            } else {
+                request.bearer_auth(&self.registration.token)
+            }
         };
         Self::read_json(request).await
     }
@@ -575,6 +658,9 @@ pub(super) fn account(id: i64, username: &str, trial: Option<Extension<Arc<Trial
         && trial.registration.username == username
     {
         account["ticket_trial"] = json!({"repo":trial.registration.repo,"revision":trial.revision});
+        if trial.registration.public_read {
+            account["ticket_trial"]["public_read_v1"] = json!(true);
+        }
         if trial.registration.claim_sandbox.is_some() {
             account["ticket_trial"]["sandbox"] = json!(true);
         }
@@ -708,6 +794,36 @@ mod tests {
         }
     }
 
+    fn public_enrollment() -> Value {
+        json!({"isolated_https":true, "public_read_v1":true, "account_id":1,
+            "username":"alice", "repo":"demo/client", "repo_id":99})
+    }
+
+    #[test]
+    fn public_read_requires_explicit_isolation_and_excludes_all_other_grants() {
+        let valid = |v: &Value| Registration::parse(v.to_string().as_bytes()).is_some();
+        assert!(valid(&public_enrollment()));
+        let mut app = enrollment();
+        app["public_read_v1"] = json!(true);
+        assert!(!valid(&app));
+        for (field, value) in [
+            ("isolated_https", json!(false)),
+            ("public_read_v1", json!(false)),
+            ("account_id", json!(0)),
+            ("username", json!("")),
+            ("repo_id", json!(0)),
+            ("repo", json!("demo/client/other")),
+            ("token", json!("")),
+            ("claim_sandbox", Value::Null),
+            ("binding", Value::Null),
+            ("resource_group_v1", json!([])),
+        ] {
+            let mut record = public_enrollment();
+            record[field] = value;
+            assert!(!valid(&record), "{field}");
+        }
+    }
+
     fn issue(number: u64) -> Value {
         let repo = "demo/client";
         json!({
@@ -720,6 +836,82 @@ mod tests {
           "labels":[{"name":"type:ticket"},{"name":"ready-for-agent"}],
           "body":"## 验收标准\n- [ ] AC01 保留输入\n## 父 spec\n#3\n## 依赖（Blocked by）\nNone"
         })
+    }
+
+    #[tokio::test]
+    async fn public_read_rechecks_repository_and_keeps_closed_dependencies_unverified() {
+        let record = public_enrollment();
+        let registration = Registration::parse(record.to_string().as_bytes()).unwrap();
+        let repo = json!({"full_name":"demo/client","id":99,"visibility":"public","private":false});
+        for (scenario, field, value) in [
+            ("ok", "id", json!(99)),
+            ("repo", "id", json!(88)),
+            ("repo", "full_name", json!("demo/Client")),
+            ("repo", "private", json!(true)),
+            ("repo", "visibility", Value::Null),
+            ("repo", "visibility", json!("private")),
+            ("changed", "id", json!(12345)),
+            ("changed", "state", json!("closed")),
+            (
+                "parent",
+                "repository_url",
+                json!("https://api.github.com/repos/demo/Client"),
+            ),
+            ("dependency", "id", Value::Null),
+        ] {
+            let checks = &std::cell::Cell::new(0);
+            let reads = &std::cell::Cell::new(0);
+            let (repo, value) = (&repo, &value);
+            let result = registration.preview(42, |path| async move {
+                Some(match path.as_str() {
+                    "repos/demo/client" => {
+                        let mut current = repo.clone();
+                        if checks.replace(checks.get() + 1) > 0 && scenario == "repo" {
+                            current[field] = value.clone();
+                        }
+                        current
+                    }
+                    "repos/demo/client/issues/42" => {
+                        let mut root = issue(42);
+                        root["body"] = json!(root["body"].as_str()?.replace("None", "#41"));
+                        root["issue_dependencies_summary"]["total_blocked_by"] = json!(1);
+                        if reads.replace(reads.get() + 1) > 0 && scenario == "changed" {
+                            root[field] = value.clone();
+                        }
+                        root
+                    }
+                    "repos/demo/client/issues/42/comments?per_page=100" => json!([]),
+                    "repos/demo/client/issues/3" => {
+                        let mut parent = issue(3);
+                        parent["labels"] = json!([{"name":"type:spec"}]);
+                        parent["body"] = json!("## 验收标准\n验收\n## 实现决策\n只读\n## 不在本次范围\n写入\n## 待确认问题\nNone");
+                        if scenario == "parent" {
+                            parent[field] = value.clone();
+                        }
+                        parent
+                    }
+                    "repos/demo/client/issues/42/dependencies/blocked_by?per_page=100" => {
+                        let mut prior = issue(41);
+                        prior["state"] = json!("closed");
+                        if scenario == "dependency" {
+                            prior[field] = value.clone();
+                        }
+                        json!([prior])
+                    }
+                    _ => panic!("unexpected GET {path}"),
+                })
+            }).await;
+            if scenario == "ok" {
+                assert_eq!(checks.get(), 2);
+                let ticket = result.unwrap().ticket;
+                assert_eq!(ticket["candidate"], false);
+                assert_eq!(ticket["reasons"], json!(["merge_unverified"]));
+                assert_eq!(ticket["dependencies"][0]["number"], 41);
+                assert_eq!(ticket["parent"]["number"], 3);
+            } else {
+                assert!(result.is_none(), "{scenario} {field}");
+            }
+        }
     }
 
     #[tokio::test]
