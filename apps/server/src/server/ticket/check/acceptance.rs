@@ -12,7 +12,7 @@ fn checked_body(body: &str, proof: &Value) -> Option<String> {
     rewrite(body, criteria, false)
 }
 
-fn rewrite(body: &str, criteria: &[Value], reverse: bool) -> Option<String> {
+pub(super) fn rewrite(body: &str, criteria: &[Value], reverse: bool) -> Option<String> {
     let mut result = String::new();
     let mut found = false;
     let mut section = false;
@@ -45,7 +45,7 @@ fn rewrite(body: &str, criteria: &[Value], reverse: bool) -> Option<String> {
     (count > 0 && count == criteria.len()).then_some(result)
 }
 
-fn verify_comment(command: &Value, receipt: &Value, comments: &Value) -> Option<u64> {
+pub(super) fn verify_comment(command: &Value, receipt: &Value, comments: &Value) -> Option<u64> {
     let verdict = &command["ready"]["verdict"];
     let target = &verdict["target"];
     let id = receipt["comment_id"]
@@ -170,9 +170,31 @@ impl Trial {
     }
 }
 
+pub(super) fn acceptance_comment(
+    verdict: &Value,
+    head: &str,
+    proof: &Value,
+) -> Option<(String, Vec<Value>)> {
+    use std::fmt::Write;
+    let mut comment = format!(
+        "## 本票验收\n\n[PR]({}) · [验收报告]({})\n\n候选 `{}`\n\n",
+        verdict["pull"]["url"].as_str()?,
+        verdict["comment"]["url"].as_str()?,
+        head
+    );
+    let mut rows = vec![];
+    for (index, criterion) in proof["criteria"].as_array()?.iter().enumerate() {
+        let item = &proof["draft"]["items"][index];
+        let actual = item["actual"].as_str()?;
+        let evidence = item["evidence"].as_str()?;
+        writeln!(comment, "- AC{:02} PASS · {actual} · {evidence}", index + 1).ok()?;
+        rows.push(json!({"criterion":criterion,"actual":actual,"evidence":evidence}));
+    }
+    Some((comment, rows))
+}
+
 impl verdict::Round<'_> {
     fn acceptance_plan(&self, ready: &Value, ticket: &Preview) -> Option<(Value, Vec<Value>)> {
-        use std::fmt::Write;
         let owner = self.trial.registration.account_id;
         let db = self.state.store.development_tasks();
         let verdict = &ready["verdict"];
@@ -197,20 +219,7 @@ impl verdict::Round<'_> {
             return None;
         }
         let after = checked_body(&ticket.body, &proof)?;
-        let mut comment = format!(
-            "## 本票验收\n\n[PR]({}) · [验收报告]({})\n\n候选 `{}`\n\n",
-            verdict["pull"]["url"].as_str()?,
-            verdict["comment"]["url"].as_str()?,
-            self.task.target.binding.head
-        );
-        let mut rows = vec![];
-        for (index, criterion) in proof["criteria"].as_array()?.iter().enumerate() {
-            let item = &proof["draft"]["items"][index];
-            let actual = item["actual"].as_str()?;
-            let evidence = item["evidence"].as_str()?;
-            writeln!(comment, "- AC{:02} PASS · {actual} · {evidence}", index + 1).ok()?;
-            rows.push(json!({"criterion":criterion,"actual":actual,"evidence":evidence}));
-        }
+        let (comment, rows) = acceptance_comment(verdict, &self.task.target.binding.head, &proof)?;
         Some((
             json!({"comment":comment,"criteria":proof["criteria"],"before":ticket.body_digest,
             "after":binding::digest(&json!(after))}),

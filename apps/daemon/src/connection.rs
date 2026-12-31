@@ -61,6 +61,8 @@ enum ConnectOutcome {
 struct CheckRegistration {
     #[cfg(target_os = "linux")]
     review_delivery_v1: Option<development::DeliveryRegistration>,
+    #[serde(default)]
+    worktree_release_v1: bool,
     task_worktree_v1: Option<clowder_protocol::TaskWorktreePermit>,
     binding: WorktreePermit,
     check_recipe: Option<String>,
@@ -85,6 +87,7 @@ struct ConnectOnceRequest<'a, F> {
     #[cfg(target_os = "linux")]
     delivery: Option<Arc<development::Delivery>>,
     binding: Option<Arc<WorktreePermit>>,
+    release: bool,
     creation: Option<(PathBuf, clowder_protocol::TaskWorktreePermit)>,
     check_state: Option<PathBuf>,
     resource_sample: bool,
@@ -171,6 +174,7 @@ where
         delivery,
         binding,
         creation,
+        release,
         check_state,
         resource_sample,
         commit_state,
@@ -249,6 +253,12 @@ where
             } else {
                 clowder_protocol::DEVELOPMENT_CAPABILITY
             }),
+        );
+    }
+    if release {
+        request.headers_mut().append(
+            clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+            HeaderValue::from_static(clowder_protocol::WORKTREE_RELEASE),
         );
     }
     if creation.is_some() {
@@ -690,6 +700,20 @@ where
                             }
                             #[cfg(not(target_os="linux"))]
                             let _=(local,state,grant,request);
+                        } else if release && let (Some(local),Some((state,grant)))=(binding.as_ref(),creation.as_ref())
+                            && let Ok(StrictJson(WorktreeFrame::ReleaseWorktree(request)))=serde_json::from_str::<StrictJson<WorktreeFrame>>(text.as_str()){
+                            #[cfg(target_os="linux")]
+                            {
+                                let (git,local,grant,state,cancel,replies)=(git.clone(),local.clone(),grant.clone(),state.clone(),cancel_rx.clone(),out_tx.clone());
+                                git_tasks.spawn_blocking(move|| {
+                                    let reply=git.release_worktree(&local,&grant,*request,server_generation,&state,cancel);
+                                    if let Ok(text)=serde_json::to_string(&WorktreeFrame::ReleaseWorktreeReply(Box::new(reply))) {
+                                        let _=replies.send(Message::Text(text.into()));
+                                    }
+                                });
+                            }
+                            #[cfg(not(target_os="linux"))]
+                            let _=(local,state,grant,request);
                         } else if resource_sample && let Some(permit) = inspection
                             && let Ok(StrictJson(WorktreeFrame::SampleResources(probe))) = serde_json::from_str::<StrictJson<WorktreeFrame>>(text.as_str())
                         {
@@ -944,6 +968,7 @@ async fn run_connect_with_runtime_dir(
     #[cfg(target_os = "linux")]
     let mut delivery = None;
     let mut creation = None;
+    let mut release = false;
     let mut check_state = None;
     let mut resource_sample = false;
     let mut commit_state = None;
@@ -964,6 +989,7 @@ async fn run_connect_with_runtime_dir(
             if (entry.check_recipe.is_none()
                 && entry.candidate_commit_v1.is_none()
                 && entry.task_worktree_v1.is_none())
+                || entry.worktree_release_v1 && entry.task_worktree_v1.is_none()
                 || entry.task_worktree_v1.as_ref().is_some_and(|grant| {
                     !cfg!(target_os = "linux")
                         || !grant.valid_for(&entry.binding)
@@ -1001,6 +1027,7 @@ async fn run_connect_with_runtime_dir(
                         .ok_or_else(invalid)?,
                 ));
             }
+            release = entry.worktree_release_v1;
             creation = entry
                 .task_worktree_v1
                 .map(|grant| (state_dir.clone(), grant));
@@ -1160,6 +1187,7 @@ async fn run_connect_with_runtime_dir(
                 delivery: delivery.clone(),
                 binding: binding.clone(),
                 creation: creation.clone(),
+                release,
                 check_state: check_state.clone(),
                 resource_sample,
                 commit_state: commit_state.clone(),

@@ -71,6 +71,7 @@ type Trial = {
   patch?: boolean
   binding?: boolean
   creation?: boolean
+  release?: boolean
   sandbox?: boolean
   repo: string
   revision: string
@@ -192,9 +193,33 @@ function SingleTicket(props: Trial) {
   </main>
 }
 
-type Action = 'run_patch' | 'inspect' | 'confirm' | 'lookup' | 'inspect_claim' | 'claim'
+type Action = 'inspect_release' | 'release_worktree' | 'run_patch' | 'inspect' | 'confirm' | 'lookup' | 'inspect_claim' | 'claim'
+
+const retention = {
+  unmanaged: '未核实本次创建成功，保留目录和原有资产',
+  ready: '本票已关闭，合入树、主干 CI 与证据归档已核实，工作树空闲',
+  removed: '已移除本次工作树，保留本地分支、远端分支和共享数据',
+  unknown: '回收结果待核对，请按原票号查询，勿重发',
+  unavailable: '保留现场。创建归属、目录身份或进程占用无法核实',
+  changed: '保留现场。工作树有改动、未知文件或 Git 登记异常',
+  busy: '保留现场。仍有进程占用此工作树',
+  delivery: '保留现场。尚未合入，或合入版本、本票关闭状态与主干 CI 未全部核实',
+  evidence: '保留现场。尚未核实本次验收与证据归档',
+}
+
+interface Release {
+  status: keyof typeof retention
+  bytes?: number
+  operation?: string
+  confirmation?: string
+  pull?: number
+  head?: string
+  tree?: string
+  sha?: string
+}
 
 export interface Binding {
+  release?: Release
   observed?: { directory: boolean; metadata: boolean; branch: boolean }
   source?: { branch: string; directory: string }
   creation?: 'created' | 'conflict' | 'unknown' | 'partial'
@@ -247,7 +272,7 @@ function sessionMode(view: Binding) {
   return view.patches.phase === 'Confirmed' ? '受限工作树写入 · 本轮已结束' : '受限工作树写入 · 等待本次审批'
 }
 
-function WorktreeBinding({ creation, index, number, repo, revision, digest, csrfToken, revalidate, sandbox, development, patch, live }: Trial & {
+function WorktreeBinding({ release, creation, index, number, repo, revision, digest, csrfToken, revalidate, sandbox, development, patch, live }: Trial & {
   number: number
   digest?: string
 }) {
@@ -285,13 +310,16 @@ function WorktreeBinding({ creation, index, number, repo, revision, digest, csrf
     if (patching && (!development || !patch || !view?.patches || view.needs_review || view.patches.phase !== 'Waiting' ||
         (answer ? view.patches.pending !== answer.patch : view.patches.revision !== 1))) return
     if (pending.current || !Number.isSafeInteger(number) || number < 1) return
+    const releasing = action === 'inspect_release' || action === 'release_worktree'
+    const removing = action === 'release_worktree'
+    if (releasing && (!release || !creation || (removing && view?.release?.status !== 'ready'))) return
     const confirming = action === 'confirm' || action === 'claim'
     const claiming = action === 'inspect_claim' || action === 'claim'
     if (action === 'claim' && (!approved || !view?.actor || !view?.comment)) return
-    const operation = creation ? { inspect: 'inspect_creation', confirm: 'create_worktree',
+    const operation = releasing ? action : creation ? { inspect: 'inspect_creation', confirm: 'create_worktree',
       lookup: 'lookup_creation', run_patch: '', inspect_claim: '', claim: '' }[action] : development ? { inspect: 'inspect_development', confirm: 'authorize_development',
       lookup: 'lookup_development', run_patch: 'run_patch', inspect_claim: '', claim: '' }[action] : action
-    const request = development && (action === 'lookup' || patching) ? original :
+    const request = removing ? view?.request_id : development && (action === 'lookup' || patching) ? original :
       confirming && view?.confirmation ? view.request_id : newRequestId()
     if (!operation || !request) return
     if (development) observed.current = live?.filter(env => env.status === 'online' && env.schedulable) ?? []
@@ -311,8 +339,8 @@ function WorktreeBinding({ creation, index, number, repo, revision, digest, csrf
         body: JSON.stringify({ repo, revision, number, request_id: request, action: operation,
           development_v1: development && confirming ? view?.development_v1 : undefined,
           patch: patching ? { task_id: view?.task_id, attempt_id: view?.attempt_id, revision: view?.patches?.revision, answer } : undefined,
-          ticket_digest: action === 'lookup' || patching ? undefined : digest,
-          confirmation: confirming ? view?.confirmation : undefined,
+          ticket_digest: releasing || action === 'lookup' || patching ? undefined : digest,
+          confirmation: removing ? view?.release?.confirmation : confirming ? view?.confirmation : undefined,
           approvals: action === 'claim' ? {
             actor: view?.actor, add: 'in-progress', remove: 'ready-for-agent', comment: view?.comment,
           } : undefined }),
@@ -332,6 +360,20 @@ function WorktreeBinding({ creation, index, number, repo, revision, digest, csrf
       if (![data.session_id, data.environment_id, data.instance_id, data.system_account,
         data.directory, data.branch].every(text) || !Number.isSafeInteger(data.generation) || data.generation < 1 ||
         !/^[a-f0-9]{40}([a-f0-9]{24})?$/.test(data.base)) throw new Error()
+      if (releasing) {
+        const r = data.release
+        if (!r || !Object.hasOwn(retention, r.status) || !text(data.task_id) || !text(data.attempt_id) ||
+            !text(data.bound_request) || data.confirmation || (r.status === 'ready') !== text(r.confirmation) ||
+            (r.bytes != null && (!Number.isSafeInteger(r.bytes) || r.bytes < 0)) ||
+            (r.status === 'ready' && (removing || r.bytes == null || !Number.isSafeInteger(r.pull) ||
+              ![r.head, r.sha, r.tree].every(v => v && /^[a-f0-9]{40}([a-f0-9]{24})?$/.test(v)))) ||
+            (removing && (data.task_id !== view?.task_id || data.attempt_id !== view?.attempt_id ||
+              data.bound_request !== view?.bound_request || data.directory !== view?.directory ||
+              data.session_id !== view?.session_id || data.branch !== view?.branch || r.operation !== request ||
+              r.sha !== view.release?.sha || r.head !== view.release?.head || r.tree !== view.release?.tree))) throw new Error()
+        setView(data)
+        return
+      }
       if (action === 'inspect' ? !text(data.confirmation) || data.task_id :
         !text(data.task_id) || !text(data.bound_request) || typeof data.needs_review !== 'boolean' ||
         (action === 'inspect_claim' ? !text(data.confirmation) || !text(data.actor) || !text(data.comment) :
@@ -378,7 +420,7 @@ function WorktreeBinding({ creation, index, number, repo, revision, digest, csrf
       }
       setView(data)
     } catch {
-      if (!controller.signal.aborted) setError(creation ? action === 'inspect'
+      if (!controller.signal.aborted) setError(releasing ? '回收条件或结果待核对，请查询原票号。' : creation ? action === 'inspect'
         ? '未能核对基线或目标。请检查连接、项目登记、工作树和分支是否可用。'
         : '创建结果待核对。请按原票号核对请求，不要重复创建。' : development ? action === 'inspect'
         ? '未能核对新会话。请检查专用连接、工作树、工具版本和文件清单。'
@@ -394,16 +436,16 @@ function WorktreeBinding({ creation, index, number, repo, revision, digest, csrf
   }
 
   return <section className={css.binding}>
-    <h2>{creation ? '任务工作树' : development ? '新开发会话' : '专用工作树'}</h2>
+    <h2>{view?.release ? '工作树回收' : creation ? '任务工作树' : development ? '新开发会话' : '专用工作树'}</h2>
     {development && <p className={styles.note}>{view?.needs_review
       ? '以下为授权记录。请按原请求号核对现场，不要重发。'
       : view?.patches && view.patches.revision > 1
       ? 'Codex 使用只读沙箱。只允许就清单内的文件申请修改，每次补丁都需本人确认。'
       : '核准申请范围不会启动工具会话或写入文件，每次补丁仍需本人确认。'}</p>}
-    {creation && <p className={styles.note}>确认后会在隔离项目内创建一个分支和关联工作树，共享 Git 元数据。不会领取票据、启动工具或清理已有目录。</p>}
+    {creation && !view?.release && <p className={styles.note}>确认后会在隔离项目内创建一个分支和关联工作树，共享 Git 元数据。不会领取票据、启动工具或清理已有目录。</p>}
     {!creation && !development && digest && <p className={styles.note}>{sandbox ? '绑定只保留工作树和分支，领取需另行确认。' :
       '仅保留已有工作树和分支，不修改文件，也不领取票据。'}</p>}
-    {!development && submitted && <p>本次{creation ? '创建' : '绑定'}请求 {submitted}</p>}
+    {!development && !view?.release && submitted && <p>本次{creation ? '创建' : '绑定'}请求 {submitted}</p>}
     {claimRequest && <p>本次领取请求 {claimRequest}</p>}
     <div ref={result} tabIndex={-1}>
       {busy && <p role="status">正在核对…</p>}
@@ -411,7 +453,7 @@ function WorktreeBinding({ creation, index, number, repo, revision, digest, csrf
       {claimRequest && view?.claim_request && claimRequest !== view.claim_request &&
         <p role="alert">已记录另一笔领取请求，请核对请求号。</p>}
       {view && <>
-        <p className={styles.notice} role="status">{creation
+        <p className={styles.notice} role="status">{view.release ? retention[view.release.status] : creation
           ? !view.task_id ? '请核对基线、新分支和工作树'
             : view.creation === 'created' ? '已创建并独占绑定'
             : view.creation === 'conflict' ? '基线或目标冲突，未创建，保留原记录'
@@ -450,6 +492,16 @@ function WorktreeBinding({ creation, index, number, repo, revision, digest, csrf
           <dt>工作树</dt><dd>{view.directory}</dd>
           <dt>分支</dt><dd>{view.branch}</dd>
           <dt>基线</dt><dd>{view.base}</dd>
+          {view.release && <>
+            <dt>{view.release.operation ? '回收前文件' : '工作树文件'}</dt><dd>{view.release.bytes == null ? '大小未知' : view.release.bytes + ' 字节'}</dd>
+            {view.release.operation && <><dt>回收请求</dt><dd>{view.release.operation}</dd></>}
+            {view.release.pull && <>
+              <dt>本票交付</dt><dd>PR #{view.release.pull}</dd>
+              <dt>候选提交</dt><dd>{view.release.head}</dd>
+              <dt>合入提交</dt><dd>{view.release.sha}</dd>
+              <dt>代码树</dt><dd>{view.release.tree}</dd>
+            </>}
+          </>}
           {view.claim_request && view.effect && <>
             <dt>领取请求</dt><dd>{view.claim_request}</dd>
             <dt>{view.verified ? '负责人' : '计划负责人'}</dt><dd>@{view.actor}</dd>
@@ -459,6 +511,7 @@ function WorktreeBinding({ creation, index, number, repo, revision, digest, csrf
             <dt>{view.comment_id ? '领取评论' : '计划评论'}</dt><dd>{view.comment_id && `#${view.comment_id} · `}{view.comment}</dd>
           </>}
         </dl>
+        {view.release?.status === 'ready' && <p>确认将永久移除以上目录和本次专属 Git 登记。保留所有分支及共享数据。</p>}
         {view.development_v1 && view.patches && <DevelopmentPatch key={view.needs_review ? 'history' : 'live'}
           scope={view.development_v1} run={view.patches} review={!!view.needs_review}
           submit={answer => void run('run_patch', answer)} />}
@@ -482,6 +535,10 @@ function WorktreeBinding({ creation, index, number, repo, revision, digest, csrf
         setError('')
       }} />}
     <div className={css.actions}>
+      {release && view?.release?.status === 'ready' &&
+        <Button variant="primary" disabled={busy} onClick={() => void run('release_worktree')}>确认移除此工作树</Button>}
+      {release && !view?.confirmation &&
+        <Button disabled={busy || !number || !Number.isSafeInteger(number)} onClick={() => void run('inspect_release')}>核对回收条件</Button>}
       {digest && !submitted && !view && <Button disabled={busy} onClick={() => void run('inspect')}>{creation ? '预览任务工作树' : development ? '核对新开发会话' : '核对工作树'}</Button>}
       {view?.can_claim && !view.confirmation && !view.claim_request && !claimRequest && digest &&
         <Button disabled={busy} onClick={() => void run('inspect_claim')}>核对领取内容</Button>}

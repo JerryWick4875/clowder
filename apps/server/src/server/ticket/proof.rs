@@ -346,6 +346,128 @@ pub(super) fn publication(
     (body.len() <= 64000).then_some((body, files))
 }
 
+// External delivery has a published report, not a local proof row. Read the
+// fields that may vary, then use the same evaluator and renderer as publication.
+// Only a byte-for-byte round trip can establish the structure and verdicts.
+pub(super) fn archived(
+    published: &Value,
+    version: &clowder_protocol::WorktreeVersion,
+    criteria: &Value,
+) -> Option<Value> {
+    let body = published["body"].as_str()?;
+    let files = published["files"].as_array()?;
+    let mut sections = body.split("\n### AC");
+    let header = sections.next()?;
+    let field = |text: &str, label: &str| {
+        let prefix = format!("- {label}　");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    // The caller independently verified the publication ledger, uploaded
+    // files and linked comment. The round trip also requires the exact roles.
+    let attachment = |role: &str| {
+        let file = files.iter().find(|f| f["role"] == role)?;
+        Some(Attachment {
+            sha256: file["sha256"].as_str()?.to_owned(),
+            confirmed: true,
+        })
+    };
+    let kind = header.lines().next()?.strip_prefix("## 验收报告 · ")?;
+    let ci = if kind == "ci" {
+        let line = header.lines().find_map(|s| s.strip_prefix("- CI · "))?;
+        let (trigger, runs) = line.split_once(" · 本次 ")?;
+        let (run, baseline) = runs.split_once(" · 基线 ")?;
+        let new_workflow = baseline == "新增工作流";
+        Some(CiEvidence {
+            trigger: trigger.into(),
+            run: run.into(),
+            baseline: if new_workflow {
+                String::new()
+            } else {
+                baseline.into()
+            },
+            new_workflow,
+            negative: field(header, "负向用例 · PASS"),
+            negative_result: Verdict::Pass,
+        })
+    } else {
+        None
+    };
+    let draft = Draft {
+        kind: kind.into(),
+        summary: field(header, "改动摘要"),
+        verifier: field(header, "验证人或工具与模型"),
+        environment: field(header, "环境"),
+        data: field(header, "数据与清理"),
+        command: field(header, "复现命令"),
+        before: field(header, "变更前"),
+        after: field(header, "变更后"),
+        waiver: field(header, "免验理由"),
+        boundary: field(header, "关键边界 · PASS"),
+        boundary_result: Verdict::Pass,
+        ci,
+        baseline: attachment("baseline"),
+        candidate: attachment("candidate"),
+        items: sections
+            .map(|section| Item {
+                result: Verdict::Pass,
+                action: field(section, "操作"),
+                expected: field(section, "预期"),
+                actual: field(section, "实际"),
+                evidence: field(section, "证据"),
+            })
+            .collect(),
+    };
+    let target = &published["target"];
+    let proof = json!({
+        "branch":target["branch"],"base":target["base_sha"],
+        "criteria":criteria,"draft":draft,"results":vec![Verdict::Pass;criteria.as_array()?.len()],
+        "check":{"request_id":published["check_request"],"head":version.head,"tree":version.tree,
+            "manifest":version.manifest,"report":published_check(header)?}
+    });
+    let (rendered, attachments) = publication(
+        target["repo"].as_str()?,
+        &proof,
+        published["operation"].as_str()?,
+        published["proof_request"].as_str()?,
+    )?;
+    (rendered == body && files == attachments.as_slice()).then_some(proof)
+}
+
+// Publication includes elapsed time and suite counts, never timestamps.
+fn published_check(header: &str) -> Option<Value> {
+    let elapsed = header
+        .lines()
+        .find_map(|s| s.strip_prefix("- just check · 退出码 0 · 耗时 "))?
+        .strip_suffix(" ms")?
+        .parse::<u64>()
+        .ok()?;
+    let mut suites = Vec::<clowder_protocol::Suite>::new();
+    for line in header.lines() {
+        let Some((unit, counts)) = line.strip_prefix("- ").and_then(|s| s.split_once(" · "))
+        else {
+            continue;
+        };
+        if clowder_protocol::check_steps(unit).is_empty() {
+            continue;
+        }
+        let (passed, ignored) = counts.split_once(" 通过 · 0 失败 · ")?;
+        let passed = passed.parse().ok()?;
+        if passed == 0 || suites.iter().any(|s| s.unit == unit) {
+            return None;
+        }
+        suites.push(clowder_protocol::Suite {
+            unit: unit.into(),
+            passed,
+            failed: 0,
+            ignored: ignored.strip_suffix(" 忽略")?.parse().ok()?,
+        });
+    }
+    (!suites.is_empty()).then(|| json!({"elapsed_ms":elapsed,"summary":{"suites":suites}}))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct Input {
@@ -721,4 +843,71 @@ fn ci_requires_local_runs_trigger_and_negative_check() {
     input["ci"] = Value::Null;
     input["after"] = json!("123456789");
     assert!(report(&input).is_none());
+}
+
+#[test]
+fn release_requires_a_complete_canonical_publication_for_each_item() {
+    let version = clowder_protocol::WorktreeVersion {
+        head: "a".repeat(40),
+        tree: "b".repeat(40),
+        manifest: "c".repeat(64),
+    };
+    let repo = "demo/client";
+    let target = json!({"repo":repo,"branch":"clowder-99-42","base_sha":"d".repeat(40)});
+    let mut draft = api_proof();
+    draft["items"].as_array_mut().unwrap().push(json!({
+        "result":"PASS","action":"切换","expected":"独立","actual":"仍然保留","evidence":"核对新会话"
+    }));
+    let criteria = json!(["AC01", "AC02"]);
+    let render = |draft: &Value| {
+        let proof = json!({"draft":draft,"results":["PASS","PASS"],"criteria":criteria,
+            "branch":target["branch"],"base":target["base_sha"],
+            "check":{"request_id":"check","head":version.head,"tree":version.tree,"manifest":version.manifest,
+            "report":{"elapsed_ms":42,"summary":{"suites":[{"unit":"apps/server","passed":1,"failed":0,"ignored":0}]}}}});
+        let (body, files) = publication(repo, &proof, "publish", "saved").unwrap();
+        json!({"body":body,"files":files,"target":target,"operation":"publish","proof_request":"saved","check_request":"check"})
+    };
+    let read = |p: &Value| archived(p, &version, &criteria);
+    let mut published = render(&draft);
+    let loaded = read(&published).unwrap();
+    assert_eq!(loaded["draft"]["items"], draft["items"]);
+    let original = published["body"].as_str().unwrap().to_owned();
+    for (part, other) in [
+        ("demo/client", "demo/other"),
+        ("clowder-99-42", "clowder-99-43"),
+        ("基线", "其他"),
+        ("报告 · api", "报告 · 后端"),
+        ("报告 · api", "报告 · ui"),
+        ("报告 · api", "报告 · ci"),
+        ("apps/server", "server"),
+        ("0 失败", "1 失败"),
+        ("1 通过", "0 通过"),
+        ("边界 · PASS", "边界 · FAIL"),
+        ("- 实际　仍然保留", "- 实际　"),
+        ("- 操作　切换", ""),
+        ("- 预期　独立", "- 预期　"),
+        ("- 证据　核对新会话", "- 证据　"),
+        ("### AC02", "### AC01"),
+    ] {
+        assert!(original.contains(part));
+        published["body"] = json!(original.replace(part, other));
+        assert!(read(&published).is_none(), "{part}");
+    }
+    published["body"] = json!(
+        original
+            .replace("- 证据　核对新会话", "")
+            .replace("- 证据　回读一致", "- 证据　回读一致\n- 证据　核对新会话")
+    );
+    assert!(read(&published).is_none());
+    draft["kind"] = json!("ui");
+    for field in ["baseline", "candidate"] {
+        draft[field] = json!({"sha256":"f".repeat(64),"confirmed":true});
+    }
+    let mut ui = render(&draft);
+    assert!(read(&ui).is_some());
+    ui["files"].as_array_mut().unwrap().pop();
+    assert!(read(&ui).is_none());
+    draft["kind"] = json!("ci");
+    draft["ci"] = json!({"run":"12","baseline":"11","trigger":"pull_request","negative":"拒绝","negative_result":"PASS"});
+    assert!(read(&render(&draft)).is_some());
 }

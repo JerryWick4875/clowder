@@ -82,6 +82,8 @@ pub struct WorktreeInspection {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorktreeFrame {
+    ReleaseWorktree(Box<ReleaseRequest>),
+    ReleaseWorktreeReply(Box<ReleaseReply>),
     TaskWorktree(Box<WorktreeRequest>),
     TaskWorktreeReply(Box<WorktreeReply>),
     RunPatch(Box<crate::PatchRequest>),
@@ -421,4 +423,52 @@ pub struct WorktreeObservation {
     pub directory: bool,
     pub metadata: bool,
     pub branch: bool,
+}
+
+pub const WORKTREE_RELEASE: &str = "worktree_release_v1";
+
+/// A cleanup is always a separate operation. Its creation reference is
+/// read-only and must resolve in the original device journal.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseRequest {
+    pub creation: WorktreeRequest,
+    pub worktree: (u64, u64),
+    pub git_dir: (u64, u64),
+    pub action: ReleaseAction,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseIntent {
+    pub operation: String,
+    pub generation: u64,
+    pub authority: u64,
+    pub revision: u64,
+    pub version: WorktreeVersion,
+    pub delivery: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReleaseAction {
+    Inspect,
+    Remove(ReleaseIntent),
+    Lookup(ReleaseIntent),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseReply {
+    pub request: ReleaseRequest,
+    pub bytes: Option<u64>,
+    pub status: ReleaseStatus,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum ReleaseStatus {
+    Clean(WorktreeVersion),
+    Busy,
+    Changed,
+    Unknown,
+    Removed,
 }

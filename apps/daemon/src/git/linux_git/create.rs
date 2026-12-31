@@ -170,7 +170,7 @@ fn clean(
     Some(pair)
 }
 
-fn destination(
+pub(super) fn destination(
     source: &WorktreePermit,
     name: &str,
     worktree: (u64, u64),
@@ -197,7 +197,7 @@ fn vacant(
     let branch = format!("refs/heads/{name}");
     let common = &repo.commondir_canonical;
     let path = Path::new(&p.project).join(name);
-    let metadata = common.join("worktrees");
+
     if read_pointer_line_snapshot(repo.commondir_fd.as_fd(), "HEAD", repo.commondir_dev)
         .ok()?
         .0
@@ -220,11 +220,39 @@ fn vacant(
     {
         return Some(false);
     }
+    exclusive(repo, p, name, deadline, false)
+}
+
+pub(super) fn exclusive(
+    repo: &ValidatedGitRepo,
+    p: &WorktreePermit,
+    name: &str,
+    deadline: Instant,
+    owned: bool,
+) -> Option<bool> {
+    let branch = format!("refs/heads/{name}");
+    let path = Path::new(&p.project).join(name);
+    let metadata = repo.commondir_canonical.join("worktrees");
+    if owned
+        && (read_pointer_line_snapshot(repo.commondir_fd.as_fd(), "HEAD", repo.commondir_dev)
+            .ok()?
+            .0
+            == format!("ref: {branch}")
+            || !absent(&repo.commondir_canonical.join(format!("{branch}.lock"))))
+    {
+        return Some(false);
+    }
     if !absent(&metadata) {
         let pinned = PinnedAllowedRoot::open(&metadata).ok()?;
         for (i, entry) in fs::read_dir(&metadata).ok()?.enumerate() {
             let dir = entry.ok()?.path();
-            if i >= 256 || Instant::now() >= deadline || dir == metadata.join(name) {
+            if i >= 256 || Instant::now() >= deadline {
+                return Some(false);
+            }
+            if dir == metadata.join(name) {
+                if owned {
+                    continue;
+                }
                 return Some(false);
             }
             let root = PinnedAllowedRoot::open(&dir).ok()?;

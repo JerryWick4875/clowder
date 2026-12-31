@@ -5,6 +5,7 @@ mod claim;
 mod creation;
 mod development;
 mod overview;
+pub(super) mod release;
 pub(super) mod report;
 use super::*;
 use crate::db::development::{Binding, Claim, DevelopmentTask, Phase, Target, Ticket};
@@ -19,6 +20,8 @@ enum Action {
     BatchStatus,
     PauseBatch,
     ResumeBatch,
+    InspectRelease,
+    ReleaseWorktree,
     InspectCreation,
     CreateWorktree,
     LookupCreation,
@@ -157,11 +160,17 @@ pub(in crate::server) async fn handle(
             | Action::RunPatch
             | Action::PatchInbox
     );
-    let creating = matches!(
+    let releasing = matches!(
         input.action,
-        Action::InspectCreation | Action::CreateWorktree | Action::LookupCreation
+        Action::InspectRelease | Action::ReleaseWorktree
     );
-    if creating != registration.task_worktree_v1.is_some()
+    let creating = releasing
+        || matches!(
+            input.action,
+            Action::InspectCreation | Action::CreateWorktree | Action::LookupCreation
+        );
+    if releasing && (!registration.worktree_release_v1 || uri.query().is_some())
+        || creating != registration.task_worktree_v1.is_some()
         || developing != registration.development_v1.is_some()
         || (input.action == Action::RunPatch) != input.patch.is_some()
         || matches!(input.action, Action::RunPatch | Action::PatchInbox)
@@ -180,13 +189,19 @@ pub(in crate::server) async fn handle(
         || clowder_github::contains_secret(&input.request_id)
         || matches!(
             input.action,
-            Action::Confirm | Action::Claim | Action::AuthorizeDevelopment | Action::CreateWorktree
+            Action::Confirm
+                | Action::Claim
+                | Action::AuthorizeDevelopment
+                | Action::CreateWorktree
+                | Action::ReleaseWorktree
         ) != input.confirmation.is_some()
         || (input.action == Action::Claim) != input.approvals.is_some()
         || (input.action == Action::Report) != input.report.is_some()
         || (!matches!(
             input.action,
             Action::Lookup
+                | Action::InspectRelease
+                | Action::ReleaseWorktree
                 | Action::LookupDevelopment
                 | Action::LookupCreation
                 | Action::RunPatch
@@ -217,6 +232,17 @@ pub(in crate::server) async fn handle(
     } else {
         None
     };
+    if releasing {
+        return match tokio::time::timeout(
+            Duration::from_secs(21),
+            trial.release(&state, browser.session_id, &input),
+        )
+        .await
+        {
+            Ok(Some(response)) => response,
+            _ => error_response(StatusCode::CONFLICT, "unverified"),
+        };
+    }
     if creating {
         let tasks = state.store.development_tasks();
         let stored = if input.action == Action::LookupCreation {

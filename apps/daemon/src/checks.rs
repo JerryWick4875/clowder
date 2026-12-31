@@ -149,6 +149,7 @@ pub enum Recipe {
     CommitV1,
     PushV1,
     WorktreeV1,
+    ReleaseV1,
     #[cfg(test)]
     QuietV1,
 }
@@ -200,6 +201,8 @@ pub struct Receipt {
     pub push: Option<clowder_protocol::PushReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation: Option<clowder_protocol::WorktreeResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) birthmarks: Option<[SystemTime; 3]>,
 }
 
 impl std::fmt::Debug for Check {
@@ -388,7 +391,11 @@ impl LocalChecks {
     pub fn run(&self, check: &Check) -> Result<Receipt, Error> {
         if matches!(
             check.recipe,
-            Recipe::ProjectV1 | Recipe::CommitV1 | Recipe::PushV1 | Recipe::WorktreeV1
+            Recipe::ProjectV1
+                | Recipe::CommitV1
+                | Recipe::PushV1
+                | Recipe::WorktreeV1
+                | Recipe::ReleaseV1
         ) {
             return Err(Error::Unverified);
         }
@@ -417,6 +424,7 @@ impl LocalChecks {
             commit: None,
             push: None,
             creation: None,
+            birthmarks: None,
             outcome: Outcome::Starting,
         };
         {
@@ -459,7 +467,11 @@ impl LocalChecks {
         let input = verify()?;
         let directory = format!("/proc/self/fd/{}", work.fd().as_raw_fd());
         let mut cmd = match check.recipe {
-            Recipe::ProjectV1 | Recipe::CommitV1 | Recipe::PushV1 | Recipe::WorktreeV1 => {
+            Recipe::ProjectV1
+            | Recipe::CommitV1
+            | Recipe::PushV1
+            | Recipe::WorktreeV1
+            | Recipe::ReleaseV1 => {
                 return Err(Error::Unverified);
             }
             #[cfg(test)]

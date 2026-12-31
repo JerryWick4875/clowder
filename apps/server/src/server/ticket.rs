@@ -16,6 +16,8 @@ struct Registration {
     development_patch_v1: bool,
     development_v1: Option<clowder_protocol::DevelopmentScope>,
     batch_v1: Option<Vec<BatchPermit>>,
+    #[serde(default)]
+    worktree_release_v1: bool,
     task_worktree_v1: Option<clowder_protocol::TaskWorktreePermit>,
     check_recipe: Option<String>,
     #[serde(default)]
@@ -136,6 +138,8 @@ impl Registration {
                         .as_ref()
                         .is_some_and(|p| target.environment_id != p.environment_id)
             })
+            && (!record.worktree_release_v1
+                || record.task_worktree_v1.is_some() && record.batch_v1.is_none())
             && record.batch_v1.as_ref().is_none_or(|items| {
                 record
                     .task_worktree_v1
@@ -417,6 +421,7 @@ pub(super) struct Trial {
     report_previews: Mutex<HashMap<String, binding::report::Preview>>,
     batches: Mutex<HashMap<String, binding::batch::Pending>>,
     batch_stopped: std::sync::atomic::AtomicBool,
+    releases: Mutex<HashMap<String, binding::release::Pending>>,
     pending: Mutex<HashMap<String, binding::Confirmation>>,
 }
 
@@ -508,6 +513,7 @@ impl Trial {
             report_previews: Mutex::new(HashMap::new()),
             batches: Mutex::default(),
             batch_stopped: Default::default(),
+            releases: Mutex::default(),
             pending: Mutex::new(HashMap::new()),
         }))
     }
@@ -558,6 +564,9 @@ pub(super) fn account(id: i64, username: &str, trial: Option<Extension<Arc<Trial
                 json!(items.iter().map(|i| i.number).collect::<Vec<_>>());
         } else if trial.registration.task_worktree_v1.is_some() {
             account["ticket_trial"]["task_worktree_v1"] = json!(true);
+            if trial.registration.worktree_release_v1 {
+                account["ticket_trial"]["worktree_release_v1"] = json!(true);
+            }
         } else if trial.registration.development_v1.is_some() {
             account["ticket_trial"]["development_v1"] = json!(true);
             if trial.registration.development_patch_v1 {

@@ -1483,8 +1483,36 @@ fn task_worktree_reservation_survives_restart_and_only_binds_verified_inodes() {
     );
     let bound = tasks.finish_creation(1, login, &unknown, result).unwrap();
     assert_eq!(bound.phase, Phase::Waiting);
-    assert_eq!(tasks.for_worktree(1, (1, 50)).unwrap(), Some(bound));
+    assert_eq!(tasks.for_worktree(1, (1, 50)).unwrap(), Some(bound.clone()));
     assert_eq!(tasks.for_worktree(1, (0, 42)).unwrap(), None);
+    let intent = serde_json::json!({"operation":"once","merge":"verified"});
+    assert!(tasks.begin_release(1, login, &unknown, &intent).is_err());
+    assert!(tasks.begin_release(1, login + 1, &bound, &intent).is_err());
+    let pending = tasks.begin_release(1, login, &bound, &intent).unwrap();
+    assert!(tasks.begin_release(1, login, &bound, &intent).is_err());
+    assert!(tasks.finish_creation(1, login, &pending, result).is_err());
+    drop(store);
+    let store = Store::open_initialized(&db).unwrap();
+    store.recover_on_startup(2).unwrap();
+    let tasks = store.development_tasks();
+    assert_eq!(tasks.release(1, &pending).unwrap(), Some(intent.clone()));
+    assert_eq!(
+        tasks.for_worktree(1, (1, 50)).unwrap().unwrap().phase,
+        Phase::Unknown
+    );
+    assert!(
+        tasks
+            .finish_release(
+                1,
+                login,
+                &pending,
+                &serde_json::json!({"operation":"other"})
+            )
+            .is_err()
+    );
+    tasks.finish_release(1, login, &pending, &intent).unwrap();
+    assert!(tasks.for_worktree(1, (1, 50)).unwrap().is_none());
+    assert!(tasks.begin_release(1, login, &bound, &intent).is_err());
 }
 
 #[test]

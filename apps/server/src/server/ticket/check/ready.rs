@@ -4,7 +4,12 @@ use super::*;
 // The sandbox supplies one complete latest run per job for this PR.
 // None means even the run metadata is unsafe to display. A failed snapshot
 // keeps links to failed runs visible without issuing a confirmation.
-fn checks(mut ci: Value, target: &Value, pull: &Value, title: &str) -> Option<(Value, bool)> {
+pub(super) fn checks(
+    mut ci: Value,
+    target: &Value,
+    pull: &Value,
+    title: &str,
+) -> Option<(Value, bool)> {
     let jobs = ci["checks"].as_array()?;
     if ci
         != json!({"target":target,"pull":pull,"title":title,"merge_tree":target["tree"],"checks":jobs})

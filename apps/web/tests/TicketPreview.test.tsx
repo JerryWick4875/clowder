@@ -1139,3 +1139,30 @@ test('squash merge requires a new confirmation and recovers failed main CI witho
   expect(actions[2]).toMatchObject({ request_id: actions[1]?.request_id, confirmation: 'once',
     review: { original: 'review', squash: 'ready' } })
 })
+
+test('worktree release shows the exact delivery and loses write authority after a disconnect', async () => {
+  const requests: string[] = []
+  vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    requests.push(input.action)
+    if (input.action === 'release_worktree') throw new Error('lost')
+    return Response.json({ ...input, session_id: 'dev_' + 'a'.repeat(32), environment_id: 'linux',
+      instance_id: 'tool', system_account: 'test', directory: '/project/clowder-99-1234',
+      branch: 'clowder-99-1234', base: 'a'.repeat(40), generation: 3,
+      task_id: 'abc', attempt_id: 'first', bound_request: 'created',
+      release: requests.length === 1 ? { status: 'ready', bytes: 125, confirmation: 'confirm', pull: 73,
+        sha: 'c'.repeat(40), head: 'b'.repeat(40), tree: 'd'.repeat(40) } : { status: 'unknown' } })
+  })
+  render(<TicketPreview creation release sandbox repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  fireEvent.change(screen.getByLabelText('票号'), { target: { value: '42' } })
+  fireEvent.click(screen.getByText('核对回收条件'))
+  await screen.findByText('125 字节')
+  expect(screen.getByText('c'.repeat(40))).toBeTruthy()
+  expect(requests).toEqual(['inspect_release'])
+  fireEvent.click(screen.getByText('确认移除此工作树'))
+  await screen.findByRole('alert')
+  expect(screen.queryByText('确认移除此工作树')).toBeNull()
+  fireEvent.click(screen.getByText('核对回收条件'))
+  await screen.findByText(/回收结果待核对/)
+  expect(requests).toEqual(['inspect_release', 'release_worktree', 'inspect_release'])
+})
