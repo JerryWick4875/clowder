@@ -804,6 +804,35 @@ test('a development batch requires every selected action and a lost reply is onl
   expect(calls[1]).toMatchObject({ confirmation: 'once', request_id: calls[0].request_id, approvals: { slots: 1, actions: [actions] } })
 })
 
+test('batch controls use the observed revision and require a new query after a lost reply', async () => {
+  const fetch = vi.fn(async (_url: string, options: RequestInit) => {
+    const request = JSON.parse(String(options.body))
+    if (request.action === 'resume_batch') throw new Error('disconnected')
+    const paused = request.action === 'pause_batch'
+    const batch = {
+      id: 'selected', slots: 1, used: 1, control: { paused, enabled: true, revision: paused ? 5 : 4 },
+      items: [42, 43].map(number => ({
+        number, reason: number === 42 ? '正在创建工作树' : '等待开发名额', occupied: number === 42,
+        branch: 'feat/' + number, task: 'task-' + number, request: 'req-' + number, revision: 2, attempt: 'one',
+      })),
+    }
+    return Response.json({ ...request, batch })
+  })
+  vi.stubGlobal('fetch', fetch)
+  render(<TicketPreview batch={[42, 43]} repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  fireEvent.click(screen.getByText('查询批次'))
+  fireEvent.click(await screen.findByRole('button', { name: '暂停领取' }))
+  const resume = await screen.findByRole('button', { name: '恢复领取' })
+  expect(screen.getByText('正在创建工作树')).toBeTruthy()
+  fireEvent.click(resume)
+  await screen.findByRole('alert')
+  expect(screen.queryByRole('button', { name: '恢复领取' })).toBeNull()
+  const calls = fetch.mock.calls.map(([, options]) => JSON.parse(String(options.body)))
+  expect(calls.map(c => c.action)).toEqual(['batch_status', 'pause_batch', 'resume_batch'])
+  expect(calls[1].approvals).toEqual({ id: 'selected', revision: 4 })
+  expect(calls[2].approvals).toEqual({ id: 'selected', revision: 5 })
+})
+
 test('review verdict previews every disposition and never submits an approval or retries a lost write', async () => {
   const check = { request_id: 'check', head: 'candidate', tree: 'source', manifest: 'manifest' }
   const actions: { action: string; request_id: string }[] = []

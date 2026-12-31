@@ -1553,6 +1553,7 @@ fn batch_connections_reserve_each_selected_ticket_once_and_keep_uncertain_slots(
         b.branch = format!("task-{n}");
         b.directory = format!("/work/{n}");
         let entry = Entry {
+            control: Default::default(),
             id: "selected".into(),
             slots: 2,
             dependencies: match n {
@@ -1687,13 +1688,55 @@ fn batch_connections_reserve_each_selected_ticket_once_and_keep_uncertain_slots(
             .is_err()
     );
     assert!(tasks.batch_transition(1, &rows[5], Status::Active).is_err());
-    tasks.batch_transition(1, &rows[4], Status::Active).unwrap();
-
+    // A dispatch that won before the pause can still settle.
+    let peer = Store::open_initialized(&path).unwrap();
+    let controls = peer.development_tasks();
+    let pause = |task: &DevelopmentTask, paused| controls.set_batch_paused(1, login, task, paused);
+    assert!(
+        controls
+            .set_batch_paused(1, login + 1, &rows[4], true)
+            .is_err()
+    );
+    pause(&rows[4], true).unwrap();
+    let paused = tasks.batch(1, 7).unwrap();
+    assert!(tasks.batch_transition(1, &rows[4], Status::Active).is_err());
+    assert!(
+        tasks
+            .batch_transition(1, &paused[4], Status::Active)
+            .is_err()
+    );
     let uncertain = tasks.finish_creation(1, login, &active, None).unwrap();
+    pause(&paused[4], false).unwrap();
+    let resumed = tasks.batch(1, 7).unwrap();
+    pause(&resumed[4], true).unwrap();
+    assert!(pause(&paused[4], false).is_err());
+    assert!(
+        tasks
+            .batch_transition(1, &resumed[4], Status::Active)
+            .is_err()
+    );
+    let paused_again = tasks.batch(1, 7).unwrap();
+    pause(&paused_again[4], false).unwrap();
+    assert!(tasks.batch_transition(1, &rows[4], Status::Active).is_err());
+    let current = tasks.batch(1, 7).unwrap();
+    tasks
+        .batch_transition(1, &current[4], Status::Active)
+        .unwrap();
+
     assert!(
         tasks
             .batch_transition(1, &uncertain, Status::Released)
             .is_err()
     );
-    assert!(tasks.batch_transition(1, &rows[2], Status::Active).is_err());
+    assert!(
+        tasks
+            .batch_transition(1, &current[2], Status::Active)
+            .is_err()
+    );
+    pause(&current[2], true).unwrap();
+    let reopened = Store::open_initialized(&path).unwrap();
+    reopened.recover_on_startup(1).unwrap();
+    let recovered = reopened.development_tasks().batch(1, 7).unwrap();
+    assert!(recovered[2].entry().unwrap().control.paused);
+    assert_eq!(recovered[2].entry().unwrap().control.revision, 5);
 }

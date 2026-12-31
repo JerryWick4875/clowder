@@ -17,6 +17,8 @@ enum Action {
     InspectBatch,
     StartBatch,
     BatchStatus,
+    PauseBatch,
+    ResumeBatch,
     InspectCreation,
     CreateWorktree,
     LookupCreation,
@@ -139,7 +141,11 @@ pub(in crate::server) async fn handle(
     }
     if matches!(
         input.action,
-        Action::InspectBatch | Action::StartBatch | Action::BatchStatus
+        Action::InspectBatch
+            | Action::StartBatch
+            | Action::BatchStatus
+            | Action::PauseBatch
+            | Action::ResumeBatch
     ) {
         return denied();
     }

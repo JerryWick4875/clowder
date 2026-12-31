@@ -25,6 +25,7 @@ type Preview = {
 }
 type Status = {
   id: string; used: number; slots: number
+  control?: { revision: number; paused: boolean; enabled: boolean } | null
   items: { number: number; occupied: boolean; reason: string; branch: string; request: string; revision: number; task: string; attempt: string }[]
 }
 
@@ -51,10 +52,12 @@ export function DevelopmentBatch({ numbers, repo, revision, csrfToken, revalidat
   const pending = useRef<AbortController | null>(null)
   useLayoutEffect(() => () => pending.current?.abort(), [])
 
-  async function send(action: 'inspect_batch' | 'start_batch' | 'batch_status') {
+  async function send(action: 'inspect_batch' | 'start_batch' | 'batch_status' | 'pause_batch' | 'resume_batch') {
     if (pending.current) return
     const start = action === 'start_batch'
     const inspect = action === 'inspect_batch'
+    const switching = action === 'pause_batch' || action === 'resume_batch'
+    if (switching && !status?.control?.enabled) return
     const controller = new AbortController()
     pending.current = controller
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(65_000)])
@@ -62,10 +65,12 @@ export function DevelopmentBatch({ numbers, repo, revision, csrfToken, revalidat
     setChecks([])
     setPlan(undefined)
     setError('')
-    setStatus(undefined)
+    if (!switching) setStatus(undefined)
     try {
       const request = start ? id.current : newRequestId()
-      const details = inspect ? { approvals: { numbers: selected, slots } } : start && plan
+      const details = switching && status?.control
+        ? { approvals: { id: status.id, revision: status.control.revision } }
+        : inspect ? { approvals: { numbers: selected, slots } } : start && plan
         ? { confirmation: plan.confirmation, approvals: { slots, actions: plan.items.map(item => item.actions) } } : {}
       if (!await revalidate(signal)) throw new Error()
       const response = await fetch('/api/github/binding', {
@@ -83,13 +88,19 @@ export function DevelopmentBatch({ numbers, repo, revision, csrfToken, revalidat
         setPlan(data.batch)
       } else {
         const batch: Status | null = data.batch
+        if (switching && batch?.id !== status?.id) throw new Error()
+        const control = batch?.control
+        if (control != null && (!Number.isSafeInteger(control.revision) || control.revision < 0 ||
+          typeof control.paused !== 'boolean' || typeof control.enabled !== 'boolean')) throw new Error()
         if ((start && batch?.id !== request) || (batch !== null &&
           (!text(batch.id) || !Array.isArray(batch.items) || !batch.items.every(item => numbers.includes(item.number) &&
             [item.reason, item.branch, item.task, item.request, item.attempt].every(text))))) throw new Error()
         setStatus(batch)
       }
     } catch {
-      setError(inspect ? '无法核实所有候选。请检查前置项、领取状态、基线和连接，或查询已有批次。'
+      setStatus(undefined)
+      setError(switching ? '切换结果待核对。请查询原批次，不要重复操作。'
+        : inspect ? '无法核实所有候选。请检查前置项、领取状态、基线和连接，或查询已有批次。'
         : '结果待核对。请查询原批次，不要重复启动。')
     } finally {
       pending.current = null
@@ -97,6 +108,7 @@ export function DevelopmentBatch({ numbers, repo, revision, csrfToken, revalidat
     }
   }
 
+  const control = status?.control
   const query = <Button disabled={busy} onClick={() => void send('batch_status')}>查询批次</Button>
   return <main className={styles.content}>
     <div className={styles.eyebrow}><GitBranch aria-hidden />github.com/{repo}</div>
@@ -160,6 +172,16 @@ export function DevelopmentBatch({ numbers, repo, revision, csrfToken, revalidat
     {status && <section className={css.binding}>
       <h2>开发名额已用 {status.used} / {status.slots}</h2>
       <div className={styles.note}>批次 {status.id} · 查询时的状态</div>
+      {control && <div role="status">
+        {control.paused ? '已暂停领取。' : '未暂停领取。'}
+        {control.enabled ? '暂停只影响新票，已开始的任务会继续。恢复后只补空位。' : '当前仅可查询，不能更改领取状态。'}
+      </div>}
+      <div className={css.actions}>
+        {control?.enabled && <Button disabled={busy} onClick={() => void send(control.paused ? 'resume_batch' : 'pause_batch')}>
+          {control.paused ? '恢复领取' : '暂停领取'}
+        </Button>}
+        {query}
+      </div>
       {status.items.map(item => <article key={item.number} className={styles.panel}>
         <div className={css.actions}><Badge tone={item.occupied ? 'accent' : 'neutral'}>#{item.number}</Badge>{item.reason}</div>
         <details><summary>{item.branch} · 修订 {item.revision}</summary>
@@ -167,6 +189,5 @@ export function DevelopmentBatch({ numbers, repo, revision, csrfToken, revalidat
         </details>
       </article>)}
     </section>}
-    {status && <div className={css.actions}>{query}</div>}
   </main>
 }
