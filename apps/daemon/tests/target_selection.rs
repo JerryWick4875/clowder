@@ -5199,7 +5199,15 @@ mod probe_concurrency_tests {
         }
 
         fn write_script(path: &Path, body: &str) {
-            std::fs::write(path, body).unwrap();
+            // Keep writable script descriptors out of the test process. Concurrent
+            // forks can inherit them until exec and cause ETXTBSY on probe launch.
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
+                .arg(body)
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "writing probe fixture failed: {status}");
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
 
@@ -7130,17 +7138,7 @@ time.sleep(120)
                 child = child_pid_file.display().to_string(),
                 app = app_marker.display().to_string()
             );
-            // The version probe execs the script directly. Let a separate process
-            // open it for writing so concurrent forks cannot inherit a writable
-            // descriptor and make exec fail with ETXTBSY.
-            let status = std::process::Command::new("/bin/sh")
-                .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
-                .arg(body)
-                .arg(path)
-                .status()
-                .unwrap();
-            assert!(status.success(), "writing version fixture failed: {status}");
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_script(path, &body);
         }
 
         async fn wait_file_text(path: &Path, what: &str) -> i32 {
@@ -7939,7 +7937,16 @@ for line in sys.stdin:
             )
             .await;
             assert!(response.ok, "{response:?}");
+            assert_eq!(response.models.len(), 1);
+            let model = &response.models[0];
+            assert_eq!(model.provider_id, "codex");
+            assert_eq!(model.id, "gpt-5");
+            assert_eq!(model.variants, ["high"]);
             join_tasks(&mut tasks).await;
+            let capabilities = registry
+                .probed_capabilities("codex-healthy-reuse")
+                .expect("next probe should cache confirmed capabilities");
+            assert!(capabilities.supports_delegation);
             let launches = std::fs::read_to_string(&launch_log)
                 .unwrap()
                 .lines()
