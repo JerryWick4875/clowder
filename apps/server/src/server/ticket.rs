@@ -519,7 +519,7 @@ pub(super) struct Trial {
     drafts: Mutex<HashMap<String, check::DraftPending>>,
     report_previews: Mutex<HashMap<String, binding::report::Preview>>,
     batches: Mutex<HashMap<String, binding::batch::Pending>>,
-    batch_stopped: std::sync::atomic::AtomicBool,
+    batch_exit: std::sync::OnceLock<binding::batch::SchedulerExit>,
     releases: Mutex<HashMap<String, binding::release::Pending>>,
     pending: Mutex<HashMap<String, binding::Confirmation>>,
 }
@@ -611,7 +611,7 @@ impl Trial {
             authority: OsRng.next_u64().max(1),
             report_previews: Mutex::new(HashMap::new()),
             batches: Mutex::default(),
-            batch_stopped: Default::default(),
+            batch_exit: Default::default(),
             releases: Mutex::default(),
             pending: Mutex::new(HashMap::new()),
         }))

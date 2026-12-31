@@ -1979,7 +1979,7 @@ fn batch_connections_reserve_each_selected_ticket_once_and_keep_uncertain_slots(
     pause(&paused_again[4], false).unwrap();
     assert!(tasks.batch_transition(1, &rows[4], Status::Active).is_err());
     let current = tasks.batch(1, 7).unwrap();
-    tasks
+    let dispatched = tasks
         .batch_transition(1, &current[4], Status::Active)
         .unwrap();
 
@@ -1993,10 +1993,54 @@ fn batch_connections_reserve_each_selected_ticket_once_and_keep_uncertain_slots(
             .batch_transition(1, &current[2], Status::Active)
             .is_err()
     );
+    // The second dispatch is paused between the remote effect and its receipt.
+    let e = tasks
+        .finish_creation(
+            1,
+            login,
+            &dispatched,
+            Some(clowder_protocol::WorktreeResult::Created {
+                worktree: (1, 55),
+                git_dir: (1, 56),
+            }),
+        )
+        .unwrap();
+    let plan = &e.entry().unwrap().claim;
+    let sent = writes
+        .claim(1, login, &e, plan, ClaimEffect::Assign)
+        .unwrap()
+        .task;
     pause(&current[2], true).unwrap();
     let reopened = Store::open_initialized(&path).unwrap();
     reopened.recover_on_startup(1).unwrap();
-    let recovered = reopened.development_tasks().batch(1, 7).unwrap();
+    let db = reopened.development_tasks();
+    let recovered = db.batch(1, 7).unwrap();
     assert!(recovered[2].entry().unwrap().control.paused);
     assert_eq!(recovered[2].entry().unwrap().control.revision, 5);
+    let pending = &recovered[4];
+    assert_eq!(pending.phase, Phase::Unknown);
+    assert!(writes.settle(1, &sent, Outcome::Succeeded).is_err());
+    let recover = |task, login, status| db.reconcile_batch_claim(1, login, task, None, status);
+    assert!(recover(&sent, login, Status::Unverified).is_err());
+    assert!(recover(pending, login, Status::Released).is_err());
+    let other = store
+        .create_login_session(1, &[2; 32], "alice", 0, i64::MAX)
+        .unwrap();
+    assert!(recover(pending, other, Status::Unverified).is_err());
+    let verified = recover(pending, login, Status::Unverified).unwrap();
+    assert_eq!(verified.phase, Phase::Confirmed);
+    assert_eq!(verified.target, pending.target);
+    assert_eq!(verified.revision, pending.revision + 1);
+    assert_eq!(verified.request_id, sent.request_id);
+    assert!(verified.entry().unwrap().status.occupies());
+    assert!(
+        writes
+            .claim(1, login, &verified, plan, ClaimEffect::AddProgress)
+            .is_err()
+    );
+    assert!(recover(pending, login, Status::Unverified).is_err());
+    assert_eq!(
+        recover(&verified, login, Status::Unverified).unwrap(),
+        verified
+    );
 }
