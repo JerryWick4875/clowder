@@ -563,6 +563,8 @@ Web 通过同源 HTTPS 本人登录和 CSRF 使用 `POST /api/github/draft`，�
 
 在原 `POST /api/github/review` 通过 `history` 查看审核号、轮次、证据修订、两维结果与发现。本人用 `inspect` 预览草稿全文，`review.original` 指向原审核号，`review.dispositions` 逐项传入 `action` 和 `reason`，无发现传空数组。处置限已修改、拒绝或暂不修改。BLOCKER 不能直接拒绝。逐项核对后以相同参数、写入请求号和一次性确认调用 `confirm`。审核实例和结论均不能由调用方指定。仅双维均通过、无阻塞且无已修改待复审项的轮次才可在核实写入后显示通过。
 
+验收表和报告栏记录创稿时的情况。保存本轮结论时，仅在「评审」小节列出候选提交、已回读的验收报告链接和双维结论。可从该链接核对逐项结果与证据。本票验收以本人另行确认后的票据记录为准。旧模板的原始记录保留，按原号查询时如与当前模板不符，不能据此推进或改写。
+
 替身在同一私有套接字接收一次 `POST /verdicts`。按 `operation` 记账，原子核对本次归属、发布人、唯一未关闭草稿、`draft_request`、`pull`、`target`、原文 `before`、证据发布号 `publication`、`proof_request` 和完整实际评论 `comment`（含附件），仅把草稿正文替换为 `body`，成功时原样返回命令。按 `GET /verdicts/{operation}` 返回原命令。建稿回执保持原文，实际草稿查询返回更新后的全文。只有账本、草稿、提交与证据回读一致才能确认。失联、回读不符时查原审核号，不重试写入。旧检查和证据的结论不能沿用。撤下试用前核实在途动作。见 [ADR-0042](../../docs/adr/0042-development-contract.md#本人核对独立审核结论564)。
 
 ## 本人核对后转 Ready

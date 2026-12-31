@@ -354,7 +354,7 @@ pub(super) fn verified(command: &Value, receipt: &Value, current: &Value) -> Opt
 fn draft_pr_requires_the_only_open_pull_and_exact_operation_before_returning_its_url() {
     let command = json!({"operation":"one","target":{"repo":"demo/client","number":42,"issue_id":542,
         "base":"main","base_sha":"a","head":"b","tree":"c","parents":["a"]},
-        "parent":3,"parent_id":"503","task_id":"task","attempt_id":"first","actor_id":9,"draft":true});
+        "body":"original","parent":3,"parent_id":"503","task_id":"task","attempt_id":"first","actor_id":9,"draft":true});
     let created = json!({"number":73,"id":573,"url":"https://github.com/demo/client/pull/73"});
     let mut receipt = command.clone();
     receipt["created"] = created.clone();
@@ -364,6 +364,7 @@ fn draft_pr_requires_the_only_open_pull_and_exact_operation_before_returning_its
     assert_eq!(verified(&command, &receipt, &current), Some(created));
     for key in [
         "operation",
+        "body",
         "target",
         "attempt_id",
         "actor_id",
@@ -379,7 +380,7 @@ fn draft_pr_requires_the_only_open_pull_and_exact_operation_before_returning_its
         other["target"][key] = Value::Null;
         assert!(verified(&command, &receipt, &other).is_none(), "{key}");
     }
-    for key in ["state", "actor_id", "operation", "draft", "target"] {
+    for key in ["state", "actor_id", "operation", "draft", "target", "body"] {
         let mut other = current.clone();
         other["pulls"][0][key] = Value::Null;
         assert!(verified(&command, &receipt, &other).is_none(), "{key}");
@@ -408,6 +409,12 @@ fn draft_pr_template_only_closes_the_ticket_and_leaves_acceptance_unverified() {
     assert_eq!(text.matches("Closes").count(), 1);
     assert!(text.contains("| AC02 | BLOCKED |"));
     assert!(!text.contains("PASS"));
+    assert!(text.contains("| AC | 创稿时结果 | 创稿时证据 |"));
+    assert!(text.contains("创稿时尚无验收报告"));
+    assert!(text.contains("创稿时尚无独立评审结论。"));
+    for pending in ["待核实", "待补充", "不可合并"] {
+        assert!(!text.contains(pending), "{pending}");
+    }
     for heading in [
         "## 概述",
         "## 验收标准",
@@ -421,7 +428,24 @@ fn draft_pr_template_only_closes_the_ticket_and_leaves_acceptance_unverified() {
         assert!(text.contains(heading), "{heading}");
     }
     assert!(body(42, 42, &"a".repeat(40), 1).is_none());
+    let url = "https://github.com/demo/client/pull/73#issuecomment-71";
+    let command = json!({"before":text,"target":{"head":"a".repeat(40)},"comment":{"url":url}});
+    let reviewed = reviewed_body(&command, "工程质量 FAIL").unwrap();
+    let (prefix, suffix) = text.split_once("创稿时尚无独立评审结论。").unwrap();
+    let section = reviewed
+        .strip_prefix(prefix)
+        .unwrap()
+        .strip_suffix(suffix)
+        .unwrap();
+    assert!(section.contains(&"a".repeat(40)) && section.contains(url));
+    assert!(section.contains("工程质量 FAIL") && !section.contains("PASS"));
+    assert!(reviewed_body(&command, &"x".repeat(65536)).is_none());
+    let mut legacy = command;
+    legacy["before"] = json!("待独立评审规格符合度和工程质量。");
+    assert!(reviewed_body(&legacy, "工程质量 FAIL").is_none());
 }
+
+const UNREVIEWED: &str = "创稿时尚无独立评审结论。";
 
 fn body(number: i64, parent: u64, head: &str, count: usize) -> Option<String> {
     // Neither ticket prose nor arbitrary commit text may provide closing keywords.
@@ -429,33 +453,33 @@ fn body(number: i64, parent: u64, head: &str, count: usize) -> Option<String> {
         return None;
     }
     let rows = (1..=count)
-        .map(|i| format!("| AC{i:02} | BLOCKED | 待核实 |"))
+        .map(|i| format!("| AC{i:02} | BLOCKED | 创稿时尚无验收结论 |"))
         .collect::<Vec<_>>()
         .join("\n");
     let text = format!(
         "## 概述
 
-本次草稿对应第 {number} 号任务，候选提交 `{head}`。
+本次改动对应第 {number} 号任务，候选提交 `{head}`。
 
 ## 验收标准
 
-| AC | 结果 | 证据 |
+| AC | 创稿时结果 | 创稿时证据 |
 |---|---|---|
 {rows}
 
 ## 证据
 
-待补充检查命令、退出码与统计。
+创稿时未附检查命令、退出码与统计。
 
 ## 行为验证报告
 
-BLOCKED，待核实验证结果并补充报告。
+创稿时尚无验收报告。保存评审结论后，可从「评审」中的报告核对逐项结果、检查记录与证据。
 
 ## 执行信息（Agent 工具 / 模型）
 
 | 步骤 | Agent 工具 | 模型 | 说明 |
 |---|---|---|---|
-| 实现 / 开发 | 未知 | 未知 | 待核实 |
+| 实现 / 开发 | 未知 | 未知 | 创稿时未记录 |
 
 ## 关联 spec / ticket
 
@@ -464,11 +488,20 @@ BLOCKED，待核实验证结果并补充报告。
 
 ## 评审
 
-待独立评审规格符合度和工程质量。
+{UNREVIEWED}
 
 ## 合并风险
 
-尚未核实，不可合并。"
+主干或候选变化后须重新核实。转 Ready、本票验收和合并各需单独确认。"
     );
     (text.len() <= 65536).then_some(text)
+}
+
+pub(super) fn reviewed_body(command: &Value, section: &str) -> Option<String> {
+    let before = command["before"].as_str()?;
+    let head = command["target"]["head"].as_str()?;
+    let url = command["comment"]["url"].as_str()?;
+    let review = format!("候选提交 `{head}` · [已发布的验收报告与逐项证据]({url})\n\n{section}");
+    let body = before.replacen(UNREVIEWED, &review, 1);
+    (body.len() <= 65536 && body != before).then_some(body)
 }
