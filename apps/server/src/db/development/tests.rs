@@ -900,7 +900,7 @@ fn proof_publication_reserves_one_revision_until_readback() {
         .unwrap();
     let mut db = store.development_tasks();
     db.connection().execute_batch("
-        UPDATE chat_sessions SET id='implementation_001' WHERE id='root';
+        UPDATE chat_sessions SET id='implementation_001',provider_id='offline',model_id='gpt-5.4',variant='default' WHERE id='root';
         INSERT INTO environments VALUES('review','linux',0);
         INSERT INTO environment_identities(environment_id,device_name,system_account,status,created_at)
             VALUES('review','linux','user','active',0);
@@ -1082,8 +1082,37 @@ fn proof_publication_reserves_one_revision_until_readback() {
         db.reserve_review_write(1, login, &current, &request.probe.target, command)
     };
     assert!(promote(&ready("early")).is_err());
+    assert!(
+        db.delivery_record(1, login, &current, &request.probe.target, "review")
+            .is_err()
+    );
     confirm("once").unwrap();
     confirm("once").unwrap();
+    let delivery = |id: &str| {
+        json!({"operation":id,"verdict":verdict("once"),
+        "message":{"review":"review","selected":[1]}})
+    };
+    let message = delivery("send");
+    let delivery_record = || {
+        db.delivery_record(1, login, &current, &request.probe.target, "review")
+            .unwrap()
+            .unwrap()
+    };
+    let mut other = message.clone();
+    other["message"]["review"] = json!("another");
+    assert!(promote(&other).is_err());
+    promote(&message).unwrap();
+    assert_eq!(delivery_record(), (message.clone(), false));
+    assert!(promote(&delivery("competing")).is_err());
+    assert!(save("during_delivery", Some("saved"), proof.clone()).is_err());
+    let finish =
+        |value: &Value| db.confirm_review_write(1, login, &current, &request.probe.target, value);
+    let mut wrong = message.clone();
+    wrong["message"]["selected"] = json!([2]);
+    assert!(finish(&wrong).is_err());
+    finish(&message).unwrap();
+    assert_eq!(delivery_record(), (message.clone(), true));
+    assert!(promote(&delivery("again")).is_err());
     let mut changed = ready("changed");
     changed["verdict"]["proof_request"] = json!("old");
     assert!(promote(&changed).is_err());
@@ -1107,6 +1136,7 @@ fn proof_publication_reserves_one_revision_until_readback() {
     assert!(promote(&ready("duplicate")).is_err());
     assert!(reserve("replay").is_err());
     save("copy", Some("saved"), proof).unwrap();
+    assert_eq!(delivery_record(), (message, true));
     assert!(verify_history().is_err());
     assert!(confirm("once").is_err());
     assert!(

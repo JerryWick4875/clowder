@@ -4684,6 +4684,106 @@ mod unit_tests {
             }
         }
 
+        // Reuse the same checkout and its two verified versions. Lookup must
+        // require the current checkout even with a complete, matching journal.
+        async fn check_delivery_lookup(
+            fx: &UnitGitFixture,
+            mut probe: clowder_protocol::WorktreeProbe,
+            current: &clowder_protocol::WorktreeVersion,
+            previous: &clowder_protocol::WorktreeVersion,
+        ) {
+            use clowder_protocol::{DeliveryAction, DeliveryRequest, ReviewDelivery, ThreadOrigin};
+            use std::fs::{self, File, OpenOptions};
+            use std::io::Write;
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+            let state = fx._temp.path().join("state");
+            let thread = "12345678-1234-1234-1234-123456789abc";
+            probe.permit.session_id = "ses_delivery_001".into();
+            probe.generation = 2;
+            let p = &probe.permit;
+            Connection::open(state.join("chat.sqlite"))
+                .unwrap()
+                .execute(
+                    "INSERT INTO chat_sessions (clowder_session_id,environment_id,instance_id,
+                 native_session_id,directory,provider_id,model_id,variant,created_at,updated_at)
+                 VALUES (?,?,?,?,?,'offline','gpt-5.4','default',1,1)",
+                    params![
+                        p.session_id,
+                        p.environment_id,
+                        p.instance_id,
+                        thread,
+                        p.directory
+                    ],
+                )
+                .unwrap();
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            fx.chat
+                .attach_bounded_outbound_for_sync_with_server_generation(tx, Some(2));
+            let dir = state.join("implementation");
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let history = format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":thread,"cwd":"/repo","model_provider":"offline"}}),
+                serde_json::json!({"type":"event_msg","payload":{"type":"task_complete"}})
+            );
+            OpenOptions::new()
+                .mode(0o600)
+                .write(true)
+                .create_new(true)
+                .open(dir.join(format!("rollout-2026-01-01T00-00-00-{thread}.jsonl")))
+                .unwrap()
+                .write_all(history.as_bytes())
+                .unwrap();
+            let request = |version: &clowder_protocol::WorktreeVersion, operation: &str| {
+                let delivery = ReviewDelivery {
+                    origin: ThreadOrigin {
+                        bytes: history.len(),
+                        sha256: sha256_hex(history.as_bytes()),
+                    },
+                    task_id: "task".into(),
+                    attempt_id: "attempt".into(),
+                    revision: 3,
+                    authority: 1,
+                    generation: 1,
+                    review: "review_operation_001".into(),
+                    round: 1,
+                    version: version.clone(),
+                    submit: ReviewDelivery::continuation(p, operation, "finding"),
+                };
+                let hash = sha256_hex(&serde_json::to_vec(&(p, &delivery, thread)).unwrap());
+                fs::write(
+                    state.join(format!("delivery-{operation}")),
+                    format!("{operation} {hash} 1\n{hash} 2\n"),
+                )
+                .unwrap();
+                DeliveryRequest {
+                    delivery,
+                    probe: probe.clone(),
+                    action: DeliveryAction::Lookup,
+                }
+            };
+            let service = fx.service();
+            let binary = File::open("/dev/null").unwrap();
+            let lookup = async |r: &DeliveryRequest| {
+                crate::codex::patch::deliver(&service, p, r, Some(2), &binary, &state, 0).await
+            };
+            let original = request(current, "delivery_operation_001");
+            assert!(lookup(&original).await.is_some());
+            assert!(
+                lookup(&request(previous, "delivery_operation_002"))
+                    .await
+                    .is_none()
+            );
+            let saved = fx.allowed_dir.join("saved");
+            fs::rename(&fx.workspace, &saved).unwrap();
+            fs::create_dir(&fx.workspace).unwrap();
+            assert!(lookup(&original).await.is_none());
+            fs::remove_dir(&fx.workspace).unwrap();
+            fs::rename(saved, &fx.workspace).unwrap();
+            assert!(lookup(&original).await.is_some());
+        }
+
         #[tokio::test]
         async fn binding_checks_the_registered_checkout_before_scoped_file_publication() {
             use clowder_protocol::{WorktreePermit, WorktreeProbe};
@@ -4991,6 +5091,7 @@ mod unit_tests {
             let compare = |base| service.candidate_diff(&permit, probe.clone(), Some(1), base);
             let diff = compare(original.clone()).await.unwrap();
             assert_ne!(diff.version.head, original.head);
+            check_delivery_lookup(&fx, probe.clone(), &diff.version, &original).await;
             assert_eq!(diff.files.len(), 2);
             assert_eq!(diff.files[0].path, "file");
             assert!(diff.files[1].binary);

@@ -2416,6 +2416,28 @@ impl ChatService {
         self.instance_capabilities.clone()
     }
 
+    /// The ticket trial never registers an ordinary executable instance.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn implementation_thread(
+        &self,
+        submit: &ChatSubmit,
+        generation: u64,
+    ) -> Option<String> {
+        self.validate_identity(submit).ok()?;
+        self.validate_binding_fields(submit).ok()?;
+        let row = self.store.find_session(&submit.session_id).ok()??;
+        (self.current_server_generation() == Some(generation)
+            && !submit.allow_create_session
+            && row.bot_memory.is_none()
+            && row.environment_id == submit.environment_id
+            && row.instance_id == submit.instance_id
+            && row.directory == submit.directory
+            && row.provider_id == submit.provider_id
+            && row.model_id == submit.model_id
+            && row.variant == submit.variant)
+            .then_some(row.native_session_id)
+    }
+
     /// Neither the proposed root nor the dedicated instance may reuse ordinary chat state.
     #[cfg(target_os = "linux")]
     pub(crate) fn development_available(&self, session: &str, instance: &str) -> bool {

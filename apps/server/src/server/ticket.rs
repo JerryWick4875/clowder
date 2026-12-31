@@ -21,6 +21,7 @@ struct Registration {
     #[serde(default)]
     resource_sample_v1: bool,
     review_v1: Option<clowder_protocol::ReviewTarget>,
+    review_delivery_v1: Option<clowder_protocol::ThreadOrigin>,
     candidate_commit_v1: Option<clowder_protocol::CommitPermit>,
     candidate_push_v1: Option<clowder_protocol::PushPermit>,
     #[serde(default)]
@@ -113,6 +114,17 @@ impl Registration {
         // GitHub's installation repository list does not name the installation.
         let identity = Sha256::digest(format!("{}:{}", record.installation_id, record.token));
         (record.isolated_https
+            && record.review_delivery_v1.as_ref().is_none_or(|origin| {
+                origin.valid()
+                    && record
+                        .claim_sandbox
+                        .as_ref()
+                        .is_some_and(|s| s.review_verdict)
+                    && record
+                        .binding
+                        .as_ref()
+                        .is_some_and(|p| p.uid != 0 && p.session_id != "new")
+            })
             && record.review_v1.as_ref().is_none_or(|target| {
                 target.valid()
                     && record

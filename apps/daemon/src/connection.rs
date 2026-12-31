@@ -59,6 +59,8 @@ enum ConnectOutcome {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckRegistration {
+    #[cfg(target_os = "linux")]
+    review_delivery_v1: Option<development::DeliveryRegistration>,
     task_worktree_v1: Option<clowder_protocol::TaskWorktreePermit>,
     binding: WorktreePermit,
     check_recipe: Option<String>,
@@ -80,6 +82,8 @@ struct ConnectOnceRequest<'a, F> {
     definitions: Vec<InstanceDef>,
     #[cfg(target_os = "linux")]
     development: Option<Arc<development::Instance>>,
+    #[cfg(target_os = "linux")]
+    delivery: Option<Arc<development::Delivery>>,
     binding: Option<Arc<WorktreePermit>>,
     creation: Option<(PathBuf, clowder_protocol::TaskWorktreePermit)>,
     check_state: Option<PathBuf>,
@@ -163,6 +167,8 @@ where
         definitions,
         #[cfg(target_os = "linux")]
         development,
+        #[cfg(target_os = "linux")]
+        delivery,
         binding,
         creation,
         check_state,
@@ -254,6 +260,13 @@ where
     let inspection = binding.as_ref().filter(|_| creation.is_none());
     #[cfg(target_os = "linux")]
     let inspection = inspection.filter(|_| development.is_none());
+    #[cfg(target_os = "linux")]
+    if delivery.is_some() && inspection.is_some() {
+        request.headers_mut().append(
+            clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+            HeaderValue::from_static(clowder_protocol::REVIEW_DELIVERY),
+        );
+    }
     if inspection.is_some() {
         request.headers_mut().append(
             clowder_protocol::DAEMON_CAPABILITIES_HEADER,
@@ -575,6 +588,30 @@ where
                                     let _ = replies.send(Message::Text(text.into()));
                                 }
                             });
+                        } else if let Some(permit) = inspection
+                            && let Ok(StrictJson(clowder_protocol::DeliveryFrame::ReviewDelivery(request))) =
+                                serde_json::from_str::<StrictJson<clowder_protocol::DeliveryFrame>>(text.as_str()) {
+                            #[cfg(target_os = "linux")]
+                            if let Some(instance) = delivery.clone() {
+                                let (git, permit, mut cancel, replies) = (git.clone(), permit.clone(), cancel_rx.clone(), out_tx.clone());
+                                git_tasks.spawn(async move {
+                                    if *cancel.borrow() { return; }
+                                    let job = instance.handle(&git, &permit, &request, server_generation);
+                                    let verified = tokio::select! {
+                                        biased;
+                                        _ = cancel.changed() => return,
+                                        result = tokio::time::timeout(Duration::from_secs(90), job) => matches!(result, Ok(Some(()))),
+                                    };
+                                    let reply = clowder_protocol::DeliveryReply { request: *request, verified };
+                                    let frame = clowder_protocol::DeliveryFrame::DeliveryReply(Box::new(reply));
+                                    if let Ok(text) = serde_json::to_string(&frame)
+                                        && text.len() <= clowder_protocol::DAEMON_WS_MAX_MESSAGE_BYTES {
+                                        let _ = replies.send(Message::Text(text.into()));
+                                    }
+                                });
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            let _ = (permit, request);
                         } else if let Some(local)=binding.as_ref()
                             && let Ok(StrictJson(frame))=serde_json::from_str::<StrictJson<clowder_protocol::ReviewFrame>>(text.as_str()){
                             use clowder_protocol::ReviewFrame;
@@ -904,6 +941,8 @@ async fn run_connect_with_runtime_dir(
     }
     #[cfg(target_os = "linux")]
     let mut development = None;
+    #[cfg(target_os = "linux")]
+    let mut delivery = None;
     let mut creation = None;
     let mut check_state = None;
     let mut resource_sample = false;
@@ -951,6 +990,16 @@ async fn run_connect_with_runtime_dir(
                 || entry.task_worktree_v1.is_none() && !Path::new("/usr/bin/bwrap").is_file()
             {
                 return Err(invalid());
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(registration) = entry.review_delivery_v1 {
+                if entry.task_worktree_v1.is_some() || entry.check_recipe.is_none() {
+                    return Err(invalid());
+                }
+                delivery = Some(Arc::new(
+                    development::Delivery::register(registration, &entry.binding, &state_dir)
+                        .ok_or_else(invalid)?,
+                ));
             }
             creation = entry
                 .task_worktree_v1
@@ -1107,6 +1156,8 @@ async fn run_connect_with_runtime_dir(
                 definitions: definitions.clone(),
                 #[cfg(target_os = "linux")]
                 development: development.clone(),
+                #[cfg(target_os = "linux")]
+                delivery: delivery.clone(),
                 binding: binding.clone(),
                 creation: creation.clone(),
                 check_state: check_state.clone(),

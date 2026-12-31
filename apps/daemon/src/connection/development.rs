@@ -23,6 +23,72 @@ pub(super) struct Registration {
     offline_model_port: Option<u16>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DeliveryRegistration {
+    origin: clowder_protocol::ThreadOrigin,
+    codex_binary: PathBuf,
+    offline_model_port: u16,
+}
+
+pub(super) struct Delivery {
+    instance: Instance,
+    origin: clowder_protocol::ThreadOrigin,
+}
+
+impl Delivery {
+    pub(super) fn register(
+        entry: DeliveryRegistration,
+        permit: &WorktreePermit,
+        state: &Path,
+    ) -> Option<Self> {
+        if !entry.origin.valid()
+            || permit.session_id == "new"
+            || state.canonicalize().ok()? != state
+        {
+            return None;
+        }
+        let instance = Instance::pin(
+            &entry.codex_binary,
+            permit,
+            state,
+            Some(entry.offline_model_port),
+            None,
+        )?;
+        Some(Self {
+            instance,
+            origin: entry.origin,
+        })
+    }
+
+    pub(super) async fn handle(
+        &self,
+        git: &GitService,
+        permit: &WorktreePermit,
+        request: &clowder_protocol::DeliveryRequest,
+        generation: Option<u64>,
+    ) -> Option<()> {
+        let i = &self.instance;
+        if request.delivery.origin != self.origin {
+            return None;
+        }
+        let _slot = i.slot.try_acquire().ok()?;
+        if request.action != clowder_protocol::DeliveryAction::Lookup {
+            i.check_binary().await?;
+        }
+        clowder_daemon::codex::patch::deliver(
+            git,
+            permit,
+            request,
+            generation,
+            &i.binary,
+            &i.state,
+            i.offline_model_port?,
+        )
+        .await
+    }
+}
+
 pub(super) struct Instance {
     scope: Option<DevelopmentScope>,
     path: PathBuf,
@@ -58,13 +124,31 @@ impl Instance {
                 Some(scope) => entry.review_v1 || !scope.valid(),
                 None => !entry.review_v1 || entry.offline_model_port.is_none(),
             }
-            || entry.offline_model_port.is_some_and(|port| {
-                port < 1024
-                    || !state.is_absolute()
-                    || !Path::new("/usr/bin/bwrap").is_file()
-                    || state.starts_with(&permit.project)
-            })
-            || permit.uid == 0
+        {
+            return None;
+        }
+        Self::pin(
+            path,
+            permit,
+            state,
+            entry.offline_model_port,
+            entry.development_v1.clone(),
+        )
+    }
+
+    fn pin(
+        path: &Path,
+        permit: &WorktreePermit,
+        state: &Path,
+        offline_model_port: Option<u16>,
+        scope: Option<DevelopmentScope>,
+    ) -> Option<Self> {
+        if offline_model_port.is_some_and(|port| {
+            port < 1024
+                || !state.is_absolute()
+                || !Path::new("/usr/bin/bwrap").is_file()
+                || state.starts_with(&permit.project)
+        }) || permit.uid == 0
             || path.canonicalize().ok()? != *path
             || path.starts_with(&permit.project)
             || path.file_name()? != "codex"
@@ -87,12 +171,12 @@ impl Instance {
             return None;
         }
         Some(Self {
-            path: path.clone(),
+            path: path.to_path_buf(),
             binary,
             stamp: registered,
-            offline_model_port: entry.offline_model_port,
+            offline_model_port,
             state: state.into(),
-            scope: entry.development_v1.clone(),
+            scope,
             slot: tokio::sync::Semaphore::new(1),
         })
     }

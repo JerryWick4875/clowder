@@ -3,6 +3,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
+pub(super) mod delivery;
 
 pub(super) const FORMAT: &str = "只返回单个 JSON 对象，不加代码围栏。spec（规格符合度）与 quality（工程质量）各填 PASS、FAIL 或 BLOCKED。findings 是数组，无发现填空数组。每项必填 axis（spec 或 quality）、severity（BLOCKER、SUGGESTION 或 NITPICK）、position（相对文件名与行号）、problem、basis、suggestion。各字段用单行纯文本，不含链接、账号、敏感信息或 Markdown。";
 
@@ -74,6 +75,32 @@ impl Assessment {
                         .all(|s| plain(s))
             }))
         .then_some(a)
+    }
+
+    fn message(&self, round: u64, selected: &[usize]) -> Option<String> {
+        if selected.is_empty() || !selected.windows(2).all(|w| w[0] < w[1]) {
+            return None;
+        }
+        let mut text = format!("第 {round} 轮审核发现。请只读查看，不执行命令或修改文件。");
+        for &number in selected {
+            let finding = self.findings.get(number.checked_sub(1)?)?;
+            let axis = if finding.axis == "spec" {
+                "规格符合度"
+            } else {
+                "工程质量"
+            };
+            write!(
+                text,
+                "\n\n#{number} {axis} · {} · {}\n{}\n依据　{}\n建议　{}",
+                finding.severity,
+                finding.position,
+                finding.problem,
+                finding.basis,
+                finding.suggestion
+            )
+            .ok()?;
+        }
+        Some(text)
     }
 
     fn section(&self, round: u64, rows: &[Disposition]) -> Option<(String, bool, Vec<usize>)> {
@@ -260,6 +287,9 @@ impl Round<'_> {
         let Some(a) = prior["answer"].as_str().and_then(Assessment::parse) else {
             return history.then_some(view);
         };
+        if let Some(selection) = &input.review.as_ref()?.delivery {
+            return self.deliver(input, selection, &request, &a, view).await;
+        }
         view["assessment"] = json!(a);
         let stored = db
             .verdict(owner, task)
@@ -267,6 +297,9 @@ impl Round<'_> {
             .filter(|v| v["review"] == prior["operation"]);
         if let Some(v) = &stored {
             show(&mut view, v);
+            if t.registration.review_delivery_v1.is_some() {
+                view["review_delivery_v1"] = json!(true);
+            }
         }
         if t.registration.claim_sandbox.as_ref()?.ready_pr {
             view["ready_pr"] = json!(true);
@@ -466,4 +499,18 @@ fn review_verdict_requires_both_axes_and_keeps_every_blocker_open() {
     assert!(decide(&input, row("暂不修改")).unwrap().1);
     input["findings"][0]["problem"] = json!("Closes #3");
     assert!(parse(&input).is_none());
+}
+
+#[test]
+fn review_delivery_previews_only_selected_numbered_findings() {
+    let input = json!({"spec":"PASS","quality":"FAIL","findings":[
+        {"axis":"quality","severity":"BLOCKER","position":"lib.rs:1","problem":"重复发送","basis":"AC01","suggestion":"查询"},
+        {"axis":"spec","severity":"NITPICK","position":"lib.rs:9","problem":"另一项","basis":"AC02","suggestion":"调整"}]});
+    let assessment = Assessment::parse(&input.to_string()).unwrap();
+    let select = |numbers: &[usize]| assessment.message(1, numbers);
+    let text = select(&[1]).unwrap();
+    assert!(text.contains("重复发送") && text.contains("AC01") && !text.contains("另一项"));
+    for invalid in [&[][..], &[0], &[3], &[1, 1], &[2, 1]] {
+        assert!(select(invalid).is_none());
+    }
 }

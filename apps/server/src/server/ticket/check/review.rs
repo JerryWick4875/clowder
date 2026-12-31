@@ -13,6 +13,7 @@ pub(super) struct Input {
     instance_id: Option<String>,
     original: Option<String>,
     dispositions: Option<Vec<verdict::Disposition>>,
+    pub(super) delivery: Option<verdict::delivery::Selection>,
     pub(super) ready: Option<String>,
     pub(super) acceptance: Option<acceptance::Input>,
     pub(super) squash: Option<String>,
@@ -166,7 +167,17 @@ impl Trial {
         {
             return None;
         }
-        let saving = editing || review.squash.is_some();
+        if review.delivery.is_some()
+            && (editing
+                || review.squash.is_some()
+                || self.registration.review_delivery_v1.is_none()
+                || review.original.is_none())
+        {
+            return None;
+        }
+        let saving = editing
+            || review.squash.is_some()
+            || (review.delivery.is_some() && input.action != Action::History);
         let enabled = self.registration.claim_sandbox.as_ref()?.review_verdict;
         let confirm = input.action == Action::Confirm && !saving;
         if task.claim.as_ref()?.bound_request != review.bound_request
@@ -248,7 +259,7 @@ impl Trial {
                     .handle(input, review.dispositions.as_deref(), view)
                     .await;
             }
-            if saving {
+            if saving || review.delivery.is_some() {
                 return None;
             }
             return Some(view);

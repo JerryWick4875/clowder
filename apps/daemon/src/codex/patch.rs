@@ -28,6 +28,9 @@ use tokio::{
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
+mod delivery;
+pub use delivery::deliver;
+
 struct Turn {
     thread: String,
     turn: String,
@@ -232,12 +235,13 @@ impl Protocol {
         }
     }
 
-    async fn launch(
+    async fn connect(
         binary: &File,
         copy: &Path,
         port: u16,
         files: &[String],
-    ) -> Option<(Self, String)> {
+        rollout: Option<&delivery::Rollout>,
+    ) -> Option<Self> {
         // The trial host must have no network interface other than loopback.
         // Only its local offline provider is used. Codex's own read-only
         // sandbox provides a further boundary for ordinary shell commands.
@@ -307,6 +311,12 @@ impl Protocol {
                 .arg(copy.join(file))
                 .arg(format!("/repo/{file}"));
         }
+        let history = rollout.map(|r| r.file.as_raw_fd());
+        if let Some(r) = rollout {
+            cmd.arg(if r.writable { "--bind-fd" } else { "--file" })
+                .arg(r.file.as_raw_fd().to_string())
+                .arg(&r.path);
+        }
         let provider = format!(
             r#"model_providers.offline={{name="offline",base_url="http://127.0.0.1:{port}/v1",wire_api="responses",request_max_retries=0,stream_max_retries=0}}"#
         );
@@ -334,6 +344,7 @@ impl Protocol {
                     libc::CLOSE_RANGE_CLOEXEC,
                 ) != 0
                     || libc::fcntl(fd, libc::F_SETFD, 0) != 0
+                    || history.is_some_and(|fd| libc::fcntl(fd, libc::F_SETFD, 0) != 0)
                 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -350,6 +361,16 @@ impl Protocol {
         )
         .await?;
         io.send(json!({"method":"initialized","params":{}})).await?;
+        Some(io)
+    }
+
+    async fn launch(
+        binary: &File,
+        copy: &Path,
+        port: u16,
+        files: &[String],
+    ) -> Option<(Self, String)> {
+        let mut io = Self::connect(binary, copy, port, files, None).await?;
         let info = io.call(2, "thread/start", json!({
             "cwd": "/repo", "model": "gpt-5.4", "sandbox": "read-only", "approvalPolicy": "on-request"
         })).await?;

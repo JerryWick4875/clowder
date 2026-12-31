@@ -191,3 +191,100 @@ fn review_delegation_binds_the_exact_input_and_only_allows_a_new_child() {
     job.submit.allow_create_session = false;
     assert!(!job.valid_for(&probe));
 }
+
+pub const REVIEW_DELIVERY: &str = "review_delivery_v1";
+
+/// The original completed rollout is an immutable prefix as turns are appended.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadOrigin {
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+impl ThreadOrigin {
+    pub fn valid(&self) -> bool {
+        (1..=8 * 1024 * 1024).contains(&self.bytes) && crate::is_valid_sha256_hex(&self.sha256)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewDelivery {
+    pub origin: ThreadOrigin,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub revision: u64,
+    pub authority: u64,
+    pub generation: u64,
+    pub review: String,
+    pub round: u64,
+    pub version: WorktreeVersion,
+    pub submit: crate::ChatSubmit,
+}
+
+impl ReviewDelivery {
+    pub fn continuation(
+        p: &crate::WorktreePermit,
+        operation: &str,
+        text: &str,
+    ) -> crate::ChatSubmit {
+        crate::ChatSubmit {
+            message_type: crate::CHAT_SUBMIT_TYPE.into(),
+            request_id: operation.into(),
+            session_id: p.session_id.clone(),
+            environment_id: p.environment_id.clone(),
+            instance_id: p.instance_id.clone(),
+            directory: p.directory.clone(),
+            expected_system_account: Some(p.system_account.clone()),
+            allow_create_session: false,
+            provider_id: "offline".into(),
+            model_id: "gpt-5.4".into(),
+            variant: "default".into(),
+            text: text.into(),
+            references: vec![],
+            bot_memory: None,
+            bot_prompt: None,
+            delegation_generation: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryAction {
+    Inspect,
+    Send,
+    Lookup,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryRequest {
+    pub probe: crate::WorktreeProbe,
+    pub action: DeliveryAction,
+    pub delivery: ReviewDelivery,
+}
+
+impl DeliveryRequest {
+    pub fn valid_generation(&self) -> bool {
+        self.probe.generation != 0
+            && self.delivery.generation != 0
+            && (self.action == DeliveryAction::Lookup
+                || self.probe.generation == self.delivery.generation)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryReply {
+    pub request: DeliveryRequest,
+    pub verified: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DeliveryFrame {
+    ReviewDelivery(Box<DeliveryRequest>),
+    DeliveryReply(Box<DeliveryReply>),
+}
