@@ -80,6 +80,38 @@ impl DevelopmentTasks<'_> {
         Ok(task.step)
     }
 
+    // Cross-worktree readbacks await the claim service. Detect transitions
+    // without holding a transaction across I/O. Request identities are
+    // immutable and resource starts can change without a task revision.
+    pub(crate) fn oversight_state(&self, owner: i64, repo: i64) -> Result<Vec<String>, StoreError> {
+        Ok(self.connection().prepare(
+            "SELECT json_array(request_id,current,phase,snapshot->>'$.revision',
+                snapshot->>'$.resource.started',snapshot->>'$.resource.ended',snapshot->>'$.resource.uncertain')
+             FROM development_requests WHERE account_id=? AND snapshot->>'$.target.ticket.repository_id'=?
+             ORDER BY rowid",
+        )?.query_map(params![owner, repo], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    // Side effects can coexist with the main request. A review has a
+    // dedicated resource receipt and is resolved by review_snapshot.
+    pub(crate) fn pending_effects(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+    ) -> Result<Vec<Value>, StoreError> {
+        Ok(self.connection().prepare(
+            "SELECT request_id, (SELECT key FROM json_each(snapshot)
+                WHERE key IN ('publication','report','release','verdict','delivery',
+                              'ready','acceptance','squash','spec') AND type!='null')
+             FROM development_requests WHERE account_id=? AND task_id=?
+             AND snapshot->>'$.attempt_id'=? AND NOT current AND phase='Unknown'
+             AND snapshot->>'$.review' IS NULL ORDER BY rowid",
+        )?.query_map(params![owner, task.task_id, task.attempt_id], |row| {
+            Ok(serde_json::json!({"request":row.get::<_,String>(0)?,"step":row.get::<_,String>(1)?}))
+        })?.collect::<Result<_, _>>()?)
+    }
+
     pub(crate) fn bound_request(
         &self,
         owner: i64,

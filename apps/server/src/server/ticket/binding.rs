@@ -34,6 +34,7 @@ enum Action {
     Confirm,
     Lookup,
     Overview,
+    Oversight,
     InspectClaim,
     Claim,
     Report,
@@ -181,7 +182,7 @@ pub(in crate::server) async fn handle(
         return denied();
     }
     let valid_number = match input.action {
-        Action::Overview | Action::PatchInbox => input.number == 0,
+        Action::Overview | Action::Oversight | Action::PatchInbox => input.number == 0,
         _ => (1..=9_007_199_254_740_991).contains(&input.number),
     };
     if !valid_number
@@ -207,6 +208,7 @@ pub(in crate::server) async fn handle(
                 | Action::RunPatch
                 | Action::PatchInbox
                 | Action::Overview
+                | Action::Oversight
                 | Action::Report
         )) != input.ticket_digest.is_some()
     {
@@ -281,8 +283,12 @@ pub(in crate::server) async fn handle(
             _ => return error_response(StatusCode::NOT_FOUND, "not_found"),
         }
     }
-    if input.action == Action::Overview {
-        return trial.overview(&state, p, browser.session_id, &input).await;
+    if matches!(input.action, Action::Overview | Action::Oversight) {
+        return trial
+            .overview(&state, browser.session_id, &input)
+            .await
+            .map(|body| ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response())
+            .unwrap_or_else(|| error_response(StatusCode::CONFLICT, "unverified"));
     }
     if let Some(request) = &input.report {
         if !registration
@@ -637,6 +643,7 @@ impl Input {
     ) -> Response {
         let mut value = self.view(&task.target.binding);
         value["task_id"] = json!(task.task_id);
+        value["attempt_id"] = json!(task.attempt_id);
         value["bound_request"] = json!(bound);
         if registration.candidate_commit_v1.is_some() {
             value["candidate_commit_v1"] = json!(true);
