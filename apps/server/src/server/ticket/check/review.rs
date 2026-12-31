@@ -17,6 +17,7 @@ pub(super) struct Input {
     pub(super) ready: Option<String>,
     pub(super) acceptance: Option<acceptance::Input>,
     pub(super) squash: Option<String>,
+    pub(super) spec: Option<spec::Input>,
 }
 
 impl Trial {
@@ -167,17 +168,28 @@ impl Trial {
         {
             return None;
         }
+        let editing = editing || review.squash.is_some();
+        if let Some(spec) = &review.spec
+            && (editing
+                || self
+                    .registration
+                    .claim_sandbox
+                    .as_ref()?
+                    .spec_acceptance
+                    .is_none()
+                || (input.action == Action::Confirm) != spec.approved.is_some())
+        {
+            return None;
+        }
+        let editing = editing || review.spec.is_some();
         if review.delivery.is_some()
             && (editing
-                || review.squash.is_some()
                 || self.registration.review_delivery_v1.is_none()
                 || review.original.is_none())
         {
             return None;
         }
-        let saving = editing
-            || review.squash.is_some()
-            || (review.delivery.is_some() && input.action != Action::History);
+        let saving = editing || (review.delivery.is_some() && input.action != Action::History);
         let enabled = self.registration.claim_sandbox.as_ref()?.review_verdict;
         let confirm = input.action == Action::Confirm && !saving;
         if task.claim.as_ref()?.bound_request != review.bound_request
@@ -440,7 +452,7 @@ impl Trial {
 
 // The ticket page shows the parent in full. A review may only receive
 // the linked AC and shared rules. Refuse ambiguous or multiline AC entries.
-fn related_constraints(ticket: &str, parent: u64, sections: &[String]) -> Option<String> {
+pub(super) fn linked_ac(ticket: &str, parent: u64) -> Option<Option<&str>> {
     let mut lines = ticket
         .lines()
         .map(str::trim)
@@ -469,6 +481,11 @@ fn related_constraints(ticket: &str, parent: u64, sections: &[String]) -> Option
             .or_else(|| note.strip_prefix('(')?.strip_suffix(')'))?;
         Some(text.strip_prefix(&format!("对应 {number} "))?)
     };
+    Some(requested)
+}
+
+fn related_constraints(ticket: &str, parent: u64, sections: &[String]) -> Option<String> {
+    let requested = linked_ac(ticket, parent)?;
     let (acceptance, rules) = sections.split_first()?;
     let mut ids = std::collections::HashSet::new();
     let mut selected = None;

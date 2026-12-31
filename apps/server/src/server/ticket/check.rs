@@ -9,6 +9,7 @@ mod publication;
 mod push;
 mod ready;
 mod review;
+pub(super) mod spec;
 mod squash;
 mod verdict;
 use crate::db::development::{DevelopmentTask, ResourceReceipt};

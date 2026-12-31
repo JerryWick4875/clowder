@@ -554,7 +554,7 @@ fn draft_pr_template_only_closes_the_ticket_and_leaves_acceptance_unverified() {
 
 const UNREVIEWED: &str = "创稿时尚无独立评审结论。";
 
-fn body(number: i64, parent: u64, head: &str, count: usize) -> Option<String> {
+pub(super) fn body(number: i64, parent: u64, head: &str, count: usize) -> Option<String> {
     // Neither ticket prose nor arbitrary commit text may provide closing keywords.
     if parent == number as u64 || parent == 0 || count == 0 {
         return None;
