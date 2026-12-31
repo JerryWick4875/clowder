@@ -8,8 +8,9 @@ use clowder_protocol::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-type PushEntry = LocalEntry<PushIntent, PushReport>;
+pub(crate) type PushEntry = LocalEntry<PushIntent, PushReport>;
 
+const HANDOFF: &str = "ticket_handoff";
 const DRAFT_PR: &str = "draft_pr";
 
 #[derive(Serialize)]
@@ -29,6 +30,7 @@ enum Intent<'a> {
     Commit(&'a CommitIntent),
     Push(&'a PushIntent),
     Draft(&'a Value),
+    Handoff(&'a Value),
 }
 
 impl DevelopmentTask {
@@ -179,7 +181,7 @@ impl DevelopmentTasks<'_> {
         recipe: &str,
     ) -> Result<Vec<LocalEntry<I, R>>, StoreError> {
         let mut stmt = db.prepare(
-            "SELECT request_id,phase,snapshot->>'$.check.intent',snapshot->>'$.check.report'
+            "SELECT request_id,phase,snapshot->>'$.check.intent',CAST(snapshot->>'$.check.report' AS TEXT)
             FROM development_requests WHERE account_id=? AND task_id=? AND snapshot->>'$.attempt_id'=?
             AND snapshot->>'$.check.recipe'=? ORDER BY snapshot->>'$.revision'")?;
         let rows = stmt.query_map(
@@ -353,11 +355,67 @@ impl DevelopmentTasks<'_> {
         self.begin_local(owner, login, request, old, None, Intent::Draft(command))
     }
 
+    pub(crate) fn can_preview_handoff(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+    ) -> Result<bool, StoreError> {
+        let mut db = self.connection();
+        let tx = db.transaction()?;
+        Ok(current(&tx, owner, &task.task_id)?.as_ref() == Some(task)
+            && !reports::pending(&tx, owner, task)?)
+    }
+
+    pub(crate) fn handoff(
+        &self,
+        owner: i64,
+        task: &DevelopmentTask,
+    ) -> Result<Option<LocalEntry<Value, u64>>, StoreError> {
+        Ok(Self::history(&self.connection(), owner, task, HANDOFF)?.pop())
+    }
+
+    pub(crate) fn begin_handoff(
+        &self,
+        owner: i64,
+        login: i64,
+        old: &DevelopmentTask,
+        command: &Value,
+    ) -> Result<DevelopmentTask, StoreError> {
+        let request = command["operation"]
+            .as_str()
+            .ok_or(StoreError::RequestConflict)?;
+        if old.claim.is_none() {
+            return Err(StoreError::RequestConflict);
+        }
+        self.begin_local(owner, login, request, old, None, Intent::Handoff(command))
+    }
+
+    pub(crate) fn confirm_handoff(
+        &self,
+        owner: i64,
+        login: i64,
+        prior: &DevelopmentTask,
+        comment: u64,
+    ) -> Result<(), StoreError> {
+        self.confirm_effect(owner, login, prior, HANDOFF, &Value::from(comment))
+    }
+
     pub(crate) fn confirm_draft(
         &self,
         owner: i64,
         login: i64,
         prior: &DevelopmentTask,
+        created: &Value,
+    ) -> Result<(), StoreError> {
+        self.confirm_effect(owner, login, prior, DRAFT_PR, created)
+    }
+
+    fn confirm_effect(
+        &self,
+        owner: i64,
+        login: i64,
+        prior: &DevelopmentTask,
+        recipe: &str,
         created: &Value,
     ) -> Result<(), StoreError> {
         let mut db = self.connection();
@@ -374,7 +432,7 @@ impl DevelopmentTasks<'_> {
                     crate::auth::now_unix_secs(),
                     owner,
                     prior.request_id,
-                    DRAFT_PR
+                    recipe
                 ],
             )? != 1
         {
@@ -409,13 +467,16 @@ impl DevelopmentTasks<'_> {
             Intent::Commit(_) => CANDIDATE_COMMIT,
             Intent::Push(_) => CANDIDATE_PUSH,
             Intent::Draft(_) => DRAFT_PR,
+            Intent::Handoff(_) => HANDOFF,
         };
         let mut db = self.connection();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !old.check_ready()
             || proof::pending(&tx, owner, old)?
+            // Reports do not change the current row. Deliver would disable their readback.
+            || (recipe == HANDOFF && reports::pending(&tx, owner, old)?)
             || current(&tx, owner, &old.task_id)?.as_ref() != Some(old)
-            || (recipe == DRAFT_PR
+            || (matches!(recipe, DRAFT_PR | HANDOFF)
                 && tx
                     .prepare(
                         "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=?
@@ -427,9 +488,12 @@ impl DevelopmentTasks<'_> {
         }
         reports::authorize(&tx, owner, login, old)?;
         let mut task = old.clone();
-        // The HTTP caller may disappear immediately after commit. A draft
-        // starts unresolved; only readback of the original effect can settle it.
-        task.phase = if recipe == DRAFT_PR {
+        // Never resume a handed-off claim, even after the write is verified.
+        if recipe == HANDOFF {
+            task.step = Step::Deliver;
+        }
+        // Only readback of the original effect can settle a lost response.
+        task.phase = if matches!(recipe, DRAFT_PR | HANDOFF) {
             Phase::Unknown
         } else {
             Phase::Sent
@@ -458,7 +522,7 @@ impl DevelopmentTasks<'_> {
         if matches!(recipe, PROJECT_CHECK | CANDIDATE_PUSH) {
             resources::enqueue(&tx, owner, login, request, recipe)?;
         }
-        if recipe == DRAFT_PR {
+        if matches!(recipe, DRAFT_PR | HANDOFF) {
             tx.execute(
                 "UPDATE development_requests SET snapshot=json_set(snapshot,'$.check.started',?)
                 WHERE account_id=? AND request_id=? AND current",

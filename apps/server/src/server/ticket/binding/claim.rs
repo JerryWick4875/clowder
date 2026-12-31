@@ -181,8 +181,10 @@ impl Trial {
         task: &DevelopmentTask,
     ) -> Option<Response> {
         let plan = task.claim.as_ref()?;
-        let Step::Claim(effect) = task.step else {
-            return None;
+        let effect = match task.step {
+            Step::Claim(effect) => effect,
+            Step::Deliver => Comment,
+            _ => return None,
         };
         self.command(task, plan, effect)?;
         let verified = self.readback(task).await;
@@ -205,6 +207,12 @@ impl Trial {
         response["task_id"] = json!(task.task_id);
         response["bound_request"] = json!(plan.bound_request);
         response["needs_review"] = json!(review);
+        if effect == Comment && self.registration.claim_sandbox.as_ref()?.handoff {
+            response["handoff"] = json!(true);
+            if task.step == Step::Deliver {
+                response["handoff_request"] = json!(task.request_id);
+            }
+        }
         if self.registration.candidate_commit_v1.is_some() {
             response["candidate_commit_v1"] = json!(true);
         }

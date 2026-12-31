@@ -7,6 +7,7 @@ import { ProjectChecks } from './ProjectChecks'
 import { newRequestId } from './requestId'
 import { CandidateCommit } from './CandidateCommit'
 import { CandidatePush } from './CandidatePush'
+import { TicketHandoff } from './TicketHandoff'
 import { CandidateDraft } from './CandidateDraft'
 import { CandidateDiff } from './CandidateDiff'
 import styles from './App.module.css'
@@ -245,6 +246,8 @@ export interface Binding {
   candidate_commit_v1?: boolean
   candidate_push_v1?: boolean
   draft_pr?: boolean
+  handoff?: boolean
+  handoff_request?: string
   needs_review?: boolean
   can_claim?: boolean
   actor?: string
@@ -462,6 +465,7 @@ function WorktreeBinding({ release, creation, index, number, repo, revision, dig
           : development
           ? !view.task_id ? '请核对新会话和申请范围' : view.needs_review ? '保留原授权记录和占用，现场待核对'
             : view.patches && view.patches.revision > 1 ? '开发会话 · 逐次确认文件补丁' : '已核准申请范围，尚未批准任何补丁'
+          : view.handoff_request ? '请保留现场，按原号查询交接记录。'
           : view.claim_request
           ? view.needs_review ? '领取待核对，保留占用' : '已在隔离替身领取，未派发实现'
           : view.task_id
@@ -549,15 +553,18 @@ function WorktreeBinding({ release, creation, index, number, repo, revision, dig
         (development && !/^[a-zA-Z0-9_-]{16,128}$/.test(original))} onClick={() => void run('lookup')}>
         {creation ? '核对创建结果' : development ? '查询开发授权' : '查询绑定'}</Button>}
     </div>
-    {view?.task_id && !view.confirmation && view.candidate_commit_v1 && <CandidateCommit
+    {sandbox && view?.handoff && view.task_id && view.claim_request && !view.confirmation &&
+      <TicketHandoff key={view.task_id} binding={view} csrfToken={csrfToken} revalidate={revalidate}
+        pause={id => setView(current => current && { ...current, handoff_request: id, needs_review: true })} />}
+    {view?.task_id && !view.handoff_request && !view.confirmation && view.candidate_commit_v1 && <CandidateCommit
       binding={view} csrfToken={csrfToken} revalidate={revalidate} onSubmit={() => {
         setCommit(n => n + 1)
         setView(current => current?.can_claim ? { ...current, can_claim: false } : current)
       }} />}
-    <ResourceScope key={view?.bound_request} connected={!!view && !!matchesConnection(live, view.environment_id, view.system_account, view.generation)}>
-      {view?.task_id && !view.confirmation && view.candidate_push_v1 && <CandidatePush
+    <ResourceScope key={view?.handoff_request ?? view?.bound_request} connected={!!view && !!matchesConnection(live, view.environment_id, view.system_account, view.generation)}>
+      {view?.task_id && !view.handoff_request && !view.confirmation && view.candidate_push_v1 && <CandidatePush
         key={`push-${commit}`} binding={view} csrfToken={csrfToken} revalidate={revalidate} onSubmit={() => setPush(n => n + 1)} />}
-      {sandbox && view?.draft_pr && view.task_id && view.claim_request && !view.confirmation && <CandidateDraft
+      {sandbox && view?.draft_pr && !view.handoff_request && view.task_id && view.claim_request && !view.confirmation && <CandidateDraft
         key={`draft-${commit}-${push}`} binding={view} csrfToken={csrfToken} revalidate={revalidate} />}
       {view?.can_claim && view.check_recipe === 'just_check_v1' &&
         <p className={styles.note}>如需在替身领取，请先领取。先运行检查后，本次绑定只能做本地核对。</p>}
@@ -566,7 +573,7 @@ function WorktreeBinding({ release, creation, index, number, repo, revision, dig
           onCheck={() => setView(current => current?.can_claim ? { ...current, can_claim: false } : current)}
           review={!!view.needs_review} csrfToken={csrfToken} revalidate={revalidate} />}
     </ResourceScope>
-    {sandbox && view?.reports && view.task_id && view.actor && view.claim_request && !view.confirmation &&
+    {sandbox && view?.reports && !view.handoff_request && view.task_id && view.actor && view.claim_request && !view.confirmation &&
       <ReportIssue repo={repo} revision={revision} number={number} task={view.task_id} actor={view.actor}
         claim={view.claim_request} review={!!view.needs_review} csrfToken={csrfToken} revalidate={revalidate} />}
   </section>

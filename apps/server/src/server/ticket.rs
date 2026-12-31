@@ -44,6 +44,8 @@ struct Registration {
 #[serde(deny_unknown_fields)]
 struct Sandbox {
     #[serde(default)]
+    handoff: bool,
+    #[serde(default)]
     reports: bool,
     #[serde(default)]
     draft_pr: bool,
@@ -213,6 +215,7 @@ impl Registration {
             && if let Some(mock) = &record.claim_sandbox {
                 cfg!(target_os = "linux")
                     && record.binding.is_some()
+                    && (!mock.handoff || record.candidate_push_v1.is_some())
                     && (!mock.squash_merge || mock.ticket_acceptance)
                     && (!mock.ticket_acceptance || mock.ready_pr)
                     && (!mock.ready_pr || mock.review_verdict)
@@ -393,6 +396,8 @@ impl Group {
             && first.repo_id == other.repo_id
             && (first.check_recipe.is_some() || first.candidate_push_v1.is_some())
             && (other.check_recipe.is_some() || other.candidate_push_v1.is_some())
+            && !a.handoff
+            && !b.handoff
             && !a.squash_merge
             && !b.squash_merge
             && a.number != b.number

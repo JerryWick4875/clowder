@@ -1210,6 +1210,66 @@ fn proof_publication_reserves_one_revision_until_readback() {
 }
 
 #[test]
+fn handoff_pauses_the_claim_once_and_preserves_the_original_reservation() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let store = Store::open_initialized(&path).unwrap();
+    let login = store
+        .create_login_session(1, &[1; 32], "csrf", 0, i64::MAX)
+        .unwrap();
+    let mut db = store.development_tasks();
+    let bound = db.bind(1, login, "bind", &target()).unwrap().task;
+    let (task, claim) = claim_for_draft(&mut db, login, bound);
+    let command = json!({"operation":"pause"});
+    assert!(db.can_preview_handoff(1, &task).unwrap());
+    let report = db
+        .begin_report(1, login, &task, "follow-up", &json!({"title":"other"}))
+        .unwrap();
+    assert!(!db.can_preview_handoff(1, &task).unwrap());
+    assert!(db.begin_handoff(1, login, &task, &command).is_err());
+    assert_eq!(db.current(1, &task.task_id).unwrap(), Some(task.clone()));
+    assert!(db.handoff(1, &task).unwrap().is_none());
+    drop(store);
+    let store = Store::open_initialized(&path).unwrap();
+    store.recover_on_startup(3).unwrap();
+    let db = store.development_tasks();
+    let prior = db.report(1, &task, Some("follow-up")).unwrap().unwrap();
+    assert_eq!(prior, report);
+    assert!(!db.can_preview_handoff(1, &task).unwrap());
+    assert!(db.begin_handoff(1, login, &task, &command).is_err());
+    db.confirm_report(1, login, &prior, 98, 838).unwrap();
+    assert!(db.can_preview_handoff(1, &task).unwrap());
+    let pending = db.begin_handoff(1, login, &task, &command).unwrap();
+    assert_eq!(pending.phase, Phase::Unknown);
+    assert!(
+        db.begin_handoff(1, login, &task, &json!({"operation":"peer"}))
+            .is_err()
+    );
+    drop(store);
+    let store = Store::open_initialized(&path).unwrap();
+    store.recover_on_startup(3).unwrap();
+    let db = store.development_tasks();
+    assert_eq!(db.handoff(1, &task).unwrap().unwrap().intent, command);
+    assert!(!db.current(1, &task.task_id).unwrap().unwrap().check_ready());
+    assert!(db.confirm_draft(1, login, &pending, &json!(42)).is_err());
+    db.confirm_handoff(1, login, &pending, 42).unwrap();
+    let current = db
+        .for_worktree(1, task.target.binding.worktree)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.claim, Some(claim));
+    assert_eq!(current.target, task.target);
+    assert_eq!(current.phase, Phase::Confirmed);
+    assert_eq!(db.handoff(1, &task).unwrap().unwrap().report, Some(42));
+    assert!(!current.check_ready());
+    assert!(
+        db.begin_draft(1, login, &current, "draft", &json!({"operation":"draft"}))
+            .is_err()
+    );
+}
+
+#[test]
 fn draft_pr_keeps_the_claim_and_prevents_recreation_even_after_recovery() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();

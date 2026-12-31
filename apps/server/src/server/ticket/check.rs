@@ -4,6 +4,7 @@ use super::*;
 mod acceptance;
 mod commit;
 mod draft;
+mod handoff;
 mod publication;
 mod push;
 mod ready;
@@ -40,6 +41,7 @@ pub(in crate::server) struct Input {
     commit: Option<commit::Input>,
     push: Option<push::Input>,
     draft: Option<draft::Input>,
+    handoff: Option<handoff::Input>,
     publication: Option<publication::Input>,
     review: Option<review::Input>,
 }
@@ -78,7 +80,12 @@ pub(in crate::server) async fn handle(
     if !matches!(browser.transport, Transport::Https)
         || context.account_id != registration.account_id
         || context.username != registration.username
-        || if uri.path() == "/api/github/review" {
+        || if uri.path() == "/api/github/handoff" {
+            !registration
+                .claim_sandbox
+                .as_ref()
+                .is_some_and(|s| s.handoff)
+        } else if uri.path() == "/api/github/review" {
             registration.review_v1.is_none()
         } else if uri.path() == "/api/github/publication" {
             !registration
@@ -107,10 +114,12 @@ pub(in crate::server) async fn handle(
         || input.repo != registration.repo
         || (uri.path() == "/api/github/commit") != input.commit.is_some()
         || (uri.path() == "/api/github/push") != input.push.is_some()
+        || (uri.path() == "/api/github/handoff") != input.handoff.is_some()
         || (uri.path() == "/api/github/draft") != input.draft.is_some()
         || (uri.path() == "/api/github/publication") != input.publication.is_some()
         || (uri.path() == "/api/github/review") != input.review.is_some()
-        || ((input.review.is_some()
+        || ((input.handoff.is_some()
+            || input.review.is_some()
             || input.publication.is_some()
             || input.commit.is_some()
             || input.push.is_some()
@@ -308,6 +317,9 @@ impl Trial {
         task: &DevelopmentTask,
         p: &WorktreePermit,
     ) -> Option<Value> {
+        if let Some(handoff) = &input.handoff {
+            return self.handoff(state, login, input, task, p, handoff).await;
+        }
         if let Some(review) = &input.review {
             return self
                 .request_review(state, login, input, task, p, review)

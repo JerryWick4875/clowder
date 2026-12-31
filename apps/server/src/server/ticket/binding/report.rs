@@ -281,6 +281,29 @@ struct Draft {
     steps: String,
 }
 
+pub(in crate::server::ticket) fn safe_summary(text: &str) -> bool {
+    !(text.is_empty()
+        || text.trim() != text
+        || text.chars().count() > 160
+        || !text.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || ('\u{4e00}'..='\u{9fff}').contains(&c)
+                || " ，。！？、：（）「」".contains(c)
+        })
+        || text
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|s| s.len() > 20)
+        || text
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|s| s.len() > 6)
+        || [
+            "password", "token", "secret", "bearer", "cookie", "apikey", "密码", "密钥", "口令",
+            "凭据", "令牌",
+        ]
+        .iter()
+        .any(|term| text.to_ascii_lowercase().contains(term)))
+}
+
 impl Draft {
     fn issue(&self, repo: &str, number: i64) -> Option<Value> {
         let Self {
@@ -294,27 +317,7 @@ impl Draft {
         // Only accept short, plain-language summaries. Never interpolate
         // ticket text, workspace paths, logs, attachments or chat history.
         for text in [title, actual, expected, impact, steps] {
-            if text.is_empty()
-                || text.trim() != text
-                || text.chars().count() > 160
-                || !text.chars().all(|c| {
-                    c.is_ascii_alphanumeric()
-                        || ('\u{4e00}'..='\u{9fff}').contains(&c)
-                        || " ，。！？、：（）「」".contains(c)
-                })
-                || text
-                    .split(|c: char| !c.is_ascii_alphabetic())
-                    .any(|s| s.len() > 20)
-                || text
-                    .split(|c: char| !c.is_ascii_digit())
-                    .any(|s| s.len() > 6)
-                || [
-                    "password", "token", "secret", "bearer", "cookie", "apikey", "密码", "密钥",
-                    "口令", "凭据", "令牌",
-                ]
-                .iter()
-                .any(|term| text.to_ascii_lowercase().contains(term))
-            {
+            if !safe_summary(text) {
                 return None;
             }
         }
