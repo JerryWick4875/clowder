@@ -15,6 +15,7 @@ pub(super) struct Input {
     dispositions: Option<Vec<verdict::Disposition>>,
     pub(super) ready: Option<String>,
     pub(super) acceptance: Option<acceptance::Input>,
+    pub(super) squash: Option<String>,
 }
 
 impl Trial {
@@ -159,7 +160,13 @@ impl Trial {
         {
             return None;
         }
-        let saving = review.dispositions.is_some() || promoting || review.acceptance.is_some();
+        let editing = review.dispositions.is_some() || promoting || review.acceptance.is_some();
+        if review.squash.is_some()
+            && (editing || !self.registration.claim_sandbox.as_ref()?.squash_merge)
+        {
+            return None;
+        }
+        let saving = editing || review.squash.is_some();
         let enabled = self.registration.claim_sandbox.as_ref()?.review_verdict;
         let confirm = input.action == Action::Confirm && !saving;
         if task.claim.as_ref()?.bound_request != review.bound_request

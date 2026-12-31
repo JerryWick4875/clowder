@@ -25,7 +25,19 @@ type Acceptance = {
   steps: { operation: string; action: 'comment' | 'check' | 'release'; confirmed: boolean }[]
 }
 
+type Squash = {
+  status: 'available' | 'preview' | 'blocked' | 'unknown' | 'merged'
+  operation?: string
+  external?: boolean
+  sha?: string
+  tree?: string
+  ticket?: 'open' | 'closed'
+  ci?: { result: string; run: number; attempt: number }
+}
+
 type View = {
+  head: string
+  squash?: Squash
   acceptance?: Acceptance
   resource?: ResourceStatus
   operation: string
@@ -65,18 +77,23 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
   useLayoutEffect(() => () => pending.current?.abort(), [])
   useLayoutEffect(() => { if (view || error) result.current?.focus() }, [view, error])
 
-  async function send(action: 'inspect' | 'confirm' | 'history', dispositions?: Row[] | 'ready' | 'accept') {
+  async function send(action: 'inspect' | 'confirm' | 'history', dispositions?: Row[] | 'ready' | 'accept' | 'squash') {
+    const merging = dispositions === 'squash'
     const accepting = dispositions === 'accept'
     const ready = dispositions === 'ready'
     const saving = Array.isArray(dispositions)
+    const followup = dispositions !== undefined
     const confirm = action === 'confirm'
     const inspect = action === 'inspect'
-    if (pending.current || (confirm && (!view?.confirmation || (!accepting && !ready && !saving && (!selected || !approved))))) return
+    if (pending.current || (confirm && (!view?.confirmation || (!followup && (!selected || !approved))))) return
     if (saving && (!original || (confirm && !view?.verdict))) return
     if (ready && (!original || !view?.passed || !view.verdict || (confirm && view.ready?.status !== 'preview'))) return
     if (accepting && (!original || view?.ready?.status !== 'ready' ||
       (confirm && view.acceptance?.status !== 'preview'))) return
+    if (merging && (!original || view?.acceptance?.status !== 'complete' || view.ready?.status !== 'ready' ||
+      view.squash?.status !== (confirm ? 'preview' : 'available'))) return
     const request = !confirm ? newRequestId()
+      : merging ? view?.squash?.operation
       : accepting ? view?.acceptance?.operation
       : ready ? view?.ready?.operation
       : saving ? view?.verdict?.operation : view?.operation
@@ -84,7 +101,7 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
     const controller = new AbortController()
     pending.current = controller
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(45_000)])
-    if (confirm && !saving && !ready && !accepting) setOriginal(request)
+    if (confirm && !followup) setOriginal(request)
     setError('')
     // A refused preview must not discard the owner's other dispositions.
     const editing = view?.status === 'draft' && (action === 'history' || (saving && inspect))
@@ -99,10 +116,11 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
         body: JSON.stringify({ repo, number, task_id: task, revision, request_id: request, action,
           confirmation: confirm ? view?.confirmation : undefined,
           review: { bound_request: bound, check_request: check.request_id,
+            squash: merging ? view?.ready?.operation : undefined,
             acceptance: accepting ? { ready: view?.ready?.operation,
               approved: confirm ? view?.acceptance?.rows?.map(r => r.id) : undefined } : undefined,
             dispositions: saving ? dispositions : undefined, ready: ready ? view?.verdict?.operation : undefined,
-            instance_id: confirm && !saving && !ready && !accepting ? view?.target.instance_id : undefined, original: original || undefined } }),
+            instance_id: confirm && !followup ? view?.target.instance_id : undefined, original: original || undefined } }),
       })
       if (editing && saving && response.status === 409 && await revalidate(signal)) {
         signal.throwIfAborted()
@@ -118,15 +136,16 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
         (action === 'history' ? data.current_check : data.check_request) !== check.request_id ||
         data.head !== check.head || data.tree !== check.tree || data.manifest !== check.manifest ||
         !target?.instance_id || !target.system_account || !target.environment_id || !data.operation ||
-        (action === 'history' || saving || ready || accepting ? original && data.operation !== original : data.operation !== request) ||
+        (action === 'history' || followup ? original && data.operation !== original : data.operation !== request) ||
         (saving && (data.verdict?.operation !== request || data.current_check !== check.request_id ||
           !data.completed || data.round !== view?.round || data.proof_request !== view?.proof_request ||
           data.publication !== view?.publication || JSON.stringify(data.assessment) !== JSON.stringify(view?.assessment) ||
           JSON.stringify(data.verdict?.rows) !== JSON.stringify(dispositions) ||
           (confirm && data.verdict?.body !== view?.verdict?.body) ||
           (inspect ? data.status !== 'preview' : !['saved', 'unknown'].includes(data.status)))) ||
-        ((confirm || saving || ready || accepting) && JSON.stringify(target) !== JSON.stringify(view!.target)) ||
-        (accepting ? !matchesAcceptance(data, view!, request, inspect) :
+        ((confirm || followup) && JSON.stringify(target) !== JSON.stringify(view!.target)) ||
+        (merging ? !matchesSquash(data, view!, request, inspect) :
+          accepting ? !matchesAcceptance(data, view!, request, inspect) :
           ready ? !matchesReady(data, view!, request, inspect) :
           inspect ? !data.confirmation || !(saving ? data.verdict?.body : data.prompt) : data.confirmation || typeof data.completed !== 'boolean') ||
         !await revalidate(signal)) throw new Error()
@@ -136,7 +155,8 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
     } catch {
       if (controller.signal.aborted) return
       setView(undefined)
-      setError(accepting ? (confirm ? '本票回写待核对。请查询审核请求，不要补发。'
+      setError(merging ? (confirm ? '压缩合并待核对。请查询审核请求，不要补发。'
+        : '无法核实合并条件。请查询审核请求，重新核对版本和权限。') : accepting ? (confirm ? '本票回写待核对。请查询审核请求，不要补发。'
         : '无法核实本票、候选或报告。请查询审核请求，重新核对。') : ready ? (confirm ? '转 Ready 待核对。请查询审核请求，不要补发。'
         : '当前候选、主干、CI、证据或评审无法核实。请查询审核请求，版本变化后须重新检查。') : saving ? (confirm
         ? '正文写入待核对。请查询审核请求，不要补发。'
@@ -188,6 +208,8 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
           key={view.ready?.operation} view={view} repo={repo} head={check.head} send={action => void send(action, 'ready')} />}
         {view.acceptance && <TicketAcceptance value={view.acceptance} number={number}
           send={action => void send(action, 'accept')} />}
+        {view.squash && <SquashMerge value={view.squash} view={view} repo={repo} number={number}
+          send={action => void send(action, 'squash')} />}
       </>}
     </div>
   </section>
@@ -225,7 +247,7 @@ function ReviewVerdict({ view, busy, send }: {
       {status === 'preview' && '请核对草稿 PR 正文，确认后只更新评审小节。'}
       {status === 'historical' && '历史审核 · 无法核实当前版本与证据，不能沿用本轮结论。'}
       {status === 'unknown' && '正文写入待核对。请查询审核请求，不要补发。'}
-      {status === 'saved' && (view.passed ? '已保存 · 本轮通过，尚未批准合并。' : '已保存 · 本轮未通过，须复审。')}
+      {status === 'saved' && (view.passed ? '已保存 · 本轮通过。' : '已保存 · 本轮未通过，须复审。')}
     </p>
     <strong>未解决 BLOCKER · {blocked.join('、') || '无'}</strong>
     {!assessment.findings.length && <p>本轮没有发现。</p>}
@@ -311,7 +333,7 @@ function ReadyGate({ view, repo, head, send }: {
       {ready?.status === 'blocked' && <p role="status">
         CI 未通过或缺项。check 和 title 必须成功。<a href="#candidate-commit">修订候选</a> 后请重新检查、取证和审核。
       </p>}
-      {ready?.status === 'ready' ? <strong role="status">已转为 Ready，尚未合并。</strong>
+      {ready?.status === 'ready' ? <strong role="status">已转为 Ready。</strong>
         : ready?.status === 'preview' ? <>
           <label><input type="checkbox" checked={approved} onChange={e => setApproved(e.target.checked)} />
             已核对发布人、版本、待合并树、CI、报告和独立评审</label>
@@ -349,7 +371,7 @@ function TicketAcceptance({ value, number, send }: {
     {steps.map(step => <div key={step.operation}>
       {effects[step.action]} · {step.confirmed ? (status === 'unknown' ? '曾核实' : '已核实') : '待核对'} · {step.operation}
     </div>)}
-    {status === 'complete' ? <strong role="status">本票验收已回写，尚未合并。</strong>
+    {status === 'complete' ? <strong role="status">本票验收已回写。</strong>
       : status === 'unknown' ? <p role="status">本票回写待核对。请查询审核请求，不要补发。</p>
       : status === 'preview' && rows ? <>
         {rows.map(({ id, criterion, actual, evidence }) => <label key={id}>
@@ -366,5 +388,60 @@ function TicketAcceptance({ value, number, send }: {
         {status === 'partial' && <p role="status">尚有未写入的步骤。请重新核对后确认剩余操作。</p>}
         <Button onClick={() => send('inspect')}>预览本票验收</Button>
       </>}
+  </section>
+}
+
+function matchesSquash(data: View, prior: View, request: string, inspect: boolean) {
+  const value = data.squash
+  if (!value || value.operation !== request || data.current_check !== prior.check_request || value.external ||
+    data.publication !== prior.publication || data.proof_request !== prior.proof_request || data.round !== prior.round ||
+    JSON.stringify(data.verdict) !== JSON.stringify(prior.verdict) ||
+    JSON.stringify(data.assessment) !== JSON.stringify(prior.assessment) ||
+    JSON.stringify(data.ready) !== JSON.stringify(prior.ready) ||
+    JSON.stringify(data.acceptance?.steps) !== JSON.stringify(prior.acceptance?.steps) ||
+    data.acceptance?.status !== 'complete' || !data.passed) return false
+  return inspect ? value.status === 'preview' ? !!data.confirmation : value.status === 'blocked' && !data.confirmation
+    : !data.confirmation && (value.status === 'unknown' || value.status === 'merged' && !!value.sha)
+}
+
+function SquashMerge({ value, view, repo, number, send }: {
+  value: Squash
+  view: View
+  repo: string
+  number: number
+  send: (action: 'inspect' | 'confirm') => void
+}) {
+  const [approved, setApproved] = useState(false)
+  const { status, sha, tree, ticket, ci } = value
+  const expected = view.ready?.ci
+  const mismatch = tree && tree !== expected?.merge_tree
+  const failed = ci && ci.result !== 'pending' && ci.result !== 'success'
+  const complete = tree && !mismatch && ticket === 'closed' && ci?.result === 'success'
+  return <section aria-label="压缩合并" className={css.approvals + ' ' + css.ready}>
+    <h3>隔离替身 · {repo} · PR #{view.verdict?.pull.number}</h3>
+    {value.operation && <div>{value.external ? '外部合并' : '压缩合并请求'} · {value.operation}</div>}
+    {status === 'available' && <Button onClick={() => send('inspect')}>核对压缩合并条件</Button>}
+    {status === 'blocked' && <p role="status">无法保证仓库合并条件。请维护者在工作台外核实处理，再查询审核请求。</p>}
+    {status === 'preview' && expected && <>
+      <strong>@{view.ready?.actor} · {expected.target.branch} → main</strong>
+      <div>主干 {expected.target.base_sha}</div>
+      <div>待合并树 {expected.merge_tree}</div>
+      <div>候选 {view.head}</div>
+      <p>仓库允许压缩合并。检查、报告、双维评审和本票验收已核实。</p>
+      <details><summary>提交说明原文 · {expected.title}</summary><pre>{view.verdict?.body}</pre></details>
+      <p>按此版本压缩为一个提交，将通过 PR 关联关闭 #{number}。保留分支和工作树。</p>
+      <label><input type="checkbox" checked={approved} onChange={e => setApproved(e.target.checked)} />
+        我是维护者，已核对仓库、候选、主干、验收和提交说明，批准这一次合并</label>
+      <Button variant="primary" disabled={!approved} onClick={() => send('confirm')}>确认压缩合并</Button>
+    </>}
+    {status === 'unknown' && <p role="status">压缩合并待核对。请查询审核请求，不要补发。</p>}
+    {status === 'merged' && <>
+      <div>合入提交 {sha}</div>
+      <div>合入树 {tree ?? '待核对'}{mismatch && ' · 与确认版本不符'}</div>
+      <div>本票 #{number} · {ticket === 'closed' ? '已关闭' : ticket === 'open' ? '仍开放' : '待核对'}</div>
+      {ci ? <a target="_blank" rel="noreferrer" href={`https://github.com/${repo}/actions/runs/${ci.run}/attempts/${ci.attempt}`}>
+        主干 CI · {ci.result}</a> : <div>主干 CI · 待核对</div>}
+      <strong role="status">{complete ? '交付完成' : mismatch || failed ? '已合入，后续检查未通过。' : '已合入，后续结果待核对。'}</strong>
+    </>}
   </section>
 }

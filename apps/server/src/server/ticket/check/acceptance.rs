@@ -339,7 +339,7 @@ impl verdict::Round<'_> {
                                 task,
                                 target,
                                 &command,
-                                Some(id),
+                                Some(&json!(id)),
                             )
                             .is_ok()
                 })

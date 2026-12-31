@@ -50,6 +50,8 @@ struct Sandbox {
     ready_pr: bool,
     #[serde(default)]
     ticket_acceptance: bool,
+    #[serde(default)]
+    squash_merge: bool,
     socket: String,
     actor: String,
     actor_id: u64,
@@ -190,6 +192,7 @@ impl Registration {
             && if let Some(mock) = &record.claim_sandbox {
                 cfg!(target_os = "linux")
                     && record.binding.is_some()
+                    && (!mock.squash_merge || mock.ticket_acceptance)
                     && (!mock.ticket_acceptance || mock.ready_pr)
                     && (!mock.ready_pr || mock.review_verdict)
                     && (!mock.review_verdict || record.review_v1.is_some())
@@ -369,6 +372,8 @@ impl Group {
             && first.repo_id == other.repo_id
             && (first.check_recipe.is_some() || first.candidate_push_v1.is_some())
             && (other.check_recipe.is_some() || other.candidate_push_v1.is_some())
+            && !a.squash_merge
+            && !b.squash_merge
             && a.number != b.number
             && a.issue_id != b.issue_id
             && x.environment_id != y.environment_id
