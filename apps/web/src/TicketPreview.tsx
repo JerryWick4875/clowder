@@ -73,6 +73,7 @@ type Trial = {
   binding?: boolean
   creation?: boolean
   release?: boolean
+  publicRead?: boolean
   sandbox?: boolean
   repo: string
   revision: string
@@ -81,7 +82,7 @@ type Trial = {
 }
 
 export function TicketPreview(props: Trial) {
-  return props.batch ? <DevelopmentBatch key={props.revision} {...props} numbers={props.batch} /> : <SingleTicket {...props} />
+  return props.batch ? <DevelopmentBatch key={props.revision} {...props} numbers={props.batch} /> : <SingleTicket key={props.revision} {...props} />
 }
 
 function SingleTicket(props: Trial) {
@@ -154,10 +155,12 @@ function SingleTicket(props: Trial) {
   const candidate = ticket?.candidate && !ticket.reasons.length && !ticket.dependencies.length &&
     ticket.state === 'open' && !ticket.assignees.length && ticket.latest_claim === null &&
     ticket.labels.includes('type:ticket') && ticket.labels.includes('ready-for-agent')
+  const blocked = ticket && <div role="status">暂不能确认。{ticket.reasons.map(key => Object.hasOwn(reasons, key) ? reasons[key] : '信息待核对').join('。')}</div>
   return <main className={styles.content}>
     <div className={styles.eyebrow}><GitBranch aria-hidden />github.com/{repo}</div>
     <h1 ref={heading} tabIndex={-1}>{confirming ? '确认票据' : '选择 GitHub 票据'}</h1>
-    <p>{props.sandbox ? '隔离替身 · 票据仅展示读取时的状态。领取需另行确认，不会写入真实 GitHub 或启动实现。' :
+    <p>{props.publicRead ? '公开仓库 · 匿名只读。不会领取票据。可换号查看同仓其他票据。' :
+      props.sandbox ? '隔离替身 · 票据仅展示读取时的状态。领取需另行确认，不会写入真实 GitHub 或启动实现。' :
       '仅查看当前仓库的内容。不会领取票据或向会话发送指令。'}</p>
     {!confirming && <form className={css.lookup} onSubmit={event => { event.preventDefault(); void read() }}>
       <Input label="票号" inputMode="numeric" autoComplete="off" value={input}
@@ -179,6 +182,7 @@ function SingleTicket(props: Trial) {
         {ticket.dependencies.map(item => <div key={item.number}>#{item.number} · {item.state === 'open' ? '开放' : '已关闭'}</div>)}
         {!ticket.dependencies.length && '无依赖'}
       </section>
+      {props.publicRead && !candidate && blocked}
       <section><h2>父规格 #{ticket.parent.number} · {ticket.parent.title}</h2>
         <div className={css.text}>{ticket.parent.constraints}</div>
       </section>
@@ -186,7 +190,7 @@ function SingleTicket(props: Trial) {
         ? <Button onClick={() => reset(input)}>重新选票</Button>
         : candidate
           ? <Button variant="primary" onClick={() => void read(ticket)}>进入确认页</Button>
-          : <div role="status">暂不能确认。{ticket.reasons.map(key => Object.hasOwn(reasons, key) ? reasons[key] : '信息待核对').join('。')}</div>}
+          : !props.publicRead && blocked}
     </article>}
     {(props.binding || props.development || props.creation) && !busy && <WorktreeBinding key={JSON.stringify([repo, revision, input, confirming, props.development, props.patch])}
       {...props} number={/^[1-9]\d*$/.test(input) ? Number(input) : 0}
