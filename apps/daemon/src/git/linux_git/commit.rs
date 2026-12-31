@@ -9,7 +9,7 @@ use tokio::sync::watch;
 
 use clowder_protocol::{CommitPermit, CommitPlan, CommitTarget, WorktreePermit};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 impl GitService {
     pub fn preview_commit(
@@ -161,12 +161,24 @@ fn prepare(
         .iter()
         .any(|name| repo.gitdir_canonical.join(name).try_exists().ok() != Some(false))
         || repo.commondir_canonical.join("reftable").exists()
-        || fs::read_to_string(repo.shadow.path.join(&branch))
-            .ok()?
-            .trim_end()
-            != target.head
     {
         return None;
+    }
+    // A loose ref takes precedence, even when an older packed entry matches.
+    // Only on absence ask Git for the exact direct ref in the private snapshot.
+    match fs::read_to_string(repo.shadow.path.join(&branch)) {
+        Ok(value) if value.trim_end() == target.head => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let entry = run(&[
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)%00%(symref)",
+                &branch,
+            ])?;
+            if entry != format!("{branch}\0{}\0\n", target.head) {
+                return None;
+            }
+        }
+        _ => return None,
     }
     hooks(
         &repo,
@@ -233,6 +245,54 @@ fn prepare(
         changes,
     };
     plan.valid_for(target).then_some((plan, repo))
+}
+
+// update-ref locks the live loose branch, but reads packed-refs from the
+// shadow. Keep Git from replacing the packed table between snapshot and CAS.
+struct PackedRefsLock<'a> {
+    common: BorrowedFd<'a>,
+    file: Option<fs::File>,
+}
+
+impl<'a> PackedRefsLock<'a> {
+    fn path(common: BorrowedFd<'_>) -> PathBuf {
+        PathBuf::from(format!(
+            "/proc/self/fd/{}/packed-refs.lock",
+            common.as_raw_fd()
+        ))
+    }
+
+    fn acquire(common: BorrowedFd<'a>) -> Option<Self> {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(Self::path(common))
+            .ok()?;
+        Some(Self {
+            common,
+            file: Some(file),
+        })
+    }
+
+    fn release(&mut self) -> Option<()> {
+        let file = self.file.take()?;
+        let own = fstat_fd(file.as_fd()).ok()?;
+        let live = fstatat_nofollow(self.common, c"packed-refs.lock").ok()?;
+        if (live.st_dev, live.st_ino, live.st_nlink, live.st_size) != (own.st_dev, own.st_ino, 1, 0)
+        {
+            return None;
+        }
+        fs::remove_file(Self::path(self.common)).ok()
+    }
+}
+
+impl Drop for PackedRefsLock<'_> {
+    fn drop(&mut self) {
+        if self.file.is_some() && self.release().is_none() {
+            eprintln!("无法释放本地 Git 引用锁，请保留现场核对。");
+        }
+    }
 }
 
 impl GitService {
@@ -338,6 +398,13 @@ impl GitService {
                 report.result = CommitResult::Rejected;
                 return Some(report);
             }
+            repo.reverify_before_exec(&AtomicBool::new(false)).ok()?;
+            if !valid() {
+                return Some(report);
+            }
+            let Some(mut packed) = PackedRefsLock::acquire(repo.commondir_fd.as_fd()) else {
+                return Some(report);
+            };
             // Discard all sandbox state. Rebuild the verified object in a fresh
             // snapshot and expose only the object store and local heads for CAS.
             let Some((again, fresh)) = prepare(target, None, deadline()) else {
@@ -403,6 +470,7 @@ impl GitService {
                     &target.head,
                 ]);
             })?;
+            packed.release()?;
             if exit != 0 {
                 return None;
             }

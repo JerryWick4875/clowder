@@ -5179,6 +5179,30 @@ mod unit_tests {
             let preview = |r| service.preview_commit(&permit, &registration, r, Some(1));
             let plan = preview(&request).unwrap();
             assert_ne!(plan.tree, original.tree);
+            let branch = "refs/heads/feat/42-demo";
+            let loose = common.join(branch);
+            clean_git(&fx.workspace, &["pack-refs", "--all"]);
+            assert!(!loose.exists());
+            assert!(preview(&request) == Some(plan));
+            let staged = std::fs::read(git.join("index")).unwrap();
+            clean_git(&fx.workspace, &["symbolic-ref", branch, "refs/heads/main"]);
+            assert_eq!(
+                clean_git_stdout(&fx.workspace, &["rev-parse", "HEAD"]),
+                original.head
+            );
+            assert!(preview(&request).is_none());
+            assert_eq!(
+                std::fs::read_to_string(&loose).unwrap(),
+                "ref: refs/heads/main\n"
+            );
+            std::fs::write(&loose, format!("{} extra\n", original.head)).unwrap();
+            assert!(preview(&request).is_none());
+            std::fs::remove_file(&loose).unwrap();
+            clean_git(&fx.workspace, &["update-ref", "-d", branch]);
+            assert!(preview(&request).is_none());
+            assert!(!loose.exists());
+            assert_eq!(std::fs::read(git.join("index")).unwrap(), staged);
+            clean_git(&fx.workspace, &["update-ref", branch, &original.head]);
             let remote = common.join("refs/remotes/origin/feat");
             std::fs::create_dir_all(&remote).unwrap();
             std::fs::write(remote.join("42-demo"), format!("{}\n", original.head)).unwrap();
