@@ -11,7 +11,6 @@ use crate::db::development::{
     },
 };
 use clowder_protocol::WorktreeAction;
-use std::sync::atomic::Ordering;
 use tokio::time::timeout;
 
 #[derive(serde::Deserialize)]
@@ -28,6 +27,11 @@ struct Switch {
     revision: u32,
 }
 
+pub(in crate::server::ticket) enum SchedulerExit {
+    Idle,
+    Failed,
+}
+
 pub(in crate::server::ticket) struct Pending {
     queue: Vec<(Target, Creation)>,
     approvals: Value,
@@ -41,6 +45,21 @@ fn active_reason(step: Step, phase: Phase, created: bool, stopped: bool) -> &'st
         _ if created => "工作树已创建，正在核对领取",
         _ => "正在创建工作树",
     }
+}
+
+fn verified_reason(task: &DevelopmentTask) -> Option<&'static str> {
+    Some(match (&task.entry()?.status, task.step) {
+        (Review, _) => "已领取，等待评审。请本人在评审后查询批次",
+        (Rework, _) => "返修中，保留原绑定。请本人在原分支核对返修",
+        (_, Step::Implement) => "工作树已核实，尚未领取。请本人核对原票，勿重复建树",
+        (_, Step::Claim(Assign)) => "已核实领取 1/4，后续待核对。请本人检查原票的标签和评论",
+        (_, Step::Claim(AddProgress)) => {
+            "已核实领取 2/4，后续待核对。请本人检查原票的待领标签和评论"
+        }
+        (_, Step::Claim(RemoveReady)) => "已核实领取 3/4，后续待核对。请本人检查原票的领取评论",
+        (_, Step::Claim(Comment)) => "已核实领取，交付待核对。请查询原批次，勿重复操作",
+        _ => return None,
+    })
 }
 
 #[test]
@@ -126,8 +145,12 @@ impl Trial {
                     let trial = self.clone();
                     let state = state.clone();
                     tokio::spawn(async move {
-                        if let Err(error) = trial.schedule(state, login, generation).await {
-                            trial.batch_stopped.store(true, Ordering::Relaxed);
+                        let result = trial.schedule(state, login, generation).await;
+                        // A lost claim receipt can leave no work to poll. Queries
+                        // take over delivery checks on either exit, but only an
+                        // error disables the original queue controls.
+                        if let Err(error) = result {
+                            let _ = trial.batch_exit.set(SchedulerExit::Failed);
                             match error {
                                 StoreError::RequestConflict => {
                                     tracing::warn!("batch authorization or task changed")
@@ -136,6 +159,8 @@ impl Trial {
                                     "batch scheduler storage error; verify original operations"
                                 ),
                             }
+                        } else {
+                            let _ = trial.batch_exit.set(SchedulerExit::Idle);
                         }
                     });
                 } else {
@@ -153,7 +178,7 @@ impl Trial {
                         return None;
                     }
                 }
-                self.batch_view(state, login, p)?
+                self.batch_view(state, login, p, &[])?
             }
             Action::PauseBatch | Action::ResumeBatch if input.confirmation.is_none() => {
                 let switch: Switch = serde_json::from_value(input.approvals.clone()?).ok()?;
@@ -166,7 +191,7 @@ impl Trial {
                     || switch.revision != e.control.revision
                     || task.creation.as_ref()?.registration != self.batch_registration()?
                     || b.authority_revision != self.authority
-                    || self.batch_stopped.load(Ordering::Relaxed)
+                    || matches!(self.batch_exit.get(), Some(SchedulerExit::Failed))
                 {
                     return None;
                 }
@@ -181,10 +206,10 @@ impl Trial {
                         )
                     })?
                     .ok()?;
-                self.batch_view(state, login, p)?
+                self.batch_view(state, login, p, &[])?
             }
             Action::BatchStatus if input.approvals.is_none() && input.confirmation.is_none() => {
-                self.batch_view(state, login, p)?
+                self.batch_status(state, login, p).await?
             }
             _ => return None,
         };
@@ -319,7 +344,150 @@ impl Trial {
         Some(preview)
     }
 
-    fn batch_view(&self, state: &AppState, login: i64, p: &WorktreePermit) -> Option<Value> {
+    async fn batch_status(
+        &self,
+        state: &AppState,
+        login: i64,
+        p: &WorktreePermit,
+    ) -> Option<Value> {
+        let tasks = state.store.development_tasks();
+        let rows = tasks.batch(self.registration.account_id, p.repo_id).ok()?;
+        let registration = self.batch_registration()?;
+        let mut verified = Vec::new();
+        let Some(generation) = state.presence.current_generation(&p.environment_id) else {
+            return self.batch_view(state, login, p, &verified);
+        };
+        // Share the browser's deadline across the occupied slots. Never race
+        // an active dispatcher for an operation it may still be issuing.
+        let occupied = rows
+            .iter()
+            .filter(|t| t.entry().is_some_and(|e| e.status.occupies()));
+        let limit = Duration::from_secs(60) / occupied.clone().count().max(1) as u32;
+        for task in occupied {
+            let approval = task.creation.as_ref()?;
+            let b = &task.target.binding;
+            let detached = b.authority_revision != self.authority
+                || b.generation != generation
+                || self.batch_exit.get().is_some();
+            let incomplete = task.entry()?.status == Unverified
+                && (task.step != Step::Claim(Comment) || task.phase != Phase::Confirmed);
+            if approval.login == login
+                && approval.registration == registration
+                && (detached || incomplete)
+                && let Ok(Some(checked)) = timeout(
+                    limit,
+                    self.reconcile_batch_task(state, login, generation, task),
+                )
+                .await
+            {
+                verified.push(checked);
+            }
+        }
+        if !state
+            .targets
+            .is_generation_current(&p.environment_id, generation)
+        {
+            verified.clear();
+        }
+        self.batch_view(state, login, p, &verified)
+    }
+
+    fn batch_origin(&self, state: &AppState, task: &DevelopmentTask) -> Option<DevelopmentTask> {
+        let plan = &task.entry()?.claim;
+        let origin = state
+            .store
+            .development_tasks()
+            .by_request(self.registration.account_id, &plan.bound_request)
+            .ok()??;
+        if task.step == Step::Implement {
+            return (origin == *task).then_some(origin);
+        }
+
+        // Claims copy the original creation. Only delivery progress in that
+        // copy is mutable. A different attempt or approval cannot use it.
+        let mut expected = task.creation.clone()?;
+        expected.batch.as_mut()?.status = Active;
+        (origin.task_id == task.task_id
+            && origin.attempt_id == task.attempt_id
+            && origin.target == task.target
+            && origin.phase == Phase::Waiting
+            && origin.creation.as_ref() == Some(&expected)
+            && task.claim.as_ref()? == plan)
+            .then_some(origin)
+    }
+
+    async fn reconcile_batch_task(
+        &self,
+        state: &AppState,
+        login: i64,
+        generation: u64,
+        task: &DevelopmentTask,
+    ) -> Option<DevelopmentTask> {
+        let owner = self.registration.account_id;
+        let tasks = state.store.development_tasks();
+        let b = &task.target.binding;
+        let origin = self.batch_origin(state, task)?;
+        if task.step == Step::Implement {
+            let preview = self
+                .registration
+                .preview(task.target.ticket.number as u64, |path| self.get(path))
+                .await?;
+            if preview.ticket["candidate"] != true
+                || preview.proof_digest() != task.creation.as_ref()?.digest
+                || !self.main_matches(b).await?
+            {
+                return None;
+            }
+            let (checked, verified, _) = self
+                .worktree_result(state, login, origin, WorktreeAction::Lookup)
+                .await?;
+            return verified.then_some(checked);
+        }
+
+        self.registration
+            .check_identity(&|path| self.get(path))
+            .await?;
+        let delivery = if task.step == Step::Claim(Comment) {
+            self.delivery_receipt(task).await
+        } else {
+            None
+        };
+        let claim = self.checked_claim(task).await?;
+        let status = delivery
+            .filter(|(_, original)| *original == claim)
+            .map_or(Unverified, |(status, _)| status);
+        if !matches!(status, Merged { .. }) && !self.main_matches(b).await? {
+            return None;
+        }
+        // A completion lookup can take several round trips. Check the
+        // original worktree after those reads, before releasing its slot.
+        let (_, verified, _) = self
+            .worktree_result(state, login, origin, WorktreeAction::Lookup)
+            .await?;
+        if !verified {
+            return None;
+        }
+        state
+            .targets
+            .with_generation_current(&b.environment_id, generation, || {
+                tasks.reconcile_batch_claim(
+                    owner,
+                    login,
+                    task,
+                    claim["comment_id"].as_u64(),
+                    status,
+                )
+            })?
+            .ok()
+    }
+
+    fn batch_view(
+        &self,
+        state: &AppState,
+        login: i64,
+        p: &WorktreePermit,
+        verified: &[DevelopmentTask],
+    ) -> Option<Value> {
         let rows = state
             .store
             .development_tasks()
@@ -331,7 +499,8 @@ impl Trial {
         let registration = self.batch_registration()?;
         let mut used = 0;
         let mut control = None;
-        let stopped = self.batch_stopped.load(Ordering::Relaxed);
+        let exit = self.batch_exit.get();
+        let stopped = matches!(exit, Some(SchedulerExit::Failed));
         let mut enabled = !stopped;
         let mut items = vec![];
         for task in &rows {
@@ -363,8 +532,17 @@ impl Trial {
                 Queued if stale => "授权失效，未派发".into(),
                 Queued if stopped => "调度已停止，未派发，待核对".into(),
                 Queued if e.control.paused => "已暂停领取，未派发".into(),
+                _ if verified.contains(task) => verified_reason(task)?.into(),
                 _ if stale => "授权失效，待核对".into(),
-                Queued => task.wait_reason(&rows).unwrap_or_else(|| "等待派发".into()),
+                Review | Rework if stopped => "调度已停止，交付待核对，保留名额".into(),
+                Review | Rework if exit.is_some() => "交付待核对，保留名额".into(),
+                Queued => task.wait_reason(&rows).unwrap_or_else(|| {
+                    if matches!(exit, Some(SchedulerExit::Idle)) {
+                        "本轮调度已结束，未派发，请本人核对".into()
+                    } else {
+                        "等待派发".into()
+                    }
+                }),
                 Unverified => "结果待核对，保留名额".into(),
                 Review => "已领取，等待评审".into(),
                 Rework => "返修中，保留原绑定".into(),
@@ -551,18 +729,8 @@ impl Trial {
         let Some(entry) = task.entry() else {
             return Some(());
         };
-        let owner = self.registration.account_id;
-        let origin = state
-            .store
-            .development_tasks()
-            .by_request(owner, &entry.claim.bound_request)
-            .ok()??;
-        if origin.attempt_id != task.attempt_id
-            || origin.task_id != task.task_id
-            || origin.target != task.target
-            || origin.phase != Phase::Waiting
-            || origin.entry() != Some(entry)
-        {
+        let origin = self.batch_origin(state, task)?;
+        if entry.status != Active || origin.phase != Phase::Waiting {
             return None;
         }
         let (_, verified, _) = self
@@ -598,6 +766,11 @@ impl Trial {
     }
 
     async fn completion(&self, task: &DevelopmentTask) -> Option<Status> {
+        let (status, original) = self.delivery_receipt(task).await?;
+        (original == self.checked_claim(task).await?).then_some(status)
+    }
+
+    async fn delivery_receipt(&self, task: &DevelopmentTask) -> Option<(Status, Value)> {
         let plan = task.claim.as_ref()?;
         let b = &task.target.binding;
         let receipt = self
@@ -621,7 +794,7 @@ impl Trial {
             _ => return None,
         };
         let mut expected = json!({"state":receipt["state"],"base":b.base,"tree":b.tree,"branch":b.branch,
-            "claim":self.readback(task).await?});
+            "claim":receipt["claim"]});
         if let Merged { commit, tree } = &status {
             expected["accepted"] = json!(true);
             expected["merge_commit"] = json!(commit);
@@ -630,7 +803,15 @@ impl Trial {
         if receipt != expected {
             return None;
         }
+        Some((status, receipt["claim"].clone()))
+    }
+
+    async fn checked_claim(&self, task: &DevelopmentTask) -> Option<Value> {
+        let plan = task.claim.as_ref()?;
         for effect in [Assign, AddProgress, RemoveReady] {
+            if task.step == Step::Claim(effect) {
+                break;
+            }
             if self
                 .get(format!("claims/{}", plan.operation(effect)))
                 .await?
@@ -639,7 +820,7 @@ impl Trial {
                 return None;
             }
         }
-        Some(status)
+        self.readback(task).await
     }
 }
 

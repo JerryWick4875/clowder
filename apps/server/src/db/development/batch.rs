@@ -203,6 +203,53 @@ impl DevelopmentTasks<'_> {
         Ok(())
     }
 
+    // Readback can settle the original effect, but cannot grant the next
+    // write. Only the dispatch path may put a task into Active.
+    pub(crate) fn reconcile_batch_claim(
+        &self,
+        owner: i64,
+        login: i64,
+        prior: &DevelopmentTask,
+        comment: Option<u64>,
+        status: Status,
+    ) -> Result<DevelopmentTask, StoreError> {
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        reports::authorize(&tx, owner, login, prior)?;
+        let Step::Claim(effect) = prior.step else {
+            return Err(RequestConflict);
+        };
+        let mut task = prior.clone();
+        let creation = task.creation.as_mut().ok_or(RequestConflict)?;
+        let entry = creation.batch.as_mut().ok_or(RequestConflict)?;
+        let receipt = task.claim_receipt.as_mut().ok_or(RequestConflict)?;
+        if creation.login != login
+            || !entry.status.occupies()
+            || prior.claim.as_ref() != Some(&entry.claim)
+            || prior.request_id != entry.claim.operation(effect)
+            || !matches!(prior.phase, Phase::Sent | Phase::Unknown | Phase::Confirmed)
+            || comment == Some(0)
+            || receipt.comment_id.is_some() && receipt.comment_id != comment
+            || (effect == ClaimEffect::Comment) != comment.is_some()
+            || !(status == Unverified
+                || comment.is_some()
+                    && matches!(status, Review | Rework | Released | Merged { .. }))
+            || current(&tx, owner, &prior.task_id)?.as_ref() != Some(prior)
+        {
+            return Err(RequestConflict);
+        }
+        entry.status = status;
+        receipt.comment_id = comment;
+        receipt.ended.get_or_insert_with(crate::auth::now_unix_secs);
+        task.phase = Phase::Confirmed;
+        if task != *prior {
+            task.revision += 1;
+            save(&tx, owner, &task)?;
+        }
+        tx.commit()?;
+        Ok(task)
+    }
+
     pub(crate) fn batch_transition(
         &self,
         owner: i64,
