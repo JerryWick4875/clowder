@@ -53,6 +53,7 @@ impl Trial {
                     Ok(Some(_))
                 )
             }
+            Step::Deliver if task.claim.is_some() => false,
             Step::Claim(_) => false,
             _ => true,
         };

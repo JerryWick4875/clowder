@@ -61,18 +61,14 @@ impl Trial {
         Some((command, current))
     }
 
-    pub(super) async fn draft_snapshot(
+    pub(super) async fn verified_pushes(
         &self,
         state: &AppState,
         task: &DevelopmentTask,
         p: &WorktreePermit,
         generation: u64,
-        operation: &str,
-        steps: &[Value],
-    ) -> Option<(Value, Value, Preview, Option<u64>)> {
-        let claim = task.claim.as_ref()?;
+    ) -> Option<Vec<crate::db::development::PushEntry>> {
         let b = &task.target.binding;
-        let t = &task.target.ticket;
         let owner = self.registration.account_id;
         let tasks = state.store.development_tasks();
         let pushes = tasks.pushes(owner, task).ok()?;
@@ -112,6 +108,25 @@ impl Trial {
         if remote.report != push.report || remote.observed?.head.as_ref() != Some(&b.head) {
             return None;
         }
+        Some(pushes)
+    }
+
+    pub(super) async fn draft_snapshot(
+        &self,
+        state: &AppState,
+        task: &DevelopmentTask,
+        p: &WorktreePermit,
+        generation: u64,
+        operation: &str,
+        steps: &[Value],
+    ) -> Option<(Value, Value, Preview, Option<u64>)> {
+        let claim = task.claim.as_ref()?;
+        let b = &task.target.binding;
+        let t = &task.target.ticket;
+        let owner = self.registration.account_id;
+        let tasks = state.store.development_tasks();
+        let pushes = self.verified_pushes(state, task, p, generation).await?;
+        let push = pushes.last()?;
         let (_, preview, accepted) = self.claim_snapshot(task, steps).await?;
         let parent = &preview.ticket["parent"];
         if parent["state"] != "open" {

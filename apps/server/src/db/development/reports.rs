@@ -30,6 +30,20 @@ pub(super) fn authorize(
     verify_target(db, owner, &task.target)
 }
 
+pub(super) fn pending(
+    db: &Connection,
+    owner: i64,
+    task: &DevelopmentTask,
+) -> Result<bool, StoreError> {
+    Ok(db
+        .prepare(
+            "SELECT 1 FROM development_requests WHERE account_id=? AND task_id=?
+            AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.report' IS NOT NULL
+            AND phase!='Confirmed'",
+        )?
+        .exists(params![owner, task.task_id, task.attempt_id])?)
+}
+
 impl DevelopmentTasks<'_> {
     pub(crate) fn report(
         &self,

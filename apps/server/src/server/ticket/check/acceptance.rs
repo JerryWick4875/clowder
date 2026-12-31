@@ -46,7 +46,22 @@ pub(super) fn rewrite(body: &str, criteria: &[Value], reverse: bool) -> Option<S
 }
 
 pub(super) fn verify_comment(command: &Value, receipt: &Value, comments: &Value) -> Option<u64> {
-    let verdict = &command["ready"]["verdict"];
+    verify_issue_comment(
+        command,
+        receipt,
+        comments,
+        &command["ready"]["verdict"],
+        &command["plan"]["comment"],
+    )
+}
+
+pub(super) fn verify_issue_comment(
+    command: &Value,
+    receipt: &Value,
+    comments: &Value,
+    verdict: &Value,
+    comment: &Value,
+) -> Option<u64> {
     let target = &verdict["target"];
     let id = receipt["comment_id"]
         .as_u64()
@@ -59,7 +74,7 @@ pub(super) fn verify_comment(command: &Value, receipt: &Value, comments: &Value)
     let mut found = comments
         .as_array()?
         .iter()
-        .filter(|item| item["id"] == id || item["body"] == command["plan"]["comment"]);
+        .filter(|item| item["id"] == id || item["body"] == *comment);
     let item = found.next()?;
     (found.next().is_none()
         && receipt == &json!({"command":command,"comment_id":id})
@@ -67,7 +82,7 @@ pub(super) fn verify_comment(command: &Value, receipt: &Value, comments: &Value)
         && item["issue_url"] == url
         && item["user"]["id"] == verdict["actor_id"]
         && item["user"]["login"] == verdict["actor"]
-        && item["body"] == command["plan"]["comment"])
+        && item["body"] == *comment)
         .then_some(id)
 }
 

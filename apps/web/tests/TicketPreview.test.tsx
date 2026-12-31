@@ -1241,6 +1241,57 @@ test('squash merge requires a new confirmation and recovers failed main CI witho
     review: { original: 'review', squash: 'ready' } })
 })
 
+test.each(['partial', 'pending report'])('handoff asks for each effect and preserves lookup after %s', async mode => {
+  const requests: { action: string; request_id: string }[] = []
+  const head = 'b'.repeat(40)
+  vi.stubGlobal('fetch', async (path: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    const source = { ...input, base: 'a'.repeat(40), branch: 'feat/42-demo', task_id: 'task',
+      bound_request: 'bound', claim_request: 'claim', actor: 'tester' }
+    if (path === '/api/github/binding') return Response.json({ ...source, directory: '/work', session_id: 'root',
+      environment_id: 'linux', instance_id: 'tool', generation: 1, system_account: 'trial', needs_review: false,
+      verified: true, effect: 'Comment', comment: 'agent: one', comment_id: '7', handoff: true, reports: true, check_recipe: 'just_check_v1' })
+    expect(path).toBe('/api/github/handoff')
+    requests.push(input)
+    if (input.action === 'confirm' && mode === 'pending report') return new Response(null, { status: 409 })
+    return Response.json({ ...source, head, original: requests[0]?.request_id,
+      comment: `branch: feat/42-demo\nhead: ${head}\ndone: AC01\nleft: AC02\nblockers: 无\ncheck: 未运行`,
+      ...(input.action === 'inspect' ? { confirmation: 'once' } :
+        { verified: false, labels: ['in-progress'], assignees: ['tester'], comment_id: 45 }) })
+  })
+  render(<TicketPreview sandbox binding repo={repo} revision="trial" csrfToken="session" revalidate={async () => true} />)
+  fireEvent.change(screen.getByLabelText('票号'), { target: { value: '42' } })
+  fireEvent.click(screen.getByText('查询绑定'))
+  for (const [name, value] of [['已完成', 'AC01'], ['剩余项', 'AC02'], ['阻塞与踩坑', '无']] as const) {
+    fireEvent.change(await screen.findByLabelText(name), { target: { value } })
+  }
+  expect(screen.getByText('核对候选版本')).toBeTruthy()
+  fireEvent.click(screen.getByText('登记范围外问题'))
+  expect(screen.getByText('核对登记内容')).toBeTruthy()
+  fireEvent.click(screen.getByText('预览交接'))
+  const send = await screen.findByText('确认交接')
+  expect(send.closest('button')?.disabled).toBe(true)
+  for (const box of screen.getAllByRole('checkbox')) fireEvent.click(box)
+  fireEvent.click(send)
+  fireEvent.click(send)
+  await screen.findByText(/交接待核对/)
+  expect(screen.queryByText('预览交接')).toBeNull()
+  expect(screen.queryByText('核对候选版本')).toBeNull()
+  expect(screen.getByText('查询检查记录')).toBeTruthy()
+  expect(screen.queryByText('核对登记内容')).toBeNull()
+  if (mode === 'pending report') {
+    expect(screen.getByRole('alert').textContent).toContain('查询绑定')
+    fireEvent.click(screen.getByText('查询绑定'))
+    expect(await screen.findByText('查询登记结果')).toBeTruthy()
+    expect(requests.map(r => r.action)).toEqual(['inspect', 'confirm'])
+    return
+  }
+  fireEvent.click(screen.getByText('查询交接'))
+  await screen.findByText(/交接待核对/)
+  expect(requests.map(r => r.action)).toEqual(['inspect', 'confirm', 'history'])
+  expect(requests[2]).toMatchObject({ handoff: { original: requests[0]?.request_id } })
+})
+
 test('worktree release shows the exact delivery and loses write authority after a disconnect', async () => {
   const requests: string[] = []
   vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {

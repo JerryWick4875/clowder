@@ -7,6 +7,7 @@ use super::{Store, StoreError};
 
 pub(crate) mod batch;
 mod checks;
+pub(crate) use checks::PushEntry;
 mod patches;
 mod proof;
 mod release;
