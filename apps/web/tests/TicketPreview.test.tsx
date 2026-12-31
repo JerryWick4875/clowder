@@ -274,6 +274,65 @@ test('claim requires the displayed assignee, labels and comment and only queries
     approvals: { actor: 'tester', add: 'in-progress', remove: 'ready-for-agent', comment: 'agent: example' } })
 })
 
+test('lost cancellation only rereads the original queued review and never resubmits', async () => {
+  const check = { request_id: 'check', head: 'a'.repeat(40), tree: 'b'.repeat(40), manifest: 'c'.repeat(64) }
+  const requests: Record<string, unknown>[] = []
+  vi.stubGlobal('fetch', async (_url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    requests.push(input)
+    if (input.action === 'cancel') throw new Error('lost')
+    const cancelled = requests.length > 1
+    return Response.json({ ...check, ...input, operation: 'review', bound_request: 'bound', current_check: 'check',
+      check_request: 'check', completed: false, outcome: cancelled ? 'cancelled' : undefined,
+      target: { environment_id: 'remote', instance_id: 'codex-audit', system_account: 'tester' },
+      resource: { active: 2, holder: null, latest: {
+        request_id: 'review', wait_ms: 10, elapsed_ms: null, ended: cancelled, cancelled,
+      } } })
+  })
+  render(<ReviewRequest repo={repo} number={42} task="task" revision="trial" bound="bound" check={check}
+    canReview={false} csrfToken="session" revalidate={async () => true} />)
+  fireEvent.click(screen.getByText('查询审核请求'))
+  const cancel = await screen.findByRole('button', { name: '取消排队' })
+  fireEvent.click(cancel)
+  fireEvent.click(cancel)
+  expect((await screen.findByRole('alert')).textContent).toContain('取消结果待核对')
+  expect(screen.queryByText('取消排队')).toBeNull()
+  fireEvent.click(screen.getByText('查询审核请求'))
+  await screen.findByText('审核已取消，未派发')
+  expect(screen.queryByText('取消排队')).toBeNull()
+  expect(requests.map(r => r.action)).toEqual(['history', 'cancel', 'history'])
+  expect(requests[1]).toEqual({ action: 'cancel', repo, number: 42, task_id: 'task', revision: 'trial',
+    request_id: 'review', review: { bound_request: 'bound', check_request: 'check' } })
+  expect(requests[2]?.review).toMatchObject({ original: 'review' })
+})
+
+test('a queued check that wins dispatch tells the user it cannot be cancelled', async () => {
+  const check = { request_id: 'queued', head: 'a'.repeat(40), tree: 'b'.repeat(40), manifest: 'c'.repeat(64),
+    phase: 'Sent', report: null }
+  const root = { attempt_id: 'attempt', session_id: 'root', environment_id: 'work', instance_id: 'codex-work' }
+  const fetch = vi.fn(async (_url: string, options: RequestInit) => {
+    const input = JSON.parse(String(options.body))
+    const acquired = input.action === 'cancel'
+    return Response.json({ ...input, recipe: 'just_check_v1', history: [check], can_run: false,
+      cancellation: acquired ? 'acquired' : undefined, resource: {
+        active: 1, holder: acquired ? { number: 42, kind: 'just_check_v1', elapsed_ms: 12, uncertain: false } : null,
+        latest: { request_id: 'queued', wait_ms: 25, elapsed_ms: acquired ? 12 : null, ended: false },
+      } })
+  })
+  vi.stubGlobal('fetch', fetch)
+  render(<ProjectChecks repo={repo} number={42} task="task" revision="trial" bound="bound"
+    implementation={root} review={false} onCheck={() => {}} csrfToken="session" revalidate={async () => true} />)
+  fireEvent.click(screen.getByText('查询检查记录'))
+  fireEvent.click(await screen.findByRole('button', { name: '取消排队' }))
+  await screen.findByText(/已取得执行权，无法取消/)
+  expect(screen.getByText(/#42 · 检查 · 已占用/)).toBeTruthy()
+  expect(screen.queryByText('取消排队')).toBeNull()
+  expect(fetch).toHaveBeenCalledTimes(2)
+  expect(JSON.parse(String(fetch.mock.calls[1]?.[1].body))).toEqual({
+    repo, action: 'cancel', request_id: 'queued', number: 42, task_id: 'task', revision: 'trial',
+  })
+})
+
 test('a Linux sample expires independently of a waiting request and never implies host capacity', () => {
   const queue = {
     active: 2, holder: { number: 46, kind: 'just_check_v1' as const, elapsed_ms: 5000, uncertain: false },

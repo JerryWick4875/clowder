@@ -11,6 +11,12 @@ pub(crate) enum ResourceReceipt<'a> {
     Push(&'a PushReport, &'a PushRemote),
 }
 
+pub(crate) enum CancelTarget<'a> {
+    Check,
+    Push,
+    Review(&'a clowder_protocol::ReviewTarget, &'a str),
+}
+
 fn now() -> i64 {
     std::time::SystemTime::UNIX_EPOCH
         .elapsed()
@@ -88,7 +94,7 @@ pub(super) fn finish_review_slot(
 impl DevelopmentTasks<'_> {
     pub(crate) fn resource_waiting(&self, owner: i64, request: &str) -> Result<bool, StoreError> {
         Ok(self.connection().prepare(
-            "SELECT 1 FROM development_requests WHERE account_id=? AND request_id=? AND current
+            "SELECT 1 FROM development_requests WHERE account_id=? AND request_id=?
             AND snapshot->>'$.resource.queued' IS NOT NULL AND snapshot->>'$.resource.started' IS NULL
             AND snapshot->>'$.resource.ended' IS NULL"
         )?.exists(params![owner,request])?)
@@ -133,7 +139,70 @@ impl DevelopmentTasks<'_> {
     }
 
     pub(crate) fn skip_resource(&self, owner: i64, request: &str) -> Result<(), StoreError> {
-        skip(&self.connection(), owner, request)
+        skip(&self.connection(), owner, request, false)
+    }
+
+    // Serialize with acquire_resource. The original request is the only
+    // cancellation key. Never apply a stale click to the new queue head.
+    pub(crate) fn cancel_resource(
+        &self,
+        owner: i64,
+        login: i64,
+        task: &DevelopmentTask,
+        request: &str,
+        target: CancelTarget<'_>,
+    ) -> Result<&'static str, StoreError> {
+        let mut db = self.connection();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let kind = match target {
+            CancelTarget::Review(reviewer, check) => {
+                reviews::authorize(&tx, owner, login, task, reviewer)?;
+                let record = reviews::find(&tx, owner, task, Some(request))?
+                    .ok_or(StoreError::RequestConflict)?;
+                if record["check"] != check
+                    || record["request"]["probe"]["target"] != json!(reviewer)
+                {
+                    return Err(StoreError::RequestConflict);
+                }
+                clowder_protocol::REVIEW_CAPABILITY
+            }
+            CancelTarget::Check | CancelTarget::Push => {
+                reports::authorize(&tx, owner, login, task)?;
+                if current(&tx, owner, &task.task_id)?.as_ref() != Some(task) {
+                    return Err(StoreError::RequestConflict);
+                }
+                if matches!(target, CancelTarget::Check) {
+                    PROJECT_CHECK
+                } else {
+                    CANDIDATE_PUSH
+                }
+            }
+        };
+        let (started, ended, uncertain, cancelled) = tx.query_row(
+            "SELECT snapshot->>'$.resource.started' IS NOT NULL, snapshot->>'$.resource.ended' IS NOT NULL,
+             snapshot->>'$.resource.uncertain' IS 1, snapshot->>'$.resource.cancelled' IS 1
+             FROM development_requests WHERE account_id=? AND task_id=? AND request_id=?
+             AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.resource.kind'=?
+             AND snapshot->>'$.resource.queued' IS NOT NULL",
+            params![owner, task.task_id, request, task.attempt_id, kind],
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)),
+        ).optional()?.ok_or(StoreError::RequestConflict)?;
+        let result = match (started, ended) {
+            (true, true) => "ended",
+            (true, false) if uncertain => "uncertain",
+            (true, false) => "acquired",
+            (false, true) if cancelled => "cancelled",
+            (false, true) => "not_dispatched",
+            (false, false) => {
+                if kind != clowder_protocol::REVIEW_CAPABILITY && task.request_id != request {
+                    return Err(StoreError::RequestConflict);
+                }
+                skip(&tx, owner, request, true)?;
+                "cancelled"
+            }
+        };
+        tx.commit()?;
+        Ok(result)
     }
 
     pub(super) fn resource_status(
@@ -165,7 +234,7 @@ impl DevelopmentTasks<'_> {
         ).optional()?;
         let latest = tx.query_row(
             "SELECT request_id, snapshot->>'$.resource.queued', snapshot->>'$.resource.started',
-                snapshot->>'$.resource.ended'
+                snapshot->>'$.resource.ended', snapshot->>'$.resource.cancelled' IS 1
             FROM development_requests WHERE account_id=? AND task_id=?
                 AND snapshot->>'$.attempt_id'=? AND snapshot->>'$.resource.kind'=?
             ORDER BY rowid DESC LIMIT 1",
@@ -178,7 +247,8 @@ impl DevelopmentTasks<'_> {
                     "request_id": r.get::<_,String>(0)?,
                     "wait_ms": (started.or(ended).unwrap_or(time)-queued).max(0),
                     "elapsed_ms": started.map(|start|(ended.unwrap_or(time)-start).max(0)),
-                    "ended": ended.is_some()
+                    "ended": ended.is_some(),
+                    "cancelled": r.get::<_,bool>(4)?
                 }))
             },
         ).optional()?;
@@ -188,18 +258,19 @@ impl DevelopmentTasks<'_> {
 
 // Waiting requests never crossed the dispatch boundary. Keep their history
 // without treating a restart or failed preflight as a possible external write.
-fn skip(db: &Connection, owner: i64, request: &str) -> Result<(), StoreError> {
+fn skip(db: &Connection, owner: i64, request: &str, cancelled: bool) -> Result<(), StoreError> {
     let mut report = clowder_protocol::CheckReport::unknown();
     report.result = clowder_protocol::CheckResult::NotRun;
     if db.execute(
         "UPDATE development_requests SET snapshot=json_set(snapshot,
-        '$.resource.ended',?,'$.phase',coalesce(snapshot->>'$.check.prior','Terminated'),
+        '$.resource.ended',?,'$.resource.cancelled',?,'$.phase',coalesce(snapshot->>'$.check.prior','Terminated'),
         '$.revision',(snapshot->>'$.revision')+1,
         '$.check.report',json(CASE WHEN snapshot->>'$.check.recipe'=? THEN ? END))
         WHERE account_id=? AND request_id=? AND snapshot->>'$.resource.queued' IS NOT NULL
         AND snapshot->>'$.resource.started' IS NULL AND snapshot->>'$.resource.ended' IS NULL",
         params![
             now(),
+            cancelled,
             clowder_protocol::PROJECT_CHECK,
             encode(report)?,
             owner,
@@ -222,7 +293,7 @@ pub(super) fn recover(db: &Connection) -> Result<(), StoreError> {
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     for (owner, request) in queued {
-        skip(db, owner, &request)?;
+        skip(db, owner, &request, false)?;
     }
     // Fence work dispatched by an older Server too. For legacy operations
     // the only known occupation interval starts when we observe the holder.

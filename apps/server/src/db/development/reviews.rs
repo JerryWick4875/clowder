@@ -33,7 +33,7 @@ pub(super) fn authorize(
     Ok(())
 }
 
-fn find(
+pub(super) fn find(
     db: &Connection,
     owner: i64,
     task: &DevelopmentTask,
@@ -41,6 +41,7 @@ fn find(
 ) -> Result<Option<Value>, StoreError> {
     let text=db.query_row(
         "SELECT CASE
+            WHEN snapshot->>'$.resource.cancelled' IS 1 THEN json_set(snapshot->>'$.review','$.outcome','cancelled')
             WHEN phase='Terminated' THEN json_set(snapshot->>'$.review','$.outcome','skipped')
             WHEN phase='Unknown' AND snapshot->>'$.resource.ended' IS NOT NULL
                 THEN json_set(snapshot->>'$.review','$.outcome','ended')

@@ -55,7 +55,16 @@ impl Trial {
             generation,
         };
         let mut recovered = None;
-        if input.action == Action::History {
+        if input.action == Action::Cancel {
+            if push.original.is_some() {
+                return None;
+            }
+            response["cancellation"] = json!(
+                tasks
+                    .cancel_resource(owner, login, task, &input.request_id, CancelTarget::Push)
+                    .ok()?
+            );
+        } else if input.action == Action::History {
             let history = tasks.pushes(owner, task).ok()?;
             let entry = match &push.original {
                 Some(id) => history.iter().find(|e| e.request_id == *id),

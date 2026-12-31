@@ -1043,6 +1043,36 @@ fn exercise_review(interrupted: bool, released: bool) {
         db.review(1, login, &current, &wrong.probe.target, None)
             .is_err()
     );
+    if released {
+        // A review holds a side record. Withdrawing it must unblock the same candidate.
+        review("withdrawn").unwrap();
+        let target = &request.probe.target;
+        let cancel = |check| {
+            db.cancel_resource(
+                1,
+                login,
+                &current,
+                "withdrawn",
+                CancelTarget::Review(target, check),
+            )
+        };
+        assert!(cancel("other-check").is_err());
+        assert_eq!(cancel("check").unwrap(), "cancelled");
+        assert!(
+            db.acquire_resource(1, login, &current, "withdrawn", Some(target))
+                .is_err()
+        );
+        assert!(
+            db.review(1, login, &current, target, None)
+                .unwrap()
+                .is_none()
+        );
+        let (saved, resource) = db
+            .review_snapshot(1, login, &current, target, Some("withdrawn"))
+            .unwrap();
+        assert_eq!(saved.unwrap()["outcome"], "cancelled");
+        assert_eq!(resource["latest"]["cancelled"], true);
+    }
     review("review").unwrap();
     db.acquire_resource(1, login, &current, "review", Some(&request.probe.target))
         .unwrap();
@@ -1768,6 +1798,24 @@ fn one_device_runs_confirmed_requests_in_order_and_retains_an_unverified_holder(
     assert!(tasks.finish_check(1, &b, Some(&failed)).is_err());
 
     let unknown = tasks.current(1, &b.task_id).unwrap().unwrap();
+    assert_eq!(
+        tasks
+            .cancel_resource(1, login, &unknown, "check-b", CancelTarget::Check)
+            .unwrap(),
+        "uncertain"
+    );
+    assert_eq!(
+        tasks
+            .cancel_resource(
+                1,
+                login,
+                &tasks.current(1, &a.task_id).unwrap().unwrap(),
+                "retry",
+                CancelTarget::Check
+            )
+            .unwrap(),
+        "not_dispatched"
+    );
     let release =
         |report| tasks.confirm_resource_end(1, login, &unknown, ResourceReceipt::Check(&report));
     assert!(release(CheckReport::unknown()).is_err());
@@ -2043,4 +2091,117 @@ fn batch_connections_reserve_each_selected_ticket_once_and_keep_uncertain_slots(
         recover(&verified, login, Status::Unverified).unwrap(),
         verified
     );
+}
+
+#[test]
+fn cancelling_a_queued_check_preserves_its_receipt_and_allows_a_new_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let store = Store::open_initialized(&path).unwrap();
+    let login = store
+        .create_login_session(1, &[1; 32], "csrf", 0, i64::MAX)
+        .unwrap();
+    let mut tasks = store.development_tasks();
+    let bound = tasks.bind(1, login, "bound", &target()).unwrap().task;
+    let version = clowder_protocol::WorktreeVersion {
+        head: "a".repeat(40),
+        tree: "b".repeat(40),
+        manifest: "c".repeat(64),
+    };
+    let queued = tasks
+        .begin_check(1, login, "queued", &bound, &version)
+        .unwrap();
+    let cancel =
+        |user, session, task, action| tasks.cancel_resource(user, session, task, "queued", action);
+    assert!(cancel(2, login, &queued, CancelTarget::Check).is_err());
+    assert!(cancel(1, login + 1, &queued, CancelTarget::Check).is_err());
+    assert!(cancel(1, login, &bound, CancelTarget::Check).is_err());
+    assert!(cancel(1, login, &queued, CancelTarget::Push).is_err());
+    assert!(tasks.at_front(1, "queued").unwrap());
+    assert_eq!(
+        cancel(1, login, &queued, CancelTarget::Check).unwrap(),
+        "cancelled"
+    );
+    assert!(
+        tasks
+            .acquire_resource(1, login, &queued, "queued", None)
+            .is_err()
+    );
+    let ready = tasks.current(1, &bound.task_id).unwrap().unwrap();
+    assert_eq!(
+        cancel(1, login, &ready, CancelTarget::Check).unwrap(),
+        "cancelled"
+    );
+    assert_eq!(tasks.current(1, &bound.task_id).unwrap().unwrap(), ready);
+    let next = tasks
+        .begin_check(1, login, "next", &ready, &version)
+        .unwrap();
+    assert_eq!(
+        cancel(1, login, &next, CancelTarget::Check).unwrap(),
+        "cancelled"
+    );
+    tasks
+        .acquire_resource(1, login, &next, "next", None)
+        .unwrap();
+    assert_eq!(
+        tasks
+            .cancel_resource(1, login, &next, "next", CancelTarget::Check)
+            .unwrap(),
+        "acquired"
+    );
+    let (history, status) = tasks.check_snapshot(1, &next).unwrap();
+    assert!(history[0].cancelled);
+    assert_eq!(
+        history[0].report.as_ref().unwrap().result,
+        clowder_protocol::CheckResult::NotRun
+    );
+    assert!(!history[1].cancelled);
+    assert_eq!(status["holder"]["number"], 548);
+    assert_eq!(status["latest"]["ended"], false);
+}
+
+#[test]
+fn cancellation_and_dequeue_on_two_connections_have_exactly_one_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture(dir.path());
+    let store = Store::open_initialized(&path).unwrap();
+    let peer = Store::open_initialized(&path).unwrap();
+    let login = store
+        .create_login_session(1, &[1; 32], "csrf", 0, i64::MAX)
+        .unwrap();
+    let mut db = store.development_tasks();
+    let task = db.bind(1, login, "bound", &target()).unwrap().task;
+    let version = clowder_protocol::WorktreeVersion {
+        head: "a".repeat(40),
+        tree: "b".repeat(40),
+        manifest: "c".repeat(64),
+    };
+    let sent = db.begin_check(1, login, "check", &task, &version).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let (acquired, cancellation) = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            barrier.wait();
+            peer.development_tasks()
+                .acquire_resource(1, login, &sent, "check", None)
+        });
+        barrier.wait();
+        let result = db
+            .cancel_resource(1, login, &sent, "check", CancelTarget::Check)
+            .unwrap();
+        (worker.join().unwrap(), result)
+    });
+    let (history, resource) = db.check_snapshot(1, &sent).unwrap();
+    match cancellation {
+        "cancelled" => {
+            assert!(matches!(acquired, Err(StoreError::RequestConflict)));
+            assert!(resource["holder"].is_null());
+            assert!(history[0].cancelled);
+        }
+        "acquired" => {
+            acquired.unwrap();
+            assert_eq!(resource["holder"]["number"], 548);
+            assert!(!history[0].cancelled);
+        }
+        other => panic!("unexpected race outcome {other}"),
+    }
 }

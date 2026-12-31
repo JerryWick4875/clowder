@@ -189,10 +189,12 @@ impl Trial {
         {
             return None;
         }
+        let cancel = input.action == Action::Cancel;
         let saving = editing || (review.delivery.is_some() && input.action != Action::History);
         let enabled = self.registration.claim_sandbox.as_ref()?.review_verdict;
         let confirm = input.action == Action::Confirm && !saving;
         if task.claim.as_ref()?.bound_request != review.bound_request
+            || (cancel && (saving || review.original.is_some()))
             || (input.action != Action::History && !task.check_ready())
             || confirm != review.instance_id.is_some()
             || review
@@ -208,11 +210,41 @@ impl Trial {
             "request_id":input.request_id,"task_id":task.task_id,"bound_request":review.bound_request,
             "check_request":review.check_request,"target":target,"head":b.head,"tree":b.tree,"manifest":b.manifest});
         let latest = db.checks(owner, task).ok()?.pop()?;
-        let (prior, resource) = db
-            .review_snapshot(owner, login, task, target, review.original.as_deref())
+        let original = if cancel {
+            view["cancellation"] = json!(
+                db.cancel_resource(
+                    owner,
+                    login,
+                    task,
+                    &input.request_id,
+                    CancelTarget::Review(target, &review.check_request)
+                )
+                .ok()?
+            );
+            Some(input.request_id.as_str())
+        } else {
+            review.original.as_deref()
+        };
+        let (mut prior, mut resource) = db
+            .review_snapshot(owner, login, task, target, original)
             .ok()?;
+        if input.action == Action::History
+            && original.is_none()
+            && prior.is_none()
+            && resource["latest"]["cancelled"] == true
+        {
+            (prior, resource) = db
+                .review_snapshot(
+                    owner,
+                    login,
+                    task,
+                    target,
+                    resource["latest"]["request_id"].as_str(),
+                )
+                .ok()?;
+        }
         view["resource"] = resource;
-        if input.action == Action::History || saving {
+        if input.action == Action::History || saving || cancel {
             let mut prior = prior?;
             if review
                 .original
@@ -284,7 +316,7 @@ impl Trial {
             view["current_check"] = json!(latest.request_id);
             view["operation"] = prior["operation"].clone();
             view["completed"] = json!(prior["answer"].is_string());
-            if enabled && prior["answer"].is_string() {
+            if !cancel && enabled && prior["answer"].is_string() {
                 if saving && prior["check"] != review.check_request {
                     return None;
                 }

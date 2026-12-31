@@ -15,6 +15,7 @@ const DRAFT_PR: &str = "draft_pr";
 
 #[derive(Serialize)]
 pub(crate) struct CheckEntry {
+    pub cancelled: bool,
     pub request_id: String,
     pub head: String,
     pub tree: String,
@@ -119,19 +120,26 @@ impl DevelopmentTasks<'_> {
         task: &DevelopmentTask,
     ) -> Result<Vec<CheckEntry>, StoreError> {
         let mut stmt = db.prepare(
-            "SELECT snapshot, snapshot->>'$.check.report' FROM development_requests
+            "SELECT snapshot, snapshot->>'$.check.report', snapshot->>'$.resource.cancelled' IS 1 FROM development_requests
              WHERE account_id=? AND task_id=? AND snapshot->>'$.attempt_id'=?
                AND snapshot->>'$.check.recipe'=? ORDER BY snapshot->>'$.revision'",
         )?;
         let rows = stmt.query_map(
             params![owner, task.task_id, task.attempt_id, PROJECT_CHECK],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
         )?;
         rows.map(|row| {
-            let (snapshot, report) = row?;
+            let (snapshot, report, cancelled) = row?;
             let t = decode(&snapshot)?;
             let b = t.target.binding;
             Ok(CheckEntry {
+                cancelled,
                 request_id: t.request_id,
                 head: b.head,
                 tree: b.tree,
@@ -181,7 +189,8 @@ impl DevelopmentTasks<'_> {
         recipe: &str,
     ) -> Result<Vec<LocalEntry<I, R>>, StoreError> {
         let mut stmt = db.prepare(
-            "SELECT request_id,phase,snapshot->>'$.check.intent',CAST(snapshot->>'$.check.report' AS TEXT)
+            "SELECT request_id,phase,snapshot->>'$.check.intent',CAST(snapshot->>'$.check.report' AS TEXT),
+             snapshot->>'$.resource.cancelled' IS 1
             FROM development_requests WHERE account_id=? AND task_id=? AND snapshot->>'$.attempt_id'=?
             AND snapshot->>'$.check.recipe'=? ORDER BY snapshot->>'$.revision'")?;
         let rows = stmt.query_map(
@@ -192,12 +201,14 @@ impl DevelopmentTasks<'_> {
                     row.get(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, bool>(4)?,
                 ))
             },
         )?;
         rows.map(|row| {
-            let (request_id, phase, intent, report) = row?;
+            let (request_id, phase, intent, report, cancelled) = row?;
             Ok(LocalEntry {
+                cancelled,
                 request_id,
                 phase,
                 intent: serde_json::from_str(&intent).map_err(|_| StoreError::InvalidSchema)?,
@@ -637,6 +648,8 @@ impl DevelopmentTasks<'_> {
 
 #[derive(Serialize)]
 pub(crate) struct LocalEntry<I, R> {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
     pub request_id: String,
     pub phase: String,
     pub intent: I,
