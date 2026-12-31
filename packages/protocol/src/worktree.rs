@@ -89,6 +89,8 @@ pub enum WorktreeFrame {
     InspectDevelopment(Box<DevelopmentProbe>),
     DevelopmentInspection(Box<DevelopmentInspection>),
     InspectWorktree(WorktreeProbe),
+    SampleResources(WorktreeProbe),
+    ResourceSample(Box<ResourceReply>),
     WorktreeInspection(WorktreeInspection),
     RunProjectCheck(Box<ProjectCheck>),
     LookupProjectCheck {
@@ -96,6 +98,35 @@ pub enum WorktreeFrame {
         check: Box<ProjectCheck>,
     },
     ProjectReceipt(Box<ProjectReceipt>),
+}
+
+pub const RESOURCE_SAMPLE: &str = "resource_sample_v1";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceReply {
+    pub probe: WorktreeProbe,
+    pub sample: Option<ResourceSample>,
+}
+
+/// A single device observation. Neither quotas nor scheduling decisions.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceSample {
+    pub sampled_ms: u64,
+    pub cpu_idle_percent: u8,
+    pub memory_kib: u64,
+    pub disk_kib: u64,
+}
+
+impl ResourceSample {
+    pub fn valid_at(&self, now_ms: u64) -> bool {
+        self.sampled_ms > 0
+            && self.sampled_ms.abs_diff(now_ms) < 30_000
+            && self.cpu_idle_percent <= 100
+            && self.memory_kib < 1 << 53
+            && self.disk_kib < 1 << 53
+    }
 }
 
 pub const PROJECT_LOOKUP: &str = "project_lookup_v1";

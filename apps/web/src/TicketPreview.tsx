@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { Badge, Button, Input } from '@clowder/ui'
 import { BookOpenCheck, GitBranch } from 'lucide-react'
 import { DevelopmentPatch, validPatches, type Patches, type PatchIndex } from './DevelopmentPatch'
+import { ResourceScope } from './ResourceQueue'
 import { ProjectChecks } from './ProjectChecks'
 import { newRequestId } from './requestId'
 import { CandidateCommit } from './CandidateCommit'
@@ -496,16 +497,18 @@ function WorktreeBinding({ creation, index, number, repo, revision, digest, csrf
         setCommit(n => n + 1)
         setView(current => current?.can_claim ? { ...current, can_claim: false } : current)
       }} />}
-    {view?.task_id && !view.confirmation && view.candidate_push_v1 && <CandidatePush
-      key={`push-${commit}`} binding={view} csrfToken={csrfToken} revalidate={revalidate} onSubmit={() => setPush(n => n + 1)} />}
-    {sandbox && view?.draft_pr && view.task_id && view.claim_request && !view.confirmation && <CandidateDraft
-      key={`draft-${commit}-${push}`} binding={view} csrfToken={csrfToken} revalidate={revalidate} />}
-    {view?.can_claim && view.check_recipe === 'just_check_v1' &&
-      <p className={styles.note}>如需在替身领取，请先领取。先运行检查后，本次绑定只能做本地核对。</p>}
-    {view?.task_id && view.bound_request && !view.confirmation && view.check_recipe === 'just_check_v1' &&
-      <ProjectChecks key={`checks-${commit}-${push}`} bound={view.bound_request} repo={repo} revision={revision} task={view.task_id} number={number}
-        onCheck={() => setView(current => current?.can_claim ? { ...current, can_claim: false } : current)}
-        review={!!view.needs_review} csrfToken={csrfToken} revalidate={revalidate} />}
+    <ResourceScope key={view?.bound_request} connected={!!view && !!matchesConnection(live, view.environment_id, view.system_account, view.generation)}>
+      {view?.task_id && !view.confirmation && view.candidate_push_v1 && <CandidatePush
+        key={`push-${commit}`} binding={view} csrfToken={csrfToken} revalidate={revalidate} onSubmit={() => setPush(n => n + 1)} />}
+      {sandbox && view?.draft_pr && view.task_id && view.claim_request && !view.confirmation && <CandidateDraft
+        key={`draft-${commit}-${push}`} binding={view} csrfToken={csrfToken} revalidate={revalidate} />}
+      {view?.can_claim && view.check_recipe === 'just_check_v1' &&
+        <p className={styles.note}>如需在替身领取，请先领取。先运行检查后，本次绑定只能做本地核对。</p>}
+      {view?.task_id && view.bound_request && !view.confirmation && view.check_recipe === 'just_check_v1' &&
+        <ProjectChecks key={`checks-${commit}-${push}`} bound={view.bound_request} repo={repo} revision={revision} task={view.task_id} number={number}
+          onCheck={() => setView(current => current?.can_claim ? { ...current, can_claim: false } : current)}
+          review={!!view.needs_review} csrfToken={csrfToken} revalidate={revalidate} />}
+    </ResourceScope>
     {sandbox && view?.reports && view.task_id && view.actor && view.claim_request && !view.confirmation &&
       <ReportIssue repo={repo} revision={revision} number={number} task={view.task_id} actor={view.actor}
         claim={view.claim_request} review={!!view.needs_review} csrfToken={csrfToken} revalidate={revalidate} />}

@@ -199,6 +199,27 @@ pub(super) fn pin_checkout(
     deadline: Instant,
     cancelled: &AtomicBool,
 ) -> Option<WorktreeState<(ValidatedGitRepo, PinnedAllowedRoot, ScannedFileSnapshot)>> {
+    pin_with(p, deadline, cancelled, build_shadow_git_dir)
+}
+
+pub(super) fn verify_directory(
+    permit: &WorktreePermit,
+    fd: BorrowedFd<'_>,
+    index: usize,
+) -> Option<()> {
+    let st = fstat_fd(fd).ok()?;
+    ((st.st_dev, st.st_ino) == permit.directories[index]
+        && st.st_uid == permit.uid
+        && (index != 0 || st.st_mode & 0o077 == 0))
+        .then_some(())
+}
+
+pub(super) fn pin_with<S>(
+    p: &WorktreePermit,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    prepare: PrepareShadow<S>,
+) -> Option<WorktreeState<(ValidatedGitRepo<S>, PinnedAllowedRoot, ScannedFileSnapshot)>> {
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != p.uid {
         return None;
@@ -213,22 +234,19 @@ pub(super) fn pin_checkout(
         || work.canonical_path() == root
         || !common.canonical_path().starts_with(root)
         || common.canonical_path() == root
-        || fstat_fd(project.fd()).ok()?.st_mode & 0o077 != 0
     {
         return None;
     }
     for (dir, index) in [(&project, 0), (&work, 1), (&common, 3)] {
-        let st = fstat_fd(dir.fd()).ok()?;
-        if (st.st_dev, st.st_ino) != p.directories[index] || st.st_uid != p.uid {
-            return None;
-        }
+        verify_directory(p, dir.fd(), index)?;
     }
-    let repo = resolve_and_validate_repo(
+    let repo = resolve_with(
         work.canonical_path(),
         std::slice::from_ref(&work),
         std::slice::from_ref(&common),
         deadline,
         cancelled,
+        prepare,
     )
     .ok()?;
     if repo.commondir_canonical != common.canonical_path()
@@ -236,12 +254,9 @@ pub(super) fn pin_checkout(
     {
         return None;
     }
-    let git = fstat_fd(repo.gitdir_fd.as_fd()).ok()?;
-    if (git.st_dev, git.st_ino) != p.directories[2] || git.st_uid != p.uid {
-        return None;
-    }
+    verify_directory(p, repo.gitdir_fd.as_fd(), 2)?;
     let (reference, head_snapshot, _, _) =
-        read_pointer_line_snapshot(repo.gitdir_fd.as_fd(), "HEAD", git.st_dev).ok()?;
+        read_pointer_line_snapshot(repo.gitdir_fd.as_fd(), "HEAD", repo.gitdir_dev).ok()?;
     if reference != format!("ref: refs/heads/{}", p.branch) {
         return Some(WorktreeState::Changed);
     }

@@ -62,6 +62,8 @@ struct CheckRegistration {
     task_worktree_v1: Option<clowder_protocol::TaskWorktreePermit>,
     binding: WorktreePermit,
     check_recipe: Option<String>,
+    #[serde(default)]
+    resource_sample_v1: bool,
     candidate_commit_v1: Option<clowder_protocol::CommitPermit>,
     candidate_push_v1: Option<clowder_protocol::PushPermit>,
 }
@@ -81,6 +83,7 @@ struct ConnectOnceRequest<'a, F> {
     binding: Option<Arc<WorktreePermit>>,
     creation: Option<(PathBuf, clowder_protocol::TaskWorktreePermit)>,
     check_state: Option<PathBuf>,
+    resource_sample: bool,
     commit_state: Option<(PathBuf, clowder_protocol::CommitPermit)>,
     push_state: Option<(PathBuf, clowder_protocol::PushPermit)>,
     bridge_runtime: Option<Arc<BridgeRuntimeInstance>>,
@@ -163,6 +166,7 @@ where
         binding,
         creation,
         check_state,
+        resource_sample,
         commit_state,
         push_state,
         bridge_runtime,
@@ -196,6 +200,12 @@ where
         request.headers_mut().append(
             clowder_protocol::DAEMON_CAPABILITIES_HEADER,
             HeaderValue::from_static(clowder_protocol::CANDIDATE_PUSH),
+        );
+    }
+    if resource_sample {
+        request.headers_mut().append(
+            clowder_protocol::DAEMON_CAPABILITIES_HEADER,
+            HeaderValue::from_static(clowder_protocol::RESOURCE_SAMPLE),
         );
     }
     if check_state.is_some() {
@@ -643,6 +653,22 @@ where
                             }
                             #[cfg(not(target_os="linux"))]
                             let _=(local,state,grant,request);
+                        } else if resource_sample && let Some(permit) = inspection
+                            && let Ok(StrictJson(WorktreeFrame::SampleResources(probe))) = serde_json::from_str::<StrictJson<WorktreeFrame>>(text.as_str())
+                        {
+                            #[cfg(target_os="linux")]
+                            {
+                                let (git, permit, replies) = (git.clone(), permit.clone(), out_tx.clone());
+                                git_tasks.spawn_blocking(move || {
+                                    let sample = git.sample_resources(&permit, &probe, server_generation);
+                                    let reply = WorktreeFrame::ResourceSample(Box::new(clowder_protocol::ResourceReply { probe, sample }));
+                                    if let Ok(text) = serde_json::to_string(&reply) {
+                                        let _ = replies.send(Message::Text(text.into()));
+                                    }
+                                });
+                            }
+                            #[cfg(not(target_os="linux"))]
+                            let _ = (permit, probe);
                         } else if let Some(permit) = inspection
                             && let Ok(WorktreeFrame::InspectWorktree(probe)) = serde_json::from_str(text.as_str())
                         {
@@ -880,6 +906,7 @@ async fn run_connect_with_runtime_dir(
     let mut development = None;
     let mut creation = None;
     let mut check_state = None;
+    let mut resource_sample = false;
     let mut commit_state = None;
     let mut push_state = None;
     let binding = if args.binding_trial {
@@ -905,6 +932,9 @@ async fn run_connect_with_runtime_dir(
                         || entry.candidate_commit_v1.is_some()
                         || args.instances.is_some()
                 })
+                || entry.resource_sample_v1
+                    && (!cfg!(target_os = "linux")
+                        || entry.check_recipe.is_none() && entry.candidate_push_v1.is_none())
                 || !state_dir.is_absolute()
                 || entry.check_recipe.as_ref().is_some_and(|v| {
                     v != clowder_protocol::PROJECT_CHECK
@@ -925,6 +955,7 @@ async fn run_connect_with_runtime_dir(
             creation = entry
                 .task_worktree_v1
                 .map(|grant| (state_dir.clone(), grant));
+            resource_sample = entry.resource_sample_v1;
             check_state = entry.check_recipe.map(|_| state_dir.clone());
             commit_state = entry.candidate_commit_v1.map(|v| (state_dir.clone(), v));
             push_state = entry.candidate_push_v1.map(|v| (state_dir.clone(), v));
@@ -1079,6 +1110,7 @@ async fn run_connect_with_runtime_dir(
                 binding: binding.clone(),
                 creation: creation.clone(),
                 check_state: check_state.clone(),
+                resource_sample,
                 commit_state: commit_state.clone(),
                 push_state: push_state.clone(),
                 bridge_runtime: bridge_runtime.clone(),

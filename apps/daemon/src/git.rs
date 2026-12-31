@@ -535,6 +535,7 @@ mod linux_git {
     mod commit;
     mod create;
     mod push;
+    mod resources;
     use super::*;
     use std::ffi::{CStr, CString, OsString};
     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -628,7 +629,7 @@ mod linux_git {
         let _ = std::fs::remove_dir_all(path);
     }
 
-    pub struct ValidatedGitRepo {
+    pub struct ValidatedGitRepo<S = ShadowGitDir> {
         pub workspace_canonical: PathBuf,
         pub gitdir_canonical: PathBuf,
         pub commondir_canonical: PathBuf,
@@ -653,7 +654,7 @@ mod linux_git {
         commondir_worktree_config: ScannedFileSnapshot,
         gitdir_config: ScannedFileSnapshot,
         gitdir_worktree_config: ScannedFileSnapshot,
-        shadow: ShadowGitDir,
+        shadow: S,
     }
 
     /// Keep one event queue for the entire request, including all Git subprocesses.
@@ -731,7 +732,7 @@ mod linux_git {
         }
     }
 
-    impl ValidatedGitRepo {
+    impl<S> ValidatedGitRepo<S> {
         /// Re-verify every pinned root, path component from pinned root to
         /// workspace/gitdir/commondir, worktree bidirectional metadata, and all
         /// scanned config file inodes + SHA-256 digests before/after `git` runs.
@@ -2183,6 +2184,27 @@ mod linux_git {
         deadline: Instant,
         cancelled: &AtomicBool,
     ) -> Result<ValidatedGitRepo, GitOpError> {
+        resolve_with(
+            canonical_root,
+            pinned_workspace_roots,
+            pinned_metadata_roots,
+            deadline,
+            cancelled,
+            build_shadow_git_dir,
+        )
+    }
+
+    type PrepareShadow<S> =
+        fn(&ShadowSource<'_>, &SafeGitConfigSummary, Instant, &AtomicBool) -> Result<S, GitOpError>;
+
+    fn resolve_with<S>(
+        canonical_root: &Path,
+        pinned_workspace_roots: &[PinnedAllowedRoot],
+        pinned_metadata_roots: &[PinnedAllowedRoot],
+        deadline: Instant,
+        cancelled: &AtomicBool,
+        prepare: PrepareShadow<S>,
+    ) -> Result<ValidatedGitRepo<S>, GitOpError> {
         let (workspace_fd, workspace_st, workspace_pinned) = open_dir_under_pinned(
             canonical_root,
             pinned_workspace_roots,
@@ -2256,7 +2278,7 @@ mod linux_git {
                     "config.worktree",
                     gitdir_st.st_dev,
                 )?;
-                let shadow = build_shadow_git_dir(
+                let shadow = prepare(
                     &ShadowSource {
                         gitdir_fd: gitdir_fd.as_fd(),
                         gitdir_dev: gitdir_st.st_dev,
@@ -2415,7 +2437,7 @@ mod linux_git {
                 safe_config.merge_from(&c_wt_summary);
                 safe_config.merge_from(&g_summary);
                 safe_config.merge_from(&g_wt_summary);
-                let shadow = build_shadow_git_dir(
+                let shadow = prepare(
                     &ShadowSource {
                         gitdir_fd: gitdir_fd.as_fd(),
                         gitdir_dev: gitdir_st.st_dev,
@@ -4715,6 +4737,19 @@ mod unit_tests {
             let original = inspect(probe.clone()).await.unwrap();
             assert_eq!(original.head.len(), 40);
             assert_eq!(original.manifest.len(), 64);
+            let sample = service.sample_resources(&permit, &probe, Some(1)).unwrap();
+            assert!(sample.cpu_idle_percent <= 100 && sample.sampled_ms > 0);
+            assert!(service.sample_resources(&permit, &probe, Some(2)).is_none());
+            let during_sample = fx.service().with_after_validate_hook(Arc::new({
+                let root = project.clone();
+                move || {
+                    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap()
+                }
+            }));
+            let sample = during_sample.sample_resources(&permit, &probe, Some(1));
+            assert_eq!(project.metadata().unwrap().mode() & 0o777, 0o755);
+            assert!(sample.is_none());
+            std::fs::set_permissions(project, std::fs::Permissions::from_mode(0o700)).unwrap();
             let mut local = permit.clone();
             local.session_id = "new".into();
             let scope = clowder_protocol::DevelopmentScope {
@@ -4890,6 +4925,11 @@ mod unit_tests {
             for index in 0..4 {
                 let mut moved = probe.clone();
                 moved.permit.directories[index].1 += 1;
+                assert!(
+                    service
+                        .sample_resources(&moved.permit, &moved, Some(1))
+                        .is_none()
+                );
                 assert!(
                     service
                         .inspect_worktree(&moved.permit, moved.clone(), Some(1))

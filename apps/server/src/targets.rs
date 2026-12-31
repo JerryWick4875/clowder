@@ -420,6 +420,7 @@ enum RepositoryAction {
     Commit,
     Git,
     Inspect,
+    Sample,
     Check,
     Candidate,
 }
@@ -434,6 +435,7 @@ enum RepositoryReply {
     Check(Box<clowder_protocol::ProjectReceipt>),
     Git(GitResponse),
     Inspection(WorktreeInspection),
+    Sample(Box<clowder_protocol::ResourceReply>),
     Candidate(Box<clowder_protocol::CandidateComparison>),
 }
 
@@ -993,6 +995,7 @@ pub struct DaemonCapabilities {
     pub patch: bool,
     pub candidate_diff: bool,
     pub worktree_inspection: bool,
+    pub resource_sample: bool,
     pub project_check: bool,
     pub project_lookup: bool,
     pub candidate_commit: bool,
@@ -5228,6 +5231,14 @@ impl TargetBroker {
         self.complete_read(pending, RepositoryReply::Development(response))
     }
 
+    pub(crate) fn complete_sample(
+        &self,
+        pending: &GitPendingMap,
+        reply: Box<clowder_protocol::ResourceReply>,
+    ) -> bool {
+        self.complete_read(pending, RepositoryReply::Sample(reply))
+    }
+
     pub(crate) fn complete_inspection(
         &self,
         pending: &GitPendingMap,
@@ -5270,6 +5281,7 @@ impl TargetBroker {
             RepositoryReply::Git(git) => &git.request_id,
             RepositoryReply::Patch(reply) => &reply.request.target.probe.request_id,
             RepositoryReply::Development(reply) => &reply.request.probe.request_id,
+            RepositoryReply::Sample(reply) => &reply.probe.request_id,
             RepositoryReply::Inspection(reply) => &reply.probe.request_id,
             RepositoryReply::Candidate(reply) => &reply.request.probe.request_id,
         };
@@ -5495,6 +5507,38 @@ impl TargetBroker {
         .then_some(*reply)
     }
 
+    pub(crate) async fn sample_resources(
+        &self,
+        probe: WorktreeProbe,
+    ) -> Option<clowder_protocol::ResourceSample> {
+        let payload = serde_json::to_string(&WorktreeFrame::SampleResources(probe.clone())).ok()?;
+        let RepositoryReply::Sample(reply) = self
+            .exchange_repository(
+                probe.request_id.clone(),
+                probe.permit.environment_id.clone(),
+                probe.permit.session_id.clone(),
+                probe.generation,
+                payload,
+                RepositoryAction::Sample,
+            )
+            .await
+            .ok()?
+        else {
+            return None;
+        };
+        let sample = reply.sample?;
+        let now = std::time::UNIX_EPOCH
+            .elapsed()
+            .ok()?
+            .as_millis()
+            .try_into()
+            .ok()?;
+        (reply.probe == probe
+            && sample.valid_at(now)
+            && self.is_generation_current(&probe.permit.environment_id, probe.generation))
+        .then_some(sample)
+    }
+
     pub(crate) async fn inspect_worktree(
         &self,
         probe: WorktreeProbe,
@@ -5716,6 +5760,7 @@ impl TargetBroker {
                         | RepositoryAction::Review
                         | RepositoryAction::Creation
                 ) && !entry.daemon_capabilities.worktree_inspection
+                || action == RepositoryAction::Sample && !entry.daemon_capabilities.resource_sample
                 || action == RepositoryAction::Push && !entry.daemon_capabilities.candidate_push
                 || action == RepositoryAction::Commit && !entry.daemon_capabilities.candidate_commit
                 || action == RepositoryAction::Check && !entry.daemon_capabilities.project_check
@@ -5806,6 +5851,8 @@ impl TargetBroker {
             RepositoryAction::Check | RepositoryAction::Commit | RepositoryAction::Push
         ) {
             Duration::from_secs(6 * 3600)
+        } else if action == RepositoryAction::Sample {
+            Duration::from_secs(2)
         } else if matches!(action, RepositoryAction::Patch | RepositoryAction::Review) {
             Duration::from_secs(100)
         } else {
@@ -6750,7 +6797,61 @@ mod file_broker_tests {
             authority: 1,
         };
         assert!(broker.inspect_development(request.clone()).await.is_err());
+        assert!(
+            broker
+                .sample_resources(request.probe.clone())
+                .await
+                .is_none()
+        );
         assert!(old.git_outbound.try_recv().is_err());
+
+        let mut device = broker
+            .connect_with_capabilities(
+                "env_git",
+                DaemonCapabilities {
+                    worktree_inspection: true,
+                    resource_sample: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        for case in ["current", "other_tree", "invalid", "stale", "disconnected"] {
+            let mut probe = request.probe.clone();
+            probe.generation = device.generation;
+            let work = tokio::spawn({
+                let broker = broker.clone();
+                let probe = probe.clone();
+                async move { broker.sample_resources(probe).await }
+            });
+            let frame = device.git_outbound.recv().await.unwrap();
+            assert!(
+                matches!(serde_json::from_str(&frame.payload), Ok(WorktreeFrame::SampleResources(p)) if p == probe)
+            );
+            if case == "other_tree" {
+                probe.permit.directories[1].1 += 1;
+            }
+            let mut sample = clowder_protocol::ResourceSample {
+                sampled_ms: std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64,
+                cpu_idle_percent: 20,
+                memory_kib: 1024,
+                disk_kib: 4096,
+            };
+            match case {
+                "invalid" => sample.cpu_idle_percent = 101,
+                "stale" => sample.sampled_ms -= 31_000,
+                "disconnected" => broker.release_connection("env_git", device.generation),
+                _ => {}
+            }
+            let reply = clowder_protocol::ResourceReply {
+                probe,
+                sample: Some(sample),
+            };
+            assert_eq!(
+                broker.complete_sample(&device.git_pending, Box::new(reply)),
+                case != "disconnected"
+            );
+            assert_eq!(work.await.unwrap().is_some(), case == "current");
+        }
         let mut active = broker
             .connect_with_capabilities(
                 "env_git",

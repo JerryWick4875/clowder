@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Button } from '@clowder/ui'
 import type { Binding } from './TicketPreview'
-import { ResourceQueue, type ResourceStatus } from './ResourceQueue'
+import { ResourceQueue, useResourceStatus } from './ResourceQueue'
 import { newRequestId } from './requestId'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
@@ -50,7 +50,7 @@ export function CandidatePush({ binding, csrfToken, revalidate, onSubmit }: {
 }) {
   const [preview, setPreview] = useState<Preview>()
   const [original, setOriginal] = useState('')
-  const [resource, setResource] = useState<ResourceStatus>()
+  const [resource, setResource] = useResourceStatus()
   const [history, setHistory] = useState<Entry[]>()
   const [observed, setObserved] = useState<Remote>()
   const [error, setError] = useState('')
@@ -100,10 +100,12 @@ export function CandidatePush({ binding, csrfToken, revalidate, onSubmit }: {
       const unsettled = data.history.some((e: Entry) => e.phase === 'Sent' || e.phase === 'Unknown')
       setReady(!confirm && data.can_run === true && !missing && !unsettled)
       setHistory(data.history)
-      setResource(data.resource)
+      setResource(data.resource, action)
       setObserved(data.observed)
     } catch {
-      if (!controller.signal.aborted) setError(action === 'inspect'
+      if (controller.signal.aborted) return
+      setResource(undefined, action)
+      setError(action === 'inspect'
         ? '无法核对推送目标。请先核实本次提交、独占分支、原钩子和远端旧值。'
         : '无法确认结果，请查询原推送请求，不要重发。')
     } finally {

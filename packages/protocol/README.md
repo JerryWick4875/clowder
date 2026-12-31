@@ -81,3 +81,7 @@
 协议 1 单独协商 `project_lookup_v1`。仅支持 `just_check_v1` 的专用 Daemon 可声明。Server 发送 [lookup_project_check](src/worktree.rs)，`generation` 为当前连接代次，`check` 保留原请求、原代次、授权修订、任务、尝试和完整候选版本。Daemon 核对本机登记后只读查询，使用原 `project_receipt` 回显和报告。无匹配回执或旧端缺少能力时保留待核对，不回退到执行帧。
 
 仅声明 `review_v1` 的专用审核端可另行协商 `review_lookup_v1`。`lookup_review` 携带当前连接代次和原 `request`。按原身份、子请求号、委派号和指纹只读核实结束。仅接受原请求完全匹配且当前代次有效的 `review_reply` 中的 `ended`。无此能力或无完整记录时保留占用，不启动新审核或取回正文。
+
+## 开发设备资源采样
+
+协议 1 另行协商 [resource_sample_v1](src/worktree.rs)。仅限两端显式登记的 Linux 工作树。Server 发送 `sample_resources`，包含新的请求号、原连接代次和完整工作树许可。`resource_sample` 回显原 `probe`，附 `sample` 或 `null`。样本只含四个非负整数，包括 Unix 毫秒 `sampled_ms`、CPU 空闲百分比 `cpu_idle_percent`（0 到 100）、可用内存 `memory_kib` 和工作树可用磁盘 `disk_kib`（均为 KiB）。回显不符、与接收时间相差至少 30 秒或数值越界时丢弃。无此能力时不发探测，不回退为检查命令。
