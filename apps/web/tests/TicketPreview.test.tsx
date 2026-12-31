@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, test, vi } from 'vitest'
 import { ProofPublication } from '../src/ProofPublication'
+import { ResourceQueue } from '../src/ResourceQueue'
 import { ReviewRequest } from '../src/ReviewRequest'
 import { TicketPreview } from '../src/TicketPreview'
 
@@ -206,6 +207,31 @@ test('claim requires the displayed assignee, labels and comment and only queries
   expect(requests.map(data => data.action)).toEqual(['lookup', 'inspect_claim', 'lookup', 'inspect_claim', 'claim', 'lookup'])
   expect(requests[4]).toMatchObject({ request_id: requests[3]?.request_id, confirmation: 'preview',
     approvals: { actor: 'tester', add: 'in-progress', remove: 'ready-for-agent', comment: 'agent: example' } })
+})
+
+test('a Linux sample expires independently of a waiting request and never implies host capacity', () => {
+  const queue = {
+    active: 2, holder: { number: 46, kind: 'just_check_v1' as const, elapsed_ms: 5000, uncertain: false },
+    latest: { request_id: 'push', wait_ms: 2500, elapsed_ms: null, ended: false },
+  }
+  vi.useFakeTimers()
+  try {
+    const sample = { sampled_ms: Date.now(), cpu_idle_percent: 38, memory_kib: 1048576, disk_kib: 512 }
+    const { rerender } = render(<ResourceQueue value={{ ...queue, sample }} />)
+    expect(screen.getByText(/CPU 空闲 38%/)).toBeTruthy()
+    expect(screen.getByText(/可用内存 1 GiB/)).toBeTruthy()
+    expect(screen.getByText(/工作树磁盘可用 512 KiB/)).toBeTruthy()
+    expect(screen.getByText(/同宿主限制未知/)).toBeTruthy()
+    act(() => vi.advanceTimersByTime(30_000))
+    expect(screen.getByText(/采样已过期/)).toBeTruthy()
+    expect(screen.queryByText(/38%/)).toBeNull()
+    rerender(<ResourceQueue value={{ ...queue, sample: null }} />)
+    expect(screen.getByText(/设备资源未知/)).toBeTruthy()
+    expect(screen.getByText(/排队中 · 等待 2 秒/)).toBeTruthy()
+    expect(screen.getByText(/设备重任务 1\/1/)).toBeTruthy()
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 test('project checks require a fresh version and never retry a lost confirmation', async () => {
@@ -495,6 +521,61 @@ test('candidate push approves only the displayed target once and reads the same 
 })
 
 const online = { id: 'env', system_account: 'alice', status: 'online', schedulable: true, connection_generation: 2 } as const
+test('binding loss invalidates Linux samples across queues and fences late history without losing receipts', async () => {
+  const trial = { repo, revision: 'trial', csrfToken: 'session', revalidate: async () => true, binding: true }
+  const sample = { sampled_ms: Date.now(), cpu_idle_percent: 38, memory_kib: 1024, disk_kib: 512 }
+  let hold: Promise<void> | undefined
+  let unknown = false
+  vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+    const body = { ...JSON.parse(String(options.body)), task_id: 'task', branch: 'demo', directory: '/work',
+      base: 'a'.repeat(40), bound_request: 'bound' }
+    if (url === '/api/github/binding') return Response.json({ ...body, session_id: 'root', environment_id: 'env',
+      instance_id: 'tool', generation: 2, system_account: 'alice', needs_review: false, candidate_push_v1: true,
+      check_recipe: 'just_check_v1' })
+    if (url === '/api/github/check') await hold
+    return Response.json({ ...body, recipe: 'just_check_v1', history: [], resource: {
+      active: 2, sample: unknown ? null : sample,
+      holder: { number: 46, kind: 'just_check_v1', elapsed_ms: 5000, uncertain: false },
+      latest: { request_id: 'queued', wait_ms: 2500, elapsed_ms: null, ended: false },
+    } })
+  })
+  const page = <TicketPreview {...trial} live={[online]} />
+  const { rerender } = render(page)
+  fireEvent.change(screen.getByLabelText('票号'), { target: { value: '42' } })
+  fireEvent.click(screen.getByText('查询绑定'))
+  const push = await screen.findByText('查询推送记录')
+  const check = screen.getByText('查询检查记录')
+  fireEvent.click(push)
+  await screen.findByText(/CPU 空闲 38%/)
+  let release!: () => void
+  hold = new Promise(resolve => { release = resolve })
+  fireEvent.click(check)
+  rerender(<TicketPreview {...trial} live={[{ ...online, status: 'offline', connection_generation: null }]} />)
+  expect(screen.queryByText(/CPU 空闲/)).toBeNull()
+  expect(screen.getByText(/设备重任务 1\/1/)).toBeTruthy()
+  expect(screen.getByText(/等待 2 秒/)).toBeTruthy()
+  expect(screen.getByText('本次尝试还没有推送记录。')).toBeTruthy()
+  rerender(page)
+  release()
+  await screen.findByText('暂无检查记录')
+  expect(screen.queryByText(/CPU 空闲/)).toBeNull()
+  for (const live of [null, [{ ...online, status: 'revoked' as const }], [{ ...online, connection_generation: 3 }]]) {
+    fireEvent.click(push)
+    await screen.findByText(/CPU 空闲 38%/)
+    rerender(<TicketPreview {...trial} live={live} />)
+    expect(screen.queryByText(/CPU 空闲/)).toBeNull()
+    rerender(page)
+    expect(screen.queryByText(/CPU 空闲/)).toBeNull()
+  }
+  fireEvent.click(push)
+  await screen.findByText(/CPU 空闲 38%/)
+  unknown = true
+  fireEvent.click(check)
+  await screen.findByText('暂无检查记录')
+  expect(screen.queryByText(/CPU 空闲/)).toBeNull()
+  expect(screen.getAllByText(/设备资源未知/)).toHaveLength(2)
+})
+
 const developmentTrial = { repo, revision: 'trial', csrfToken: 'session', revalidate: async () => true, development: true, live: [online] }
 
 test('development approval names the new root and file scope and recovers only by request', async () => {

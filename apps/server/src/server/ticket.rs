@@ -18,6 +18,8 @@ struct Registration {
     batch_v1: Option<Vec<BatchPermit>>,
     task_worktree_v1: Option<clowder_protocol::TaskWorktreePermit>,
     check_recipe: Option<String>,
+    #[serde(default)]
+    resource_sample_v1: bool,
     review_v1: Option<clowder_protocol::ReviewTarget>,
     candidate_commit_v1: Option<clowder_protocol::CommitPermit>,
     candidate_push_v1: Option<clowder_protocol::PushPermit>,
@@ -157,6 +159,9 @@ impl Registration {
                         .iter()
                         .all(|s| !clowder_github::contains_secret(s))
             })
+            && (!record.resource_sample_v1
+                || record.check_recipe.is_some()
+                || record.candidate_push_v1.is_some())
             && (!record.proof_drafts || record.check_recipe.is_some())
             && record
                 .check_recipe

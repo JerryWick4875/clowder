@@ -3,7 +3,7 @@ import { Button } from '@clowder/ui'
 import { ProofPublication } from './ProofPublication'
 import { ReviewRequest } from './ReviewRequest'
 import { ProofDraft } from './ProofDraft'
-import { ResourceQueue, type ResourceStatus } from './ResourceQueue'
+import { ResourceQueue, useResourceStatus } from './ResourceQueue'
 import { newRequestId } from './requestId'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
@@ -96,7 +96,7 @@ function Receipt({ entry, first }: { entry: Entry; first: boolean }) {
 }
 
 export function ProjectChecks({ bound, task, number, repo, revision, review, onCheck, csrfToken, revalidate }: Props) {
-  const [resource, setResource] = useState<ResourceStatus>()
+  const [resource, setResource] = useResourceStatus()
   const [history, setHistory] = useState<Entry[]>()
   const [proofs, setProofs] = useState<{ current?: string; publish: boolean; review: boolean; available: boolean }>()
   const [saved, setSaved] = useState(0)
@@ -143,9 +143,10 @@ export function ProjectChecks({ bound, task, number, repo, revision, review, onC
       setProofs(data.proof_drafts === true ? { current: data.proof_check, publish: data.proof_publication === true,
         review: data.review_v1 === true, available: data.review_available === true } : undefined)
       setHistory(data.history)
-      setResource(data.resource)
+      setResource(data.resource, action)
     } catch {
       if (!controller.signal.aborted) {
+        setResource(undefined, action)
         setError(true)
         if (action === 'confirm') setCanRun(false)
       }

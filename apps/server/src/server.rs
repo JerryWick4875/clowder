@@ -7520,6 +7520,10 @@ async fn daemon_websocket(
             candidate_push: https_only.is_some()
                 && daemon_supports(&headers, clowder_protocol::CANDIDATE_PUSH),
             project_check: daemon_supports(&headers, clowder_protocol::PROJECT_CHECK),
+            resource_sample: https_only.is_some()
+                && daemon_supports(&headers, clowder_protocol::RESOURCE_SAMPLE)
+                && (daemon_supports(&headers, clowder_protocol::PROJECT_CHECK)
+                    || daemon_supports(&headers, clowder_protocol::CANDIDATE_PUSH)),
             project_lookup: daemon_supports(&headers, clowder_protocol::PROJECT_LOOKUP),
             worktree_inspection: daemon_supports(&headers, clowder_protocol::WORKTREE_CAPABILITY),
             candidate_diff: https_only.is_some()
@@ -8926,6 +8930,10 @@ async fn run_daemon_reader<St>(
                             && let Ok(clowder_protocol::WorktreeFrame::DevelopmentInspection(response))=serde_json::from_str(text.as_str())
                         {
                             state.targets.complete_development(&git_pending,response);
+                        } else if frame_type==Some("resource_sample")
+                            && let Ok(StrictJson(clowder_protocol::WorktreeFrame::ResourceSample(reply)))=serde_json::from_str::<StrictJson<clowder_protocol::WorktreeFrame>>(text.as_str())
+                        {
+                            state.targets.complete_sample(&git_pending,reply);
                         } else if frame_type==Some("worktree_inspection")
                             && let Ok(clowder_protocol::WorktreeFrame::WorktreeInspection(response))=serde_json::from_str(text.as_str())
                         {

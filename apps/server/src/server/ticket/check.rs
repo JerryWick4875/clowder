@@ -150,7 +150,12 @@ pub(in crate::server) async fn handle(
     let response = trial.check(&state, browser.session_id, &input, &task, p);
     let seconds = if input.review.is_some() { 40 } else { 15 };
     match tokio::time::timeout(Duration::from_secs(seconds), response).await {
-        Ok(Some(data)) => {
+        Ok(Some(mut data)) => {
+            if input.action == Action::History && data["resource"].is_object() {
+                // Sampling must never block access to a receipt or grant action rights.
+                data["resource"]["sample"] =
+                    json!(trial.sample(&state, browser.session_id, &task, p).await);
+            }
             if !matches!(
                 state
                     .store
@@ -166,6 +171,48 @@ pub(in crate::server) async fn handle(
 }
 
 impl Trial {
+    async fn sample(
+        &self,
+        state: &AppState,
+        login: i64,
+        task: &DevelopmentTask,
+        permit: &WorktreePermit,
+    ) -> Option<clowder_protocol::ResourceSample> {
+        let owner = self.registration.account_id;
+        let tasks = state.store.development_tasks();
+        let binding = &task.target.binding;
+        let authorized = || {
+            let current = tasks.for_worktree(owner, binding.worktree).ok()??;
+            tasks.check_root(owner, permit).ok()?;
+            (current.task_id == task.task_id
+                && current.attempt_id == task.attempt_id
+                && current.target == task.target
+                && state
+                    .store
+                    .is_login_session_valid(login, auth::now_unix_secs())
+                    .ok()?)
+            .then_some(())
+        };
+        if !self.registration.resource_sample_v1 || binding.authority_revision != self.authority {
+            return None;
+        }
+        authorized()?;
+        let sample = state
+            .targets
+            .sample_resources(WorktreeProbe {
+                request_id: auth::generate_token(),
+                generation: binding.generation,
+                permit: permit.clone(),
+            })
+            .await?;
+        state.targets.with_generation_current(
+            &permit.environment_id,
+            binding.generation,
+            authorized,
+        )??;
+        Some(sample)
+    }
+
     async fn ticket_digest(&self, task: &DevelopmentTask, number: i64) -> Option<String> {
         let mock = self.registration.claim_sandbox.as_ref()?;
         let preview = if task.claim.is_some() {

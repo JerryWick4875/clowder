@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Button } from '@clowder/ui'
-import { ResourceQueue, type ResourceStatus } from './ResourceQueue'
+import { ResourceQueue, useResourceStatus } from './ResourceQueue'
 import { newRequestId } from './requestId'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
@@ -39,7 +39,6 @@ type View = {
   head: string
   squash?: Squash
   acceptance?: Acceptance
-  resource?: ResourceStatus
   operation: string
   check_request: string
   current_check?: string
@@ -67,6 +66,7 @@ type View = {
 
 export function ReviewRequest({ repo, number, task, revision, bound, check, canReview, csrfToken, revalidate }: Props) {
   const [view, setView] = useState<View>()
+  const [resource, setResource] = useResourceStatus()
   const [original, setOriginal] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -151,9 +151,11 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
         !await revalidate(signal)) throw new Error()
       signal.throwIfAborted()
       if (!inspect) setOriginal(data.operation)
+      setResource(data.resource, action)
       setView(data)
     } catch {
       if (controller.signal.aborted) return
+      setResource(undefined, action)
       setView(undefined)
       setError(merging ? (confirm ? '压缩合并待核对。请查询审核请求，不要补发。'
         : '无法核实合并条件。请查询审核请求，重新核对版本和权限。') : accepting ? (confirm ? '本票回写待核对。请查询审核请求，不要补发。'
@@ -182,7 +184,7 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
       {busy && <p role="status">正在核对审核请求…</p>}
       {original && <div>审核请求 {original}</div>}
       {error && <p role="alert" className={styles.error}>{error}</p>}
-      <ResourceQueue value={view?.resource} />
+      {view && <ResourceQueue value={resource} />}
       {view && <>
         {view.current_check && <>
           <div>原审核检查 {view.check_request}</div>
