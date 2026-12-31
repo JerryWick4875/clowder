@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { Button } from '@clowder/ui'
 import { ResourceQueue, useResourceStatus } from './ResourceQueue'
+import { ReviewDelivery, type Implementation } from './ReviewDelivery'
 import { newRequestId } from './requestId'
 import styles from './App.module.css'
 import css from './TicketPreview.module.css'
@@ -12,6 +13,8 @@ type Props = {
   revision: string
   bound: string
   check: { request_id: string; head: string; tree: string; manifest: string }
+  archived?: { operation: string; round: number; current: string }
+  implementation?: Implementation
   canReview: boolean
   csrfToken: string
   revalidate: (signal: AbortSignal) => Promise<boolean>
@@ -53,6 +56,8 @@ type View = {
   verdict?: { operation: string; body: string; rows: Row[]; open: number[]; pull: { number: number } }
   status?: 'draft' | 'preview' | 'saved' | 'unknown' | 'historical' | 'invalid'
   passed?: boolean
+  review_delivery_v1?: boolean
+  delivery_operation?: string
   ready_pr?: boolean
   ready?: {
     operation: string
@@ -64,10 +69,10 @@ type View = {
   }
 }
 
-export function ReviewRequest({ repo, number, task, revision, bound, check, canReview, csrfToken, revalidate }: Props) {
+export function ReviewRequest({ archived, implementation, repo, number, task, revision, bound, check, canReview, csrfToken, revalidate }: Props) {
   const [view, setView] = useState<View>()
   const [resource, setResource] = useResourceStatus()
-  const [original, setOriginal] = useState('')
+  const [original, setOriginal] = useState(archived?.operation ?? '')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [selected, setSelected] = useState(false)
@@ -78,6 +83,7 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
   useLayoutEffect(() => { if (view || error) result.current?.focus() }, [view, error])
 
   async function send(action: 'inspect' | 'confirm' | 'history', dispositions?: Row[] | 'ready' | 'accept' | 'squash') {
+    if (archived && action !== 'history') return
     const merging = dispositions === 'squash'
     const accepting = dispositions === 'accept'
     const ready = dispositions === 'ready'
@@ -133,7 +139,8 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
       if (data.repo !== repo || data.number !== number || data.revision !== revision || data.task_id !== task ||
         data.bound_request !== bound || data.request_id !== request ||
         typeof data.check_request !== 'string' || !data.check_request ||
-        (action === 'history' ? data.current_check : data.check_request) !== check.request_id ||
+        (action === 'history' ? data.current_check : data.check_request) !== (archived?.current ?? check.request_id) ||
+        (archived && (data.status !== 'historical' || data.check_request !== check.request_id || data.round !== archived.round)) ||
         data.head !== check.head || data.tree !== check.tree || data.manifest !== check.manifest ||
         !target?.instance_id || !target.system_account || !target.environment_id || !data.operation ||
         (action === 'history' || followup ? original && data.operation !== original : data.operation !== request) ||
@@ -173,20 +180,22 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
     }
   }
 
-  return <section className={css.approvals + ' ' + css.proof} aria-label="独立审核">
-    <h2>独立审核</h2>
-    <p className={styles.note}>在同一提交的只读副本中新开一次离线委派。不会沿用实现会话或批准权限。</p>
-    <div className={css.actions}>
-      {canReview && !original && <Button disabled={busy} onClick={() => void send('inspect')}>探测只读审核实例</Button>}
-      <Button disabled={busy} onClick={() => void send('history')}>查询审核请求</Button>
-    </div>
+  return <section className={css.approvals + ' ' + css.proof} aria-label={archived ? '历史审核' : '独立审核'}>
+    {archived ? <Button disabled={busy} onClick={() => void send('history')}>查看第 {archived.round} 轮历史审核</Button> : <>
+      <h2>独立审核</h2>
+      <p className={styles.note}>在同一提交的只读副本中新开一次离线委派。不会沿用实现会话或批准权限。</p>
+      <div className={css.actions}>
+        {canReview && !original && <Button disabled={busy} onClick={() => void send('inspect')}>探测只读审核实例</Button>}
+        <Button disabled={busy} onClick={() => void send('history')}>查询审核请求</Button>
+      </div>
+    </>}
     <div className={css.patch} ref={result} tabIndex={-1}>
       {busy && <p role="status">正在核对审核请求…</p>}
       {original && <div>审核请求 {original}</div>}
       {error && <p role="alert" className={styles.error}>{error}</p>}
       {view && <ResourceQueue value={resource} />}
       {view && <>
-        {view.current_check && <>
+        {!archived && view.current_check && <>
           <div>原审核检查 {view.check_request}</div>
           {view.check_request !== view.current_check && <>
             <div>当前检查 {view.current_check}</div>
@@ -206,11 +215,19 @@ export function ReviewRequest({ repo, number, task, revision, bound, check, canR
             已核对审核输入、目标实例与同版副本</label>
           <Button variant="primary" disabled={!selected || !approved} onClick={() => void send('confirm')}>确认发起一次审核</Button>
         </> : <p role="status">{view.completed ? '已收到本次审核回复，尚未判定结论。' : '审核结果待核对。请查询原请求，不要重复发起。'}</p>}
-        {view.ready_pr && view.verdict && (view.ready || view.passed) && <ReadyGate
+        {implementation && view.verdict && view.assessment?.findings.length && view.review_delivery_v1 === true &&
+          (view.delivery_operation || (!archived && view.status === 'saved' && !view.ready)) ?
+          <ReviewDelivery key={JSON.stringify([revision, task, bound, implementation.session_id,
+            implementation.instance_id, implementation.environment_id, implementation.attempt_id, check.request_id, view.operation,
+            view.round, view.proof_request, view.publication, view.delivery_operation])}
+            repo={repo} number={number} task={task} revision={revision} bound={bound}
+            check={{ ...check, request_id: view.check_request }} implementation={implementation} review={view} findings={view.assessment.findings}
+            csrfToken={csrfToken} revalidate={revalidate} /> : null}
+        {!archived && view.ready_pr && view.verdict && (view.ready || view.passed) && <ReadyGate
           key={view.ready?.operation} view={view} repo={repo} head={check.head} send={action => void send(action, 'ready')} />}
-        {view.acceptance && <TicketAcceptance value={view.acceptance} number={number}
+        {!archived && view.acceptance && <TicketAcceptance value={view.acceptance} number={number}
           send={action => void send(action, 'accept')} />}
-        {view.squash && <SquashMerge value={view.squash} view={view} repo={repo} number={number}
+        {!archived && view.squash && <SquashMerge value={view.squash} view={view} repo={repo} number={number}
           send={action => void send(action, 'squash')} />}
       </>}
     </div>

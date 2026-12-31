@@ -497,12 +497,36 @@ impl Trial {
                 response["proof_publication"] = json!(true);
                 if let Some(target) = &self.registration.review_v1 {
                     response["review_v1"] = json!(true);
+                    let review = tasks.review(owner, login, task, target, None);
+                    if input.action == Action::History
+                        && review.is_ok()
+                        && self.registration.claim_sandbox.as_ref()?.review_verdict
+                    {
+                        // Include only locators. Reading a round still requires
+                        // the authorized review endpoint and original check.
+                        let saved = tasks.verdict_history(owner, task).ok()?;
+                        let reviewer = json!(target);
+                        let previous = saved
+                            .iter()
+                            .filter(|v| {
+                                v["source"]["target"] == reviewer && v["target"]["head"] != b.head
+                            })
+                            .map(|v| {
+                                json!({
+                                    "operation": v["review"],
+                                    "round": v["round"],
+                                    "check": v["check_request"]
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        response["review_history"] = json!(previous);
+                    }
                     response["review_available"] = json!(
                         can_run
                             && history.last().is_some_and(|entry| entry.head == b.head
                                 && entry.tree == b.tree
                                 && entry.manifest == b.manifest)
-                            && matches!(tasks.review(owner, login, task, target, None), Ok(None))
+                            && matches!(review, Ok(None))
                     );
                 }
             }

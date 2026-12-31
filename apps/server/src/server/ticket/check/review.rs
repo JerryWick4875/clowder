@@ -255,9 +255,21 @@ impl Trial {
                     login,
                     prior: &prior,
                 };
-                return round
+                let mut result = round
                     .handle(input, review.dispositions.as_deref(), view)
-                    .await;
+                    .await?;
+                // A fresh page must recover the original operation even when
+                // its confirmation response never reached the browser.
+                if self.registration.review_delivery_v1.is_some()
+                    && result["verdict"].is_object()
+                    && let Ok(record) = db.delivery_record(owner, login, task, target, operation)
+                {
+                    result["review_delivery_v1"] = json!(true);
+                    if let Some((command, _)) = record {
+                        result["delivery_operation"] = command["operation"].clone();
+                    }
+                }
+                return Some(result);
             }
             if saving || review.delivery.is_some() {
                 return None;
